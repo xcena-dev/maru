@@ -8,6 +8,29 @@ include(GNUInstallDirs)
 
 find_package(OpenSSL REQUIRED)
 
+set(MARU_WITH_CXLMEM AUTO CACHE STRING "Build the cxlmemd chunk backend: AUTO, ON or OFF")
+set_property(CACHE MARU_WITH_CXLMEM PROPERTY STRINGS AUTO ON OFF)
+if(MARU_WITH_CXLMEM STREQUAL "ON")
+    find_package(cxlmem 0.1 CONFIG REQUIRED)
+elseif(MARU_WITH_CXLMEM STREQUAL "AUTO")
+    find_package(cxlmem 0.1 CONFIG QUIET)
+elseif(NOT MARU_WITH_CXLMEM STREQUAL "OFF")
+    message(FATAL_ERROR "MARU_WITH_CXLMEM must be AUTO, ON or OFF, not ${MARU_WITH_CXLMEM}")
+endif()
+if(cxlmem_FOUND)
+    message(STATUS "cxlmemd chunk backend: on (cxlmem ${cxlmem_VERSION})")
+else()
+    message(STATUS "cxlmemd chunk backend: off")
+endif()
+
+function(maru_use_cxlmem target)
+    if(cxlmem_FOUND)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/cxlmem_chunk_source.cpp)
+        target_compile_definitions(${target} PRIVATE MARU_HAVE_CXLMEM)
+        target_link_libraries(${target} PRIVATE cxlmem::cxlmem)
+    endif()
+endfunction()
+
 add_executable(maru_resource_manager
     src/admin_server.cpp
     src/device_exclusion.cpp
@@ -17,6 +40,7 @@ add_executable(maru_resource_manager
     src/main.cpp
     src/server_config.cpp
     src/log.cpp
+    src/pool_chunks.cpp
     src/pool_holds.cpp
     src/pool_manager.cpp
     src/pool_recovery.cpp
@@ -29,7 +53,9 @@ add_executable(maru_resource_manager
     src/region_holds.cpp
     src/request_handler.cpp
     src/tcp_server.cpp
+    src/unix_listener.cpp
 )
+maru_use_cxlmem(maru_resource_manager)
 
 target_include_directories(maru_resource_manager PRIVATE include src)
 
@@ -74,6 +100,7 @@ if(MARU_BUILD_TESTS)
         src/util.cpp
         src/server_config.cpp
         src/log.cpp
+        src/pool_chunks.cpp
         src/pool_holds.cpp
         src/pool_manager.cpp
         src/pool_recovery.cpp
@@ -86,6 +113,7 @@ if(MARU_BUILD_TESTS)
         src/region_holds.cpp
         src/request_handler.cpp
         src/tcp_server.cpp
+        src/unix_listener.cpp
     )
 
     add_executable(maru_rm_tests
@@ -117,7 +145,7 @@ if(MARU_BUILD_TESTS)
     add_executable(maru_rm_recovery_tests
         tests/test_header_recovery.cpp tests/test_device_exclusion.cpp
         tests/test_region_holds.cpp tests/test_node_ownership.cpp tests/test_node_holds.cpp
-        tests/test_map_holds.cpp
+        tests/test_map_holds.cpp tests/test_chunk_regions.cpp
         tests/fake_dax_fs.cpp
         tests/checkpoint_fault.cpp ${RM_LIB_SOURCES})
     target_include_directories(maru_rm_recovery_tests PRIVATE include src)
@@ -132,6 +160,7 @@ if(MARU_BUILD_TESTS)
     add_executable(maru_rm_process_test_daemon
         src/main.cpp tests/process_test_device.cpp tests/fake_dax_fs.cpp
         tests/checkpoint_fault.cpp ${RM_LIB_SOURCES})
+    maru_use_cxlmem(maru_rm_process_test_daemon)
     target_include_directories(maru_rm_process_test_daemon PRIVATE include src)
     target_compile_options(maru_rm_process_test_daemon PRIVATE -Wall -Wextra -Wpedantic)
     target_link_options(maru_rm_process_test_daemon PRIVATE
@@ -148,9 +177,14 @@ if(MARU_BUILD_TESTS)
     if(unread_scenarios)
         message(FATAL_ERROR "Cannot read test names in ${PROCESS_TEST}: ${unread_scenarios}")
     endif()
+    set(process_test_env)
+    if(cxlmem_FOUND)
+        set(process_test_env ${CMAKE_COMMAND} -E env
+            MARU_TEST_CXLMEMD=$<TARGET_FILE:cxlmem::cxlmemd>)
+    endif()
     foreach(scenario IN LISTS process_scenarios)
         add_test(NAME ProcessRecovery.${scenario}
-            COMMAND ${Python3_EXECUTABLE} ${PROCESS_TEST}
+            COMMAND ${process_test_env} ${Python3_EXECUTABLE} ${PROCESS_TEST}
                 $<TARGET_FILE:maru_rm_process_test_daemon> ProcessRecoveryTest.test_${scenario} -v)
         # Each scenario starts and stops the daemon several times.
         set_tests_properties(ProcessRecovery.${scenario} PROPERTIES TIMEOUT 180)

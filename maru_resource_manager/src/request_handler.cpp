@@ -162,6 +162,7 @@ static void appendRegions(std::vector<uint8_t> &buf,
         info.pathLen = static_cast<uint32_t>(r.devPath.size());
         info.uuidLen = static_cast<uint32_t>(r.deviceUuid.size());
         info.numHolders = static_cast<uint32_t>(r.holders.size());
+        info.accessType = static_cast<uint32_t>(r.fdAccess ? AccessType::FD : AccessType::LOCAL);
         appendBytes(buf, &info, sizeof(info));
         appendText(buf, r.devPath);
         appendText(buf, r.deviceUuid);
@@ -237,7 +238,8 @@ GetAccessResult RequestHandler::handleNodeHold(const NodeHoldReq &req, const std
                                                const std::string &epoch,
                                                const std::string &holder,
                                                const std::string &bootId,
-                                               const std::string &clientId) {
+                                               const std::string &clientId,
+                                               bool fdTransport) {
     GetAccessResult result;
     HoldRecord who;
     who.nodeEpoch = epoch;
@@ -247,7 +249,7 @@ GetAccessResult RequestHandler::handleNodeHold(const NodeHoldReq &req, const std
     who.pidStart = req.pidStart;
     who.pidNs = req.pidNs;
     std::string path;
-    result.status = pm_.nodeHold(req.handle, nodeId, holder, who, path);
+    result.status = pm_.nodeHold(req.handle, nodeId, holder, who, fdTransport, path, result.fd);
     if (result.status == 0) {
         result.devicePath = path;
         result.deviceUuid = pm_.getDeviceUuidForRegion(req.handle.regionId);
@@ -259,6 +261,11 @@ GetAccessResult RequestHandler::handleNodeHold(const NodeHoldReq &req, const std
              result.status);
     }
     return result;
+}
+
+int RequestHandler::nodeHoldFd(const Handle &handle, const std::string &nodeId,
+                               const std::string &holder, UniqueFd &out) {
+    return pm_.holdFd(handle, nodeId, holder, out);
 }
 
 GetAccessResult RequestHandler::handleMapHold(const MapHoldReq &req, const std::string &holder,
@@ -293,6 +300,7 @@ AllocResult RequestHandler::handleNodeAlloc(const NodeAllocReq &req, const std::
     result.resp.status = pm_.nodeAlloc(nodeId, epoch, req.size, daxPath, region);
     result.resp.accessType = static_cast<uint32_t>(AccessType::LOCAL);
     if (result.resp.status == 0) {
+        if (region.fdAccess) result.resp.accessType = static_cast<uint32_t>(AccessType::FD);
         result.resp.handle = region.handle;
         result.resp.requestedSize = region.requestedSize;
         result.devicePath = region.devPath;

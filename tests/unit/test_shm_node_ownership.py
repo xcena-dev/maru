@@ -217,6 +217,12 @@ def _reply(msg_type: MsgType, payload: bytes):
     return MsgHeader(msg_type=msg_type, payload_len=len(payload)), payload
 
 
+def _answer(client, rm):
+    """Serve the client's requests with ``rm``, with and without fds."""
+    client._rpc = rm
+    client._rpc_with_fds = lambda *a: (*rm(*a), [])
+
+
 class FakeRm:
     """Answer each request type with a canned payload; record what was sent."""
 
@@ -301,6 +307,7 @@ class TestNodeClient:
             (-errno.EIO, RuntimeError, RetryableNodeError),
             (-errno.ENOSPC, RuntimeError, RetryableNodeError),
             (-errno.EAGAIN, RuntimeError, RetryableNodeError),
+            (-errno.EOPNOTSUPP, RuntimeError, RuntimeError),
         ],
     )
     def test_status_errors(self, client, status, error, retryable_error):
@@ -330,7 +337,7 @@ class TestNodeClient:
                 ),
             }
         )
-        client._rpc = rm
+        _answer(client, rm)
         hold = {"boot_id": "b", "pid": 1, "pid_start": 2, "pid_ns": 3}
         calls = [
             (
@@ -366,7 +373,7 @@ class TestNodeClient:
 
     def test_an_rm_without_node_ownership_is_named(self, client):
         err = ErrorResp(status=-errno.ENOSYS, message="unknown request").pack()
-        client._rpc = lambda *a: _reply(MsgType.ERROR_RESP, err)
+        _answer(client, lambda *a: _reply(MsgType.ERROR_RESP, err))
         for call in (
             lambda: client.node_claim("n01", "e1"),
             lambda: client.node_alloc("n01", "e1", 1),
@@ -397,7 +404,7 @@ class TestNodeHold:
         rm = FakeRm(
             {MsgType.NODE_HOLD_REQ: _reply(MsgType.NODE_HOLD_RESP, access.pack())}
         )
-        client._rpc = rm
+        _answer(client, rm)
         got = client.node_hold(
             "n01", "e1", HANDLE, "w-1", boot_id="b", pid=7, pid_start=8, pid_ns=9
         )

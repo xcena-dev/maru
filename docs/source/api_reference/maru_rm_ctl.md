@@ -57,6 +57,9 @@ checkpoints=enabled
 | `state=busy` | An operation on the device has not finished, e.g. a read or write that timed out |
 | `state=excluded` | Excluded with `exclude`; never opened. `write_pending=yes` means an earlier write to it timed out and may still land: do not hand it over yet |
 | `excluded_list=not-durable` | The excluded list is not on disk yet; `exclude` and `wipe` refuse until it is |
+| `cxlmemd=PATH state=...` | With `--cxlmemd-socket` only: whether the RM can reach cxlmemd (`connected`, `down`, `error`) |
+| `cxlmemd_pool=N ... pending=B` | One cxlmemd pool. `pending` counts chunks given back but still mapped somewhere, and chunks still being zeroed; they come back by themselves |
+| `chunk_regions=N retired_chunks=M` | Regions backed by cxlmemd chunks, and freed chunks the RM has yet to give back (within a second) |
 
 ## Procedures
 

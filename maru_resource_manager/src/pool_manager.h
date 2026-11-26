@@ -13,10 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include "chunk_source.h"
 #include "log.h"
 #include "node_owners.h"
 #include "region_holds.h"
 #include "types.h"
+#include "unique_fd.h"
 
 namespace maru
 {
@@ -29,6 +31,8 @@ struct Extent
 
 /// Max client_id length for fixed-size serialization (hostname:pid).
 static constexpr size_t kMaxClientIdLen = 128;
+
+static constexpr uint32_t kChunkPoolId = UINT32_MAX;
 
 struct Allocation
 {
@@ -92,6 +96,12 @@ public:
     std::string rmId() const;
     uint32_t allocationCount() const;
 
+    void setChunkSource(std::unique_ptr<ChunkSource> source);
+    bool servesChunks() const { return chunkSource_ != nullptr; }
+    void releaseRetiredChunks();
+    int holdFd(const Handle &handle, const std::string &nodeId, const std::string &holder,
+               UniqueFd &out);
+
     int loadPools();
     int rescanDevices();
     int alloc(uint64_t size, const std::string &clientId, Handle &out,
@@ -140,6 +150,7 @@ public:
         std::string devPath;     // "" while the region's pool is not served
         std::string deviceUuid;
         std::vector<std::pair<std::string, HoldRecord>> holders;  // NODE_CLAIM, NODE_HOLDS
+        bool fdAccess{false};
     };
     /// Make `epoch` the node's current run and list its regions. -ESTALE if
     /// the run has ended, -EEXIST if the node is bound to another host. A
@@ -165,6 +176,9 @@ public:
     /// instance = holder drops it.
     int nodeHold(const Handle &handle, const std::string &nodeId, const std::string &holder,
                  const HoldRecord &who, std::string &outPath);
+    int nodeHold(const Handle &handle, const std::string &nodeId, const std::string &holder,
+                 const HoldRecord &who, bool fdTransport, std::string &outPath,
+                 UniqueFd &outFd);
 
     void getStats(std::vector<PoolState> &out);
     /// Lightweight check: returns true if at least one pool is loaded.
@@ -372,6 +386,15 @@ private:
     std::vector<std::string> endedRunsOf(const std::string &nodeId) const;
     void restoreEndedLocked(const std::string &nodeId, std::vector<std::string> runs);
 
+    int nodeAllocChunk(const std::string &nodeId, const std::string &epoch, uint64_t size,
+                       NodeRegion &out);
+    int addChunkRegionLocked(const std::string &nodeId, const std::string &epoch,
+                             uint64_t size, CxlChunk &chunk, NodeRegion &out);
+    int dupChunkFdLocked(uint64_t regionId, UniqueFd &out);
+    void retireChunkLocked(uint64_t regionId);
+    std::set<std::string> dropChunkRegionsLocked();
+    int endRunsLocked(const std::set<std::string> &nodeIds);
+
     mutable std::mutex mu_;
     std::string stateDir_;
     int gracePeriodSec_;
@@ -435,6 +458,9 @@ private:
     int nodesSyncRc_{0};
     std::chrono::milliseconds nodeLease_;
     std::string rmId_;
+    std::unique_ptr<ChunkSource> chunkSource_;
+    std::map<uint64_t, CxlChunk> chunks_;
+    std::vector<CxlChunk> retiredChunks_;
     uint64_t nextRegionId_{1};
 
     // client_id → {pid, start_time} for reaper PID-reuse detection (in-memory only)

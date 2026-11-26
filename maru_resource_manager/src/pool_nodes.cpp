@@ -306,7 +306,7 @@ std::vector<PoolManager::NodeRegion> PoolManager::nodeRegionsLocked(const std::s
     for (const auto &[id, a] : allocations_)
     {
         if (owner != a.clientId || isDraining(id)) continue;
-        NodeRegion r{a.handle, a.requestedSize, "", "", {}};
+        NodeRegion r{a.handle, a.requestedSize, "", "", {}, a.poolId == kChunkPoolId};
         // Unserved: its device is not confirmed, so the run gets no path.
         if (const PoolState *pool = findPoolById(a.poolId))
         {
@@ -326,6 +326,10 @@ int PoolManager::nodeAlloc(const std::string &nodeId, const std::string &epoch, 
     if (!validNodeId(nodeId) || !validHoldName(epoch))
     {
         return -EINVAL;
+    }
+    if (chunkSource_ && daxPath.empty())
+    {
+        return nodeAllocChunk(nodeId, epoch, size, out);
     }
     std::lock_guard<std::mutex> lock(mu_);
     NodeState *node = currentNode(nodeId, epoch);
@@ -370,6 +374,14 @@ int PoolManager::nodeFree(const Handle &handle, const std::string &nodeId,
 int PoolManager::nodeHold(const Handle &handle, const std::string &nodeId,
                           const std::string &holder, const HoldRecord &who, std::string &outPath)
 {
+    UniqueFd unused;
+    return nodeHold(handle, nodeId, holder, who, false, outPath, unused);
+}
+
+int PoolManager::nodeHold(const Handle &handle, const std::string &nodeId,
+                          const std::string &holder, const HoldRecord &who, bool fdTransport,
+                          std::string &outPath, UniqueFd &outFd)
+{
     // "-" stands for no epoch in the holds file.
     if (!validNodeId(nodeId) || !validHoldName(who.nodeEpoch) || who.nodeEpoch == "-" ||
         !validHoldName(holder) || !validHoldName(who.host) ||
@@ -397,17 +409,24 @@ int PoolManager::nodeHold(const Handle &handle, const std::string &nodeId,
         return -ESTALE;
     }
     const PoolState *pool = findPoolById(a.poolId);
-    if (isDraining(handle.regionId) || !pool)
+    const bool chunk = a.poolId == kChunkPoolId;
+    if (isDraining(handle.regionId) || (!pool && !chunk))
     {
         return -ENOENT;
+    }
+    if (chunk && !fdTransport)
+    {
+        return -EOPNOTSUPP;
     }
     HoldRecord hold = who;
     hold.instance = holder;
     // Kept even when not durable yet (the file has it), but the worker must
     // not map the region until a retry finds it durable.
     const int rc = recordHoldLocked(handle.regionId, holder, hold);
-    if (rc == 0) outPath = regionPath(*pool, handle.regionId);
-    return rc;
+    if (rc != 0) return rc;
+    if (chunk) return dupChunkFdLocked(handle.regionId, outFd);
+    outPath = regionPath(*pool, handle.regionId);
+    return 0;
 }
 
 int PoolManager::nodeRenew(const std::string &nodeId, const std::string &epoch)

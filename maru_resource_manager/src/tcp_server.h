@@ -21,11 +21,12 @@ namespace maru {
 class TcpServer {
 public:
     TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
-              int numWorkers = 32, int maxClients = 256);
+              int numWorkers = 32, int maxClients = 256, std::string unixPath = "");
     ~TcpServer();
 
     int start();
     void stop();
+    bool unixSocketFailed() const { return unixFailed_; }
 
 private:
     /// epoll-based event loop: monitors listen socket + idle client connections.
@@ -46,6 +47,10 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<int> listenFd_{-1};
     int epollFd_{-1};
+    std::string unixPath_;
+    std::atomic<int> unixListenFd_{-1};
+    bool unixBound_{false};
+    bool unixFailed_{false};
 
     // Event loop thread (replaces dedicated accept thread)
     std::thread eventTh_;
@@ -59,6 +64,8 @@ private:
     // Track all connected client fds for graceful shutdown cleanup
     std::mutex fdSetMutex_;
     std::unordered_set<int> connectedFds_;
+    std::unordered_set<int> fdPassingFds_;
+    bool passesFds(int fd);
 
     // Map fd -> client_id for disconnect notification and identity pinning.
     // Once a connection sends its first client_id, it is pinned — subsequent
@@ -92,7 +99,10 @@ private:
 
     static std::string cacheKey(MsgType type, const std::string &clientId, uint64_t requestId,
                                 const std::string &nodeId = "", const std::string &epoch = "");
+    bool cacheFind(const std::string &key, uint64_t requestId, CachedResponse &out);
     bool cacheLookup(const std::string &key, uint64_t requestId, int clientFd);
+    bool replayNodeHold(int clientFd, const CachedResponse &cached, const Handle &handle,
+                        const std::string &nodeId, const std::string &holder);
     // Whether a live successful NODE_CLAIM reply is cached for the key;
     // answers nothing.
     bool cachedClaimSucceeded(const std::string &key, uint64_t requestId);

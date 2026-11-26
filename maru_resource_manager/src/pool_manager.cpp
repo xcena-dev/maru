@@ -395,6 +395,11 @@ bool isDeviceDaxBound(const std::string &sysfsDevicePath)
 
 int PoolManager::scanDevices(std::vector<DeviceInfo> &outDevices)
 {
+    if (chunkSource_)
+    {
+        outDevices.clear();
+        return 0;
+    }
     // Scan for DEV_DAX devices
     std::map<uint32_t, std::string> byRegion;
     DIR *dir = ::opendir(kSysBusDaxDevices);
@@ -1465,6 +1470,10 @@ int PoolManager::releaseAllocation(uint64_t regionId)
         insertExtentSorted(*targetPool, alloc.realOffset, alloc.allocLength);
         targetPool->freeSize += alloc.allocLength;
     }
+    if (alloc.poolId == kChunkPoolId)
+    {
+        retireChunkLocked(regionId);
+    }
 
     // A draining region dropped its owner's count when it was freed.
     if (draining_.erase(regionId) == 0)
@@ -1504,6 +1513,10 @@ int PoolManager::verifyAndGetPathLocked(const Handle &handle, std::string &outPa
     if (handle.authToken != expectedToken)
     {
         return -EACCES;
+    }
+    if (alloc.poolId == kChunkPoolId)
+    {
+        return -EOPNOTSUPP;
     }
 
     PoolState *pool = findPoolById(alloc.poolId);
@@ -1568,6 +1581,7 @@ static std::string ownerProcessInfo(const char *clientId)
 
 int PoolManager::adminStatus(std::string &out)
 {
+    const std::string chunkStatus = chunkSource_ ? chunkSource_->status() : "";
     std::lock_guard<std::mutex> lock(mu_);
     std::map<uint32_t, size_t> counts;
     for (const auto &[id, a] : allocations_) ++counts[a.poolId];
@@ -1598,6 +1612,9 @@ int PoolManager::adminStatus(std::string &out)
         out += "checkpoints=enabled\n";
     else
         out += "checkpoints=paused reason=" + checkpointBlock_ + "\n";
+    if (chunkSource_)
+        appendf(out, "%schunk_regions=%zu retired_chunks=%zu\n", chunkStatus.c_str(),
+                chunks_.size(), retiredChunks_.size());
     return 0;
 }
 
@@ -1614,11 +1631,18 @@ int PoolManager::adminAllocations(const std::string &device, std::string &out)
     std::lock_guard<std::mutex> lock(mu_);
     // The ledger holds every pool's allocations, served or not.
     auto deviceOf = [&](uint32_t poolId) -> std::string {
+        if (poolId == kChunkPoolId) return "cxlmemd";
         if (const PoolState *pool = findPoolById(poolId)) return pool->devPath;
         for (const auto &[path, u] : unserved_)
             if (u.poolId == poolId)
                 return path + " (" + unservedStateName(static_cast<int>(u.state)) + ")";
         return "(not present)";
+    };
+    auto chunkOf = [&](uint64_t regionId) -> std::string {
+        auto it = chunks_.find(regionId);
+        if (it == chunks_.end()) return "";
+        return " cxlmemd_pool=" + std::to_string(it->second.poolId) +
+               " chunk=" + std::to_string(it->second.allocId);
     };
     // A node owner shows its current run ("-" if none).
     auto nodeOf = [&](const char *clientId) -> std::string {
@@ -1636,7 +1660,7 @@ int PoolManager::adminAllocations(const std::string &device, std::string &out)
                    " size=" + std::to_string(a.allocLength) +
                    " offset=" + std::to_string(a.realOffset) + " client=" + a.clientId +
                    " owner=" + ownerState(a.clientId) + nodeOf(a.clientId) + holdState(id) +
-                   "\n";
+                   chunkOf(id) + "\n";
     return 0;
 }
 

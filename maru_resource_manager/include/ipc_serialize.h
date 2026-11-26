@@ -1,5 +1,9 @@
 #pragma once
 
+#include <sys/socket.h>
+#include <sys/uio.h>
+
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <string>
@@ -109,6 +113,41 @@ inline int sendResp(int fd, MsgType type, const void *payload,
         if (rc != 0) return rc;
     }
     return 0;
+}
+
+/// sendResp over a Unix socket with `passFd` attached (SCM_RIGHTS) to the
+/// first bytes. The caller keeps its own copy of `passFd`.
+inline int sendRespWithFd(int fd, MsgType type, const void *payload, size_t payloadSize,
+                          int passFd) {
+    MsgHeader rh{};
+    rh.magic = kMagic;
+    rh.version = kVersion;
+    rh.type = static_cast<uint16_t>(type);
+    rh.payloadLen = payloadSize;
+    std::vector<uint8_t> buf(sizeof(rh) + payloadSize);
+    std::memcpy(buf.data(), &rh, sizeof(rh));
+    if (payloadSize > 0) std::memcpy(buf.data() + sizeof(rh), payload, payloadSize);
+
+    iovec iov{buf.data(), buf.size()};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
+    std::memcpy(CMSG_DATA(cmsg), &passFd, sizeof(int));
+
+    ssize_t sent = 0;
+    do {
+        sent = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+    } while (sent < 0 && errno == EINTR);
+    if (sent < 0) return -errno;
+    const size_t done = static_cast<size_t>(sent);
+    return done < buf.size() ? writeFull(fd, buf.data() + done, buf.size() - done) : 0;
 }
 
 }  // namespace maru

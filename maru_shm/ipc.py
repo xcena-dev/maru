@@ -12,10 +12,17 @@ Wire format::
 """
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 
-from .types import DaxType, MaruHandle, MaruPoolInfo, NodeRegion, RegionHolder
+from .types import (
+    AccessType,
+    DaxType,
+    MaruHandle,
+    MaruPoolInfo,
+    NodeRegion,
+    RegionHolder,
+)
 
 # Protocol constants
 PROTOCOL_MAGIC = 0x4D415255  # 'MARU' in ASCII
@@ -180,7 +187,7 @@ class AllocReq:
 
 
 # AllocResp: status(i32) + accessType(u32) + Handle(32) + requested_size(u64) = 48 bytes
-# accessType: 0=LOCAL (fd via SCM_RIGHTS), 1=REMOTE (future multi-node)
+# accessType: an AccessType (LOCAL: open dax_path; FD: no path, NODE_HOLD gives an fd)
 _ALLOC_RESP_FORMAT = "<iIQQQQQ"
 _ALLOC_RESP_SIZE = struct.calcsize(_ALLOC_RESP_FORMAT)
 
@@ -194,13 +201,14 @@ class AllocResp:
     requested_size: int = 0
     dax_path: str = ""
     device_uuid: str = ""
+    access_type: int = AccessType.LOCAL
 
     def pack(self) -> bytes:
         h = self.handle or MaruHandle()
         fixed = struct.pack(
             _ALLOC_RESP_FORMAT,
             self.status,
-            0,  # accessType (LOCAL)
+            self.access_type,
             h.region_id,
             h.offset,
             h.length,
@@ -219,7 +227,7 @@ class AllocResp:
             raise ValueError(f"AllocResp too short: {len(data)} < {_ALLOC_RESP_SIZE}")
         vals = struct.unpack(_ALLOC_RESP_FORMAT, data[:_ALLOC_RESP_SIZE])
         status = vals[0]
-        # vals[1] is accessType (0=LOCAL, 1=REMOTE)
+        access_type = vals[1]
         handle = MaruHandle(
             region_id=vals[2], offset=vals[3], length=vals[4], auth_token=vals[5]
         )
@@ -246,6 +254,7 @@ class AllocResp:
             requested_size=requested_size,
             dax_path=dax_path,
             device_uuid=device_uuid,
+            access_type=access_type,
         )
 
 
@@ -344,13 +353,19 @@ _GET_ACCESS_RESP_HEADER_SIZE = struct.calcsize(_GET_ACCESS_RESP_HEADER_FORMAT)
 
 @dataclass
 class GetAccessResp:
-    """Get access info response — device path, offset, length."""
+    """Get access info response — device path, offset, length.
+
+    ``map_fd`` is not on the wire: NODE_HOLD on the resource manager's Unix
+    socket sets it to the region's fd (owned by the caller) for an
+    ``AccessType.FD`` region, whose ``dax_path`` is empty and offset 0.
+    """
 
     status: int = 0
     dax_path: str = ""
     device_uuid: str = ""
     offset: int = 0
     length: int = 0
+    map_fd: int | None = field(default=None, compare=False)
 
     def pack(self) -> bytes:
         path_bytes = self.dax_path.encode("utf-8")
@@ -705,7 +720,7 @@ def _pack_regions(regions: list[NodeRegion]) -> list[bytes]:
                 len(path),
                 len(uuid),
                 len(r.holders),
-                0,
+                r.access_type,
             )
             + path
             + uuid
@@ -740,8 +755,8 @@ def _unpack_regions(data: bytes, off: int, count: int, what: str) -> list[NodeRe
     for _ in range(count):
         if off + _NODE_REGION_SIZE > len(data):
             raise ValueError(f"{what} truncated")
-        *handle, requested, path_len, uuid_len, holder_count, _ = struct.unpack_from(
-            _NODE_REGION_FORMAT, data, off
+        *handle, requested, path_len, uuid_len, holder_count, access_type = (
+            struct.unpack_from(_NODE_REGION_FORMAT, data, off)
         )
         off += _NODE_REGION_SIZE
         path, off = _take(data, off, path_len, "region path", what)
@@ -766,6 +781,7 @@ def _unpack_regions(data: bytes, off: int, count: int, what: str) -> list[NodeRe
                 dax_path=path,
                 device_uuid=uuid,
                 holders=holders,
+                access_type=access_type,
             )
         )
     return regions

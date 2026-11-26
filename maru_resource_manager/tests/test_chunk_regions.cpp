@@ -1,0 +1,292 @@
+#include "recovery_fixture.h"
+
+#include <sys/mman.h>
+
+#include <functional>
+#include <memory>
+
+#include "chunk_source.h"
+
+namespace {
+const std::string kBoot = "11111111-1111-4111-8111-111111111111";
+constexpr uint64_t kGranule = 2ULL << 20;
+
+struct FakeChunks {
+    uint64_t nextId{1};
+    int failWith{0};
+    std::function<void()> duringAllocate;
+    std::vector<uint64_t> granted;
+    std::vector<uint64_t> released;
+    std::map<uint64_t, ino_t> inodes;
+};
+
+class FakeChunkSource : public ChunkSource {
+public:
+    explicit FakeChunkSource(std::shared_ptr<FakeChunks> chunks) : chunks_(std::move(chunks)) {}
+    int allocate(uint64_t size, CxlChunk &out) override {
+        if (chunks_->duringAllocate) chunks_->duringAllocate();
+        if (chunks_->failWith) return chunks_->failWith;
+        if (size > kGranule) return -EINVAL;
+        UniqueFd fd(::memfd_create("fake-chunk", MFD_CLOEXEC));
+        if (!fd.valid() || ::ftruncate(fd.get(), kGranule) != 0) return -errno;
+        struct stat st{};
+        ::fstat(fd.get(), &st);
+        out.poolId = 7;
+        out.allocId = chunks_->nextId++;
+        out.size = kGranule;
+        out.fd = std::move(fd);
+        chunks_->granted.push_back(out.allocId);
+        chunks_->inodes[out.allocId] = st.st_ino;
+        return 0;
+    }
+    void release(CxlChunk chunk) override { chunks_->released.push_back(chunk.allocId); }
+    std::string status() override { return "fake=1\n"; }
+
+private:
+    std::shared_ptr<FakeChunks> chunks_;
+};
+
+class ChunkRegionTest : public HeaderRecoveryTest {
+protected:
+    std::string bootFile;
+    std::shared_ptr<FakeChunks> chunks = std::make_shared<FakeChunks>();
+
+    void SetUp() override {
+        HeaderRecoveryTest::SetUp();
+        bootFile = fakeRoot + "/boot_id";
+        std::ofstream(bootFile) << kBoot << "\n";
+    }
+    std::unique_ptr<PoolManager> start(bool withChunks = true) {
+        auto pm = std::make_unique<PoolManager>(state);
+        if (withChunks) pm->setChunkSource(std::make_unique<FakeChunkSource>(chunks));
+        PoolManagerTestPeer::setBootIdPath(*pm, bootFile);
+        EXPECT_EQ(pm->loadPools(), 0);
+        return pm;
+    }
+    static std::string thisHost() {
+        char host[256]{};
+        EXPECT_EQ(::gethostname(host, sizeof(host) - 1), 0);
+        return host;
+    }
+    static HoldRecord worker(const std::string &epoch) {
+        struct stat st{};
+        EXPECT_EQ(::stat("/proc/self/ns/pid", &st), 0);
+        HoldRecord w;
+        w.nodeEpoch = epoch;
+        w.host = thisHost();
+        w.bootId = kBoot;
+        w.pid = static_cast<uint32_t>(::getpid());
+        w.pidStart = getPidStartTime(::getpid());
+        w.pidNs = st.st_ino;
+        return w;
+    }
+    std::vector<PoolManager::NodeRegion> claim(PoolManager &pm, const std::string &epoch) {
+        std::vector<PoolManager::NodeRegion> regions;
+        EXPECT_EQ(pm.nodeClaim("n1", epoch, thisHost(), regions), 0);
+        return regions;
+    }
+    PoolManager::NodeRegion alloc(PoolManager &pm, const std::string &epoch,
+                                  uint64_t size = kGranule / 2) {
+        PoolManager::NodeRegion r{};
+        EXPECT_EQ(pm.nodeAlloc("n1", epoch, size, "", r), 0);
+        return r;
+    }
+    int hold(PoolManager &pm, const Handle &h, const std::string &holder, bool fdTransport,
+             UniqueFd &fd, const std::string &epoch = "e1") {
+        std::string path;
+        const int rc = pm.nodeHold(h, "n1", holder, worker(epoch), fdTransport, path, fd);
+        EXPECT_EQ(path, "");
+        return rc;
+    }
+    static ino_t inodeOf(const UniqueFd &fd) {
+        struct stat st{};
+        EXPECT_EQ(::fstat(fd.get(), &st), 0);
+        return st.st_ino;
+    }
+    static void *map(const UniqueFd &fd) {
+        void *p = ::mmap(nullptr, kGranule, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0);
+        EXPECT_NE(p, MAP_FAILED);
+        return p;
+    }
+    uint64_t reap(PoolManager &pm) {
+        uint64_t reaped = 0;
+        pm.reapExpired(reaped);
+        return reaped;
+    }
+};
+}  // namespace
+
+TEST_F(ChunkRegionTest, NodeAllocGivesAChunkRegionWithoutAPath) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto r = alloc(*pm, "e1");
+    EXPECT_TRUE(r.fdAccess);
+    EXPECT_EQ(r.devPath, "");
+    EXPECT_EQ(r.handle.offset, 0u);
+    EXPECT_EQ(r.handle.length, kGranule);
+    EXPECT_EQ(r.requestedSize, kGranule / 2);
+    EXPECT_EQ(chunks->granted, std::vector<uint64_t>{1});
+
+    PoolManager::NodeRegion none{};
+    EXPECT_EQ(pm->nodeAlloc("n1", "e1", 0, "", none), -EINVAL);
+    EXPECT_EQ(pm->nodeAlloc("n1", "e1", kGranule + 1, "", none), -EINVAL);
+    EXPECT_EQ(pm->nodeAlloc("n1", "e0", kGranule, "", none), -ESTALE);
+    EXPECT_EQ(chunks->granted.size(), 1u);
+
+    const auto listed = claim(*pm, "e1");
+    ASSERT_EQ(listed.size(), 1u);
+    EXPECT_TRUE(listed[0].fdAccess);
+    EXPECT_EQ(listed[0].handle.regionId, r.handle.regionId);
+}
+
+TEST_F(ChunkRegionTest, HoldGivesEachHolderItsOwnFdOfTheChunk) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto r = alloc(*pm, "e1");
+    UniqueFd first, second;
+    ASSERT_EQ(hold(*pm, r.handle, "w1", true, first), 0);
+    ASSERT_TRUE(first.valid());
+    EXPECT_EQ(inodeOf(first), chunks->inodes.at(1));
+
+    auto *bytes = static_cast<char *>(map(first));
+    std::strcpy(bytes, "written by w1");
+    first.reset();
+    ASSERT_EQ(hold(*pm, r.handle, "w2", true, second), 0);
+    auto *seen = static_cast<char *>(map(second));
+    EXPECT_STREQ(seen, "written by w1");
+    ::munmap(bytes, kGranule);
+    ::munmap(seen, kGranule);
+
+    UniqueFd replay;
+    EXPECT_EQ(pm->holdFd(r.handle, "n1", "w2", replay), 0);
+    EXPECT_EQ(inodeOf(replay), chunks->inodes.at(1));
+    UniqueFd refused;
+    EXPECT_EQ(pm->holdFd(r.handle, "n1", "w9", refused), -ENOENT);
+    Handle forged = r.handle;
+    forged.authToken ^= 1;
+    EXPECT_EQ(pm->holdFd(forged, "n1", "w2", refused), -EACCES);
+    EXPECT_EQ(pm->holdFd(r.handle, "n2", "w2", refused), -EPERM);
+    EXPECT_FALSE(refused.valid());
+}
+
+TEST_F(ChunkRegionTest, HoldWithoutFdPassingIsRefusedAndRecordsNothing) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto r = alloc(*pm, "e1");
+    UniqueFd fd;
+    EXPECT_EQ(hold(*pm, r.handle, "w1", false, fd), -EOPNOTSUPP);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, r.handle.regionId).empty());
+
+    std::string path;
+    EXPECT_EQ(pm->nodeHold(r.handle, "n1", "w1", worker("e1"), path), -EOPNOTSUPP);
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, r.handle.regionId).empty());
+}
+
+TEST_F(ChunkRegionTest, PathRequestsAreRefused) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto r = alloc(*pm, "e1");
+    std::string path;
+    EXPECT_EQ(pm->verifyAndGetPath(r.handle, path), -EOPNOTSUPP);
+    EXPECT_EQ(pm->hold(r.handle, "agent", "i1", path), -EOPNOTSUPP);
+    HoldRecord process = worker("e1");
+    process.nodeEpoch.clear();
+    EXPECT_EQ(pm->mapHold(r.handle, "p1", process, path), -EOPNOTSUPP);
+    EXPECT_EQ(path, "");
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, r.handle.regionId).empty());
+
+    Handle forged = r.handle;
+    forged.authToken ^= 1;
+    EXPECT_EQ(pm->verifyAndGetPath(forged, path), -EACCES);
+}
+
+TEST_F(ChunkRegionTest, ARunEndedDuringAllocateGetsNoRegionAndTheChunkGoesBack) {
+    auto pm = start();
+    claim(*pm, "e1");
+    chunks->duringAllocate = [&] {
+        chunks->duringAllocate = nullptr;
+        claim(*pm, "e2");
+    };
+    PoolManager::NodeRegion r{};
+    EXPECT_EQ(pm->nodeAlloc("n1", "e1", kGranule, "", r), -ESTALE);
+    EXPECT_EQ(chunks->released, std::vector<uint64_t>{1});
+    EXPECT_TRUE(claim(*pm, "e2").empty());
+}
+
+TEST_F(ChunkRegionTest, SourceRefusalsReachTheCaller) {
+    auto pm = start();
+    claim(*pm, "e1");
+    for (int error : {-EAGAIN, -ENOMEM, -EIO}) {
+        chunks->failWith = error;
+        PoolManager::NodeRegion r{};
+        EXPECT_EQ(pm->nodeAlloc("n1", "e1", kGranule, "", r), error);
+    }
+    EXPECT_TRUE(claim(*pm, "e1").empty());
+}
+
+TEST_F(ChunkRegionTest, AFreedChunkGoesBackOnceItsLastHoldIsDropped) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto r = alloc(*pm, "e1");
+    UniqueFd fd;
+    ASSERT_EQ(hold(*pm, r.handle, "w1", true, fd), 0);
+    ASSERT_EQ(pm->nodeFree(r.handle, "n1", "e1"), 0);
+    pm->releaseRetiredChunks();
+    EXPECT_TRUE(chunks->released.empty());
+    UniqueFd again;
+    EXPECT_EQ(hold(*pm, r.handle, "w2", true, again), -ENOENT);
+
+    std::string out;
+    ASSERT_EQ(pm->adminDropHolds("w1", true, out), 0) << out;
+    EXPECT_EQ(pm->holdFd(r.handle, "n1", "w1", again), -ENOENT);
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released, std::vector<uint64_t>{1});
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released.size(), 1u);
+}
+
+TEST_F(ChunkRegionTest, NodeReleaseGivesItsChunksBack) {
+    auto pm = start();
+    claim(*pm, "e1");
+    alloc(*pm, "e1");
+    alloc(*pm, "e1");
+    uint32_t released = 0;
+    ASSERT_EQ(pm->nodeRelease("n1", "e1", released), 0);
+    EXPECT_EQ(released, 2u);
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released, (std::vector<uint64_t>{1, 2}));
+}
+
+TEST_F(ChunkRegionTest, ARestartEndsTheRunAndNeverReusesItsRegionIds) {
+    for (bool checkpoint : {false, true}) {
+        for (bool chunksAfter : {true, false}) {
+            SCOPED_TRACE(std::string(checkpoint ? "checkpoint" : "wal") +
+                         (chunksAfter ? ", cxlmemd" : ", dax"));
+            TearDown();
+            SetUp();
+            uint64_t last = 0;
+            {
+                auto pm = start();
+                claim(*pm, "e1");
+                alloc(*pm, "e1");
+                const Handle h = alloc(*pm, "e1").handle;
+                last = h.regionId;
+                UniqueFd fd;
+                ASSERT_EQ(hold(*pm, h, "w1", true, fd), 0);
+                if (checkpoint) {
+                    ASSERT_EQ(pm->checkpoint(), 0);
+                }
+            }
+            auto pm = start(chunksAfter);
+            EXPECT_EQ(pm->nodeRenew("n1", "e1"), -EKEYEXPIRED);
+            EXPECT_EQ(pm->nodeRunStatus("n1", "e1"), -EKEYEXPIRED);
+            EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, last).empty());
+            EXPECT_TRUE(claim(*pm, "e2").empty());
+            if (chunksAfter) {
+                EXPECT_GT(alloc(*pm, "e2").handle.regionId, last);
+            }
+            ASSERT_EQ(pm->checkpoint(), 0);
+        }
+    }
+}

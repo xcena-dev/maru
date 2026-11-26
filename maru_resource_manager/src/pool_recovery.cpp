@@ -867,11 +867,14 @@ int PoolManager::loadPoolsLocked(std::unique_lock<std::mutex> &lock)
     }
     allocations_ = std::move(ledger.live);
     nextRegionId_ = ledger.nextRegionId;
+    const std::set<std::string> chunkNodes = dropChunkRegionsLocked();
     // Before any decision: a held allocation is never taken for an exited one.
     size_t staleHolds = 0;
     rc = loadHoldsLocked(staleHolds);
     if (rc != 0) return rc;
     rc = loadNodesLocked();
+    if (rc != 0) return rc;
+    rc = endRunsLocked(chunkNodes);
     if (rc != 0) return rc;
     rc = loadRmId(stateDir_, rmId_);
     if (rc != 0) return rc;

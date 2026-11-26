@@ -19,6 +19,14 @@ class DaxType(IntEnum):
     FS_DAX = 1  # File-based DAX (mounted filesystem)
 
 
+class AccessType(IntEnum):
+    """How a process reaches a region (ipc.h AccessType)."""
+
+    LOCAL = 0  # Open the device path and mmap at the handle's offset
+    REMOTE = 1  # Reserved
+    FD = 2  # mmap the fd NODE_HOLD returns on the RM's Unix socket, at offset 0
+
+
 # Handle binary layout: 4 x uint64 = 32 bytes, little-endian byte order
 _HANDLE_FORMAT = "<QQQQ"
 _HANDLE_SIZE = struct.calcsize(_HANDLE_FORMAT)  # 32
@@ -209,7 +217,9 @@ class NodeRegion:
     """A region a node owns (NODE_CLAIM, NODE_ALLOC).
 
     ``dax_path`` and ``device_uuid`` are as the resource manager reports them;
-    both are empty while the region's pool is not served. ``holders``
+    both are empty while the region's pool is not served, and for an
+    ``AccessType.FD`` region, which a process maps through the fd that
+    NODE_HOLD returns on the resource manager's Unix socket. ``holders``
     (NODE_CLAIM, NODE_HOLDS) are the holds on the region at that request.
     """
 
@@ -218,6 +228,7 @@ class NodeRegion:
     dax_path: str = ""
     device_uuid: str = ""
     holders: list[RegionHolder] = field(default_factory=list)
+    access_type: int = AccessType.LOCAL
 
 
 @dataclass

@@ -5,6 +5,7 @@ The daemon must be the CMake test-only target, never an installed/live RM.
 """
 
 import errno
+import mmap
 import os
 import signal
 import socket
@@ -19,6 +20,7 @@ import zlib
 from pathlib import Path
 
 DAEMON = None
+CXLMEMD = os.environ.get("MARU_TEST_CXLMEMD")
 ALIGN = 2 << 20
 MAX_ENDED_RUNS = 64  # kMaxEndedRuns
 SIZE = 16 << 20
@@ -87,6 +89,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         grace_period=None,
         node_lease=None,
         hold_grace=None,
+        cxlmemd=None,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -105,6 +108,9 @@ class ProcessRecoveryTest(unittest.TestCase):
             env["MARU_TEST_NODE_LEASE"] = str(node_lease)
         if hold_grace is not None:
             env["MARU_TEST_HOLD_GRACE"] = str(hold_grace)
+        env.pop("MARU_TEST_CXLMEMD_SOCKET", None)
+        if cxlmemd is not None:
+            env["MARU_TEST_CXLMEMD_SOCKET"] = str(cxlmemd)
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)], env=env, stdout=log, stderr=subprocess.STDOUT
@@ -1001,6 +1007,169 @@ class ProcessRecoveryTest(unittest.TestCase):
         # A resend of the renewal is not replayed once the lease ran out.
         self.assertEqual(self.node_status(23, b"node-a", b"e1", 3), -errno.EKEYEXPIRED)
         self.assertEqual(self.node_status(23, b"node-a", b"e1", 4), -errno.EKEYEXPIRED)
+        self.stop()
+
+    def start_cxlmemd(self, *extra):
+        """A memfd cxlmemd of four ALIGN chunks in the fixture; its socket."""
+        if not CXLMEMD:
+            self.skipTest(
+                "MARU_TEST_CXLMEMD is not set (cxlmem not found at configure)"
+            )
+        sock = self.root.resolve() / "cxlmemd.sock"
+        log = (self.root / "cxlmemd.log").open("wb")
+        process = subprocess.Popen(
+            [
+                CXLMEMD,
+                "--socket",
+                str(sock),
+                "--backend",
+                "memfd",
+                "--memfd-base",
+                str(1 << 32),
+                "--memfd-capacity",
+                str(4 * ALIGN),
+                "--memfd-granule",
+                str(ALIGN),
+                "--provider-uid",
+                str(os.getuid()),
+                *extra,
+            ],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+        )
+
+        def stop():
+            process.kill()
+            process.wait(timeout=STOP_S)
+            log.close()
+
+        self.addCleanup(stop)
+        deadline = time.monotonic() + START_S
+        while not sock.exists():
+            self.assertIsNone(process.poll(), (self.root / "cxlmemd.log").read_text())
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+        return sock
+
+    def connect_unix(self):
+        """A connection to the RM's Unix socket, in place of the TCP one;
+        returns the TCP one."""
+        unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix.settimeout(REQUEST_S)
+        unix.connect(str(self.state / "rm.sock"))
+        tcp, self.connection = self.connection, unix
+        return tcp
+
+    def receive_fds(self):
+        """The next reply's header with the fds sent with it."""
+        data, fds = b"", []
+        while len(data) < WIRE_HEADER.size:
+            part, got, _, _ = socket.recv_fds(
+                self.connection, WIRE_HEADER.size - len(data), 4
+            )
+            self.assertTrue(part, "RM closed the connection before responding")
+            data += part
+            fds += got
+        return data, fds
+
+    def node_hold_fd(self, node, epoch, handle, holder, request_id):
+        """NODE_HOLD on the Unix socket by this process: status, reply, fds."""
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip().encode()
+        fixed = HANDLE.pack(*handle) + struct.pack(
+            "<IIIIIIQQ",
+            len(node),
+            len(epoch),
+            len(holder),
+            len(boot),
+            os.getpid(),
+            0,
+            self.pid_start(os.getpid()),
+            os.stat("/proc/self/ns/pid").st_ino,
+        )
+        payload = fixed + node + epoch + holder + boot + self.client_id
+        payload += struct.pack("<Q", request_id)
+        self.connection.sendall(
+            WIRE_HEADER.pack(0x4D415255, 2, 27, len(payload)) + payload
+        )
+        header, fds = self.receive_fds()
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+        _, _, kind, size = WIRE_HEADER.unpack(header)
+        self.assertEqual(kind, 28)
+        reply = self.receive(size)
+        return struct.unpack_from("<i", reply)[0], reply, fds
+
+    def node_alloc_chunk(self, node, epoch, request_id):
+        response = self.node_request(19, node, epoch, request_id, struct.pack("<Q", 1))
+        status, access_type = struct.unpack_from("<iI", response)
+        self.assertEqual((status, access_type), (0, 2))
+        handle = HANDLE.unpack_from(response, 8)
+        self.assertEqual(handle[1:3], (0, ALIGN))
+        self.assertEqual(struct.unpack_from("<I", response, 48)[0], 0)
+        return handle
+
+    def test_cxlmemd_chunk_regions(self):
+        self.start(cxlmemd=self.start_cxlmemd(), hold_grace=1)
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        handle = self.node_alloc_chunk(b"node-a", b"e1", 2)
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 3)[3][0][2], "")
+
+        status, _ = self.node_hold(b"node-a", b"e1", handle, b"w0", 4)
+        self.assertEqual(status, -errno.EOPNOTSUPP)
+        self.assertIn("holds=0 ", self.ctl("status")[1])
+        response = self.request(9, HANDLE.pack(*handle) + self.client_id)
+        self.assertEqual(struct.unpack_from("<i", response)[0], -errno.EOPNOTSUPP)
+
+        tcp = self.connect_unix()
+        try:
+            status, reply, fds = self.node_hold_fd(b"node-a", b"e1", handle, b"w1", 5)
+            self.assertEqual((status, len(fds)), (0, 1))
+            self.assertEqual(struct.unpack_from("<I", reply, 4)[0], 0)
+            self.assertEqual(struct.unpack_from("<QQ", reply, 8), (0, ALIGN))
+            with mmap.mmap(fds[0], ALIGN, flags=mmap.MAP_SHARED) as view:
+                view[:5] = b"hello"
+            again = self.node_hold_fd(b"node-a", b"e1", handle, b"w1", 5)
+            self.assertEqual((again[0], again[1], len(again[2])), (0, reply, 1))
+            self.assertNotEqual(again[2][0], fds[0])
+            forged = (*handle[:3], handle[3] ^ 1)
+            status, _, stolen = self.node_hold_fd(b"node-a", b"e1", forged, b"w1", 5)
+            self.assertEqual((status, stolen), (-errno.EACCES, []))
+            other = self.node_hold_fd(b"node-a", b"e1", handle, b"w2", 6)
+            with mmap.mmap(other[2][0], ALIGN, flags=mmap.MAP_SHARED) as view:
+                self.assertEqual(view[:5], b"hello")
+        finally:
+            self.connection.close()
+            self.connection = tcp
+        code, output = self.ctl("status")
+        self.assertIn("chunk_regions=1 ", output)
+        self.assertIn("cxlmemd_pool=1 granule=2097152", output)
+        self.assertIn("device=cxlmemd", self.ctl("allocations")[1])
+
+        # The chunks go with the RM's connection: the run ends, ids stay new.
+        self.stop(signal.SIGKILL)
+        self.start(cxlmemd=self.root.resolve() / "cxlmemd.sock")
+        self.assertEqual(self.node_status(23, b"node-a", b"e1", 7), -errno.EKEYEXPIRED)
+        status, _, _, regions = self.node_claim(b"node-a", b"e2", 8)
+        self.assertEqual((status, regions), (0, []))
+        self.assertGreater(self.node_alloc_chunk(b"node-a", b"e2", 9)[0], handle[0])
+        self.assertIn(
+            "run e1 ended, its cxlmemd regions are gone", self.log.read_text()
+        )
+        self.stop()
+
+    def test_cxlmemd_release_while_mapped(self):
+        self.start(cxlmemd=self.start_cxlmemd("--dev-busy-releases", "1"))
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc_chunk(b"node-a", b"e1", 2)
+        released = self.node_request(25, b"node-a", b"e1", 3)
+        self.assertEqual(struct.unpack("<iI", released), (0, 1))
+        deadline = time.monotonic() + START_S
+        while "free=8388608 pending=0" not in self.ctl("status")[1]:
+            self.assertLess(time.monotonic(), deadline, self.ctl("status")[1])
+            time.sleep(0.1)
+        self.assertIn(
+            "is still mapped; cxlmemd frees it once unmapped", self.log.read_text()
+        )
         self.stop()
 
     def test_second_instance_is_refused(self):

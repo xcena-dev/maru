@@ -10,6 +10,9 @@
 #include <thread>
 
 #include "admin_server.h"
+#ifdef MARU_HAVE_CXLMEM
+#include "cxlmem_chunk_source.h"
+#endif
 #include "log.h"
 #include "pool_manager.h"
 #include "reaper.h"
@@ -49,6 +52,10 @@ int main(int argc, char **argv) {
     // Startup banner
     maru::logf(maru::LogLevel::Info, "maru-resource-manager starting");
     maru::logf(maru::LogLevel::Info, "  listen     : %s:%u", cfg.host.c_str(), cfg.port);
+    maru::logf(maru::LogLevel::Info, "  socket     : %s", cfg.socketPath.c_str());
+    if (!cfg.cxlmemdSocket.empty())
+        maru::logf(maru::LogLevel::Info, "  cxlmemd    : %s (pool %s)", cfg.cxlmemdSocket.c_str(),
+                   cfg.cxlmemdPool ? std::to_string(*cfg.cxlmemdPool).c_str() : "any");
     maru::logf(maru::LogLevel::Info, "  state dir  : %s", cfg.stateDir.c_str());
     maru::logf(maru::LogLevel::Info, "  log level  : %s", maru::logLevelStr(cfg.logLevel));
     maru::logf(maru::LogLevel::Info, "  workers    : %d", cfg.numWorkers);
@@ -65,6 +72,17 @@ int main(int argc, char **argv) {
 
     // Initialize components with explicit config injection
     maru::PoolManager pm(cfg.stateDir, cfg.gracePeriodSec, cfg.nodeLeaseSec, cfg.holdGraceSec);
+    if (!cfg.cxlmemdSocket.empty()) {
+#ifdef MARU_HAVE_CXLMEM
+        auto source = std::make_unique<maru::CxlmemChunkSource>(cfg.cxlmemdSocket, cfg.cxlmemdPool);
+        source->connectAndLog();
+        pm.setChunkSource(std::move(source));
+#else
+        maru::logf(maru::LogLevel::Error,
+                   "--cxlmemd-socket: this maru-resource-manager was built without cxlmem");
+        return 1;
+#endif
+    }
     int rc = pm.loadPools();
     if (rc != 0) {
         maru::logf(maru::LogLevel::Error,
@@ -74,7 +92,7 @@ int main(int argc, char **argv) {
     // loadPools returns 0 even when no devices found (scanDevices succeeds
     // with empty list). Report this, but keep rescanning even with live pools:
     // other devices may appear later during boot or after hot-add.
-    if (!pm.hasPools()) {
+    if (!pm.hasPools() && !pm.servesChunks()) {
         maru::logf(maru::LogLevel::Warn,
                     "no pool is served yet (no CXL/DAX device, or every device was refused "
                     "or skipped; see maru-rm-ctl status)");
@@ -89,9 +107,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    maru::TcpServer server(pm, cfg.host, cfg.port, cfg.numWorkers, cfg.maxClients);
+    maru::TcpServer server(pm, cfg.host, cfg.port, cfg.numWorkers, cfg.maxClients,
+                           cfg.socketPath);
     rc = server.start();
     if (rc != 0) {
+        if (server.unixSocketFailed()) {
+            return 1;
+        }
         if (rc == -EADDRINUSE) {
             maru::logf(maru::LogLevel::Error,
                         "port %u is already in use — "
@@ -141,6 +163,7 @@ int main(int argc, char **argv) {
     maru::logf(maru::LogLevel::Info, "shutting down...");
     reaper.stop();
     server.stop();
+    pm.releaseRetiredChunks();
     admin.stop();
     rc = pm.checkpoint();
     if (rc != 0) {

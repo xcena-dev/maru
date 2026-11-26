@@ -68,6 +68,10 @@ void writeConfigFile(const ServerConfig &cfg) {
     }
     std::fprintf(fp, "host=%s\n", cfg.host.c_str());
     std::fprintf(fp, "port=%u\n", cfg.port);
+    std::fprintf(fp, "socket=%s\n", cfg.socketPath.c_str());
+    if (!cfg.cxlmemdSocket.empty()) std::fprintf(fp, "cxlmemd_socket=%s\n", cfg.cxlmemdSocket.c_str());
+    if (cfg.cxlmemdPool)
+        std::fprintf(fp, "cxlmemd_pool=%llu\n", static_cast<unsigned long long>(*cfg.cxlmemdPool));
     std::fprintf(fp, "log_level=%s\n", logLevelStr(cfg.logLevel));
     if (!bootMarker.empty()) std::fprintf(fp, "%s%s\n", kBootMarkerKey, bootMarker.c_str());
     bool writeOk = (std::ferror(fp) == 0);
@@ -104,9 +108,20 @@ void printUsage(const char *prog) {
         "                            alloc or renew from its current run (default: 900)\n"
         "  -G, --hold-grace SEC      Drop a process's hold SEC seconds after that process is\n"
         "                            seen gone on this host (default: 5)\n"
+        "      --socket PATH         Unix socket, mode 0666, with the TCP port's protocol; the\n"
+        "                            only one that passes region fds (default: STATE_DIR/rm.sock)\n"
+        "      --cxlmemd-socket PATH Back node regions with cxlmemd chunks instead of DAX\n"
+        "                            devices, which are then not scanned (e.g.\n"
+        "                            /run/cxlmemd/cxlmemd.sock)\n"
+        "      --cxlmemd-pool ID     Allocate from this cxlmemd pool only (default: any\n"
+        "                            CPU-mappable pool)\n"
         "  -h, --help                Show this help\n",
         prog);
 }
+
+static constexpr int kOptSocket = 1000;
+static constexpr int kOptCxlmemdSocket = 1001;
+static constexpr int kOptCxlmemdPool = 1002;
 
 ServerConfig parseArgs(int argc, char **argv) {
     ServerConfig cfg;
@@ -120,6 +135,9 @@ ServerConfig parseArgs(int argc, char **argv) {
         {"max-clients",  required_argument, nullptr, 'm'},
         {"node-lease",   required_argument, nullptr, 'N'},
         {"hold-grace",   required_argument, nullptr, 'G'},
+        {"socket",         required_argument, nullptr, kOptSocket},
+        {"cxlmemd-socket", required_argument, nullptr, kOptCxlmemdSocket},
+        {"cxlmemd-pool",   required_argument, nullptr, kOptCxlmemdPool},
         {"help",         no_argument,       nullptr, 'h'},
         {nullptr, 0, nullptr, 0}
     };
@@ -184,9 +202,34 @@ ServerConfig parseArgs(int argc, char **argv) {
             cfg.holdGraceSec = g;
             break;
         }
+        case kOptSocket:
+        case kOptCxlmemdSocket:
+            if (optarg[0] == '\0') {
+                std::fprintf(stderr, "--%s needs a path\n",
+                             opt == kOptSocket ? "socket" : "cxlmemd-socket");
+                std::exit(1);
+            }
+            (opt == kOptSocket ? cfg.socketPath : cfg.cxlmemdSocket) = optarg;
+            break;
+        case kOptCxlmemdPool: {
+            char *end = nullptr;
+            errno = 0;
+            const unsigned long long id = std::strtoull(optarg, &end, 10);
+            if (errno != 0 || end == optarg || *end != '\0' || optarg[0] == '-') {
+                std::fprintf(stderr, "invalid cxlmemd-pool: %s\n", optarg);
+                std::exit(1);
+            }
+            cfg.cxlmemdPool = id;
+            break;
+        }
         case 'h': printUsage(argv[0]); std::exit(0);
         default:  printUsage(argv[0]); std::exit(1);
         }
+    }
+    if (cfg.socketPath.empty()) cfg.socketPath = cfg.stateDir + "/rm.sock";
+    if (cfg.cxlmemdPool && cfg.cxlmemdSocket.empty()) {
+        std::fprintf(stderr, "--cxlmemd-pool needs --cxlmemd-socket\n");
+        std::exit(1);
     }
     return cfg;
 }

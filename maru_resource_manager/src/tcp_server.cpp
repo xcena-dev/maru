@@ -19,14 +19,15 @@
 #include "ipc.h"
 #include "ipc_serialize.h"
 #include "log.h"
+#include "unix_listener.h"
 #include "util.h"
 
 namespace maru {
 
 TcpServer::TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
-                     int numWorkers, int maxClients)
-    : pm_(pm), handler_(pm), host_(host), port_(port),
-      numWorkers_(numWorkers), maxClients_(maxClients) {}
+                     int numWorkers, int maxClients, std::string unixPath)
+    : pm_(pm), handler_(pm), host_(host), port_(port), numWorkers_(numWorkers),
+      unixPath_(std::move(unixPath)), maxClients_(maxClients) {}
 
 TcpServer::~TcpServer() { stop(); }
 
@@ -105,6 +106,34 @@ int TcpServer::start() {
         return err;
     }
 
+    if (!unixPath_.empty()) {
+        int ufd = -1;
+        int err = listenUnix(unixPath_, 0666, 64, ufd);
+        if (err == 0) {
+            ::fcntl(ufd, F_SETFL, ::fcntl(ufd, F_GETFL, 0) | O_NONBLOCK);
+            struct epoll_event uev{};
+            uev.events = EPOLLIN;
+            uev.data.fd = ufd;
+            if (epoll_ctl(epollFd_, EPOLL_CTL_ADD, ufd, &uev) != 0) {
+                err = -errno;
+                ::close(ufd);
+                ::unlink(unixPath_.c_str());
+            }
+        }
+        if (err != 0) {
+            logf(LogLevel::Error, "cannot create socket %s: %s", unixPath_.c_str(),
+                 std::strerror(-err));
+            unixFailed_ = true;
+            ::close(fd);
+            ::close(epollFd_);
+            epollFd_ = -1;
+            return err;
+        }
+        unixListenFd_ = ufd;
+        unixBound_ = true;
+        logf(LogLevel::Info, "socket: %s", unixPath_.c_str());
+    }
+
     listenFd_ = fd;
     stop_ = false;
 
@@ -129,8 +158,16 @@ void TcpServer::stop() {
         ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
     }
+    const int ufd = unixListenFd_.exchange(-1);
+    if (ufd >= 0) {
+        ::close(ufd);
+    }
     if (eventTh_.joinable()) {
         eventTh_.join();
+    }
+    if (unixBound_) {
+        ::unlink(unixPath_.c_str());
+        unixBound_ = false;
     }
 
     // Wake up all workers and join
@@ -158,6 +195,7 @@ void TcpServer::stop() {
             ::close(fd);
         }
         connectedFds_.clear();
+        fdPassingFds_.clear();
     }
     {
         std::lock_guard<std::mutex> lk(fdClientMutex_);
@@ -243,7 +281,8 @@ void TcpServer::eventLoop() {
         for (int i = 0; i < n; ++i) {
             int fd = events[i].data.fd;
 
-            if (fd == listenFd_.load()) {
+            if (fd == listenFd_.load() || fd == unixListenFd_.load()) {
+                const bool unixSocket = fd == unixListenFd_.load();
                 // Accept all pending connections (non-blocking listen socket)
                 while (true) {
                     int cfd = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -253,18 +292,20 @@ void TcpServer::eventLoop() {
                         break;
                     }
 
-                    int flag = 1;
-                    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &flag,
-                               sizeof(flag));
+                    if (!unixSocket) {
+                        int flag = 1;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &flag,
+                                   sizeof(flag));
 
-                    // Enable TCP keepalive to detect dead remote clients
-                    setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
-                    int idle = 10;  // seconds before first probe
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-                    int intvl = 5;  // seconds between probes
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
-                    int cnt = 3;    // failed probes before disconnect
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+                        // Enable TCP keepalive to detect dead remote clients
+                        setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
+                        int idle = 10;  // seconds before first probe
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+                        int intvl = 5;  // seconds between probes
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+                        int cnt = 3;    // failed probes before disconnect
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+                    }
 
                     // Safety timeout for partial reads in workers
                     struct timeval tv{};
@@ -286,6 +327,7 @@ void TcpServer::eventLoop() {
                     {
                         std::lock_guard<std::mutex> lk(fdSetMutex_);
                         connectedFds_.insert(cfd);
+                        if (unixSocket) fdPassingFds_.insert(cfd);
                     }
 
                     // Add to epoll with ONESHOT: fires once, then auto-disarms
@@ -352,6 +394,7 @@ void TcpServer::removeClient(int fd) {
     {
         std::lock_guard<std::mutex> lk(fdSetMutex_);
         removed = connectedFds_.erase(fd) > 0;
+        fdPassingFds_.erase(fd);
     }
     if (!removed) {
         return;
@@ -372,6 +415,11 @@ void TcpServer::removeClient(int fd) {
     int remaining = activeClients_.fetch_sub(1) - 1;
     logf(LogLevel::Debug, "[CONN] client disconnected fd=%d (active=%d)",
          fd, remaining);
+}
+
+bool TcpServer::passesFds(int fd) {
+    std::lock_guard<std::mutex> lk(fdSetMutex_);
+    return fdPassingFds_.count(fd) != 0;
 }
 
 bool TcpServer::trackClientId(int fd, const std::string &clientId) {
@@ -412,7 +460,7 @@ std::string TcpServer::cacheKey(MsgType type, const std::string &clientId,
     return key;
 }
 
-bool TcpServer::cacheLookup(const std::string &key, uint64_t requestId, int clientFd) {
+bool TcpServer::cacheFind(const std::string &key, uint64_t requestId, CachedResponse &out) {
     if (requestId == 0) return false;
     std::lock_guard<std::mutex> lk(cacheMutex_);
     auto it = idempotencyCache_.find(key);
@@ -424,10 +472,37 @@ bool TcpServer::cacheLookup(const std::string &key, uint64_t requestId, int clie
         idempotencyCache_.erase(it);
         return false;
     }
-    // Send cached response
-    sendResp(clientFd, static_cast<MsgType>(it->second.type),
-             it->second.payload.data(), it->second.payload.size());
+    out = it->second;
     return true;
+}
+
+bool TcpServer::cacheLookup(const std::string &key, uint64_t requestId, int clientFd) {
+    CachedResponse cached;
+    if (!cacheFind(key, requestId, cached)) return false;
+    sendResp(clientFd, static_cast<MsgType>(cached.type), cached.payload.data(),
+             cached.payload.size());
+    return true;
+}
+
+bool TcpServer::replayNodeHold(int clientFd, const CachedResponse &cached, const Handle &handle,
+                               const std::string &nodeId, const std::string &holder) {
+    const auto type = static_cast<MsgType>(cached.type);
+    GetAccessResp head{};
+    if (cached.payload.size() >= sizeof(head)) {
+        std::memcpy(&head, cached.payload.data(), sizeof(head));
+    }
+    if (head.status != 0 || head.pathLen != 0) {
+        return sendResp(clientFd, type, cached.payload.data(), cached.payload.size()) == 0;
+    }
+    UniqueFd fd;
+    const int rc =
+        passesFds(clientFd) ? handler_.nodeHoldFd(handle, nodeId, holder, fd) : -EOPNOTSUPP;
+    if (rc != 0) {
+        auto resp = serializeGetAccessResp(rc, "", 0, 0);
+        return sendResp(clientFd, type, resp.data(), resp.size()) == 0;
+    }
+    return sendRespWithFd(clientFd, type, cached.payload.data(), cached.payload.size(),
+                          fd.get()) == 0;
 }
 
 bool TcpServer::cachedClaimSucceeded(const std::string &key, uint64_t requestId) {
@@ -855,7 +930,12 @@ bool TcpServer::handleOneRequest(int clientFd) {
         // ends the run itself.
         const bool current = type == MsgType::NODE_RELEASE_REQ ||
                              handler_.nodeRunStatus(nodeId, epoch) == 0;
-        if (current) {
+        CachedResponse cachedHold;
+        if (current && type == MsgType::NODE_HOLD_REQ) {
+            if (cacheFind(key, requestId, cachedHold)) {
+                return replayNodeHold(clientFd, cachedHold, holdReq.handle, nodeId, holder);
+            }
+        } else if (current) {
             if (cacheLookup(key, requestId, clientFd)) {
                 return true;
             }
@@ -866,6 +946,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
 
         MsgType respType = static_cast<MsgType>(hdr.type + 1);
         std::vector<uint8_t> resp;
+        UniqueFd attached;
         if (type == MsgType::NODE_CLAIM_REQ) {
             resp = handler_.handleNodeClaim(nodeId, epoch, cid);
         } else if (type == MsgType::NODE_ALLOC_REQ) {
@@ -875,9 +956,11 @@ bool TcpServer::handleOneRequest(int clientFd) {
             auto r = handler_.handleNodeFree(freeReq, nodeId, epoch);
             resp.assign(reinterpret_cast<uint8_t *>(&r), reinterpret_cast<uint8_t *>(&r + 1));
         } else if (type == MsgType::NODE_HOLD_REQ) {
-            auto r = handler_.handleNodeHold(holdReq, nodeId, epoch, holder, bootId, cid);
+            auto r = handler_.handleNodeHold(holdReq, nodeId, epoch, holder, bootId, cid,
+                                             passesFds(clientFd));
             resp = serializeGetAccessResp(r.status, r.devicePath, r.offset, r.length,
                                           r.deviceUuid);
+            attached = std::move(r.fd);
         } else if (type == MsgType::NODE_RENEW_REQ) {
             auto r = handler_.handleNodeRenew(nodeId, epoch);
             resp.assign(reinterpret_cast<uint8_t *>(&r), reinterpret_cast<uint8_t *>(&r + 1));
@@ -886,7 +969,10 @@ bool TcpServer::handleOneRequest(int clientFd) {
             resp.assign(reinterpret_cast<uint8_t *>(&r), reinterpret_cast<uint8_t *>(&r + 1));
         }
         cacheInsert(key, requestId, static_cast<uint16_t>(respType), resp.data(), resp.size());
-        if (sendResp(clientFd, respType, resp.data(), resp.size()) != 0) {
+        const int sent = attached.valid() ? sendRespWithFd(clientFd, respType, resp.data(),
+                                                           resp.size(), attached.get())
+                                          : sendResp(clientFd, respType, resp.data(), resp.size());
+        if (sent != 0) {
             return false;
         }
     } else {
