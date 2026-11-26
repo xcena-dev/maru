@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Inline connector loads use the worker's reader and retain copying slots."""
+"""Sync connector loads use the worker's reader and retain copying slots."""
 
 import threading
 from types import SimpleNamespace
@@ -25,7 +25,7 @@ from tests.unit.vllm_connector_helpers import cuda_error, holds, make_worker
 
 
 @pytest.fixture
-def inline(world):  # noqa: F811
+def sync_load(world):  # noqa: F811
     w = world()
     writer = w.client()
     reader = w.client(load_only=True)
@@ -56,8 +56,8 @@ def inline(world):  # noqa: F811
         worker.shutdown()
 
 
-def request(inline, chunks=2):
-    w, writer, reader, worker = inline
+def request(sync_load, chunks=2):
+    w, writer, reader, worker = sync_load
     tokens = list(range(chunks * 8))
     keys = _chunk_keys(tokens, 8)
     values = []
@@ -87,11 +87,11 @@ def request(inline, chunks=2):
     return meta, kv, context, values
 
 
-def test_inline_remote_load_reads_on_the_engine_thread_and_reuses_no_copy(
-    inline, monkeypatch
+def test_sync_remote_load_reads_on_the_engine_thread_and_reuses_no_copy(
+    sync_load, monkeypatch
 ):
-    w, writer, reader, worker = inline
-    meta, kv, context, values = request(inline, chunks=6)
+    w, writer, reader, worker = sync_load
+    meta, kv, context, values = request(sync_load, chunks=6)
     engine = threading.get_ident()
     posts, releases = [], []
     original_post = reader._rdma.transport.post_nowait
@@ -123,9 +123,11 @@ def test_inline_remote_load_reads_on_the_engine_thread_and_reuses_no_copy(
 
 
 @pytest.mark.parametrize("error", [None, "io", "cuda"])
-def test_inline_copy_refs_and_slot_ownership_survive_errors(inline, monkeypatch, error):
-    w, writer, reader, worker = inline
-    meta, kv, context, _ = request(inline)
+def test_sync_copy_refs_and_slot_ownership_survive_errors(
+    sync_load, monkeypatch, error
+):
+    w, writer, reader, worker = sync_load
+    meta, kv, context, _ = request(sync_load)
     seen = []
     original = worker._inject_slab_layers
 
@@ -161,9 +163,9 @@ def test_inline_copy_refs_and_slot_ownership_survive_errors(inline, monkeypatch,
             assert worker.take_failed_load_blocks() == {0, 1, 2, 3}
 
 
-def test_an_inline_remote_read_error_is_a_miss_and_does_not_stop_the_worker(inline):
-    w, writer, reader, worker = inline
-    meta, kv, context, _ = request(inline)
+def test_a_sync_remote_read_error_is_a_miss_and_does_not_stop_the_worker(sync_load):
+    w, writer, reader, worker = sync_load
+    meta, kv, context, _ = request(sync_load)
     reader._rdma.transport.fail_next()
     worker.start_load_kv(context, MaruConnectorMetadata(requests=[meta]))
     assert worker._stopped is None and not kv.any()
@@ -171,7 +173,7 @@ def test_an_inline_remote_read_error_is_a_miss_and_does_not_stop_the_worker(inli
     assert reader._rdma._flights
 
 
-def test_async_scheduling_still_refuses_inline_remote_loads():
+def test_async_scheduling_still_refuses_sync_remote_loads():
     extra = node_extra(maru_async_load=False, maru_async_store=True)
     with pytest.raises(ValueError, match="--no-async-scheduling"):
         _node_transfer_defaults(extra, async_scheduling=True)
@@ -181,9 +183,9 @@ def test_async_scheduling_still_refuses_inline_remote_loads():
     )
 
 
-def test_inline_load_does_not_wait_for_slots_between_batches(inline, monkeypatch):
-    w, writer, reader, worker = inline
-    meta, kv, context, _ = request(inline, chunks=6)
+def test_sync_load_does_not_wait_for_slots_between_batches(sync_load, monkeypatch):
+    w, writer, reader, worker = sync_load
+    meta, kv, context, _ = request(sync_load, chunks=6)
     calls = []
     real = worker._leased_batch_size
     original = reader.retrieve_capacity
