@@ -70,6 +70,7 @@ HOLDS_LOG_S = 30.0
 OWN_HOLDER = "ss"
 DEFAULT_RM = "127.0.0.1:9850"
 DEFAULT_REGION_SIZE = 1 << 30  # Lower bound for the default.
+RM_PATH_MAX = 4096  # The RM refuses a longer DAX path (PATH_MAX)
 
 # Holds the node failed to drop, sent again until the RM confirms them; for
 # the process, so they outlive the run that queued them
@@ -337,8 +338,6 @@ class CxlTier(L1Tier, Leased):
                     self._earlier[pool.pool_id] = held
         if self._earlier:
             self._check_node_holds()
-        # New regions come from the dax_path devices in order (fill-first);
-        # without dax_path the RM picks the device
         paths = self.tier.options.get("dax_path") or ("",)
         which = 0
         while total < size and which < len(paths) and not stopped.is_set():
@@ -353,7 +352,7 @@ class CxlTier(L1Tier, Leased):
                 raise CxlTierError(
                     f"RM {self.tier.rm}: this run no longer owns the node: {e}"
                 ) from e
-            except (OSError, RuntimeError) as e:
+            except RuntimeError as e:  # the RM refused this device
                 which += 1
                 logger.warning(
                     "local_cxl tier: the RM gave %d of %d bytes; %s (%s: %s)",
@@ -366,6 +365,14 @@ class CxlTier(L1Tier, Leased):
                     e,
                 )
                 continue
+            except OSError as e:  # no answer: the RM may have allocated it
+                logger.warning(
+                    "local_cxl tier: the RM gave %d of %d bytes; going on with them (%s)",
+                    total,
+                    size,
+                    e,
+                )
+                break
             self._renewed_at = sent
             pool = self._pool(region, claimed=False)
             self.pools.append(pool)
@@ -717,16 +724,27 @@ def _parse(raw: dict, ctx: TierContext) -> dict:
     return tier
 
 
+def _sendable_path(path) -> bool:
+    """An absolute path the RM accepts: UTF-8, no NUL, at most RM_PATH_MAX bytes."""
+    if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+        return False
+    try:
+        return len(path.encode("utf-8")) <= RM_PATH_MAX
+    except UnicodeEncodeError:
+        return False
+
+
 def _dax_paths(value, what: str) -> tuple[str, ...]:
     """One DAX device path or a list of them, in fill-first order."""
     paths = [value] if isinstance(value, str) else value
     if (
         not isinstance(paths, list)
         or not paths
-        or not all(isinstance(p, str) and p.startswith("/") for p in paths)
+        or not all(_sendable_path(p) for p in paths)
     ):
         raise NodeConfigError(
-            f"{what}.dax_path: expected an absolute device path or a list of them"
+            f"{what}.dax_path: expected an absolute device path (UTF-8, no NUL, "
+            f"at most {RM_PATH_MAX} bytes) or a list of them"
         )
     if len(set(paths)) != len(paths):
         raise NodeConfigError(f"{what}.dax_path: a device is listed twice")

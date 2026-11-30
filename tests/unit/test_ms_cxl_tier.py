@@ -167,6 +167,33 @@ def test_without_dax_path_the_rm_picks_the_device():
     assert asked == ["", ""]
 
 
+def test_no_answer_from_the_rm_does_not_move_to_the_next_dax_path():
+    rm = FakeRm()
+    asked = devices(rm, {"/dev/dax2.0": 4 * PAGE, "/dev/dax3.0": 4 * PAGE})
+    fill = rm.node_alloc
+
+    def lost_second_reply(node_id, node_epoch, size, dax_path=""):
+        region = fill(node_id, node_epoch, size, dax_path)
+        if len(asked) == 2:
+            raise ConnectionError("no reply")  # the RM allocated it
+        return region
+
+    rm.node_alloc = lost_second_reply
+    paths = ("/dev/dax2.0", "/dev/dax3.0")
+    t = CxlTier(
+        rm,
+        dataclasses.replace(TIER, size=6 * PAGE, options={"dax_path": paths}),
+        node_id="n",
+        node_epoch="e1",
+        page_size=PAGE,
+        on_lost=lambda reason: None,
+    )
+    t.claim(threading.Event())
+    assert asked == ["/dev/dax2.0", "/dev/dax2.0"]
+    assert sum(p.capacity for p in t.pools) == 2 * PAGE
+    assert len(rm.regions["n"]) == 2  # the next run takes the unknown one back
+
+
 def test_the_pool_names_its_region_and_maps_by_handle():
     rm = FakeRm()
     t = tier(rm)

@@ -328,8 +328,17 @@ def test_dax_path_is_one_device_or_an_ordered_list(raw, role):
     assert paths("/dev/dax1.0") == ("/dev/dax1.0",)
     assert paths(["/dev/dax2.0", "/dev/dax1.0"]) == ("/dev/dax2.0", "/dev/dax1.0")
     assert "dax_path" not in parse_node_config(raw, role=role).top.options
-    for bad in ("dax1.0", [], ["/dev/dax1.0", 3], {"p": "/dev/dax1.0"}):
+    for bad in (
+        "dax1.0",
+        [],
+        ["/dev/dax1.0", 3],
+        {"p": "/dev/dax1.0"},
+        "/dev/dax\ud8001.0",  # a lone surrogate cannot be sent as UTF-8
+        "/dev/dax1.0\0",
+        "/" + "d" * 4096,  # longer than the RM accepts
+    ):
         rejects(with_tier(raw, 0, dax_path=bad), "dax_path", role=role)
+    assert paths("/" + "d" * 4095) == ("/" + "d" * 4095,)
     rejects(with_tier(raw, 0, dax_path=["/d/x", "/d/x"]), "listed twice", role=role)
 
 
