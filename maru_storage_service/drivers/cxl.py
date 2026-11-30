@@ -337,11 +337,15 @@ class CxlTier(L1Tier, Leased):
                     self._earlier[pool.pool_id] = held
         if self._earlier:
             self._check_node_holds()
-        while total < size and not stopped.is_set():
+        # New regions come from the dax_path devices in order (fill-first);
+        # without dax_path the RM picks the device
+        paths = self.tier.options.get("dax_path") or ("",)
+        which = 0
+        while total < size and which < len(paths) and not stopped.is_set():
             sent = self._clock()
             try:
                 region = self.source.node_alloc(
-                    self.node_id, self.node_epoch, region_size
+                    self.node_id, self.node_epoch, region_size, dax_path=paths[which]
                 )
             except StaleNodeEpochError as e:
                 if not isinstance(e, NodeLeaseExpiredError):
@@ -350,13 +354,18 @@ class CxlTier(L1Tier, Leased):
                     f"RM {self.tier.rm}: this run no longer owns the node: {e}"
                 ) from e
             except (OSError, RuntimeError) as e:
+                which += 1
                 logger.warning(
-                    "local_cxl tier: the RM gave %d of %d bytes; going on with them (%s)",
+                    "local_cxl tier: the RM gave %d of %d bytes; %s (%s: %s)",
                     total,
                     size,
+                    "trying the next dax_path"
+                    if which < len(paths)
+                    else "going on with them",
+                    paths[which - 1] or "any device",
                     e,
                 )
-                break
+                continue
             self._renewed_at = sent
             pool = self._pool(region, claimed=False)
             self.pools.append(pool)
@@ -703,7 +712,25 @@ def _parse(raw: dict, ctx: TierContext) -> dict:
         raise NodeConfigError(
             f"{what}.visibility: one of {[v.value for v in Visibility]}, got {visibility!r}"
         ) from None
+    if "dax_path" in raw:
+        tier["options"] = {"dax_path": _dax_paths(raw["dax_path"], what)}
     return tier
+
+
+def _dax_paths(value, what: str) -> tuple[str, ...]:
+    """One DAX device path or a list of them, in fill-first order."""
+    paths = [value] if isinstance(value, str) else value
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or not all(isinstance(p, str) and p.startswith("/") for p in paths)
+    ):
+        raise NodeConfigError(
+            f"{what}.dax_path: expected an absolute device path or a list of them"
+        )
+    if len(set(paths)) != len(paths):
+        raise NodeConfigError(f"{what}.dax_path: a device is listed twice")
+    return tuple(paths)
 
 
 def _check_servable(tier: TierConfig) -> None:
@@ -725,6 +752,7 @@ SPEC = TierSpec(
             "region_size",
             "rm",
             "visibility",
+            "dax_path",
         }
     ),
     size_optional=True,

@@ -320,6 +320,20 @@ def test_sizes_and_visibility():
 
 
 @pytest.mark.parametrize("raw,role", [(LOCAL_CXL_NODE, "gpu"), (MEMORY_NODE, "memory")])
+def test_dax_path_is_one_device_or_an_ordered_list(raw, role):
+    def paths(value):
+        top = parse_node_config(with_tier(raw, 0, dax_path=value), role=role).top
+        return top.options["dax_path"]
+
+    assert paths("/dev/dax1.0") == ("/dev/dax1.0",)
+    assert paths(["/dev/dax2.0", "/dev/dax1.0"]) == ("/dev/dax2.0", "/dev/dax1.0")
+    assert "dax_path" not in parse_node_config(raw, role=role).top.options
+    for bad in ("dax1.0", [], ["/dev/dax1.0", 3], {"p": "/dev/dax1.0"}):
+        rejects(with_tier(raw, 0, dax_path=bad), "dax_path", role=role)
+    rejects(with_tier(raw, 0, dax_path=["/d/x", "/d/x"]), "listed twice", role=role)
+
+
+@pytest.mark.parametrize("raw,role", [(LOCAL_CXL_NODE, "gpu"), (MEMORY_NODE, "memory")])
 @pytest.mark.parametrize(
     "size,page,expected",
     [

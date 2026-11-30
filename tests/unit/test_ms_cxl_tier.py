@@ -127,6 +127,46 @@ def test_a_short_rm_goes_on_with_what_it_gave():
     assert sum(p.capacity for p in t.pools) == 2 * PAGE
 
 
+def devices(rm: FakeRm, space: dict[str, int]) -> list[str]:
+    """Give rm per-device room; returns the dax_path of each NODE_ALLOC."""
+    asked = []
+    alloc = rm.node_alloc
+
+    def node_alloc(node_id, node_epoch, size, dax_path=""):
+        asked.append(dax_path)
+        if space.get(dax_path, 0) < size:
+            raise RuntimeError("Node alloc failed with status -12")
+        space[dax_path] -= size
+        return alloc(node_id, node_epoch, size)
+
+    rm.node_alloc = node_alloc
+    return asked
+
+
+def test_dax_path_devices_fill_in_order():
+    rm = FakeRm()
+    asked = devices(rm, {"/dev/dax2.0": 2 * PAGE, "/dev/dax3.0": 4 * PAGE})
+    paths = ("/dev/dax2.0", "/dev/dax3.0")
+    t = CxlTier(
+        rm,
+        dataclasses.replace(TIER, size=6 * PAGE, options={"dax_path": paths}),
+        node_id="n",
+        node_epoch="e1",
+        page_size=PAGE,
+        on_lost=lambda reason: None,
+    )
+    t.claim(threading.Event())
+    assert asked == ["/dev/dax2.0", "/dev/dax2.0", "/dev/dax3.0", "/dev/dax3.0"]
+    assert sum(p.capacity for p in t.pools) == 6 * PAGE
+
+
+def test_without_dax_path_the_rm_picks_the_device():
+    rm = FakeRm()
+    asked = devices(rm, {"": 4 * PAGE})
+    tier(rm).claim(threading.Event())
+    assert asked == ["", ""]
+
+
 def test_the_pool_names_its_region_and_maps_by_handle():
     rm = FakeRm()
     t = tier(rm)
