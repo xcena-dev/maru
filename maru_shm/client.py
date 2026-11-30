@@ -94,6 +94,14 @@ def _unix_path(address: str) -> str | None:
     return address[len(_UNIX_PREFIX) :] if address.startswith(_UNIX_PREFIX) else None
 
 
+def _socket_refused(path: str) -> ConnectionError:
+    """The error for a Unix socket that refuses this process (not an RM that is down)."""
+    return ConnectionError(
+        f"No permission to connect to the resource manager socket {path}: run as "
+        f"the RM's user, or in the group its --socket-group names."
+    )
+
+
 def _make_client_id() -> str:
     """Build a client_id string: 'hostname:pid'."""
     import platform
@@ -222,7 +230,12 @@ class MaruShmClient:
         return host, int(port_str)
 
     def is_running(self) -> bool:
-        """Check if the resource manager is reachable."""
+        """Check if the resource manager is reachable.
+
+        Raises:
+            ConnectionError: the RM's Unix socket refuses this process, so
+                whether the RM runs cannot be told from here.
+        """
         path = _unix_path(self._address)
         if path is not None:
             sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -234,6 +247,11 @@ class MaruShmClient:
             sock.connect(target)
             sock.close()
             return True
+        except PermissionError as e:
+            sock.close()
+            if path is None:
+                return False
+            raise _socket_refused(path) from e
         except OSError:
             sock.close()
             return False
@@ -253,6 +271,9 @@ class MaruShmClient:
                 sock.settimeout(5.0)
                 sock.connect(path)
                 sock.settimeout(10.0)
+            except PermissionError as e:
+                sock.close()
+                raise _socket_refused(path) from e
             except OSError as e:
                 sock.close()
                 raise ConnectionError(

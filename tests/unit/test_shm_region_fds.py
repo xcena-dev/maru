@@ -158,6 +158,20 @@ class TestUnixAddress:
         assert _unix_path("127.0.0.1:9850") is None
         assert not RealShmClient(address="unix:/nonexistent/rm.sock").is_running()
 
+    @pytest.mark.skipif(os.geteuid() == 0, reason="root connects whatever the mode")
+    def test_a_socket_that_refuses_this_process_is_not_called_down(self, tmp_path):
+        path = tmp_path / "rm.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as rm:
+            rm.bind(str(path))
+            rm.listen(1)
+            path.chmod(0o400)
+            client = RealShmClient(address=f"unix:{path}")
+            with pytest.raises(ConnectionError, match="--socket-group") as refused:
+                client.is_running()
+            assert isinstance(refused.value.__cause__, PermissionError)
+            with pytest.raises(ConnectionError, match="--socket-group"):
+                client.stats()
+
 
 class TestNodeHoldFd:
     def test_the_fd_maps_the_region(self, unix_client):

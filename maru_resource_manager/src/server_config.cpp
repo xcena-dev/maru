@@ -124,19 +124,30 @@ void printUsage(const char *prog) {
         prog);
 }
 
-static std::optional<gid_t> parseGroup(const char *name) {
-    std::vector<char> buf(16384);
-    struct group entry{};
-    struct group *found = nullptr;
-    if (::getgrnam_r(name, &entry, buf.data(), buf.size(), &found) == 0 && found)
-        return found->gr_gid;
+static constexpr size_t kMaxGroupEntryBytes = 1 << 20;
+
+static int lookupGroup(const char *name, std::optional<gid_t> &gid) {
     char *end = nullptr;
     errno = 0;
     const unsigned long long id = std::strtoull(name, &end, 10);
-    if (errno != 0 || end == name || *end != '\0' || name[0] == '-' ||
-        id >= static_cast<unsigned long long>(static_cast<gid_t>(-1)))
-        return std::nullopt;
-    return static_cast<gid_t>(id);
+    if (errno == 0 && end != name && *end == '\0' && name[0] != '-' &&
+        id < static_cast<unsigned long long>(static_cast<gid_t>(-1))) {
+        gid = static_cast<gid_t>(id);
+        return 0;
+    }
+    std::vector<char> buf(16384);
+    for (;;) {
+        struct group entry{};
+        struct group *found = nullptr;
+        const int rc = ::getgrnam_r(name, &entry, buf.data(), buf.size(), &found);
+        if (rc == ERANGE && buf.size() < kMaxGroupEntryBytes) {
+            buf.resize(buf.size() * 2);
+            continue;
+        }
+        if (rc != 0) return rc;
+        if (found) gid = found->gr_gid;
+        return 0;
+    }
 }
 
 static constexpr int kOptSocket = 1000;
@@ -245,7 +256,13 @@ ServerConfig parseArgs(int argc, char **argv) {
             break;
         }
         case kOptSocketGroup: {
-            const std::optional<gid_t> gid = parseGroup(optarg);
+            std::optional<gid_t> gid;
+            const int rc = lookupGroup(optarg, gid);
+            if (rc != 0) {
+                std::fprintf(stderr, "cannot look up socket-group %s: %s\n", optarg,
+                             std::strerror(rc));
+                std::exit(1);
+            }
             if (!gid) {
                 std::fprintf(stderr, "unknown socket-group: %s\n", optarg);
                 std::exit(1);

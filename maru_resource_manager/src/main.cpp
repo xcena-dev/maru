@@ -135,7 +135,6 @@ int main(int argc, char **argv) {
                     "or skipped; see maru-rm-ctl status)");
     }
 
-    // maru-rm-ctl endpoint. Started while this is the only thread (see start()).
     maru::AdminServer admin(pm, cfg.stateDir + "/admin.sock");
     rc = admin.start();
     if (rc != 0) {
