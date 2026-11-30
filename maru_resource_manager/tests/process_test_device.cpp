@@ -3,6 +3,7 @@
 // loopback port. This executable is never installed and refuses to start
 // without its fixture.
 #include <arpa/inet.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -23,6 +24,7 @@
 extern "C" int __real_main(int, char **);
 extern "C" int __real_bind(int, const struct sockaddr *, socklen_t);
 extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
+extern "C" int __real_flock(int, int);
 
 extern "C" int __wrap_main(int, char **) {
     const char *root = std::getenv("MARU_TEST_DAX_ROOT");
@@ -139,4 +141,10 @@ extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t 
         return -1;
     }
     return __real_connect(fd, address, size);
+}
+
+extern "C" int __wrap_flock(int fd, int operation) {
+    if (operation == LOCK_EX && std::getenv("MARU_TEST_NONBLOCKING_SOCKET_LOCK"))
+        operation |= LOCK_NB;
+    return __real_flock(fd, operation);
 }

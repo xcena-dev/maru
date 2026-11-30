@@ -20,7 +20,6 @@ public:
 
 private:
     UniqueFd directory_;
-    UniqueFd lock_;
     UniqueFd listener_;
     UniqueFd socketEntry_;
     std::string name_;

@@ -93,6 +93,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         socket_group=None,
         socket_name=None,
         deny_socket_probe=False,
+        nonblocking_socket_lock=False,
         umask=-1,
         expect_tcp_bind=False,
     ):
@@ -122,6 +123,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
         if deny_socket_probe:
             env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
+        env.pop("MARU_TEST_NONBLOCKING_SOCKET_LOCK", None)
+        if nonblocking_socket_lock:
+            env["MARU_TEST_NONBLOCKING_SOCKET_LOCK"] = "1"
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)],
@@ -1060,14 +1064,20 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.stop()
         self.assertFalse(path.exists())
 
-    def test_unix_socket_can_use_a_name_ending_in_lock(self):
-        path = self.state / "admin.sock.lock"
-        self.start(socket_name=str(path.relative_to(self.root)))
-        tcp = self.connect_unix(path)
-        self.addCleanup(tcp.close)
-        self.check_stats()
-        self.stop()
-        self.assertFalse(path.exists())
+    def test_unix_socket_can_use_former_lock_names(self):
+        for name in (
+            "admin.sock.lock",
+            ".maru-socket-lock-admin.sock",
+            ".MARU-SOCKET-LOCK-ADMIN.SOCK",
+        ):
+            with self.subTest(name=name):
+                path = self.state / name
+                self.start(socket_name=str(path.relative_to(self.root)))
+                tcp = self.connect_unix(path)
+                self.addCleanup(tcp.close)
+                self.check_stats()
+                self.stop()
+                self.assertFalse(path.exists())
 
     def test_unix_socket_starts_with_a_restrictive_umask(self):
         self.start(umask=0o200)
@@ -1137,19 +1147,21 @@ class ProcessRecoveryTest(unittest.TestCase):
             self.assertIn("cannot create socket", self.log.read_text())
             self.assertEqual(path.stat().st_ino, inode)
 
-    def test_unix_socket_path_lock_blocks_another_listener(self):
+    def test_unix_socket_requires_the_directory_lock_to_publish(self):
         path = self.root / "custom.sock"
-        lock = self.root / ".maru-socket-lock-custom.sock"
-        lock.touch(mode=0o600)
-        with lock.open("w") as stream:
-            fcntl.flock(stream, fcntl.LOCK_EX)
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
             self.start(
                 expected_failure=True,
                 socket_name=path.name,
                 expect_tcp_bind=True,
+                nonblocking_socket_lock=True,
             )
-            self.assertIn("Address already in use", self.log.read_text())
+            self.assertIn("Resource temporarily unavailable", self.log.read_text())
             self.assertFalse(path.exists())
+        finally:
+            os.close(directory)
         self.start(socket_name=path.name)
         self.stop()
 
