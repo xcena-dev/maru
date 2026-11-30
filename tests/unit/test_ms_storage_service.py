@@ -2083,6 +2083,31 @@ def test_stop_answers_a_store_queued_behind_the_sender(nodes, handlers, monkeypa
     assert b.state == "submitted" and b in client._handles
 
 
+def test_stop_between_batches_answers_the_whole_store(nodes, handlers, monkeypatch):
+    """A store split into batches ends even if stop() lands between them."""
+    import maru_handler.client.maru_client as maru_client
+
+    h = handlers(nodes())
+    client = h._cpu
+    wait_credit(h, 2)
+    a, b = h.alloc(PAGE), h.alloc(PAGE)
+    monkeypatch.setattr(maru_client, "MAX_BATCH", 1)
+    queue = client._queue_store
+    sender = next(t for t in client._threads if t.name == "maru-write-done")
+
+    def stop_after_first(keys, handles, future):
+        queue(keys, handles, future)
+        if keys == ["k1"]:
+            h.stop()
+            sender.join(5)  # the sender ends before the next batch is queued
+            assert not sender.is_alive()
+
+    monkeypatch.setattr(client, "_queue_store", stop_after_first)
+    future = h.store_async(["k1", "k2"], [a, b])
+    assert future.result(5) == [False, False]
+    assert b.state == "submitted" and b in client._handles
+
+
 def test_the_credit_cache_keeps_its_byte_total_exact():
     import random
 

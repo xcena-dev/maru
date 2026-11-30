@@ -366,6 +366,7 @@ class MaruClient:
         self._demand_taken = 0
         self._sends: collections.deque = collections.deque()
         self._sends_cv = threading.Condition()
+        self._sender_ended = False  # under _sends_cv
         # Outcomes by class: unavailable, not_found and fetch apart
         self.stats: collections.Counter[str] = collections.Counter()
         self._stats_lock = threading.Lock()
@@ -1191,13 +1192,19 @@ class MaruClient:
                 if not future.done():
                     future.set_result([False] * len(keys))
 
-        self._post(send)
+        if not self._post(send):
+            # The sender ended (stop or close): answer without sending
+            future.set_result([False] * len(keys))
 
-    def _post(self, task: Callable[[], object]) -> None:
-        """Run ``task`` on the sender thread (never on the receive thread)."""
+    def _post(self, task: Callable[[], object]) -> bool:
+        """Run ``task`` on the sender thread (never on the receive thread).
+        False once the sender has ended; the task is then not run."""
         with self._sends_cv:
+            if self._sender_ended:
+                return False
             self._sends.append(task)
             self._sends_cv.notify()
+        return True
 
     def _send_loop(self) -> None:
         while True:
@@ -1205,6 +1212,7 @@ class MaruClient:
                 while not self._sends and not self._closing.is_set():
                     self._sends_cv.wait()
                 if not self._sends:
+                    self._sender_ended = True
                     return
                 task = self._sends.popleft()
             # After stop() each task still runs and answers without sending
