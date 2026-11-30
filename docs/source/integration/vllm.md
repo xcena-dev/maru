@@ -385,9 +385,15 @@ the chunkwise format, whose chunk is one object of every layer, stores the
 chunk. A load that overlaps compute (`maru_overlap_load_with_compute`) is
 also awaited for every layer before the drafter runs, so the draft layers do
 not depend on their per-layer hooks to wait for it.
-DSpark object keys include a digest of the ordered KV layer groups. Engines
-with and without DSpark can share a pool, including across restarts. The
-first request after switching computes any KV missing for its layout.
+
+DSpark object keys identify the ordered KV layer groups. Engines can share
+a pool across DSpark on/off restarts when they use the same target weights
+and all DSpark writers and readers use the same draft weights. Pin the
+target and draft checkpoint revisions because different weights can produce
+different KV even when every layer name stays the same. When changing
+either revision, use a new `maru_cache_namespace` on the node backend or a
+separate pool on the CXL backend. With fixed revisions, the first request
+after a switch computes any KV missing for its layout.
 Non-DSpark keys are unchanged. When upgrading a pool previously written by
 a DSpark engine, start a fresh pool once: old DSpark objects used the same
 keys as non-DSpark objects. Upgrade all writers before sharing that pool.
