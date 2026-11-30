@@ -366,7 +366,9 @@ class MaruClient:
         self._demand_taken = 0
         self._sends: collections.deque = collections.deque()
         self._sends_cv = threading.Condition()
-        self._sender_ended = False  # under _sends_cv
+        # INTENTIONAL: _sends_cv also guards _sender_ended, so queue
+        # admission and sender exit are serialized
+        self._sender_ended = False
         # Outcomes by class: unavailable, not_found and fetch apart
         self.stats: collections.Counter[str] = collections.Counter()
         self._stats_lock = threading.Lock()
@@ -1193,7 +1195,6 @@ class MaruClient:
                     future.set_result([False] * len(keys))
 
         if not self._post(send):
-            # The sender ended (stop or close): answer without sending
             future.set_result([False] * len(keys))
 
     def _post(self, task: Callable[[], object]) -> bool:

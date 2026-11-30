@@ -1182,19 +1182,22 @@ class MaruHandler:
             - the StorageService link was down when the item was due to be
               sent: nothing was sent and its credit goes back for reuse;
             - the client was stopped or closed before the item was sent;
-            - no answer came within ``store_timeout_s``, including a reply
-              lost after the item was sent. The item stays tracked and can
-              still become visible later.
+            - no answer came within ``store_timeout_s``. This covers a reply
+              lost after the item was sent, a MaruServer outage while it was
+              being published, and a BUSY reply. The client keeps such an
+              item tracked and sends it again after a short pause (BUSY)
+              or after reconnecting, so it can still become visible later.
 
         Raises:
             RuntimeError: If the handler is metadata-only, not connected, or
                 closing.
             ValueError: If keys and handles differ in length, or
                 (maru_node) a key or handle is invalid.
-            StorageUnavailableError: (maru_node) If the client is stopped,
-                closing, or not connected to MaruServer when the call
-                starts. A StorageService link that is down does not raise;
-                its items return False.
+            StorageUnavailableError: (maru_node) If the client has not
+                connected yet, or is stopped or closing, when the call
+                starts. Outages after the client connected, of MaruServer
+                or of the StorageService, do not raise; the affected items
+                return False.
 
         Note:
             Handle ownership passes to this call. Every exception above is
