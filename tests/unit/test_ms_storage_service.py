@@ -2092,16 +2092,23 @@ def test_stop_between_batches_answers_the_whole_store(nodes, handlers, monkeypat
     wait_credit(h, 2)
     a, b = h.alloc(PAGE), h.alloc(PAGE)
     monkeypatch.setattr(maru_client, "MAX_BATCH", 1)
-    queue = client._queue_store
+    queue, send = client._queue_store, client._send_write_done
     sender = next(t for t in client._threads if t.name == "maru-write-done")
+    gate = threading.Event()
+
+    def gated(keys, handles, future):
+        assert gate.wait(5)
+        send(keys, handles, future)
 
     def stop_after_first(keys, handles, future):
         queue(keys, handles, future)
         if keys == ["k1"]:
             h.stop()
-            sender.join(5)  # the sender ends before the next batch is queued
+            gate.set()
+            sender.join(5)
             assert not sender.is_alive()
 
+    monkeypatch.setattr(client, "_send_write_done", gated)
     monkeypatch.setattr(client, "_queue_store", stop_after_first)
     future = h.store_async(["k1", "k2"], [a, b])
     assert future.result(5) == [False, False]
