@@ -33,6 +33,9 @@ public:
         pm.nextRegionId_ = nextRegionId;
         for (const auto &pool : pm.pools_) pm.removeOrphanFsDaxFiles(pool);
     }
+    static void closeChunkFd(PoolManager &pm, uint64_t regionId) {
+        pm.chunks_.at(regionId).fd.reset();
+    }
     static void setBootIdPath(PoolManager &pm, const std::string &path) {
         pm.bootIdPath_ = path;
     }

@@ -418,13 +418,23 @@ int PoolManager::nodeHold(const Handle &handle, const std::string &nodeId,
     {
         return -EOPNOTSUPP;
     }
+    UniqueFd fd;
+    if (chunk)
+    {
+        const int dup = dupChunkFdLocked(handle.regionId, fd);
+        if (dup != 0) return dup;
+    }
     HoldRecord hold = who;
     hold.instance = holder;
-    // Kept even when not durable yet (the file has it), but the worker must
-    // not map the region until a retry finds it durable.
+    // INTENTIONAL: a hold not yet durable stays recorded (the file has it), but the worker gets
+    // no fd or path to map until a retry finds it durable.
     const int rc = recordHoldLocked(handle.regionId, holder, hold);
     if (rc != 0) return rc;
-    if (chunk) return dupChunkFdLocked(handle.regionId, outFd);
+    if (chunk)
+    {
+        outFd = std::move(fd);
+        return 0;
+    }
     outPath = regionPath(*pool, handle.regionId);
     return 0;
 }

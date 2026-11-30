@@ -187,7 +187,8 @@ if(MARU_BUILD_TESTS)
             COMMAND ${process_test_env} ${Python3_EXECUTABLE} ${PROCESS_TEST}
                 $<TARGET_FILE:maru_rm_process_test_daemon> ProcessRecoveryTest.test_${scenario} -v)
         # Each scenario starts and stops the daemon several times.
-        set_tests_properties(ProcessRecovery.${scenario} PROPERTIES TIMEOUT 180)
+        set_tests_properties(ProcessRecovery.${scenario} PROPERTIES TIMEOUT 180
+            SKIP_RETURN_CODE 77)
     endforeach()
 
     # Tests of the repair, inspection and maru-rm-ctl tools (Python only).

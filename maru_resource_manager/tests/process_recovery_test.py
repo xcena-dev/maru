@@ -9,6 +9,7 @@ import mmap
 import os
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -21,6 +22,7 @@ from pathlib import Path
 
 DAEMON = None
 CXLMEMD = os.environ.get("MARU_TEST_CXLMEMD")
+SKIPPED_EXIT = 77  # SKIP_RETURN_CODE of the CTest entries, so a skip is not a pass
 ALIGN = 2 << 20
 MAX_ENDED_RUNS = 64  # kMaxEndedRuns
 SIZE = 16 << 20
@@ -90,6 +92,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         node_lease=None,
         hold_grace=None,
         cxlmemd=None,
+        socket_group=None,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -108,6 +111,9 @@ class ProcessRecoveryTest(unittest.TestCase):
             env["MARU_TEST_NODE_LEASE"] = str(node_lease)
         if hold_grace is not None:
             env["MARU_TEST_HOLD_GRACE"] = str(hold_grace)
+        env.pop("MARU_TEST_SOCKET_GROUP", None)
+        if socket_group is not None:
+            env["MARU_TEST_SOCKET_GROUP"] = str(socket_group)
         env.pop("MARU_TEST_CXLMEMD_SOCKET", None)
         if cxlmemd is not None:
             env["MARU_TEST_CXLMEMD_SOCKET"] = str(cxlmemd)
@@ -1009,6 +1015,17 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertEqual(self.node_status(23, b"node-a", b"e1", 4), -errno.EKEYEXPIRED)
         self.stop()
 
+    def test_unix_socket_is_owner_only_unless_a_group_is_given(self):
+        self.start()
+        sock = os.lstat(self.state / "rm.sock")
+        self.assertEqual(stat.S_IMODE(sock.st_mode), 0o600)
+        self.stop()
+        self.start(socket_group=os.getgid())
+        sock = os.lstat(self.state / "rm.sock")
+        self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660)
+        self.assertEqual(sock.st_gid, os.getgid())
+        self.stop()
+
     def start_cxlmemd(self, *extra):
         """A memfd cxlmemd of four ALIGN chunks in the fixture; its socket."""
         if not CXLMEMD:
@@ -1192,4 +1209,8 @@ if __name__ == "__main__":
     DAEMON = Path(sys.argv.pop(1)).resolve(strict=True)
     if DAEMON.name != "maru_rm_process_test_daemon":
         raise SystemExit("Pass the CMake test-only daemon, not a production RM")
-    unittest.main()
+    result = unittest.main(exit=False).result
+    if not result.wasSuccessful():
+        sys.exit(1)
+    only_skipped = result.testsRun > 0 and len(result.skipped) == result.testsRun
+    sys.exit(SKIPPED_EXIT if only_skipped else 0)

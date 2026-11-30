@@ -160,6 +160,24 @@ void CxlmemChunkSource::release(CxlChunk chunk) {
     if (status == CXLMEM_STATUS_NOT_READY) disconnectLocked("release");
 }
 
+std::optional<uint64_t> CxlmemChunkSource::maxChunks() {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (connectLocked() != 0) return std::nullopt;
+    cxlmem_status_t status = CXLMEM_STATUS_OK;
+    const auto pools = listPools(client_, status);
+    if (status != CXLMEM_STATUS_OK) {
+        if (status == CXLMEM_STATUS_NOT_READY) disconnectLocked("pool list");
+        return std::nullopt;
+    }
+    uint64_t chunks = 0;
+    for (const auto &pool : pools) {
+        if (poolId_ && pool.pool_id != *poolId_) continue;
+        if ((pool.capabilities & CXLMEM_CAP_CPU_MAPPABLE) == 0 || pool.granule == 0) continue;
+        chunks += pool.capacity / pool.granule;
+    }
+    return chunks;
+}
+
 std::string CxlmemChunkSource::status() {
     std::lock_guard<std::mutex> lock(mu_);
     std::string out = "cxlmemd=" + socketPath_;

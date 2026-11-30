@@ -183,6 +183,17 @@ TEST_F(ChunkRegionTest, HoldWithoutFdPassingIsRefusedAndRecordsNothing) {
     EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, r.handle.regionId).empty());
 }
 
+TEST_F(ChunkRegionTest, AHoldWhoseFdCannotBeCopiedRecordsNothing) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto r = alloc(*pm, "e1");
+    PoolManagerTestPeer::closeChunkFd(*pm, r.handle.regionId);
+    UniqueFd fd;
+    EXPECT_EQ(hold(*pm, r.handle, "w1", true, fd), -ENOENT);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, r.handle.regionId).empty());
+}
+
 TEST_F(ChunkRegionTest, PathRequestsAreRefused) {
     auto pm = start();
     claim(*pm, "e1");

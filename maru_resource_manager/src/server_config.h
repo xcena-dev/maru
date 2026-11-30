@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sys/types.h>
+
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -19,6 +21,8 @@ struct ServerConfig {
     int nodeLeaseSec = 900;
     int holdGraceSec = 5;
     std::string socketPath;
+    std::string socketGroupName;
+    std::optional<gid_t> socketGroup;
     std::string cxlmemdSocket;
     std::optional<uint64_t> cxlmemdPool;
 };

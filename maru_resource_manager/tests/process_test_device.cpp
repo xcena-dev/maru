@@ -69,6 +69,10 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back("--hold-grace");
         args.push_back(holdGrace);
     }
+    if (const char *group = std::getenv("MARU_TEST_SOCKET_GROUP")) {
+        args.push_back("--socket-group");
+        args.push_back(group);
+    }
     if (const char *cxlmemd = std::getenv("MARU_TEST_CXLMEMD_SOCKET")) {
         if (std::string(cxlmemd).rfind(fakeRoot + "/", 0) != 0) {
             std::fprintf(stderr, "Invalid cxlmemd socket specification\n");

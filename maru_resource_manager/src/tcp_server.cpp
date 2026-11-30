@@ -25,9 +25,10 @@
 namespace maru {
 
 TcpServer::TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
-                     int numWorkers, int maxClients, std::string unixPath)
+                     int numWorkers, int maxClients, std::string unixPath,
+                     std::optional<gid_t> unixGroup)
     : pm_(pm), handler_(pm), host_(host), port_(port), numWorkers_(numWorkers),
-      unixPath_(std::move(unixPath)), maxClients_(maxClients) {}
+      unixPath_(std::move(unixPath)), unixGroup_(unixGroup), maxClients_(maxClients) {}
 
 TcpServer::~TcpServer() { stop(); }
 
@@ -108,7 +109,7 @@ int TcpServer::start() {
 
     if (!unixPath_.empty()) {
         int ufd = -1;
-        int err = listenUnix(unixPath_, 0666, 64, ufd);
+        int err = listenUnix(unixPath_, unixGroup_ ? 0660 : 0600, 64, ufd, unixGroup_);
         if (err == 0) {
             ::fcntl(ufd, F_SETFL, ::fcntl(ufd, F_GETFL, 0) | O_NONBLOCK);
             struct epoll_event uev{};
@@ -131,7 +132,8 @@ int TcpServer::start() {
         }
         unixListenFd_ = ufd;
         unixBound_ = true;
-        logf(LogLevel::Info, "socket: %s", unixPath_.c_str());
+        logf(LogLevel::Info, "socket: %s (mode %s)", unixPath_.c_str(),
+             unixGroup_ ? "0660" : "0600");
     }
 
     listenFd_ = fd;

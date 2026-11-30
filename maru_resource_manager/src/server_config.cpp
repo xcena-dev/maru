@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <getopt.h>
+#include <grp.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <vector>
 
 namespace maru {
 
@@ -108,8 +110,11 @@ void printUsage(const char *prog) {
         "                            alloc or renew from its current run (default: 900)\n"
         "  -G, --hold-grace SEC      Drop a process's hold SEC seconds after that process is\n"
         "                            seen gone on this host (default: 5)\n"
-        "      --socket PATH         Unix socket, mode 0666, with the TCP port's protocol; the\n"
-        "                            only one that passes region fds (default: STATE_DIR/rm.sock)\n"
+        "      --socket PATH         Unix socket with the TCP port's protocol, the only one that\n"
+        "                            passes region fds; mode 0600 unless --socket-group\n"
+        "                            (default: STATE_DIR/rm.sock)\n"
+        "      --socket-group GROUP  Make the socket mode 0660 and owned by GROUP (name or gid),\n"
+        "                            so that its members can get region fds\n"
         "      --cxlmemd-socket PATH Back node regions with cxlmemd chunks instead of DAX\n"
         "                            devices, which are then not scanned (e.g.\n"
         "                            /run/cxlmemd/cxlmemd.sock)\n"
@@ -119,9 +124,25 @@ void printUsage(const char *prog) {
         prog);
 }
 
+static std::optional<gid_t> parseGroup(const char *name) {
+    std::vector<char> buf(16384);
+    struct group entry{};
+    struct group *found = nullptr;
+    if (::getgrnam_r(name, &entry, buf.data(), buf.size(), &found) == 0 && found)
+        return found->gr_gid;
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long id = std::strtoull(name, &end, 10);
+    if (errno != 0 || end == name || *end != '\0' || name[0] == '-' ||
+        id >= static_cast<unsigned long long>(static_cast<gid_t>(-1)))
+        return std::nullopt;
+    return static_cast<gid_t>(id);
+}
+
 static constexpr int kOptSocket = 1000;
 static constexpr int kOptCxlmemdSocket = 1001;
 static constexpr int kOptCxlmemdPool = 1002;
+static constexpr int kOptSocketGroup = 1003;
 
 ServerConfig parseArgs(int argc, char **argv) {
     ServerConfig cfg;
@@ -138,6 +159,7 @@ ServerConfig parseArgs(int argc, char **argv) {
         {"socket",         required_argument, nullptr, kOptSocket},
         {"cxlmemd-socket", required_argument, nullptr, kOptCxlmemdSocket},
         {"cxlmemd-pool",   required_argument, nullptr, kOptCxlmemdPool},
+        {"socket-group",   required_argument, nullptr, kOptSocketGroup},
         {"help",         no_argument,       nullptr, 'h'},
         {nullptr, 0, nullptr, 0}
     };
@@ -220,6 +242,16 @@ ServerConfig parseArgs(int argc, char **argv) {
                 std::exit(1);
             }
             cfg.cxlmemdPool = id;
+            break;
+        }
+        case kOptSocketGroup: {
+            const std::optional<gid_t> gid = parseGroup(optarg);
+            if (!gid) {
+                std::fprintf(stderr, "unknown socket-group: %s\n", optarg);
+                std::exit(1);
+            }
+            cfg.socketGroupName = optarg;
+            cfg.socketGroup = gid;
             break;
         }
         case 'h': printUsage(argv[0]); std::exit(0);

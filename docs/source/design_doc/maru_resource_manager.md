@@ -56,7 +56,7 @@ flowchart TB
 
 > **Note:** This section describes the Resource Manager's binary IPC protocol (TCP, port 9850). The Metadata Server (`maru-server`) uses a separate RPC protocol over ZMQ (port 5555) — see the MaruServer documentation for details.
 
-All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. Communication is over TCP, or over the RM's Unix socket (`<state-dir>/rm.sock`, mode 0666, `--socket`), which speaks the same protocol and is the only one that can pass file descriptors (see "Region fds" below).
+All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. Communication is over TCP, or over the RM's Unix socket (`<state-dir>/rm.sock`, `--socket`; mode 0600, or 0660 with `--socket-group`), which speaks the same protocol and is the only one that can pass file descriptors (see "Region fds" below).
 
 | Type | Direction | Description |
 |------|-----------|-------------|
@@ -83,7 +83,7 @@ Instead of passing file descriptors via `SCM_RIGHTS` (which only works over UDS)
 
 ### Region fds (cxlmemd chunks)
 
-A node region backed by a cxlmemd chunk (§3) has no device path. `NODE_ALLOC_RESP` and each region of `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP` mark it with access type `FD` (2; `NodeRegionInfo.accessType`, formerly a reserved zero) and an empty path. A process maps it through the fd that a successful `NODE_HOLD_RESP` carries (`SCM_RIGHTS`) on the Unix socket: the reply's path is empty and its offset 0, and the fd maps the chunk from offset 0 with `MAP_SHARED`. The process owns the fd and may close it once mapped. A resent `NODE_HOLD` gets the cached reply with a new fd while the holder's hold stands. Over TCP, `NODE_HOLD` of such a region answers `-EOPNOTSUPP` and records no hold; `GET_ACCESS`, `HOLD` and `MAP_HOLD` answer `-EOPNOTSUPP` on either socket. `MaruShmClient` uses the Unix socket for an address `unix:/path` and returns the fd as `GetAccessResp.map_fd`.
+A node region backed by a cxlmemd chunk (§3) has no device path. `NODE_ALLOC_RESP` and each region of `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP` mark it with access type `FD` (2; `NodeRegionInfo.accessType`, formerly a reserved zero) and an empty path. A process maps it through the fd that a successful `NODE_HOLD_RESP` carries (`SCM_RIGHTS`) on the Unix socket: the reply's path is empty and its offset 0, and the fd maps the chunk from offset 0 with `MAP_SHARED`. The process owns the fd and may close it once mapped. A resent `NODE_HOLD` gets the cached reply with a new fd while the holder's hold stands. Over TCP, `NODE_HOLD` of such a region answers `-EOPNOTSUPP` and records no hold; `GET_ACCESS`, `HOLD` and `MAP_HOLD` answer `-EOPNOTSUPP` on either socket. `MaruShmClient` uses the Unix socket for an address `unix:/path` and returns the fd as `GetAccessResp.map_fd`. Who may connect to the Unix socket is who may get these fds (§6).
 
 ### Client identity
 
@@ -113,7 +113,7 @@ All allocation sizes are rounded up to the pool's alignment boundary. For DEV_DA
 
 ### cxlmemd chunks
 
-With `--cxlmemd-socket`, the RM does not scan DAX devices: on a host where ccma manages the CXL memory, cxlmemd is the only ledger of who owns which bytes, and the RM takes its node regions from it. `NODE_ALLOC` without a device path allocates one cxlmemd chunk (1 GiB on ccma) and makes it a region of that size; a request larger than one chunk is `-EINVAL`, and one smaller is rounded up. cxlmemd refusals reach the StorageService as `-EAGAIN` (no zeroed chunk ready yet, or cxlmemd unreachable), `-ENOMEM` (pools full) or `-EIO`. `--cxlmemd-pool` restricts allocations to one pool; otherwise every CPU-mappable pool is tried in turn. The RM keeps its connection to cxlmemd and each chunk's fd for as long as the region lives. Once a region is freed and its last hold dropped, the RM closes its fd and releases the chunk; ccma keeps a chunk that is still mapped elsewhere until the last mapping goes, so a worker that has not unmapped yet keeps valid memory. `maru-rm-ctl status` shows the cxlmemd pools (free and pending bytes) and `allocations` shows each region's chunk.
+With `--cxlmemd-socket`, the RM does not scan DAX devices: on a host where ccma manages the CXL memory, cxlmemd is the only ledger of who owns which bytes, and the RM takes its node regions from it. `NODE_ALLOC` without a device path allocates one cxlmemd chunk (1 GiB on ccma) and makes it a region of that size; a request larger than one chunk is `-EINVAL`, and one smaller is rounded up. cxlmemd refusals reach the StorageService as `-EAGAIN` (no zeroed chunk ready yet, or cxlmemd unreachable), `-ENOMEM` (pools full, or the RM's quota spent), `-ENODEV` (cxlmemd lists no pool, or none with the `--cxlmemd-pool` ID), `-EINVAL` (no CPU-mappable pool, or a pool that refuses the request, such as one the multi-host coordinator provisioned) or `-EIO`. `--cxlmemd-pool` restricts allocations to one pool; otherwise every CPU-mappable pool is tried in turn. The RM keeps each chunk's fd for as long as the region lives. If its cxlmemd connection breaks, cxlmemd releases what that session owned, but ccma counts every open fd of a chunk, the RM's included, as a mapping: the release waits, and the chunk stays the region's until the RM closes the fd. The RM reconnects for the next allocation, and when such a region is freed it only closes the fd. Each live region and each chunk waiting for release keeps one open fd in the RM, so at start the RM raises its soft open file limit to the hard one and warns if that is below the chunks cxlmemd could give plus `--max-clients`; under systemd, raise `LimitNOFILE` then. Once a region is freed and its last hold dropped, the RM closes its fd and releases the chunk; ccma keeps a chunk that is still mapped elsewhere until the last mapping goes, so a worker that has not unmapped yet keeps valid memory. `maru-rm-ctl status` shows the cxlmemd pools (free and pending bytes) and `allocations` shows each region's chunk.
 
 cxlmemd ties allocations to the connection that made them, so chunk regions do not survive the RM: when the RM exits, cxlmemd takes the chunks back once nothing maps them. The ledger still records chunk regions in the WAL, so their region IDs are never issued again. At the next start the RM drops them and ends the run of every node that owned one, so its StorageService gets `-EKEYEXPIRED` at its next `NODE_RENEW` and claims the node again with a new run; the node's `local_cxl` KV is then a miss. A StorageService restart keeps the regions, as for DAX regions.
 
@@ -182,6 +182,8 @@ The secret is generated on first start and persisted to the state directory. On 
 
 **Device permissions:** Since clients open device paths directly (instead of receiving FDs from the server), client processes must have read/write access to the CXL device files. Configure via `chmod` or group-based permissions.
 
+**Region fds:** With `--cxlmemd-socket`, clients get chunk fds from the RM instead, so the RM, not a device file, decides who reaches the memory. Any process that can connect to the Unix socket can claim a node and receive its regions' read/write fds. The socket is therefore mode 0600, open only to the RM's user, unless `--socket-group GROUP` names the group allowed in (the group the workers and StorageService run as); it is then mode 0660 and owned by that group.
+
 ---
 
 ## 7. Server Configuration
@@ -197,7 +199,8 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--num-workers`, `-w` | `32` | Worker thread pool size |
 | `--grace-period`, `-g` | `30` | Seconds to wait before reaping a disconnected remote client's allocations |
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
-| `--socket` | `<state-dir>/rm.sock` | Unix socket (mode 0666) with the TCP port's protocol; the only one that passes region fds |
+| `--socket` | `<state-dir>/rm.sock` | Unix socket with the TCP port's protocol; the only one that passes region fds. Mode 0600 unless `--socket-group` |
+| `--socket-group` | (none) | Make the Unix socket mode 0660 and owned by this group (name or gid), so that its members can get region fds (§6) |
 | `--cxlmemd-socket` | (none) | Back node regions with cxlmemd chunks instead of DAX devices, which are then not scanned (e.g. `/run/cxlmemd/cxlmemd.sock`; the RM must be allowed to connect, usually as root) |
 | `--cxlmemd-pool` | any | Allocate chunks from this cxlmemd pool only |
 

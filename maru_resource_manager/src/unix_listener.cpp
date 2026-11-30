@@ -12,7 +12,8 @@
 
 namespace maru {
 
-int listenUnix(const std::string &path, mode_t mode, int backlog, int &outFd) {
+int listenUnix(const std::string &path, mode_t mode, int backlog, int &outFd,
+               std::optional<gid_t> group) {
     outFd = -1;
     sockaddr_un addr{};
     if (path.empty()) return -EINVAL;
@@ -31,14 +32,13 @@ int listenUnix(const std::string &path, mode_t mode, int backlog, int &outFd) {
     }
     UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (!fd.valid()) return -errno;
-    const bool ownerOnly = (mode & 077) == 0;
-    // INTENTIONAL: umask is per process; an owner-only socket is bound before other threads start.
-    const mode_t previous = ownerOnly ? ::umask(0177) : 0;
-    int rc = ::bind(fd.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0 ? 0 : -errno;
-    if (ownerOnly) ::umask(previous);
-    if (rc != 0) return rc;
-    if ((!ownerOnly && ::chmod(path.c_str(), mode) != 0) || ::listen(fd.get(), backlog) != 0) {
-        rc = -errno;
+    // INTENTIONAL: Linux creates the socket file with the socket inode's mode, so bind never
+    // exposes it beyond its owner, whatever the umask.
+    if (::fchmod(fd.get(), mode & S_IRWXU) != 0) return -errno;
+    if (::bind(fd.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) return -errno;
+    if ((group && ::lchown(path.c_str(), static_cast<uid_t>(-1), *group) != 0) ||
+        ::chmod(path.c_str(), mode) != 0 || ::listen(fd.get(), backlog) != 0) {
+        const int rc = -errno;
         ::unlink(path.c_str());
         return rc;
     }

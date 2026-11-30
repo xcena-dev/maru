@@ -22,6 +22,7 @@ public:
     int allocate(uint64_t size, CxlChunk &out) override;
     void release(CxlChunk chunk) override;
     std::string status() override;
+    std::optional<uint64_t> maxChunks();
 
 private:
     int connectLocked();

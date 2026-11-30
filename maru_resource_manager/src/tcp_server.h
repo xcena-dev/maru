@@ -1,11 +1,14 @@
 #pragma once
 
+#include <sys/types.h>
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <queue>
 #include <string>
 #include <thread>
@@ -21,7 +24,8 @@ namespace maru {
 class TcpServer {
 public:
     TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
-              int numWorkers = 32, int maxClients = 256, std::string unixPath = "");
+              int numWorkers = 32, int maxClients = 256, std::string unixPath = "",
+              std::optional<gid_t> unixGroup = std::nullopt);
     ~TcpServer();
 
     int start();
@@ -48,6 +52,7 @@ private:
     std::atomic<int> listenFd_{-1};
     int epollFd_{-1};
     std::string unixPath_;
+    std::optional<gid_t> unixGroup_;
     std::atomic<int> unixListenFd_{-1};
     bool unixBound_{false};
     bool unixFailed_{false};
