@@ -366,8 +366,7 @@ class MaruClient:
         self._demand_taken = 0
         self._sends: collections.deque = collections.deque()
         self._sends_cv = threading.Condition()
-        # INTENTIONAL: _sends_cv also guards _sender_ended, so queue
-        # admission and sender exit are serialized
+        # INTENTIONAL: _sends_cv serializes queue admission with sender exit
         self._sender_ended = False
         # Outcomes by class: unavailable, not_found and fetch apart
         self.stats: collections.Counter[str] = collections.Counter()
@@ -1118,7 +1117,9 @@ class MaruClient:
     def batch_store(self, keys: list[str], handles: list[CreditHandle]) -> list[bool]:
         """Publish written allocations; one bool per key. Waits at most
         ``store_timeout_s``: unfinished items are False, their op stays
-        tracked and their pages stay with the node."""
+        tracked and their pages stay with the node. Items the node refuses,
+        or that are not sent because the StorageService link is down or the
+        client stopped, are False before that."""
         chunks = self._submit_store(keys, handles)
         out = [False] * len(keys)
         deadline = time.monotonic() + self.config.store_timeout_s
