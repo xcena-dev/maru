@@ -1176,17 +1176,25 @@ class MaruHandler:
             untracked) until the handler closes.
 
             maru_node: True means the StorageService committed the key, or
-            the key already existed. False means the node refused the item,
-            or it was not published within ``store_timeout_s``. A timed-out
-            item stays tracked and can still become visible later.
+            the key already existed. False means one of:
+
+            - the node refused the item;
+            - the StorageService link was down when the item was due to be
+              sent: nothing was sent and its credit goes back for reuse;
+            - the client was stopped or closed before the item was sent;
+            - no answer came within ``store_timeout_s``, including a reply
+              lost after the item was sent. The item stays tracked and can
+              still become visible later.
 
         Raises:
             RuntimeError: If the handler is metadata-only, not connected, or
                 closing.
             ValueError: If keys and handles differ in length, or
                 (maru_node) a key or handle is invalid.
-            StorageUnavailableError: (maru_node) If the StorageService
-                connection is unavailable.
+            StorageUnavailableError: (maru_node) If the client is stopped,
+                closing, or not connected to MaruServer when the call
+                starts. A StorageService link that is down does not raise;
+                its items return False.
 
         Note:
             Handle ownership passes to this call. Every exception above is
@@ -1194,8 +1202,8 @@ class MaruHandler:
             every handle and must free them. After a normal return the
             caller must not write to, free, or reuse any handle. On cxl each
             page was registered, freed, or retained here. On maru_node the
-            node owns every page, whatever the result; ``free()`` of such a
-            handle does nothing.
+            client or the node owns every page, whatever the result;
+            ``free()`` of such a handle does nothing.
         """
         if self._config.metadata_only:
             raise RuntimeError("A metadata-only handler cannot access stored buffers")
