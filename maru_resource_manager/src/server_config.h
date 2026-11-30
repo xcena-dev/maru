@@ -1,6 +1,9 @@
 #pragma once
 
+#include <sys/types.h>
+
 #include <cstdint>
+#include <optional>
 #include <string>
 
 #include "log.h"
@@ -17,6 +20,9 @@ struct ServerConfig {
     int maxClients = 256;
     int nodeLeaseSec = 900;
     int holdGraceSec = 5;
+    std::string socketPath;
+    std::string socketGroupName;
+    std::optional<gid_t> socketGroup;
 };
 
 ServerConfig parseArgs(int argc, char **argv);

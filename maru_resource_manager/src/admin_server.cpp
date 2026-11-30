@@ -3,8 +3,6 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -15,6 +13,7 @@
 
 #include "log.h"
 #include "pool_manager.h"
+#include "unix_listener.h"
 
 namespace maru {
 
@@ -32,38 +31,13 @@ AdminServer::AdminServer(PoolManager &pm, std::string socketPath)
 AdminServer::~AdminServer() { stop(); }
 
 int AdminServer::start() {
-    sockaddr_un addr{};
-    if (path_.size() >= sizeof(addr.sun_path)) return -ENAMETOOLONG;
-    addr.sun_family = AF_UNIX;
-    std::memcpy(addr.sun_path, path_.c_str(), path_.size() + 1);
-    struct stat st{};
-    if (::lstat(path_.c_str(), &st) == 0) {
-        if (!S_ISSOCK(st.st_mode)) return -EEXIST; // Never remove anything else.
-        // Remove only a stale socket, never one another RM still serves.
-        const int probe = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        const bool live =
-            probe >= 0 && ::connect(probe, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
-        if (probe >= 0) ::close(probe);
-        if (live) return -EADDRINUSE;
-        ::unlink(path_.c_str());
-    }
     if (::pipe2(stopPipe_, O_CLOEXEC) != 0) return -errno;
-    listenFd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (listenFd_ < 0) {
-        const int rc = -errno;
-        stop();
-        return rc;
-    }
-    const mode_t previous = ::umask(0177);
-    int rc = ::bind(listenFd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
-    if (rc != 0) rc = -errno;
-    ::umask(previous);
-    bound_ = rc == 0;
-    if (rc == 0 && ::listen(listenFd_, 4) != 0) rc = -errno;
+    const int rc = listenUnix(path_, 0600, 4, listenFd_);
     if (rc != 0) {
         stop();
         return rc;
     }
+    bound_ = true;
     thread_ = std::thread(&AdminServer::loop, this);
     logf(LogLevel::Info, "admin socket: %s", path_.c_str());
     return 0;

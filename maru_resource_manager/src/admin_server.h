@@ -20,8 +20,6 @@ public:
     AdminServer(const AdminServer &) = delete;
     AdminServer &operator=(const AdminServer &) = delete;
 
-    /// Must run before other threads start: the socket is created under a
-    /// temporary process umask so it is never accessible to other users.
     int start();
     void stop();
 

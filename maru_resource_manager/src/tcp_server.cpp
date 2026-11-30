@@ -19,14 +19,16 @@
 #include "ipc.h"
 #include "ipc_serialize.h"
 #include "log.h"
+#include "unix_listener.h"
 #include "util.h"
 
 namespace maru {
 
 TcpServer::TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
-                     int numWorkers, int maxClients)
-    : pm_(pm), handler_(pm), host_(host), port_(port),
-      numWorkers_(numWorkers), maxClients_(maxClients) {}
+                     int numWorkers, int maxClients, std::string unixPath,
+                     std::optional<gid_t> unixGroup)
+    : pm_(pm), handler_(pm), host_(host), port_(port), numWorkers_(numWorkers),
+      unixPath_(std::move(unixPath)), unixGroup_(unixGroup), maxClients_(maxClients) {}
 
 TcpServer::~TcpServer() { stop(); }
 
@@ -105,6 +107,35 @@ int TcpServer::start() {
         return err;
     }
 
+    if (!unixPath_.empty()) {
+        int ufd = -1;
+        int err = listenUnix(unixPath_, unixGroup_ ? 0660 : 0600, 64, ufd, unixGroup_);
+        if (err == 0) {
+            ::fcntl(ufd, F_SETFL, ::fcntl(ufd, F_GETFL, 0) | O_NONBLOCK);
+            struct epoll_event uev{};
+            uev.events = EPOLLIN;
+            uev.data.fd = ufd;
+            if (epoll_ctl(epollFd_, EPOLL_CTL_ADD, ufd, &uev) != 0) {
+                err = -errno;
+                ::close(ufd);
+                ::unlink(unixPath_.c_str());
+            }
+        }
+        if (err != 0) {
+            logf(LogLevel::Error, "cannot create socket %s: %s", unixPath_.c_str(),
+                 std::strerror(-err));
+            unixFailed_ = true;
+            ::close(fd);
+            ::close(epollFd_);
+            epollFd_ = -1;
+            return err;
+        }
+        unixListenFd_ = ufd;
+        unixBound_ = true;
+        logf(LogLevel::Info, "socket: %s (mode %s)", unixPath_.c_str(),
+             unixGroup_ ? "0660" : "0600");
+    }
+
     listenFd_ = fd;
     stop_ = false;
 
@@ -129,8 +160,16 @@ void TcpServer::stop() {
         ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
     }
+    const int ufd = unixListenFd_.exchange(-1);
+    if (ufd >= 0) {
+        ::close(ufd);
+    }
     if (eventTh_.joinable()) {
         eventTh_.join();
+    }
+    if (unixBound_) {
+        ::unlink(unixPath_.c_str());
+        unixBound_ = false;
     }
 
     // Wake up all workers and join
@@ -243,8 +282,8 @@ void TcpServer::eventLoop() {
         for (int i = 0; i < n; ++i) {
             int fd = events[i].data.fd;
 
-            if (fd == listenFd_.load()) {
-                // Accept all pending connections (non-blocking listen socket)
+            if (fd == listenFd_.load() || fd == unixListenFd_.load()) {
+                const bool unixSocket = fd == unixListenFd_.load();
                 while (true) {
                     int cfd = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
                     if (cfd < 0) {
@@ -253,18 +292,19 @@ void TcpServer::eventLoop() {
                         break;
                     }
 
-                    int flag = 1;
-                    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &flag,
-                               sizeof(flag));
+                    if (!unixSocket) {
+                        int flag = 1;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &flag,
+                                   sizeof(flag));
 
-                    // Enable TCP keepalive to detect dead remote clients
-                    setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
-                    int idle = 10;  // seconds before first probe
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-                    int intvl = 5;  // seconds between probes
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
-                    int cnt = 3;    // failed probes before disconnect
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+                        setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
+                        int idle = 10;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+                        int interval = 5;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+                        int probeCount = 3;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &probeCount, sizeof(probeCount));
+                    }
 
                     // Safety timeout for partial reads in workers
                     struct timeval tv{};

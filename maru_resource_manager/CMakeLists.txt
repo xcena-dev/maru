@@ -29,6 +29,7 @@ add_executable(maru_resource_manager
     src/region_holds.cpp
     src/request_handler.cpp
     src/tcp_server.cpp
+    src/unix_listener.cpp
 )
 
 target_include_directories(maru_resource_manager PRIVATE include src)
@@ -86,6 +87,7 @@ if(MARU_BUILD_TESTS)
         src/region_holds.cpp
         src/request_handler.cpp
         src/tcp_server.cpp
+        src/unix_listener.cpp
     )
 
     add_executable(maru_rm_tests

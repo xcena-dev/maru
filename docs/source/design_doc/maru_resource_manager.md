@@ -56,7 +56,7 @@ flowchart TB
 
 > **Note:** This section describes the Resource Manager's binary IPC protocol (TCP, port 9850). MaruServer (`maru-server --backend cxl`) uses a separate RPC protocol over ZMQ (port 5555) — see the MaruServer documentation for details.
 
-All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. Communication is over TCP.
+All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. Communication is over TCP, or over the RM's Unix socket (`<state-dir>/rm.sock`, `--socket`), which speaks the same protocol. `MaruShmClient` uses the Unix socket for an address `unix:/path`.
 
 | Type | Direction | Description |
 |------|-----------|-------------|
@@ -177,11 +177,13 @@ The secret is generated on first start and persisted to the state directory. On 
 
 **Device permissions:** Since clients open device paths directly (instead of receiving FDs from the server), client processes must have read/write access to the CXL device files. Configure via `chmod` or group-based permissions.
 
+**Unix socket:** the socket is mode 0600, open only to the RM's user, unless `--socket-group GROUP` names a group to let in; it is then mode 0660 and owned by that group. The RM gives the socket its mode before binding it, so it is never open to more than its owner while it is set up. A client the socket refuses gets an error naming `--socket-group`, not one saying the RM is down.
+
 ---
 
 ## 7. Server Configuration
 
-The server is configured via CLI arguments. On startup, the resource manager writes host, port, and log level to `rm.conf` in the state directory (atomic tmp+rename) for reference. The same file holds the `boot_id=` line used by recovery (§4).
+The server is configured via CLI arguments. On startup, the resource manager writes host, port, socket path, and log level to `rm.conf` in the state directory (atomic tmp+rename) for reference. The same file holds the `boot_id=` line used by recovery (§4).
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -192,6 +194,8 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--num-workers`, `-w` | `32` | Worker thread pool size |
 | `--grace-period`, `-g` | `30` | Seconds to wait before reaping a disconnected remote client's allocations |
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
+| `--socket` | `<state-dir>/rm.sock` | Unix socket with the TCP port's protocol; mode 0600 unless `--socket-group` |
+| `--socket-group` | (none) | Make the Unix socket mode 0660 and owned by this group (name or gid) |
 
 ### Daemon mode (production)
 

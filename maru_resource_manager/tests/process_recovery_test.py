@@ -5,9 +5,11 @@ The daemon must be the CMake test-only target, never an installed/live RM.
 """
 
 import errno
+import grp
 import os
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -87,6 +89,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         grace_period=None,
         node_lease=None,
         hold_grace=None,
+        socket_group=None,
+        custom_socket=False,
+        umask=-1,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -105,9 +110,19 @@ class ProcessRecoveryTest(unittest.TestCase):
             env["MARU_TEST_NODE_LEASE"] = str(node_lease)
         if hold_grace is not None:
             env["MARU_TEST_HOLD_GRACE"] = str(hold_grace)
+        env.pop("MARU_TEST_SOCKET_GROUP", None)
+        if socket_group is not None:
+            env["MARU_TEST_SOCKET_GROUP"] = str(socket_group)
+        env.pop("MARU_TEST_CUSTOM_SOCKET", None)
+        if custom_socket:
+            env["MARU_TEST_CUSTOM_SOCKET"] = "1"
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
-                [str(DAEMON)], env=env, stdout=log, stderr=subprocess.STDOUT
+                [str(DAEMON)],
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                umask=umask,
             )
         if expected_failure:
             self.assertEqual(self.process.wait(timeout=STOP_S), 1, self.log.read_text())
@@ -1002,6 +1017,54 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertEqual(self.node_status(23, b"node-a", b"e1", 3), -errno.EKEYEXPIRED)
         self.assertEqual(self.node_status(23, b"node-a", b"e1", 4), -errno.EKEYEXPIRED)
         self.stop()
+
+    def connect_unix(self, path):
+        """A connection to the RM's Unix socket, in place of the TCP one;
+        returns the TCP one."""
+        unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix.settimeout(REQUEST_S)
+        try:
+            unix.connect(str(path))
+        except OSError:
+            unix.close()
+            raise
+        tcp, self.connection = self.connection, unix
+        return tcp
+
+    def test_unix_socket_serves_the_tcp_protocol(self):
+        self.start()
+        handle = self.allocate()
+        over_tcp = self.stats()
+        tcp = self.connect_unix(self.state / "rm.sock")
+        self.addCleanup(tcp.close)
+        self.assertEqual(self.stats(), over_tcp)
+        self.access(handle)
+        self.free(handle)
+        self.check_stats()
+        self.stop()
+        self.assertFalse((self.state / "rm.sock").exists())
+
+    def test_unix_socket_can_use_a_custom_path(self):
+        self.start(custom_socket=True)
+        path = self.root / "custom.sock"
+        self.assertFalse((self.state / "rm.sock").exists())
+        tcp = self.connect_unix(path)
+        self.addCleanup(tcp.close)
+        self.check_stats()
+        self.stop()
+        self.assertFalse(path.exists())
+
+    def test_unix_socket_is_owner_only_unless_a_group_is_given(self):
+        self.start(umask=0)
+        sock = os.lstat(self.state / "rm.sock")
+        self.assertEqual(stat.S_IMODE(sock.st_mode), 0o600)
+        self.stop()
+        for group in (os.getgid(), grp.getgrgid(os.getgid()).gr_name):
+            self.start(socket_group=group, umask=0)
+            sock = os.lstat(self.state / "rm.sock")
+            self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660, group)
+            self.assertEqual(sock.st_gid, os.getgid(), group)
+            self.stop()
 
     def test_second_instance_is_refused(self):
         self.start()

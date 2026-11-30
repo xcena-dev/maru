@@ -85,6 +85,21 @@ _NOT_RETRYABLE = (
     -errno.ENOENT,
 )
 
+_UNIX_PREFIX = "unix:"
+
+
+def _unix_path(address: str) -> str | None:
+    """The socket path of a ``unix:/path`` address, else None (TCP)."""
+    return address[len(_UNIX_PREFIX) :] if address.startswith(_UNIX_PREFIX) else None
+
+
+def _socket_refused(path: str) -> ConnectionError:
+    """The error for a Unix socket that refuses this process (not an RM that is down)."""
+    return ConnectionError(
+        f"No permission to connect to the resource manager socket {path}: run as "
+        f"the RM's user, or in the group its --socket-group names."
+    )
+
 
 def _make_client_id() -> str:
     """Build a client_id string: 'hostname:pid'."""
@@ -141,7 +156,8 @@ def _next_request_id() -> int:
 class MaruShmClient:
     """Client for the Maru Resource Manager.
 
-    Maintains a persistent TCP connection to the resource manager.
+    Maintains a persistent connection to the resource manager: TCP for an
+    address ``host:port``, or its Unix socket for ``unix:/path``.
     Multiple RPC calls reuse the same connection. If the connection
     drops, it is transparently re-established on the next call.
 
@@ -214,13 +230,28 @@ class MaruShmClient:
         return host, int(port_str)
 
     def is_running(self) -> bool:
-        """Check if the resource manager is reachable."""
-        host, port = self._parse_address(self._address)
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        """Check if the resource manager is reachable.
+
+        Raises:
+            ConnectionError: the RM's Unix socket refuses this process, so
+                whether the RM runs cannot be told from here.
+        """
+        path = _unix_path(self._address)
+        if path is not None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            target: object = path
+        else:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            target = self._parse_address(self._address)
         try:
-            sock.connect((host, port))
+            sock.connect(target)
             sock.close()
             return True
+        except PermissionError as e:
+            sock.close()
+            if path is None:
+                return False
+            raise _socket_refused(path) from e
         except OSError:
             sock.close()
             return False
@@ -231,6 +262,24 @@ class MaruShmClient:
         Must be called with _conn_lock held.
         """
         if self._sock is not None:
+            return self._sock
+
+        path = _unix_path(self._address)
+        if path is not None:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                sock.settimeout(5.0)
+                sock.connect(path)
+                sock.settimeout(10.0)
+            except PermissionError as e:
+                sock.close()
+                raise _socket_refused(path) from e
+            except OSError as e:
+                sock.close()
+                raise ConnectionError(
+                    f"Resource manager is not running (socket: {path})."
+                ) from e
+            self._sock = sock
             return self._sock
 
         host, port = self._parse_address(self._address)
