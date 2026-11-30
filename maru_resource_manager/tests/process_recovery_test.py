@@ -8,6 +8,7 @@ import errno
 import fcntl
 import grp
 import os
+import resource
 import signal
 import socket
 import stat
@@ -93,7 +94,6 @@ class ProcessRecoveryTest(unittest.TestCase):
         socket_group=None,
         socket_name=None,
         deny_socket_probe=False,
-        nonblocking_socket_lock=False,
         umask=-1,
         expect_tcp_bind=False,
     ):
@@ -123,9 +123,6 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
         if deny_socket_probe:
             env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
-        env.pop("MARU_TEST_NONBLOCKING_SOCKET_LOCK", None)
-        if nonblocking_socket_lock:
-            env["MARU_TEST_NONBLOCKING_SOCKET_LOCK"] = "1"
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)],
@@ -1147,23 +1144,54 @@ class ProcessRecoveryTest(unittest.TestCase):
             self.assertIn("cannot create socket", self.log.read_text())
             self.assertEqual(path.stat().st_ino, inode)
 
-    def test_unix_socket_requires_the_directory_lock_to_publish(self):
+    def test_unix_socket_does_not_lock_the_public_parent(self):
         path = self.root / "custom.sock"
         directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            self.start(socket_name=path.name)
+            self.stop()
+            self.assertFalse(path.exists())
+        finally:
+            os.close(directory)
+
+    def test_unix_socket_refuses_a_public_lock_directory(self):
+        path = self.root / "custom.sock"
+        (self.root / ".maru-socket-locks").mkdir(mode=0o755)
+        self.start(
+            expected_failure=True,
+            socket_name=path.name,
+            expect_tcp_bind=True,
+        )
+        self.assertIn("Permission denied", self.log.read_text())
+        self.assertFalse(path.exists())
+
+    def test_unix_socket_bounds_lock_wait_at_start_and_stop(self):
+        path = self.root / "custom.sock"
+        lock_dir = self.root / ".maru-socket-locks"
+        lock_dir.mkdir(mode=0o700)
+        directory = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY)
         try:
             fcntl.flock(directory, fcntl.LOCK_EX)
             self.start(
                 expected_failure=True,
                 socket_name=path.name,
                 expect_tcp_bind=True,
-                nonblocking_socket_lock=True,
             )
-            self.assertIn("Resource temporarily unavailable", self.log.read_text())
+            self.assertIn("Connection timed out", self.log.read_text())
             self.assertFalse(path.exists())
+            fcntl.flock(directory, fcntl.LOCK_UN)
+            self.start(socket_name=path.name)
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            self.stop()
+            self.assertIn(f"cannot remove Unix socket {path}", self.log.read_text())
+            self.assertIn("Connection timed out", self.log.read_text())
+            self.assertTrue(path.is_socket())
         finally:
             os.close(directory)
         self.start(socket_name=path.name)
         self.stop()
+        self.assertFalse(path.exists())
 
     def test_unix_socket_shutdown_leaves_a_replaced_entry_alone(self):
         path = self.root / "custom.sock"
@@ -1175,6 +1203,16 @@ class ProcessRecoveryTest(unittest.TestCase):
             inode = path.stat().st_ino
             self.stop()
             self.assertEqual(path.stat().st_ino, inode)
+
+    def test_unix_socket_shutdown_needs_no_new_descriptors(self):
+        self.start()
+        self.allocate()
+        _, hard = resource.prlimit(self.process.pid, resource.RLIMIT_NOFILE)
+        resource.prlimit(self.process.pid, resource.RLIMIT_NOFILE, (0, hard))
+        self.stop(expected_status=1)
+        self.assertIn("shutdown checkpoint not written", self.log.read_text())
+        for name in ("rm.sock", "admin.sock"):
+            self.assertFalse((self.state / name).exists(), name)
 
     def test_second_instance_is_refused(self):
         self.start()

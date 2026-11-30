@@ -20,9 +20,11 @@ public:
 
 private:
     UniqueFd directory_;
+    UniqueFd lockDirectory_;
     UniqueFd listener_;
     UniqueFd socketEntry_;
     std::string name_;
+    std::string path_;
 };
 
 }  // namespace maru
