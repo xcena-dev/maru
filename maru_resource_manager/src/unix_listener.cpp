@@ -15,6 +15,8 @@
 namespace maru {
 namespace {
 
+constexpr const char *kInternalSocketPrefix = ".maru-socket-";
+
 std::string fdPath(int fd) {
     return "/proc/self/fd/" + std::to_string(fd);
 }
@@ -57,10 +59,12 @@ int removeStaleSocket(int directory, const char *name) {
 
 struct StagedSocket {
     std::string directory;
-    std::string path;
+    std::string socketPath;
+    std::string lockPath;
 
     ~StagedSocket() {
-        ::unlink(path.c_str());
+        ::unlink(socketPath.c_str());
+        ::unlink(lockPath.c_str());
         ::rmdir(directory.c_str());
     }
 };
@@ -75,7 +79,8 @@ int UnixListener::start(const std::string &path, int backlog, int socketFlags,
     const size_t split = path.rfind('/');
     const std::string parent = split == std::string::npos ? "." : path.substr(0, split + 1);
     std::string name = path.substr(split == std::string::npos ? 0 : split + 1);
-    if (name == "." || name == "..") return -EINVAL;
+    if (name == "." || name == ".." || name.rfind(kInternalSocketPrefix, 0) == 0)
+        return -EINVAL;
 
     UniqueFd directory(::open(parent.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
     if (!directory.valid()) return -errno;
@@ -84,8 +89,22 @@ int UnixListener::start(const std::string &path, int backlog, int socketFlags,
     if ((st.st_uid != 0 && st.st_uid != ::geteuid()) || (st.st_mode & (S_IWGRP | S_IWOTH)))
         return -EACCES;
 
-    UniqueFd lock(::openat(directory.get(), (name + ".lock").c_str(),
-                           O_RDONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0600));
+    const std::string parentFdPath = fdPath(directory.get());
+    std::string stageDir = parentFdPath + "/" + kInternalSocketPrefix + "XXXXXX";
+    if (!::mkdtemp(stageDir.data())) return -errno;
+    const StagedSocket stage{stageDir, stageDir + "/socket", stageDir + "/lock"};
+    if (::chmod(stage.directory.c_str(), 0700 | (st.st_mode & S_ISGID)) != 0) return -errno;
+
+    const std::string lockName = std::string(kInternalSocketPrefix) + "lock-" + name;
+    UniqueFd lock(::open(stage.lockPath.c_str(), O_RDONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+    if (!lock.valid()) return -errno;
+    if (::fchmod(lock.get(), 0600) != 0) return -errno;
+    if (::renameat2(AT_FDCWD, stage.lockPath.c_str(), directory.get(), lockName.c_str(),
+                    RENAME_NOREPLACE) != 0) {
+        if (errno != EEXIST) return -errno;
+        lock.reset(::openat(directory.get(), lockName.c_str(),
+                            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    }
     if (!lock.valid()) return -errno;
     if (::fstat(lock.get(), &st) != 0) return -errno;
     if (!S_ISREG(st.st_mode) || st.st_uid != ::geteuid() || (st.st_mode & (S_IWGRP | S_IWOTH)))
@@ -96,12 +115,8 @@ int UnixListener::start(const std::string &path, int backlog, int socketFlags,
     int rc = removeStaleSocket(directory.get(), name.c_str());
     if (rc != 0) return rc;
 
-    const std::string parentFdPath = fdPath(directory.get());
-    std::string stageDir = parentFdPath + "/.maru-socket-XXXXXX";
-    if (!::mkdtemp(stageDir.data())) return -errno;
-    const StagedSocket stage{stageDir, stageDir + "/socket"};
     sockaddr_un addr{};
-    rc = makeAddress(stage.path, addr);
+    rc = makeAddress(stage.socketPath, addr);
     if (rc != 0) return rc;
     UniqueFd listener(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | socketFlags, 0));
     if (!listener.valid()) return -errno;
@@ -109,7 +124,7 @@ int UnixListener::start(const std::string &path, int backlog, int socketFlags,
     if (::fchmod(listener.get(), 0600) != 0) return -errno;
     if (::bind(listener.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
         return -errno;
-    UniqueFd entry(::open(stage.path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
+    UniqueFd entry(::open(stage.socketPath.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
     if (!entry.valid()) return -errno;
     if (::fstat(entry.get(), &st) != 0) return -errno;
     if (!S_ISSOCK(st.st_mode) || st.st_uid != ::geteuid()) return -EACCES;
@@ -118,7 +133,8 @@ int UnixListener::start(const std::string &path, int backlog, int socketFlags,
     if (::chmod(fdPath(entry.get()).c_str(), group ? 0660 : 0600) != 0 ||
         ::listen(listener.get(), backlog) != 0)
         return -errno;
-    if (::renameat2(AT_FDCWD, stage.path.c_str(), directory.get(), name.c_str(), RENAME_NOREPLACE) != 0)
+    if (::renameat2(AT_FDCWD, stage.socketPath.c_str(), directory.get(), name.c_str(),
+                    RENAME_NOREPLACE) != 0)
         return -errno;
     directory_ = std::move(directory);
     lock_ = std::move(lock);

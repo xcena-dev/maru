@@ -77,7 +77,9 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back(group);
     }
     if (const char *name = std::getenv("MARU_TEST_SOCKET_NAME")) {
-        if (std::string(name).find('/') != std::string::npos || !*name) return 2;
+        const std::filesystem::path path(name);
+        if (path.filename().empty() || (path.has_parent_path() && path.parent_path() != "state"))
+            return 2;
         args.push_back("--socket");
         args.push_back(fakeRoot + "/" + name);
     }
@@ -94,6 +96,13 @@ extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t siz
         const auto resolved = std::filesystem::weakly_canonical(path, error);
         if (error || resolved.string().rfind(fakeRoot + "/", 0) != 0) {
             errno = EINVAL;
+            return -1;
+        }
+        struct stat parent{};
+        if (::stat(resolved.parent_path().c_str(), &parent) != 0 ||
+            (parent.st_mode & S_IRWXU) != S_IRWXU) {
+            std::fprintf(stderr, "Socket directory lacks owner permissions at bind: %s\n", path);
+            errno = EACCES;
             return -1;
         }
         if (__real_bind(fd, address, size) != 0) return -1;

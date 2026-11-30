@@ -199,7 +199,7 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--socket` | `<state-dir>/rm.sock` | Unix socket with the TCP port's protocol; mode 0600 unless `--socket-group` |
 | `--socket-group` | (none) | Make the Unix socket mode 0660 and owned by this group (name or gid) |
 
-Startup requires both listeners, even when all clients use TCP. If the default Unix path is already in use, point `--socket` at a free path. Use an existing parent directory owned by root or the RM user with no group or other write permission. The state directory must meet the same requirement because it contains `admin.sock`. Socket paths cannot contain line breaks.
+Startup requires both listeners, even when all clients use TCP. If the default Unix path is already in use, point `--socket` at a free path. Use an existing parent directory owned by root or the RM user with no group or other write permission. The state directory must meet the same requirement because it contains `admin.sock`. Socket paths cannot contain line breaks. Names starting with `.maru-socket-` are reserved for the RM's socket files.
 
 ### Daemon mode (production)
 

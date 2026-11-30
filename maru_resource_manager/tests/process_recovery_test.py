@@ -1060,6 +1060,22 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.stop()
         self.assertFalse(path.exists())
 
+    def test_unix_socket_can_use_a_name_ending_in_lock(self):
+        path = self.state / "admin.sock.lock"
+        self.start(socket_name=str(path.relative_to(self.root)))
+        tcp = self.connect_unix(path)
+        self.addCleanup(tcp.close)
+        self.check_stats()
+        self.stop()
+        self.assertFalse(path.exists())
+
+    def test_unix_socket_starts_with_a_restrictive_umask(self):
+        self.start(umask=0o200)
+        mode = stat.S_IMODE((self.state / "rm.sock").stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        self.check_stats()
+        self.stop()
+
     def test_unix_socket_is_owner_only_unless_a_group_is_given(self):
         gid = os.getegid()
         candidates = set(os.getgroups()) - {gid}
@@ -1123,7 +1139,7 @@ class ProcessRecoveryTest(unittest.TestCase):
 
     def test_unix_socket_path_lock_blocks_another_listener(self):
         path = self.root / "custom.sock"
-        lock = self.root / "custom.sock.lock"
+        lock = self.root / ".maru-socket-lock-custom.sock"
         lock.touch(mode=0o600)
         with lock.open("w") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
