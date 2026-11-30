@@ -203,7 +203,7 @@ Startup requires both listeners, even when all clients use TCP. If the default U
 
 Use an existing socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on the socket parent. The state directory also needs read permission for recovery and holds `admin.sock`. The RM keeps a private `.maru-socket-locks` directory in each socket parent.
 
-All RMs that share a socket parent must run under the same effective UID. To change the user of just one RM, give its sockets separate parents wherever they currently share one. Use `--socket` to move a client socket. The admin socket follows the state directory, so move the existing state and set `--state-dir` if the admin socket also needs a separate parent.
+All RMs that share a socket parent must run under the same effective UID. To change the user of just one RM, give its sockets separate parents wherever they currently share one. Use `--socket` to move a client socket. The admin socket follows the state directory, so move the existing state and set `--state-dir` if the admin socket also needs a separate parent. Update the service and client settings below before restarting.
 
 Stop every RM using the affected socket parents before moving them or changing ownership. As an administrator, make sure the state directory and socket parents meet the permission requirements for the new user, and verify that the new service account can access the devices the RM serves. Transfer ownership of existing RM state files to the new user and keep their modes. Set the owner of each existing `.maru-socket-locks` directory used by the new user to that user and its mode to 0700. If a stopped RM left any of its socket files behind, remove them before restarting the service.
 
@@ -218,6 +218,18 @@ sudo systemctl start maru-resource-manager
 ```
 
 To customize options, use `sudo systemctl edit maru-resource-manager` and override `ExecStart`.
+
+When moving the state directory, create the new directory, move the state while the service is stopped, and update both `ExecStart` and `ReadWritePaths` in the unit drop-in. This example moves state to `/var/lib/maru-rm` and keeps the default client socket location relative to that directory.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/maru-resource-manager --state-dir /var/lib/maru-rm
+ReadWritePaths=
+ReadWritePaths=/var/lib/maru-rm
+```
+
+The empty assignments clear the old executable command and writable path list. Preserve any other RM arguments and include the parent of a custom `--socket` in the writable path list. Create those directories before starting the service. Use paths outside `/home`, `/root`, and `/run/user`, which the packaged unit hides, and outside `/tmp` and `/var/tmp`, which the unit sees privately. Set `User=` if changing the service account, and set `Group=` or `SupplementaryGroups=` if needed for `--socket-group`. [systemd.service](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html), [systemd.exec](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
 
 ### Direct mode (development/debugging)
 
@@ -242,3 +254,5 @@ maru-server --port 5555 --rm-address 192.168.1.100:9850
 ```
 
 Default `127.0.0.1:9850` works for single-node setups without explicit configuration.
+
+When a client socket moves, update every affected `unix:/path` address before restarting those clients. Check `maru-server --rm-address`, local `MaruConfig.rm_address`, addresses passed directly to `MaruShmClient`, and the StorageService tier's `local_cxl.rm` setting. Recreate clients or restart the affected services and workers so they use the new address. When the state directory moves, use `maru-rm-ctl --state-dir` with the new directory or pass the new admin socket path with `--socket`.
