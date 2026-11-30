@@ -249,6 +249,10 @@ ServerConfig parseArgs(int argc, char **argv) {
         }
     }
     if (cfg.socketPath.empty()) cfg.socketPath = cfg.stateDir + "/rm.sock";
+    if (cfg.socketPath.find_first_of("\r\n") != std::string::npos) {
+        std::fprintf(stderr, "--socket path must not contain line breaks\n");
+        std::exit(1);
+    }
     return cfg;
 }
 

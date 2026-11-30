@@ -5,6 +5,8 @@
 #include <string>
 #include <thread>
 
+#include "unix_listener.h"
+
 namespace maru {
 
 class PoolManager;
@@ -34,8 +36,7 @@ private:
 
     PoolManager &pm_;
     std::string path_;
-    int listenFd_{-1};
-    bool bound_{false}; // Only then is the path ours to unlink.
+    UnixListener listener_;
     int stopPipe_[2]{-1, -1};
     std::thread thread_;
     std::atomic<bool> stopping_{false};

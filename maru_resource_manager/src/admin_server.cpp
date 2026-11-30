@@ -13,7 +13,6 @@
 
 #include "log.h"
 #include "pool_manager.h"
-#include "unix_listener.h"
 
 namespace maru {
 
@@ -31,13 +30,14 @@ AdminServer::AdminServer(PoolManager &pm, std::string socketPath)
 AdminServer::~AdminServer() { stop(); }
 
 int AdminServer::start() {
+    if (thread_.joinable()) return -EALREADY;
     if (::pipe2(stopPipe_, O_CLOEXEC) != 0) return -errno;
-    const int rc = listenUnix(path_, 0600, 4, listenFd_);
+    const int rc = listener_.start(path_, 4);
     if (rc != 0) {
         stop();
         return rc;
     }
-    bound_ = true;
+    stopping_ = false;
     thread_ = std::thread(&AdminServer::loop, this);
     logf(LogLevel::Info, "admin socket: %s", path_.c_str());
     return 0;
@@ -50,14 +50,7 @@ void AdminServer::stop() {
         (void)!::write(stopPipe_[1], &wake, 1);
         thread_.join();
     }
-    if (listenFd_ >= 0) {
-        ::close(listenFd_);
-        listenFd_ = -1;
-    }
-    if (bound_) {
-        ::unlink(path_.c_str());
-        bound_ = false;
-    }
+    listener_.stop();
     for (int &fd : stopPipe_) {
         if (fd >= 0) ::close(fd);
         fd = -1;
@@ -65,7 +58,7 @@ void AdminServer::stop() {
 }
 
 void AdminServer::loop() {
-    pollfd fds[2] = {{listenFd_, POLLIN, 0}, {stopPipe_[0], POLLIN, 0}};
+    pollfd fds[2] = {{listener_.fd(), POLLIN, 0}, {stopPipe_[0], POLLIN, 0}};
     while (true) {
         if (::poll(fds, 2, -1) < 0) {
             if (errno == EINTR) continue;
@@ -74,7 +67,7 @@ void AdminServer::loop() {
         }
         if (fds[1].revents != 0) return;
         if (fds[0].revents & POLLIN) {
-            const int fd = ::accept4(listenFd_, nullptr, nullptr, SOCK_CLOEXEC);
+            const int fd = ::accept4(listener_.fd(), nullptr, nullptr, SOCK_CLOEXEC);
             if (fd < 0) {
                 if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED) {
                     // E.g. EMFILE: the connection stays queued, so back off

@@ -22,6 +22,7 @@
 
 extern "C" int __real_main(int, char **);
 extern "C" int __real_bind(int, const struct sockaddr *, socklen_t);
+extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
 
 extern "C" int __wrap_main(int, char **) {
     const char *root = std::getenv("MARU_TEST_DAX_ROOT");
@@ -75,9 +76,10 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back("--socket-group");
         args.push_back(group);
     }
-    if (std::getenv("MARU_TEST_CUSTOM_SOCKET")) {
+    if (const char *name = std::getenv("MARU_TEST_SOCKET_NAME")) {
+        if (std::string(name).find('/') != std::string::npos || !*name) return 2;
         args.push_back("--socket");
-        args.push_back(fakeRoot + "/custom.sock");
+        args.push_back(fakeRoot + "/" + name);
     }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
@@ -88,7 +90,9 @@ extern "C" int __wrap_main(int, char **) {
 extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t size) {
     if (!fakeRoot.empty() && address->sa_family == AF_UNIX) {
         const auto *path = reinterpret_cast<const sockaddr_un *>(address)->sun_path;
-        if (std::string(path).rfind(fakeRoot + "/", 0) != 0) {
+        std::error_code error;
+        const auto resolved = std::filesystem::weakly_canonical(path, error);
+        if (error || resolved.string().rfind(fakeRoot + "/", 0) != 0) {
             errno = EINVAL;
             return -1;
         }
@@ -118,4 +122,12 @@ extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t siz
     portFile.close();
     if (!portFile) { errno = EIO; return -1; }
     return 0;
+}
+
+extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t size) {
+    if (address->sa_family == AF_UNIX && std::getenv("MARU_TEST_DENY_SOCKET_PROBE")) {
+        errno = EACCES;
+        return -1;
+    }
+    return __real_connect(fd, address, size);
 }

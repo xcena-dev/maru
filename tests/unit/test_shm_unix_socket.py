@@ -2,9 +2,11 @@
 # Copyright 2026 XCENA Inc.
 """MaruShmClient over the resource manager's Unix socket (``unix:/path``)."""
 
+import errno
 import os
 import socket
 import threading
+from unittest.mock import Mock
 
 import pytest
 
@@ -64,6 +66,8 @@ class TestUnixAddress:
     def test_only_unix_addresses_have_a_path(self):
         assert _unix_path("unix:/run/maru/rm.sock") == "/run/maru/rm.sock"
         assert _unix_path("127.0.0.1:9850") is None
+        assert _unix_path("unix:9850") is None
+        assert RealShmClient._parse_address("unix:9850") == ("unix", 9850)
 
     def test_an_rpc_goes_over_the_unix_socket(self, fake_rm):
         client = RealShmClient(address=f"unix:{fake_rm.path}")
@@ -80,6 +84,38 @@ class TestUnixAddress:
         assert not client.is_running()
         with pytest.raises(ConnectionError, match="not running"):
             client.stats()
+
+    @pytest.mark.parametrize("method", ["is_running", "stats"])
+    @pytest.mark.parametrize(
+        ("error", "message"),
+        [
+            (PermissionError(errno.EACCES, "denied"), "--socket-group"),
+            (BlockingIOError(errno.EAGAIN, "accept queue full"), "socket is busy"),
+            (TimeoutError(errno.ETIMEDOUT, "timed out"), "socket is busy"),
+            (NotADirectoryError(errno.ENOTDIR, "bad parent"), "bad parent"),
+        ],
+    )
+    def test_unix_socket_connect_errors_keep_their_cause(
+        self, tmp_path, monkeypatch, method, error, message
+    ):
+        sock = Mock()
+        sock.connect.side_effect = error
+        monkeypatch.setattr(socket, "socket", lambda *_: sock)
+        client = RealShmClient(address=f"unix:{tmp_path / 'rm.sock'}")
+        with pytest.raises(ConnectionError, match=message) as failed:
+            getattr(client, method)()
+        assert failed.value.__cause__ is error
+        sock.settimeout.assert_called_once_with(5.0)
+        sock.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("method", ["is_running", "stats"])
+    def test_an_invalid_unix_socket_path_is_reported(self, tmp_path, method):
+        path = tmp_path / ("é" * 80)
+        client = RealShmClient(address=f"unix:{path}")
+        with pytest.raises(
+            ValueError, match="Invalid resource manager Unix socket path"
+        ):
+            getattr(client, method)()
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root connects whatever the mode")
     def test_a_socket_that_refuses_this_process_is_not_called_down(self, tmp_path):

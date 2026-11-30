@@ -18,6 +18,7 @@
 
 #include "pool_manager.h"
 #include "request_handler.h"
+#include "unix_listener.h"
 
 namespace maru {
 
@@ -53,8 +54,7 @@ private:
     int epollFd_{-1};
     std::string unixPath_;
     std::optional<gid_t> unixGroup_;
-    std::atomic<int> unixListenFd_{-1};
-    bool unixBound_{false};
+    UnixListener unixListener_;
     bool unixFailed_{false};
 
     // Event loop thread (replaces dedicated accept thread)

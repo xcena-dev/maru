@@ -54,9 +54,11 @@ flowchart TB
 
 ## 2. IPC Protocol
 
-> **Note:** This section describes the Resource Manager's binary IPC protocol (TCP, port 9850). MaruServer (`maru-server --backend cxl`) uses a separate RPC protocol over ZMQ (port 5555) — see the MaruServer documentation for details.
+> **Note:** This section describes the Resource Manager's binary IPC protocol. MaruServer (`maru-server --backend cxl`) uses a separate RPC protocol over ZMQ (port 5555) — see the MaruServer documentation for details.
 
 All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. Communication is over TCP, or over the RM's Unix socket (`<state-dir>/rm.sock`, `--socket`), which speaks the same protocol. `MaruShmClient` uses the Unix socket for an address `unix:/path`.
+
+For a same-host `MaruHandler` using the `cxl` backend, set `MaruConfig.rm_address` locally to opt in to the Unix socket. MaruServer's network handshake can select a TCP address. A node worker gets its pool descriptions from the StorageService socket selected by its local `maru_node` setting.
 
 | Type | Direction | Description |
 |------|-----------|-------------|
@@ -177,7 +179,7 @@ The secret is generated on first start and persisted to the state directory. On 
 
 **Device permissions:** Since clients open device paths directly (instead of receiving FDs from the server), client processes must have read/write access to the CXL device files. Configure via `chmod` or group-based permissions.
 
-**Unix socket:** the socket is mode 0600, open only to the RM's user, unless `--socket-group GROUP` names a group to let in; it is then mode 0660 and owned by that group. The RM gives the socket its mode before binding it, so it is never open to more than its owner while it is set up. A client the socket refuses gets an error naming `--socket-group`, not one saying the RM is down.
+**Unix socket.** The socket is mode 0600. With `--socket-group GROUP`, it is mode 0660 and owned by that group. The RM creates it privately and publishes it with the final permissions. A denied client gets an error naming `--socket-group`. Clients need search permission on the directories leading to the socket.
 
 ---
 
@@ -196,6 +198,8 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
 | `--socket` | `<state-dir>/rm.sock` | Unix socket with the TCP port's protocol; mode 0600 unless `--socket-group` |
 | `--socket-group` | (none) | Make the Unix socket mode 0660 and owned by this group (name or gid) |
+
+Startup requires both listeners, even when all clients use TCP. If the default Unix path is already in use, point `--socket` at a free path. Use an existing parent directory owned by root or the RM user with no group or other write permission. The state directory must meet the same requirement because it contains `admin.sock`. Socket paths cannot contain line breaks.
 
 ### Daemon mode (production)
 

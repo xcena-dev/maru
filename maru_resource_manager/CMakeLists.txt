@@ -137,7 +137,7 @@ if(MARU_BUILD_TESTS)
     target_include_directories(maru_rm_process_test_daemon PRIVATE include src)
     target_compile_options(maru_rm_process_test_daemon PRIVATE -Wall -Wextra -Wpedantic)
     target_link_options(maru_rm_process_test_daemon PRIVATE
-        -Wl,--wrap=main -Wl,--wrap=bind ${TEST_SYSCALL_WRAPS})
+        -Wl,--wrap=main -Wl,--wrap=bind -Wl,--wrap=connect ${TEST_SYSCALL_WRAPS})
     target_link_libraries(maru_rm_process_test_daemon PRIVATE pthread OpenSSL::Crypto)
     # One entry per test_* method, read at configure time; a method whose name
     # cannot be read stops the configure instead of being skipped.

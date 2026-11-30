@@ -448,7 +448,7 @@ def main(argv: list[str] | None = None) -> None:
         "--rm-address",
         type=str,
         default="127.0.0.1:9850",
-        help="Resource manager address (host:port, default: 127.0.0.1:9850)",
+        help="Resource manager address (host:port or unix:/path, default: 127.0.0.1:9850)",
     )
     parser.add_argument(
         "--dax-path",

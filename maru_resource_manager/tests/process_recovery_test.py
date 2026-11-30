@@ -5,6 +5,7 @@ The daemon must be the CMake test-only target, never an installed/live RM.
 """
 
 import errno
+import fcntl
 import grp
 import os
 import signal
@@ -45,7 +46,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / ".rm-test-fixture").touch()
         self.state = self.root / "state"
-        self.state.mkdir()
+        self.state.mkdir(mode=0o755)
         self.sysfs = self.root / "sys/bus/dax/devices"
         self.sysfs.mkdir(parents=True)
         (self.root / "sys/class/block").mkdir(parents=True)
@@ -90,8 +91,10 @@ class ProcessRecoveryTest(unittest.TestCase):
         node_lease=None,
         hold_grace=None,
         socket_group=None,
-        custom_socket=False,
+        socket_name=None,
+        deny_socket_probe=False,
         umask=-1,
+        expect_tcp_bind=False,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -113,9 +116,12 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_SOCKET_GROUP", None)
         if socket_group is not None:
             env["MARU_TEST_SOCKET_GROUP"] = str(socket_group)
-        env.pop("MARU_TEST_CUSTOM_SOCKET", None)
-        if custom_socket:
-            env["MARU_TEST_CUSTOM_SOCKET"] = "1"
+        env.pop("MARU_TEST_SOCKET_NAME", None)
+        if socket_name is not None:
+            env["MARU_TEST_SOCKET_NAME"] = socket_name
+        env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
+        if deny_socket_probe:
+            env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)],
@@ -127,7 +133,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         if expected_failure:
             self.assertEqual(self.process.wait(timeout=STOP_S), 1, self.log.read_text())
             self.assertNotIn("ready — listening", self.log.read_text())
-            self.assertFalse((self.root / "port").exists(), "bound a port on failure")
+            self.assertEqual((self.root / "port").exists(), expect_tcp_bind)
             return
         deadline = time.monotonic() + START_S
         while time.monotonic() < deadline:
@@ -1045,8 +1051,8 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertFalse((self.state / "rm.sock").exists())
 
     def test_unix_socket_can_use_a_custom_path(self):
-        self.start(custom_socket=True)
-        path = self.root / "custom.sock"
+        path = self.root / ("r" * (106 - len(os.fsencode(self.root))))
+        self.start(socket_name=path.name)
         self.assertFalse((self.state / "rm.sock").exists())
         tcp = self.connect_unix(path)
         self.addCleanup(tcp.close)
@@ -1055,16 +1061,92 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertFalse(path.exists())
 
     def test_unix_socket_is_owner_only_unless_a_group_is_given(self):
+        gid = os.getegid()
+        candidates = set(os.getgroups()) - {gid}
+        if os.geteuid() == 0:
+            candidates.add(gid + 1)
+        gid_map = [
+            tuple(map(int, line.split()))
+            for line in Path("/proc/self/gid_map").read_text().splitlines()
+        ]
+        inherited = next(
+            (
+                group
+                for group in sorted(candidates)
+                if any(start <= group < start + count for start, _, count in gid_map)
+            ),
+            None,
+        )
+        if inherited is not None:
+            os.chown(self.state, -1, inherited)
+            self.state.chmod(0o2755)
         self.start(umask=0)
         sock = os.lstat(self.state / "rm.sock")
         self.assertEqual(stat.S_IMODE(sock.st_mode), 0o600)
+        if inherited is not None:
+            self.assertEqual(sock.st_gid, inherited)
         self.stop()
-        for group in (os.getgid(), grp.getgrgid(os.getgid()).gr_name):
+        for group in (gid, grp.getgrgid(gid).gr_name):
             self.start(socket_group=group, umask=0)
             sock = os.lstat(self.state / "rm.sock")
             self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660, group)
-            self.assertEqual(sock.st_gid, os.getgid(), group)
+            self.assertEqual(sock.st_gid, gid, group)
             self.stop()
+
+    def test_unix_socket_rejects_line_breaks_before_writing_config(self):
+        for separator in ("\r", "\n"):
+            with self.subTest(separator=separator):
+                self.start(socket_name=f"rm{separator}.sock", expected_failure=True)
+                self.assertIn("path must not contain line breaks", self.log.read_text())
+                self.assertFalse((self.state / "rm.conf").exists())
+
+    def test_unix_socket_refuses_a_writable_parent(self):
+        self.state.chmod(0o775)
+        self.start(expected_failure=True)
+        self.assertIn("cannot create admin socket", self.log.read_text())
+        self.assertFalse((self.state / "admin.sock").exists())
+
+    def test_unix_socket_does_not_replace_an_endpoint_on_probe_error(self):
+        path = self.root / "custom.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as existing:
+            existing.bind(str(path))
+            existing.listen(1)
+            inode = path.stat().st_ino
+            self.start(
+                expected_failure=True,
+                socket_name=path.name,
+                deny_socket_probe=True,
+                expect_tcp_bind=True,
+            )
+            self.assertIn("cannot create socket", self.log.read_text())
+            self.assertEqual(path.stat().st_ino, inode)
+
+    def test_unix_socket_path_lock_blocks_another_listener(self):
+        path = self.root / "custom.sock"
+        lock = self.root / "custom.sock.lock"
+        lock.touch(mode=0o600)
+        with lock.open("w") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            self.start(
+                expected_failure=True,
+                socket_name=path.name,
+                expect_tcp_bind=True,
+            )
+            self.assertIn("Address already in use", self.log.read_text())
+            self.assertFalse(path.exists())
+        self.start(socket_name=path.name)
+        self.stop()
+
+    def test_unix_socket_shutdown_leaves_a_replaced_entry_alone(self):
+        path = self.root / "custom.sock"
+        self.start(socket_name=path.name)
+        path.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as replacement:
+            replacement.bind(str(path))
+            replacement.listen(1)
+            inode = path.stat().st_ino
+            self.stop()
+            self.assertEqual(path.stat().st_ino, inode)
 
     def test_second_instance_is_refused(self):
         self.start()

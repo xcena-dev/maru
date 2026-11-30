@@ -19,7 +19,6 @@
 #include "ipc.h"
 #include "ipc_serialize.h"
 #include "log.h"
-#include "unix_listener.h"
 #include "util.h"
 
 namespace maru {
@@ -108,17 +107,14 @@ int TcpServer::start() {
     }
 
     if (!unixPath_.empty()) {
-        int ufd = -1;
-        int err = listenUnix(unixPath_, unixGroup_ ? 0660 : 0600, 64, ufd, unixGroup_);
+        int err = unixListener_.start(unixPath_, 64, SOCK_NONBLOCK, unixGroup_);
         if (err == 0) {
-            ::fcntl(ufd, F_SETFL, ::fcntl(ufd, F_GETFL, 0) | O_NONBLOCK);
             struct epoll_event uev{};
             uev.events = EPOLLIN;
-            uev.data.fd = ufd;
-            if (epoll_ctl(epollFd_, EPOLL_CTL_ADD, ufd, &uev) != 0) {
+            uev.data.fd = unixListener_.fd();
+            if (epoll_ctl(epollFd_, EPOLL_CTL_ADD, unixListener_.fd(), &uev) != 0) {
                 err = -errno;
-                ::close(ufd);
-                ::unlink(unixPath_.c_str());
+                unixListener_.stop();
             }
         }
         if (err != 0) {
@@ -130,8 +126,6 @@ int TcpServer::start() {
             epollFd_ = -1;
             return err;
         }
-        unixListenFd_ = ufd;
-        unixBound_ = true;
         logf(LogLevel::Info, "socket: %s (mode %s)", unixPath_.c_str(),
              unixGroup_ ? "0660" : "0600");
     }
@@ -160,17 +154,10 @@ void TcpServer::stop() {
         ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
     }
-    const int ufd = unixListenFd_.exchange(-1);
-    if (ufd >= 0) {
-        ::close(ufd);
-    }
     if (eventTh_.joinable()) {
         eventTh_.join();
     }
-    if (unixBound_) {
-        ::unlink(unixPath_.c_str());
-        unixBound_ = false;
-    }
+    unixListener_.stop();
 
     // Wake up all workers and join
     queueCv_.notify_all();
@@ -282,9 +269,9 @@ void TcpServer::eventLoop() {
         for (int i = 0; i < n; ++i) {
             int fd = events[i].data.fd;
 
-            if (fd == listenFd_.load() || fd == unixListenFd_.load()) {
-                const bool unixSocket = fd == unixListenFd_.load();
-                while (true) {
+            const bool unixSocket = fd == unixListener_.fd();
+            if (fd == listenFd_.load() || unixSocket) {
+                while (!stop_) {
                     int cfd = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
                     if (cfd < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;

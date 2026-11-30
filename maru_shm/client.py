@@ -2,7 +2,7 @@
 # Copyright 2026 XCENA Inc.
 """MaruShmClient — shared memory client for the Maru Resource Manager.
 
-Communicates with the resource manager over a persistent TCP connection
+Communicates with the resource manager over a persistent TCP or Unix connection
 using the binary IPC protocol defined in maru_shm.ipc.
 """
 
@@ -86,19 +86,42 @@ _NOT_RETRYABLE = (
 )
 
 _UNIX_PREFIX = "unix:"
+_UNIX_CONNECT_TIMEOUT = 5.0
+
+
+def is_unix_rm_address(address: str | None) -> bool:
+    """Whether the address selects an absolute, local Unix socket."""
+    return address is not None and address.startswith(_UNIX_PREFIX + "/")
 
 
 def _unix_path(address: str) -> str | None:
     """The socket path of a ``unix:/path`` address, else None (TCP)."""
-    return address[len(_UNIX_PREFIX) :] if address.startswith(_UNIX_PREFIX) else None
+    return address.removeprefix(_UNIX_PREFIX) if is_unix_rm_address(address) else None
 
 
-def _socket_refused(path: str) -> ConnectionError:
-    """The error for a Unix socket that refuses this process (not an RM that is down)."""
-    return ConnectionError(
-        f"No permission to connect to the resource manager socket {path}: run as "
-        f"the RM's user, or in the group its --socket-group names."
-    )
+def _connect_unix(path: str) -> socket.socket:
+    # Linux sockaddr_un.sun_path holds 108 bytes including the terminator.
+    if "\0" in path or len(os.fsencode(path)) >= 108:
+        raise ValueError(f"Invalid resource manager Unix socket path: {path!r}")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(_UNIX_CONNECT_TIMEOUT)
+        sock.connect(path)
+    except OSError as e:
+        sock.close()
+        if isinstance(e, (FileNotFoundError, ConnectionRefusedError)):
+            raise
+        if isinstance(e, PermissionError):
+            raise ConnectionError(
+                f"No permission to connect to the resource manager socket {path}: run "
+                f"as the RM's user, or in the group its --socket-group names."
+            ) from e
+        if isinstance(e, (BlockingIOError, TimeoutError)):
+            raise ConnectionError(f"Resource manager socket is busy: {path}") from e
+        raise ConnectionError(
+            f"Cannot connect to the resource manager socket {path}: {e}"
+        ) from e
+    return sock
 
 
 def _make_client_id() -> str:
@@ -233,28 +256,27 @@ class MaruShmClient:
         """Check if the resource manager is reachable.
 
         Raises:
-            ConnectionError: the RM's Unix socket refuses this process, so
-                whether the RM runs cannot be told from here.
+            ConnectionError: the Unix socket could not be checked, for example
+                because access was denied or the socket was busy.
+            ValueError: the Unix socket path is invalid.
         """
         path = _unix_path(self._address)
         if path is not None:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            target: object = path
-        else:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            target = self._parse_address(self._address)
+            try:
+                with _connect_unix(path):
+                    return True
+            except (FileNotFoundError, ConnectionRefusedError):
+                return False
+
+        target = self._parse_address(self._address)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
             sock.connect(target)
-            sock.close()
             return True
-        except PermissionError as e:
-            sock.close()
-            if path is None:
-                return False
-            raise _socket_refused(path) from e
         except OSError:
-            sock.close()
             return False
+        finally:
+            sock.close()
 
     def _ensure_conn(self) -> socket.socket:
         """Return the persistent connection, creating it if needed.
@@ -266,19 +288,17 @@ class MaruShmClient:
 
         path = _unix_path(self._address)
         if path is not None:
-            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
-                sock.settimeout(5.0)
-                sock.connect(path)
-                sock.settimeout(10.0)
-            except PermissionError as e:
-                sock.close()
-                raise _socket_refused(path) from e
-            except OSError as e:
-                sock.close()
+                sock = _connect_unix(path)
+            except (FileNotFoundError, ConnectionRefusedError) as e:
                 raise ConnectionError(
                     f"Resource manager is not running (socket: {path})."
                 ) from e
+            try:
+                sock.settimeout(10.0)
+            except OSError:
+                sock.close()
+                raise
             self._sock = sock
             return self._sock
 
