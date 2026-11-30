@@ -203,7 +203,11 @@ Startup requires both listeners, even when all clients use TCP. If the default U
 
 Use an existing socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on the socket parent. The state directory also needs read permission for recovery and holds `admin.sock`. The RM keeps a private `.maru-socket-locks` directory in each socket parent.
 
-To change the RM user, first stop every RM using the affected socket parents. As an administrator, make sure the state directory and socket parents meet the permission requirements for the new user. Transfer ownership of existing RM state files to the new user and keep their modes. Set the owner of each existing `.maru-socket-locks` directory to the new user and its mode to 0700. If the stopped RM left any of its socket files behind, remove them before restarting the service with the new user.
+All RMs that share a socket parent must run under the same effective UID. To change the user of just one RM, give its sockets separate parents wherever they currently share one. Use `--socket` to move a client socket. The admin socket follows the state directory, so move the existing state and set `--state-dir` if the admin socket also needs a separate parent.
+
+Stop every RM using the affected socket parents before moving them or changing ownership. As an administrator, make sure the state directory and socket parents meet the permission requirements for the new user, and verify that the new service account can access the devices the RM serves. Transfer ownership of existing RM state files to the new user and keep their modes. Set the owner of each existing `.maru-socket-locks` directory used by the new user to that user and its mode to 0700. If a stopped RM left any of its socket files behind, remove them before restarting the service.
+
+When using `--socket-group`, check that the new service process can assign the configured group. For an unprivileged RM, use its effective group or one of its supplementary groups. Check the groups set by the service manager as well as the account's group memberships. If needed, change `--socket-group` or the service's group configuration before restarting.
 
 ### Daemon mode (production)
 
