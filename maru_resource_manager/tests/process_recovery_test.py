@@ -1157,7 +1157,9 @@ class ProcessRecoveryTest(unittest.TestCase):
 
     def test_unix_socket_refuses_a_public_lock_directory(self):
         path = self.root / "custom.sock"
-        (self.root / ".maru-socket-locks").mkdir(mode=0o755)
+        lock_dir = self.root / ".maru-socket-locks"
+        lock_dir.mkdir()
+        lock_dir.chmod(0o755)
         self.start(
             expected_failure=True,
             socket_name=path.name,

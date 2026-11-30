@@ -199,7 +199,11 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--socket` | `<state-dir>/rm.sock` | Unix socket with the TCP port's protocol; mode 0600 unless `--socket-group` |
 | `--socket-group` | (none) | Make the Unix socket mode 0660 and owned by this group (name or gid) |
 
-Startup requires both listeners, even when all clients use TCP. If the default Unix path is already in use, point `--socket` at a free path. Use an existing parent directory owned by root or the RM user with no group or other write permission. The state directory has the same requirements because it contains `admin.sock`. Socket paths cannot contain line breaks. Leave the private `.maru-socket-locks` directory in the socket's parent directory available for the RM.
+Startup requires both listeners, even when all clients use TCP. If the default Unix path is already in use, point `--socket` at a free path. Socket paths cannot contain line breaks.
+
+Use an existing socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on the socket parent. The state directory also needs read permission for recovery and holds `admin.sock`. The RM keeps a private `.maru-socket-locks` directory in each socket parent.
+
+To change the RM user, first stop every RM using the affected socket parents. As an administrator, make sure the state directory and socket parents meet the permission requirements for the new user. Transfer ownership of existing RM state files to the new user and keep their modes. Set the owner of each existing `.maru-socket-locks` directory to the new user and its mode to 0700. If the stopped RM left any of its socket files behind, remove them before restarting the service with the new user.
 
 ### Daemon mode (production)
 
