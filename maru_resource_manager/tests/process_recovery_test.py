@@ -5,6 +5,7 @@ The daemon must be the CMake test-only target, never an installed/live RM.
 """
 
 import errno
+import grp
 import mmap
 import os
 import signal
@@ -1020,7 +1021,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         sock = os.lstat(self.state / "rm.sock")
         self.assertEqual(stat.S_IMODE(sock.st_mode), 0o600)
         self.stop()
-        self.start(socket_group=os.getgid())
+        self.start(socket_group=grp.getgrgid(os.getgid()).gr_name)
         sock = os.lstat(self.state / "rm.sock")
         self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660)
         self.assertEqual(sock.st_gid, os.getgid())
