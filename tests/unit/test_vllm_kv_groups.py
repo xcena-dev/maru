@@ -443,6 +443,90 @@ def test_connector_starts_with_dsv41_and_dspark():
     assert connector._scheduler._num_lookahead_tokens == 5
 
 
+def _stored_prefix(worker):
+    chunk = worker._kv_chunk_tokens
+    tokens = list(range(2 * chunk + 1))
+    meta = _store_meta(tokens, ([0],), 0, 2 * chunk).requests[0]
+    # Populate the shared index with the worker's packed keys or completion
+    # markers. Every group's objects are present, including window objects.
+    stored = set()
+    for group in worker._kv_groups:
+        if group.kind == GROUP_SKIP:
+            continue
+        for key in worker._slice_chunk_keys(meta, group):
+            if worker._multi_group:
+                key = group.object_key(key, chunk)
+            if worker._use_layerwise:
+                key = connector_module._chunk_done_key(key)
+            stored.add(key)
+    return tokens, stored
+
+
+def _assert_prefix_lookup(scheduler, tokens, stored, expected):
+    scheduler._handler = MagicMock()
+    scheduler._handler.batch_exists.side_effect = lambda keys: [
+        key in stored for key in keys
+    ]
+    keys = _chunk_keys(tokens, scheduler._kv_chunk_tokens)
+    hits = scheduler._count_request_chunks("new", tokens, keys)
+    assert hits == expected
+    if expected == 0:
+        for call in scheduler._handler.batch_exists.call_args_list:
+            assert stored.isdisjoint(call.args[0])
+
+
+@pytest.mark.parametrize("multi_group", [False, True], ids=["qwen", "deepseek"])
+@pytest.mark.parametrize("layerwise", [False, True], ids=["packed", "layerwise"])
+@pytest.mark.parametrize("writer_dspark", [False, True], ids=["off-on", "on-off"])
+def test_first_lookup_after_dspark_switch(multi_group, layerwise, writer_dspark):
+    def engine(role, dspark):
+        config = _connector_config(16, maru_use_layerwise=layerwise)
+        config.num_lookahead_tokens = 5 if dspark else 0
+        if dspark:
+            config.speculative_config = SimpleNamespace(method="dspark")
+        if multi_group:
+            side = "scheduler" if role == KVConnectorRole.SCHEDULER else "worker"
+            cache = dsv41_config(
+                side=side, drafts=dspark, window=_window_mla(4, bounded_replay=False)
+            )
+        else:
+            cache = _one_group_config()
+            if dspark:
+                cache.kv_cache_groups[0].layer_names.append("draft.layers.24.attn")
+        return MaruKVConnector(config, role, cache)
+
+    worker = engine(KVConnectorRole.WORKER, writer_dspark)._worker
+    tokens, stored = _stored_prefix(worker)
+    for reader_dspark, expected in [(writer_dspark, 2), (not writer_dspark, 0)]:
+        scheduler = engine(KVConnectorRole.SCHEDULER, reader_dspark)._scheduler
+        _assert_prefix_lookup(scheduler, tokens, stored, expected)
+
+
+@pytest.mark.parametrize("layerwise", [False, True], ids=["packed", "layerwise"])
+def test_dspark_on_reader_misses_after_layer_regrouping(layerwise):
+    config = _connector_config(16, maru_use_layerwise=layerwise)
+    config.speculative_config = SimpleNamespace(
+        method="dspark", num_speculative_tokens=5
+    )
+    config.num_lookahead_tokens = 5
+    window = _window_mla(4, bounded_replay=False)
+    writer = dsv41_config(side="worker", drafts=True, window=window)
+    reader = dsv41_config(side="scheduler", drafts=True, window=window)
+    worker = MaruKVConnector(config, KVConnectorRole.WORKER, writer)._worker
+    tokens, stored = _stored_prefix(worker)
+
+    def lookup(expected):
+        connector = MaruKVConnector(config, KVConnectorRole.SCHEDULER, reader)
+        _assert_prefix_lookup(connector._scheduler, tokens, stored, expected)
+
+    lookup(2)
+    # Shift one window layer across the boundary, preserving the flattened
+    # layer order, group IDs and block sizes. Only group membership changes.
+    first, second = reader.kv_cache_groups[:2]
+    second.layer_names.insert(0, first.layer_names.pop())
+    lookup(0)
+
+
 def _dspark_scheduler(in_flight=2048):
     """DeepSeek-V4.1 with DSpark as on the GPU: eight 32-token window groups,
     the 64-token MLA group and the 8-token ring, 5 lookahead tokens, and a
