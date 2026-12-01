@@ -386,17 +386,26 @@ chunk. A load that overlaps compute (`maru_overlap_load_with_compute`) is
 also awaited for every layer before the drafter runs, so the draft layers do
 not depend on their per-layer hooks to wait for it.
 
-DSpark object keys identify the ordered KV layer groups. Engines can share
-a pool across DSpark on/off restarts when they use the same target weights
-and all DSpark writers and readers use the same draft weights. Pin the
-target and draft checkpoint revisions because different weights can produce
-different KV even when every layer name stays the same. When changing
-either revision, use a new `maru_cache_namespace` on the node backend or a
-separate pool on the CXL backend. With fixed revisions, the first request
-after a switch computes any KV missing for its layout.
-Non-DSpark keys are unchanged. When upgrading a pool previously written by
-a DSpark engine, start a fresh pool once: old DSpark objects used the same
-keys as non-DSpark objects. Upgrade all writers before sharing that pool.
+DSpark object keys identify the ordered KV layer groups. With a compatible
+pool, switching DSpark on or off computes any KV missing for the new layout.
+
+**Sharing KV.** Pin the same target checkpoint revision on every engine.
+DSpark readers and writers must also use the same draft checkpoint revision
+and draft quantization settings. For example, changing only draft quantization
+from unquantized to FP8 can change the KV values while leaving both the object
+keys and the node namespace unchanged. When either checkpoint revision or the
+draft quantization settings differ, use distinct `maru_cache_namespace` values
+on the node backend or separate CXL pools.
+
+**Upgrading an existing deployment.** An older DSpark reader looks up the
+same key that a new engine writes with DSpark off. An older DSpark writer
+can also leave draft KV under that key. To share a cache across ON/OFF restarts:
+
+1. Upgrade every participating DSpark reader and writer to a version that
+   uses layout-specific keys.
+2. Start the upgraded deployment with a new `maru_cache_namespace` on the
+   node backend or a fresh CXL pool.
+
 Other speculative decoding methods store only from the per-layer hooks, as
 without speculative decoding. A method whose draft layers call none, as DFlash's
 likely do since vLLM runs its draft step the way it runs DSpark's, is not
