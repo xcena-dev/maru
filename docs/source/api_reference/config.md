@@ -65,11 +65,11 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_engine_id` | Required | Engine identity; ranks share it |
 | `maru_cache_namespace` | Required | Immutable weights revision; connector binds it to KV geometry |
 | `maru_kv_chunk_tokens` | `256` | Tokens per stored chunk, aligned to vLLM blocks |
-| `maru_async_load` | Node advice (`false`) | Deferred load; required for async scheduling, TP > 1 or multiple KV groups |
+| `maru_async_load` | Node advice (`false`) | Async load; required for async scheduling, TP > 1 or multiple KV groups |
 | `maru_async_store` | Node advice (`false`) | Asynchronous store completion |
 | `maru_lookup_timeout_ms` | `100` | Foreground Catalog lookup timeout |
 | `maru_credit_wait_ms` | `0` | Engine-thread store credit wait budget per step |
-| `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across deferred loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
+| `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across async loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
 

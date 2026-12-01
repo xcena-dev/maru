@@ -1424,9 +1424,9 @@ def test_client_cancel_finishes_all_requests_and_raises_the_first_error(
 def test_connector_window_miss_keeps_cancelled_read_pinned_until_done(
     env, client, monkeypatch
 ):
-    from tests.unit.test_vllm_node import parked_loader, run, submit
+    from tests.unit.test_vllm_node import async_loader, run, submit
 
-    worker, stream, _, _ = parked_loader(monkeypatch, pipeline=2)
+    worker, stream, _, _ = async_loader(monkeypatch, pipeline=2)
     worker._handler = client
     (meta,) = submit(worker, "r1", chunks=3)
     missing, hit, stalled = worker._slice_chunk_keys(meta)
@@ -1452,8 +1452,8 @@ def test_connector_window_miss_keeps_cancelled_read_pinned_until_done(
     assert worker.take_failed_load_blocks() == set(meta.block_ids)
     assert worker.get_finished_loading() == {"r1"} and not stream.events
     assert env.unpins == [hit]
-    (deferred,) = env.reader._pin_waiters
-    assert deferred.outcome.pin_id == stalled and deferred.reason == "cancelled"
+    (waiter,) = env.reader._pin_waiters
+    assert waiter.outcome.pin_id == stalled and waiter.reason == "cancelled"
     assert env.reader.snapshot()["kept_slots"] == 1
     assert env.reader.capacity() == env.reader.slot_count - 1
 
