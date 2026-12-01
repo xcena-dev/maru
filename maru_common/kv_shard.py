@@ -14,8 +14,8 @@ the rank that holds it. Ranks holding identical KV (an MLA latent, or more
 TP ranks than KV heads) therefore share one key: the first of them stores
 it and the others only load it (``KVShard.is_writer``). Engines that
 partition the model differently can never mistake each other's slices for
-their own. A slice covering the whole model keeps the bare chunk key, as at
-TP=1.
+their own. A slice covering the whole model has an empty slice suffix, as
+at TP=1.
 
 Two kinds of slice are named by rank instead, as ``_tp<parts>_r<part>``
 (the TP size and the rank whose part it is):
@@ -89,8 +89,8 @@ class KVShard:
         ``_tp<parts>_r<part>`` a rank's part at that TP size. The suffix
         names only the slice: for one name to mean one set of bytes, the
         rest of the key must name the chunk's tokens, including the chunk
-        length where engines can differ in it (vLLM's keys for several KV
-        cache groups add ``_c<chunk tokens>``). Cached, since store paths
+        length where engines can differ in it (vLLM's CXL object keys add
+        ``_c<chunk tokens>``). Cached, since store paths
         read it per layer.
         """
         suffix = ""

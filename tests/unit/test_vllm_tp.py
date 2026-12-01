@@ -25,7 +25,7 @@ import torch
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 
 import maru_vllm.connector as connector_module
-from maru_common.kv_shard import tp_kv_shard
+from maru_common.kv_shard import tp_kv_shard, tp_part_shard
 from maru_vllm.connector import (
     MaruConnectorMetadata,
     MaruKVConnector,
@@ -33,11 +33,11 @@ from maru_vllm.connector import (
     MaruSchedulerConnector,
     MaruWorkerConnector,
     _chunk_keys,
-    _req_chunk_keys,
     _validate_cxl_parallelism,
 )
 from tests.unit.vllm_connector_helpers import (
     FirstWinsServer,
+    cxl_object_keys,
     make_flash_attn_metadata,
     make_scheduler,
     make_worker,
@@ -192,7 +192,7 @@ def test_each_rank_loads_its_own_heads(tp_size, total_heads, kv_cache_layout):
 
     base = _chunk_keys(list(range(PROMPT)), CHUNK)
     assert set(server.objects) == {
-        key + shard.suffix for key in base for shard in shards
+        f"{key}{shard.suffix}_c{CHUNK}" for key in base for shard in shards
     }
     for worker, kv in zip(workers, kvs, strict=True):
         assert_same_kv(load_step(worker, heads, kv_cache_layout), kv)
@@ -217,7 +217,9 @@ def test_replicated_heads_are_stored_once_and_loaded_by_every_replica():
             worker._handler.alloc.assert_not_called()
             worker._handler.batch_store.assert_not_called()
     base = _chunk_keys(list(range(PROMPT)), CHUNK)
-    assert set(server.objects) == {k + s for k in base for s in ("_h0-1", "_h1-2")}
+    assert set(server.objects) == {
+        f"{k}{s}_c{CHUNK}" for k in base for s in ("_h0-1", "_h1-2")
+    }
     for worker, kv in zip(workers, kvs, strict=True):
         assert_same_kv(load_step(worker, 1), kv)
 
@@ -255,7 +257,7 @@ def test_mla_latent_is_stored_by_rank_zero_and_loaded_by_every_rank(
     layerwise, logical_page
 ):
     """Both TP ranks hold the whole MLA latent: rank 0 stores it under the
-    bare key, a chunkwise slab holding it as one plane per layer, and both
+    same object key, a chunkwise slab holding it as one plane per layer, and both
     ranks load it."""
     server = FirstWinsServer()
     shards = [tp_kv_shard(rank, 2, 1) for rank in range(2)]
@@ -269,7 +271,7 @@ def test_mla_latent_is_stored_by_rank_zero_and_loaded_by_every_rank(
         store_step(worker, kv, mla_metadata())
 
     workers[1]._handler.alloc.assert_not_called()
-    base = _chunk_keys(list(range(PROMPT)), CHUNK)
+    base = cxl_object_keys(list(range(PROMPT)), CHUNK)
     if layerwise:
         expected = {
             f"{key}_{suffix}"
@@ -287,15 +289,23 @@ def test_mla_latent_is_stored_by_rank_zero_and_loaded_by_every_rank(
         assert_same_kv(dst, kv)
 
 
-def test_layerwise_keys_and_done_markers_carry_the_slice():
+@pytest.mark.parametrize(
+    ("shard", "suffix"),
+    [(tp_kv_shard(1, 2, 4), "_h2-4"), (tp_part_shard(1, 2), "_tp2_r1")],
+)
+def test_layerwise_keys_and_done_markers_carry_the_slice(shard, suffix):
     server = FirstWinsServer()
-    worker = rank_worker(server, tp_kv_shard(1, 2, 4), maru_use_layerwise=True)
-    store_step(worker, rank_kv(1, 2))
+    worker = rank_worker(server, shard, maru_use_layerwise=True)
+    kv = rank_kv(1, 2)
+    store_step(worker, kv)
 
-    (key, _) = _chunk_keys(list(range(PROMPT)), CHUNK)
-    assert f"{key}_h2-4_L0" in server.objects
-    assert f"{key}_h2-4_DONE" in server.objects
-    assert not any(k.startswith(f"{key}_L") for k in server.objects)
+    base = _chunk_keys(list(range(PROMPT)), CHUNK)
+    assert set(server.objects) == {
+        f"{key}{suffix}_c{CHUNK}_{tail}"
+        for key in base
+        for tail in ["L0", "L1", "L2", "DONE"]
+    }
+    assert_same_kv(load_step(worker, 2), kv)
 
 
 def test_replica_that_skips_stores_still_reports_finished_requests():
@@ -310,10 +320,14 @@ def test_chunk_keys_follow_the_callers_slice():
         req_id="r1", token_ids=list(range(PROMPT)), block_ids=[0, 1], is_store=True
     )
     base = _chunk_keys(meta.token_ids, CHUNK)
-    assert _req_chunk_keys(meta, CHUNK, "") == base
-    assert _req_chunk_keys(meta, CHUNK, "_h0-2") == [k + "_h0-2" for k in base]
-    assert _req_chunk_keys(meta, CHUNK, "_h2-4") == [k + "_h2-4" for k in base]
-    assert _req_chunk_keys(meta, CHUNK, "") == base
+    for shard, suffix in [
+        (tp_kv_shard(0, 1, 4), ""),
+        (tp_kv_shard(0, 2, 4), "_h0-2"),
+        (tp_kv_shard(1, 2, 4), "_h2-4"),
+        (tp_kv_shard(0, 1, 4), ""),
+    ]:
+        worker = make_worker(BLOCK, CHUNK, kv_shard=shard)
+        assert worker._slice_chunk_keys(meta) == [f"{k}{suffix}_c{CHUNK}" for k in base]
 
 
 def test_worker_refuses_a_head_count_its_key_does_not_name(monkeypatch):
@@ -344,13 +358,15 @@ def test_chunk_counts_only_once_every_slice_is_stored():
     tokens = list(range(3 * CHUNK))
     k0, k1, k2 = _chunk_keys(tokens, CHUNK)
     slices = ("_h0-4", "_h4-8")
-    complete = {k + s for k in (k0, k1, k2) for s in slices}
+    complete = {f"{k}{s}_c{CHUNK}" for k in (k0, k1, k2) for s in slices}
 
     assert tp_scheduler(complete, slices)._count_matched_chunks(tokens) == 3
     # One rank's slice of the middle chunk is missing: the prefix ends there,
     # even though the last chunk is complete.
     assert (
-        tp_scheduler(complete - {k1 + "_h4-8"}, slices)._count_matched_chunks(tokens)
+        tp_scheduler(complete - {f"{k1}_h4-8_c{CHUNK}"}, slices)._count_matched_chunks(
+            tokens
+        )
         == 1
     )
 
@@ -358,7 +374,7 @@ def test_chunk_counts_only_once_every_slice_is_stored():
 def test_one_rpc_checks_every_slice_and_complete_chunks_are_remembered():
     tokens = list(range(2 * CHUNK))
     slices = ("_h0-2", "_h2-4")
-    stored = {k + s for k in _chunk_keys(tokens, CHUNK) for s in slices}
+    stored = {f"{k}{s}_c{CHUNK}" for k in _chunk_keys(tokens, CHUNK) for s in slices}
     scheduler = tp_scheduler(stored, slices)
 
     assert scheduler._count_matched_chunks(tokens) == 2
@@ -372,12 +388,12 @@ def test_layerwise_lookup_checks_each_slice_done_marker():
     tokens = list(range(CHUNK))
     (key,) = _chunk_keys(tokens, CHUNK)
     slices = ("_h0-1", "_h1-2")
-    stored = {f"{key}_h0-1_DONE", f"{key}_h1-2_DONE"}
+    stored = {f"{key}_h0-1_c{CHUNK}_DONE", f"{key}_h1-2_c{CHUNK}_DONE"}
     scheduler = tp_scheduler(stored, slices, maru_use_layerwise=True)
     assert scheduler._count_matched_chunks(tokens) == 1
     assert (
         tp_scheduler(
-            stored - {f"{key}_h1-2_DONE"}, slices, maru_use_layerwise=True
+            stored - {f"{key}_h1-2_c{CHUNK}_DONE"}, slices, maru_use_layerwise=True
         )._count_matched_chunks(tokens)
         == 0
     )
@@ -458,6 +474,19 @@ def test_worker_names_its_slice_and_scopes_its_instance_id(monkeypatch):
     worker = connector._worker
     assert worker._kv_shard.suffix == "_h4-8"
     assert worker._extra_config["maru_instance_id"] == "inst1-tp1"
+
+
+def test_single_group_keys_name_the_aligned_chunk_length():
+    config = fake_vllm_config(1, 1, extra={"maru_kv_chunk_tokens": 10})
+    worker = MaruKVConnector(config, KVConnectorRole.WORKER)._worker
+    scheduler = MaruKVConnector(config, KVConnectorRole.SCHEDULER)._scheduler
+    tokens = list(range(8))
+    meta = MaruReqMeta("r", tokens, [0, 1], is_store=True)
+    expected = cxl_object_keys(tokens, 8)
+    assert worker._slice_chunk_keys(meta) == expected
+    scheduler._handler = FirstWinsServer().handler()
+    assert scheduler._count_matched_chunks(tokens) == 0
+    scheduler._handler.batch_exists.assert_called_once_with(expected)
 
 
 def test_tp1_worker_is_unchanged(monkeypatch):

@@ -85,8 +85,11 @@ def test_a_request_with_nothing_to_load_is_not_hinted():
     assert sched._handler.hints == [] and sched._handler.ends == []
 
 
-def test_an_arrival_hint_is_sent_off_the_caller_and_never_after_the_end():
-    sched = _scheduler(hits=5)
+@pytest.mark.parametrize("node_mode", [False, True], ids=["cxl", "node"])
+def test_an_arrival_hint_is_sent_off_the_caller_and_never_after_the_end(node_mode):
+    config = extra(maru_async_load=True) if node_mode else {"maru_async_load": True}
+    sched = make_scheduler(4, 8, config)
+    sched._handler = Handler(hits=5)
     request = _request("r1")
     sched.request_arrived(request)
     deadline = time.monotonic() + 5
@@ -94,6 +97,8 @@ def test_an_arrival_hint_is_sent_off_the_caller_and_never_after_the_end():
         assert time.monotonic() < deadline
         time.sleep(0.01)
     keys = _chunk_keys(request.prompt_token_ids, 8)
+    if not node_mode:
+        keys = [f"{key}_c8" for key in keys]
     assert sched._handler.hints == [("r1", keys, None)]
     sched.get_num_new_matched_tokens(request, 0)
     _drain(sched)
@@ -372,7 +377,7 @@ def test_a_cxl_hint_plugin_gets_the_bytes_of_the_objects_the_workers_load(
     layers = (0, 1)
     loaded = {
         ci: [
-            f"{keys[ci]}{s}_L{layer}" if layerwise else keys[ci] + s
+            f"{keys[ci]}{s}_c8_L{layer}" if layerwise else f"{keys[ci]}{s}_c8"
             for layer in (layers if layerwise else (None,))
             for s in suffixes
         ]
@@ -380,7 +385,7 @@ def test_a_cxl_hint_plugin_gets_the_bytes_of_the_objects_the_workers_load(
     }
     stored = [k for ci in loaded for k in loaded[ci]]
     if layerwise:
-        stored += [f"{key}{s}_DONE" for key in keys for s in suffixes]
+        stored += [f"{key}{s}_c8_DONE" for key in keys for s in suffixes]
 
     plugin = HintPlugin()
     monkeypatch.setattr("maru_handler.handler.load_handler_plugins", lambda: [plugin])

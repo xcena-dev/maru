@@ -17,9 +17,9 @@ pytest.importorskip("vllm")
 
 import torch
 
-from maru_vllm.connector import _chunk_keys
 from tests.unit.vllm_connector_helpers import (
     attach_capturing_handler,
+    cxl_object_keys,
     fake_new_request_data,
     fake_scheduler_output,
     make_flash_attn_metadata,
@@ -75,7 +75,7 @@ def _compute(scheduler, worker, kv, rid):
 
 def test_a_deleted_chunk_is_stored_again_when_next_computed():
     scheduler, worker, kv, stored = _engine()
-    keys = _chunk_keys(list(range(TOKENS)), CHUNK)
+    keys = cxl_object_keys(list(range(TOKENS)), CHUNK)
     assert _compute(scheduler, worker, kv, "r1") == 0
     assert set(stored) == set(keys)
     first = bytes(stored[keys[0]])
@@ -103,7 +103,7 @@ def test_stored_keys_are_not_asked_about_when_nothing_was_skipped():
 
 def test_a_skipped_key_the_server_still_has_stays_known():
     scheduler, worker, kv, stored = _engine()
-    keys = _chunk_keys(list(range(TOKENS)), CHUNK)
+    keys = cxl_object_keys(list(range(TOKENS)), CHUNK)
     _compute(scheduler, worker, kv, "r1")
     worker._is_stored(keys[1])
     worker.confirm_skipped_stores()
@@ -116,7 +116,7 @@ def test_a_skipped_key_the_server_still_has_stays_known():
 
 def test_skipped_keys_are_kept_when_the_server_cannot_be_asked():
     scheduler, worker, kv, stored = _engine()
-    keys = _chunk_keys(list(range(TOKENS)), CHUNK)
+    keys = cxl_object_keys(list(range(TOKENS)), CHUNK)
     _compute(scheduler, worker, kv, "r1")
     known = set(worker._stored_keys)
     worker._handler.batch_exists.side_effect = ConnectionError("MaruServer is down")

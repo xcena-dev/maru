@@ -31,6 +31,7 @@ from maru_vllm.connector import _chunk_keys, _logical_page_format
 from maru_vllm.kv_layout import _detect_kv_layout, _vllm_kv_cache_layout
 from tests.unit.vllm_connector_helpers import (
     attach_capturing_handler,
+    cxl_object_keys,
     deferred_metadata,
     fake_new_request_data,
     fake_scheduler_output,
@@ -333,7 +334,7 @@ class TestPackedSlab:
 
     def _check_slabs(self, stored, token_ids, k, v):
         """Every chunk object holds the K/V-major slab of ``k`` and ``v``."""
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert set(stored) == set(chunk_keys)
         for ci, base_key in enumerate(chunk_keys):
             slab = torch.frombuffer(stored[base_key], dtype=torch.float32).view(
