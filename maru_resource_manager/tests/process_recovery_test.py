@@ -104,6 +104,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         expect_tcp_bind=False,
         chunk_provider=None,
         chunk_provider_config=None,
+        chunk_provider_directory=None,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -133,10 +134,13 @@ class ProcessRecoveryTest(unittest.TestCase):
             env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
         env.pop("MARU_TEST_CHUNK_PROVIDER", None)
         env.pop("MARU_TEST_CHUNK_PROVIDER_CONFIG", None)
+        env.pop("MARU_TEST_CHUNK_PROVIDER_DIRECTORY", None)
         if chunk_provider is not None:
             env["MARU_TEST_CHUNK_PROVIDER"] = str(chunk_provider)
         if chunk_provider_config is not None:
             env["MARU_TEST_CHUNK_PROVIDER_CONFIG"] = chunk_provider_config
+        if chunk_provider_directory is not None:
+            env["MARU_TEST_CHUNK_PROVIDER_DIRECTORY"] = chunk_provider_directory
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)],
@@ -722,6 +726,7 @@ class ProcessRecoveryTest(unittest.TestCase):
     def test_chunk_provider_backing_can_start_late(self):
         self.install_test_provider("memfd_chunk_provider_absent.so", "a-absent.so")
         plugin = self.install_test_provider(name="b-present.so")
+        self.providers.parent.chmod(0o1777)
         backing = self.root / "backing"
         self.start(chunk_provider_config=f"backing={backing}")
         self.assertEqual(self.stats(), {})
@@ -896,6 +901,17 @@ class ProcessRecoveryTest(unittest.TestCase):
         parent = self.providers.parent
         parent.chmod(0o775)
         self.assert_provider_refused("unsafe chunk provider directory")
+
+    def test_chunk_provider_rejects_missing_directory_under_sticky_ancestor(self):
+        self.providers.parent.chmod(0o1777)
+        self.assert_provider_refused("cannot open chunk provider directory")
+
+    def test_chunk_provider_accepts_repeated_leading_slashes(self):
+        plugin = self.install_test_provider()
+        self.start(chunk_provider_directory="//lib/maru/chunk-providers")
+        self.assertEqual(self.stats(), {})
+        self.assertIn(f"chunk_provider={plugin}\n", self.ctl("status")[1])
+        self.stop()
 
     def test_chunk_provider_rejects_symlink_to_ancestor(self):
         self.install_test_provider()

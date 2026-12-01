@@ -132,7 +132,7 @@ On some hosts another allocator already keeps the ledger of who owns which bytes
 - FD regions require FD mapping support in both StorageService and the worker, delivered in the follow-up worker PR. Deploy in this order: Unix socket support (PR1) → RM provider support (PR2) → StorageService and worker FD support (worker PR) → provider package.
 - Before installing the provider on a `local_cxl` host, point both clients at the RM's Unix socket and remove any `dax_path` settings from the tier. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
 - The provider package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
-- On hosts where the RM owns the DAX devices, leave the provider uninstalled or use `--chunk-provider=none` to keep serving path-backed clients.
+- On hosts where the RM owns the DAX devices, use `--chunk-provider=none` to skip the provider path checks and keep serving path-backed clients. Automatic discovery can also use DAX when the path checks pass and there is no provider match. Configure `<libdir>` with a path that has no symlink components when using automatic discovery.
 
 **Regions.**
 - `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it a region of the chunk's size, of access type `FD` (no path; see "Region fds" in §2).

@@ -3,6 +3,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
@@ -81,6 +82,8 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
     std::signal(SIGPIPE, SIG_IGN);
 
     std::unique_ptr<maru::ChunkSource> chunkSource;
+    const auto firstComponent = providerDirectory.find_first_not_of('/');
+    providerDirectory.remove_prefix(std::min(firstComponent, providerDirectory.size()));
     if (maru::PluginChunkSource::select(providerRoot, providerDirectory, cfg.chunkProvider,
                                         cfg.chunkProviderConfig, chunkSource) != 0) {
         return 1;
@@ -209,5 +212,5 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
 int main(int argc, char **argv) {
     constexpr std::string_view directory = MARU_CHUNK_PROVIDER_DIRECTORY;
     static_assert(directory.front() == '/');
-    return maru::runResourceManager(argc, argv, "/", directory.substr(1));
+    return maru::runResourceManager(argc, argv, "/", directory);
 }
