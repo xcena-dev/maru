@@ -5984,7 +5984,9 @@ class MaruWorkerConnector:
                     )
                     if self._timing:
                         nbytes += slab_host.numel() * slab_host.element_size()
-                    if kernel is not None:
+                    # The kernel needs a slot per slab token: a short last
+                    # chunk (vLLM keeps the final block) goes per layer.
+                    if kernel is not None and chunk_slots.numel() == ct:
                         # Stage the slab through the copy engine (async DMA —
                         # the CXL mapping is cudaHostRegister'ed by the
                         # mapper), then scatter the device-resident slab with
@@ -8112,16 +8114,14 @@ class MaruWorkerConnector:
                         slab_host = torch.frombuffer(slab_view, dtype=dtype).view(
                             self._kv_planes, num_layers, ct, -1
                         )
-                        whole_chunk = True
                         if ranged:
                             lo = max(start - chunk_index * ct, 0)
                             hi = min(end - chunk_index * ct, ct)
-                            whole_chunk = lo == 0 and hi == ct
                             chunk_slots = chunk_slots[lo:hi]
                             slab_host = slab_host[:, :, lo:hi]
-                        # The kernel reads a contiguous [2, L, tokens, h] slab;
-                        # part of a chunk is a strided slice, so it takes the
-                        # per-layer path.
+                        # The kernel needs a slot per slab token: a ranged
+                        # slice or a short last chunk goes per layer.
+                        whole_chunk = chunk_slots.numel() == ct
                         if kernel is not None and whole_chunk:
                             ops, ptrs, pbs, block_size, head_size, fmt = kernel
                             # Registration can fail independently for each
