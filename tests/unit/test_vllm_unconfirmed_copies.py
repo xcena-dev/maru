@@ -484,6 +484,51 @@ def test_a_failed_parked_load_is_reported_only_once_drained(
 
 
 @pytest.mark.parametrize("drained", [True, False])
+def test_deferred_load_drains_an_unlinked_copy_before_releasing_reads(
+    monkeypatch, drained
+):
+    worker = worker_of("cxl")
+    consumer = MagicMock(cuda_stream=7)
+    device = fake_cuda(monkeypatch, worker, consumer)
+    worker._deferred_stream, worker._deferred_stream_device = consumer, device
+    worker._store_kernel_ctx = MagicMock()
+    reads = views("a")
+    worker._handler.batch_retrieve.return_value = reads
+    meta = load_meta(block_ids=[0], num_matched_chunks=1, deferred_load=True)
+
+    calls = MagicMock()
+    copy_stream = MagicMock(synchronize=calls.drain)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: copy_stream)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda self: True)
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *args, **kwargs: self)
+    slab = MagicMock(copy_=calls.copy)
+    monkeypatch.setattr(torch, "empty", lambda *args, **kwargs: slab)
+    # The ring holds a different wrapper for the same consumer stream.
+    ring_consumer = MagicMock(cuda_stream=consumer.cuda_stream, wait_stream=calls.wait)
+    worker._copy_ahead_for(device, torch.zeros(1), ring_consumer)
+    calls.wait.side_effect = MemoryError("could not allocate event")
+    if not drained:
+        calls.drain.side_effect = cuda_error()
+    worker._release_reads = calls.release
+    calls.report.side_effect = worker._report_failed_load
+    worker._report_failed_load = calls.report
+
+    worker._deferred_load_job(meta, [(LAYER, torch.zeros(1), 0)], device)
+    expected = ["copy", "wait", "drain"]
+    if drained:
+        expected.extend(["release", "report"])
+    assert [name for name, *_ in calls.mock_calls] == expected
+    calls.wait.assert_called_once_with(copy_stream)
+    if drained:
+        assert calls.release.call_args.args[0][0][0] is reads[0]
+        assert worker.take_failed_load_blocks() == set(meta.block_ids)
+        assert worker.get_finished_loading() == {meta.req_id}
+    else:
+        assert holds(worker, reads[0])
+        assert stopped(worker, "req r1")
+
+
+@pytest.mark.parametrize("drained", [True, False])
 def test_an_overlap_load_failing_after_its_copies_drains_them_first(drained):
     """On cxl too: a parked load that fails once its layer copies are queued
     is reported only after them."""

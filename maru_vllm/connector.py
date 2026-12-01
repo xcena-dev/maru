@@ -6072,13 +6072,21 @@ class MaruWorkerConnector:
         if isinstance(error, _QueuedCopyError):
             self._fail_deferred_load(req_meta, error)
             return
-        # Copies may already be queued referencing the CXL views, on the
-        # deferred stream or a layerwise one; drain them before reporting so
-        # that no kernel reads freed memory.
+        # Copies may still read the CXL views: on the deferred or a layerwise
+        # stream, or on a copy-ahead stream whose consumer never got to wait
+        # for it. Drain them all before reporting so no copy reads freed
+        # memory.
+        consumers = [self._deferred_stream, *self._layerwise_streams]
+        with self._copy_ahead_lock:
+            copy_streams = [
+                ahead.stream
+                for (_, handle, _), ahead in self._copy_ahead.items()
+                if any(s is not None and s.cuda_stream == handle for s in consumers)
+            ]
         drained = [
             queue is None
             or self._drain_load_stream(queue, refs, req_id=req_meta.req_id)
-            for queue in [self._deferred_stream, *self._layerwise_streams]
+            for queue in [*consumers, *copy_streams]
         ]
         if all(drained):
             # Releasing twice does nothing, so reads held elsewhere are fine
