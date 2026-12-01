@@ -122,11 +122,17 @@ On some hosts another allocator already keeps the ledger of who owns which bytes
 
 **Loading.**
 - At startup the RM looks for `.so` files in `<libdir>/maru/chunk-providers/`. CMake sets `<libdir>` from the install prefix and library directory at build time. For a custom install location, set `CMAKE_INSTALL_PREFIX` or `CMAKE_INSTALL_LIBDIR` when configuring the build.
-- The plugin runs inside the RM with the RM's privileges. The RM opens the directory and each candidate with `O_NOFOLLOW`. It checks with `fstat` that the directory and regular files are owned by root or the RM's user, with group and other write permission disabled. It opens candidates relative to the checked directory fd and loads the checked file through `/proc/self/fd/N`.
+- The plugin runs inside the RM with the RM's privileges. The RM opens each directory in the path and each candidate relative to a checked directory fd, with `O_NOFOLLOW`. It checks ownership with `fstat` and accepts root or the RM's user. The provider directory and regular files must have group and other write permission disabled. A writable ancestor must have the sticky bit set and the next directory must exist and pass the checks. The RM loads the checked file through `/proc/self/fd/N`.
 - Each plugin exports `maru_chunk_provider_v1()`; see `maru_resource_manager/include/maru/chunk_provider.h`. After checking the ABI and required callbacks, the RM calls `probe()` for each candidate. It reports whether the backing allocator is installed on this host (`1` or `0`) or returns `-errno` if the check fails. It checks installation independently of whether the allocator is running.
 - If exactly one provider reports an installed allocator, the RM selects it. With no match or a missing provider directory, the RM uses DAX. Multiple matches, an unsafe or unreadable directory, a candidate that fails to load, or a failed probe stop startup. The RM fails closed here because falling back to DAX could let two allocators hand out the same memory. Handler plugins supply optional hooks and can soft-fail.
 - `--chunk-provider=NAME` checks only `NAME.so` and requires its `probe()` to report an installed allocator. `--chunk-provider=none` skips discovery and forces DAX mode.
 - Only the selected provider gets an `open()` call. With no `--chunk-provider-config` override, the provider uses its own settings. `probe()` and `open()` leave connecting to `allocate()`, so the RM can start while its allocator is still starting or restarting. Until the plugin reaches it, `NODE_ALLOC` answers `-EAGAIN`.
+
+**Deployment.**
+- FD regions require FD mapping support in both StorageService and the worker, delivered in the follow-up worker PR. Deploy in this order: Unix socket support (PR1) → RM provider support (PR2) → StorageService and worker FD support (worker PR) → provider package.
+- Before installing the provider on a `local_cxl` host, point both clients at the RM's Unix socket and remove any `dax_path` settings from the tier. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
+- The provider package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
+- On hosts where the RM owns the DAX devices, leave the provider uninstalled or use `--chunk-provider=none` to keep serving path-backed clients.
 
 **Regions.**
 - `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it a region of the chunk's size, of access type `FD` (no path; see "Region fds" in §2).

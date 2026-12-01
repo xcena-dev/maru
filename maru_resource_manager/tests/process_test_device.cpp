@@ -94,8 +94,8 @@ extern "C" int __wrap_main(int, char **) {
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
-    return maru::runResourceManager(static_cast<int>(args.size()), argv.data(),
-                                    fakeRoot + "/chunk-providers");
+    return maru::runResourceManager(static_cast<int>(args.size()), argv.data(), fakeRoot,
+                                    "lib/maru/chunk-providers");
 }
 
 extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t size) {

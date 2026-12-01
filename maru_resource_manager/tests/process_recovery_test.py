@@ -50,7 +50,10 @@ class ProcessRecoveryTest(unittest.TestCase):
         (self.root / ".rm-test-fixture").touch()
         self.state = self.root / "state"
         self.state.mkdir(mode=0o755)
-        self.providers = self.root / "chunk-providers"
+        provider_parent = self.root / "lib/maru"
+        provider_parent.parent.mkdir(mode=0o755)
+        provider_parent.mkdir(mode=0o755)
+        self.providers = provider_parent / "chunk-providers"
         self.sysfs = self.root / "sys/bus/dax/devices"
         self.sysfs.mkdir(parents=True)
         (self.root / "sys/class/block").mkdir(parents=True)
@@ -868,7 +871,9 @@ class ProcessRecoveryTest(unittest.TestCase):
     def test_chunk_provider_rejects_multiple_matches(self):
         self.install_test_provider(name="a.so")
         self.install_test_provider(name="b.so")
-        self.assert_provider_refused("multiple chunk providers detected")
+        self.assert_provider_refused(
+            "multiple chunk providers detected", chunk_provider_config="capacity=0"
+        )
 
     def test_chunk_provider_rejects_probe_error(self):
         self.install_test_provider(name="a-present.so")
@@ -885,6 +890,19 @@ class ProcessRecoveryTest(unittest.TestCase):
         target = self.root / "provider-dir"
         self.providers.rename(target)
         self.providers.symlink_to(target, target_is_directory=True)
+        self.assert_provider_refused("cannot open chunk provider directory")
+
+    def test_chunk_provider_rejects_writable_ancestor_with_missing_directory(self):
+        parent = self.providers.parent
+        parent.chmod(0o775)
+        self.assert_provider_refused("unsafe chunk provider directory")
+
+    def test_chunk_provider_rejects_symlink_to_ancestor(self):
+        self.install_test_provider()
+        parent = self.providers.parent
+        target = parent.with_name("other")
+        parent.rename(target)
+        parent.symlink_to(target, target_is_directory=True)
         self.assert_provider_refused("cannot open chunk provider directory")
 
     def test_chunk_provider_none_forces_dax(self):

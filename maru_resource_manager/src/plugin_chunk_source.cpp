@@ -16,8 +16,52 @@
 
 namespace maru {
 
-static bool trustedOwnerAndMode(const struct stat &st) {
-    return (st.st_uid == 0 || st.st_uid == ::geteuid()) && !(st.st_mode & (S_IWGRP | S_IWOTH));
+static bool trustedOwner(const struct stat &st) {
+    return st.st_uid == 0 || st.st_uid == ::geteuid();
+}
+
+static bool writableByOthers(const struct stat &st) {
+    return (st.st_mode & (S_IWGRP | S_IWOTH)) != 0;
+}
+
+static std::string providerPath(const std::string &root, std::string_view path) {
+    if (path.empty()) return root;
+    return root + (root.back() == '/' ? "" : "/") + std::string(path);
+}
+
+static int openProviderDirectory(const std::string &root, std::string_view path) {
+    constexpr auto endOfPath = std::string_view::npos;
+    constexpr int directoryFlags = O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    size_t begin = 0;
+    size_t end = 0;
+    UniqueFd directory(::open(root.c_str(), directoryFlags | O_PATH));
+    if (!directory.valid()) return -errno;
+
+    for (;;) {
+        const bool leaf = begin == endOfPath;
+        struct stat st{};
+        if (::fstat(directory.get(), &st) != 0) return -errno;
+        const bool writable = writableByOthers(st);
+        if (!trustedOwner(st) || (writable && (leaf || !(st.st_mode & S_ISVTX)))) {
+            logf(LogLevel::Error, "unsafe chunk provider directory owner or mode: %s",
+                 providerPath(root, path.substr(0, end)).c_str());
+            return -EACCES;
+        }
+        if (leaf) return directory.release();
+
+        end = path.find('/', begin);
+        const std::string component(path.substr(begin, end - begin));
+        if (component == "..") return -EINVAL;
+        begin = end == endOfPath ? endOfPath : path.find_first_not_of('/', end);
+        const int flags = directoryFlags | (begin == endOfPath ? O_RDONLY : O_PATH);
+        UniqueFd child(::openat(directory.get(), component.c_str(), flags));
+        if (!child.valid()) {
+            const int error = errno;
+            // INTENTIONAL: absence under a shared sticky directory is not enough to use DAX.
+            return error == ENOENT && writable ? -EACCES : -error;
+        }
+        directory = std::move(child);
+    }
 }
 
 static int providerFiles(DIR *directory, std::vector<std::string> &files) {
@@ -32,7 +76,8 @@ static int providerFiles(DIR *directory, std::vector<std::string> &files) {
     }
 }
 
-int PluginChunkSource::select(const std::string &directory, const std::string &name,
+int PluginChunkSource::select(const std::string &root, std::string_view relativeDirectory,
+                               const std::string &name,
                                const std::string &config, std::unique_ptr<ChunkSource> &out) {
     out.reset();
     if (name == "none") return 0;
@@ -40,21 +85,21 @@ int PluginChunkSource::select(const std::string &directory, const std::string &n
         logf(LogLevel::Error, "--chunk-provider needs a name without a path or line breaks");
         return -EINVAL;
     }
+    if (root.empty() || root.front() != '/' || relativeDirectory.empty() ||
+        relativeDirectory.front() == '/') {
+        logf(LogLevel::Error, "invalid chunk provider root or relative directory");
+        return -EINVAL;
+    }
 
-    UniqueFd fd(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    if (!fd.valid()) {
-        const int error = errno;
-        if (error == ENOENT && name.empty()) return 0;
+    const std::string directory = providerPath(root, relativeDirectory);
+    const int directoryResult = openProviderDirectory(root, relativeDirectory);
+    if (directoryResult < 0) {
+        if (directoryResult == -ENOENT && name.empty()) return 0;
         logf(LogLevel::Error, "cannot open chunk provider directory %s: %s",
-             directory.c_str(), std::strerror(error));
-        return -error;
+             directory.c_str(), std::strerror(-directoryResult));
+        return directoryResult;
     }
-    struct stat st{};
-    if (::fstat(fd.get(), &st) != 0 || !S_ISDIR(st.st_mode) || !trustedOwnerAndMode(st)) {
-        logf(LogLevel::Error, "unsafe chunk provider directory type, owner or mode: %s",
-             directory.c_str());
-        return -EACCES;
-    }
+    UniqueFd fd(directoryResult);
 
     const auto closeDirectory = [](DIR *dir) { ::closedir(dir); };
     std::unique_ptr<DIR, decltype(closeDirectory)> entries(::fdopendir(fd.get()), closeDirectory);
@@ -136,7 +181,7 @@ std::unique_ptr<PluginChunkSource> PluginChunkSource::load(int directoryFd,
              path.c_str(), std::strerror(errno));
         return nullptr;
     }
-    if (!S_ISREG(st.st_mode) || !trustedOwnerAndMode(st)) {
+    if (!S_ISREG(st.st_mode) || !trustedOwner(st) || writableByOthers(st)) {
         logf(LogLevel::Error, "unsafe chunk provider file type, owner or mode: %s", path.c_str());
         return nullptr;
     }

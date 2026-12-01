@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <mutex>
+#include <string_view>
 
 #include "chunk_source.h"
 #include "maru/chunk_provider.h"
@@ -10,7 +11,7 @@ namespace maru {
 
 class PluginChunkSource final : public ChunkSource {
 public:
-    static int select(const std::string &directory, const std::string &name,
+    static int select(const std::string &root, std::string_view directory, const std::string &name,
                       const std::string &config, std::unique_ptr<ChunkSource> &out);
     ~PluginChunkSource() override;
 

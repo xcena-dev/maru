@@ -53,7 +53,8 @@ static void raiseOpenFileLimit(int maxClients, uint64_t maxChunks) {
     }
 }
 
-int maru::runResourceManager(int argc, char **argv, const std::string &providerDirectory) {
+int maru::runResourceManager(int argc, char **argv, const std::string &providerRoot,
+                            std::string_view providerDirectory) {
     maru::ServerConfig cfg = maru::parseArgs(argc, argv);
     maru::setLogLevel(cfg.logLevel);
 
@@ -80,7 +81,7 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerD
     std::signal(SIGPIPE, SIG_IGN);
 
     std::unique_ptr<maru::ChunkSource> chunkSource;
-    if (maru::PluginChunkSource::select(providerDirectory, cfg.chunkProvider,
+    if (maru::PluginChunkSource::select(providerRoot, providerDirectory, cfg.chunkProvider,
                                         cfg.chunkProviderConfig, chunkSource) != 0) {
         return 1;
     }
@@ -206,5 +207,7 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerD
 }
 
 int main(int argc, char **argv) {
-    return maru::runResourceManager(argc, argv, MARU_CHUNK_PROVIDER_DIRECTORY);
+    constexpr std::string_view directory = MARU_CHUNK_PROVIDER_DIRECTORY;
+    static_assert(directory.front() == '/');
+    return maru::runResourceManager(argc, argv, "/", directory.substr(1));
 }
