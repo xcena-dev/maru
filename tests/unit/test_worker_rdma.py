@@ -1424,6 +1424,8 @@ def test_client_cancel_finishes_all_requests_and_raises_the_first_error(
 def test_connector_window_miss_keeps_cancelled_read_pinned_until_done(
     env, client, monkeypatch
 ):
+    pytest.importorskip("torch")
+    pytest.importorskip("vllm")
     from tests.unit.test_vllm_node import async_loader, run, submit
 
     worker, stream, _, _ = async_loader(monkeypatch, pipeline=2)
