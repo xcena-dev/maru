@@ -15,6 +15,7 @@ from maru_common.storage_types import (
     ItemOutcome,
     ItemResult,
     Location,
+    MissReason,
     PoolKind,
     ReadPeer,
     RemotePool,
@@ -24,6 +25,7 @@ from maru_common.storage_types import (
 from maru_handler.client.worker_rdma import _GATE_WAIT_S, _KEPT_UNTIL_EXIT, WorkerRdma
 from maru_remote.transport import NixlTransport, buffer_address
 from tests.unit.remote_fakes import FakeNixlAgent
+from tests.unit.remote_transport_fakes import FakeTransport
 
 PAGE = 4096
 
@@ -36,7 +38,6 @@ def env(request):
     memory.extend(bytes(settings.get("extra_pages", 0) * PAGE))
     remote = NixlTransport(f"read-{name}", agent=FakeNixlAgent(f"read-{name}"))
     remote.register(buffer_address(memory), len(memory))
-    agent = FakeNixlAgent(f"worker-{name}")
     config = MaruConfig(
         maru_node="/unused",
         engine_id="engine",
@@ -52,7 +53,7 @@ def env(request):
     reader = WorkerRdma(
         config,
         PAGE,
-        transport_factory=lambda name: NixlTransport(name, agent=agent),
+        transport_factory=FakeTransport,
         progress=settings.get("progress", False),
     )
     pool = RemotePool(
@@ -97,7 +98,7 @@ def env(request):
     e = Env()
     e.reader, e.agent, e.remote, e.memory, e.pool, e.peer = (
         reader,
-        agent,
+        reader.transport.agent,
         remote,
         memory,
         pool,
@@ -1281,6 +1282,95 @@ def test_client_start_retrieve_and_release_preserve_gpu_ownership(env, client):
     assert env.reader.capacity() == 4
 
 
+@pytest.mark.parametrize("end", ["success", "cancel", "late"])
+@pytest.mark.parametrize("env", [{"slots": 8}], indirect=True)
+def test_simultaneous_read_batches_keep_independent_slots_and_pins(
+    env, client, end, monkeypatch
+):
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    transport = env.reader.transport
+    client._server.lookup_and_pin = lambda keys: (
+        [env.outcome(0 if k.key.startswith("a") else PAGE, pin=k.key) for k in keys],
+        "server",
+        client.node_epoch,
+    )
+    transport.stall()
+    first = client.start_retrieve(["a1", "a2"])
+    held = {flight.slot for flight in env.reader._flights}
+    transport.stall(False)
+    second = client.start_retrieve(["b1", "b2"])
+    env.reader.progress()
+    assert len(held) == 2 and env.reader.capacity() == 4
+    assert not first.done() and second.done() and not env.unpins
+    live = second.result()
+    assert env.unpins == ["b1", "b2"]
+    if end != "success":
+        first.cancel()
+        env.reader.progress()
+        assert env.unpins == ["b1", "b2"]
+        assert env.reader.capacity() == 4
+
+    if end == "late":
+        assert transport.fail_stalled(late=True) == 1
+        env.reader.progress()
+        assert env.reader.snapshot()["kept_slots"] == 2
+        assert not (held & set(env.reader._free))
+        assert transport.deliver_late() == 1
+        env.reader.progress()
+        assert all(bytes(env.reader.staging.view(slot)) == b"a" * PAGE for slot in held)
+        assert env.unpins == ["b1", "b2"]
+    else:
+        assert transport.finish_stalled() == 1
+        env.reader.progress()
+        if end == "success":
+            reads = first.result()
+            assert all(bytes(read.view) == b"a" * PAGE for read in reads)
+            client.release_retrieved(reads)
+        assert env.unpins == ["b1", "b2", "a1", "a2"]
+
+    assert all(bytes(read.view) == b"b" * PAGE for read in live)
+    client.release_retrieved(live)
+    assert env.reader.capacity() == (6 if end == "late" else 8)
+
+
+@pytest.mark.parametrize("busy", ["gate_busy", "transport_busy"])
+def test_simultaneous_read_batches_report_their_own_misses(
+    env, client, busy, monkeypatch
+):
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    client._server.lookup_and_pin = lambda keys: (
+        [
+            ItemOutcome(ItemResult.MISS, reason=MissReason.ABSENT)
+            if k.key == "missing"
+            else env.outcome(0 if k.key == "a" else PAGE)
+            for k in keys
+        ],
+        "server",
+        client.node_epoch,
+    )
+    env.reader.transport.stall()
+    first = client.start_retrieve(["missing", "a"])
+    assert client.last_retrieve_misses() == {"lookup:absent": 1}
+    post = env.reader.post_reads
+    lock = env.reader.gate if busy == "gate_busy" else env.reader.transport._lock
+
+    def busy_post(batch):
+        with lock:
+            post(batch)
+
+    monkeypatch.setattr(env.reader, "post_reads", busy_post)
+    second = client.start_retrieve(["b"])
+    assert not client.last_retrieve_misses()
+    env.reader.transport.finish_stalled()
+    env.reader.progress()
+    client._server.server_epoch = "new"
+    assert first.result() == [None, None]
+    assert client.last_retrieve_misses() == {"lookup:absent": 1, "reader:generation": 1}
+    assert second.result() == [None]
+    assert client.last_retrieve_misses() == {f"reader:{busy}": 1}
+    assert env.reader.capacity() == env.reader.slot_count
+
+
 def test_client_generation_is_captured_before_the_lookup(env, client):
     original = client._server.lookup_and_pin
 
@@ -1303,6 +1393,74 @@ def test_client_cancel_keeps_the_slot_until_the_late_done(env, client):
     env.agent.finish_stalled()
     env.reader.progress()
     assert env.reader.capacity() == 4
+
+
+def test_client_cancel_finishes_all_requests_and_raises_the_first_error(
+    env, client, monkeypatch
+):
+    monkeypatch.setattr("maru_handler.client.maru_client.MAX_BATCH", 2)
+    pending = client.start_retrieve(["a", "b", "c"])
+    first, second, third = [r for c in pending._chunks for r in c.remote.values()]
+    env.reader.progress()
+
+    def fail_cancel():
+        raise RuntimeError("cancel failed")
+
+    def fail_unpin(pins):
+        env.unpins.extend(pins)
+        raise ValueError("unpin failed")
+
+    monkeypatch.setattr(first, "cancel", fail_cancel)
+    monkeypatch.setattr(second, "unpin", fail_unpin)
+    with pytest.raises(RuntimeError, match="cancel failed"):
+        pending.cancel()
+
+    assert all(r.decided for r in (first, second, third))
+    assert second.reason == third.reason == "cancelled"
+    assert env.unpins == [r.outcome.pin_id for r in (first, second, third)]
+    assert env.reader.capacity() == env.reader.slot_count
+
+
+def test_connector_window_miss_keeps_cancelled_read_pinned_until_done(
+    env, client, monkeypatch
+):
+    from tests.unit.test_vllm_node import parked_loader, run, submit
+
+    worker, stream, _, _ = parked_loader(monkeypatch, pipeline=2)
+    worker._handler = client
+    (meta,) = submit(worker, "r1", chunks=3)
+    missing, hit, stalled = worker._slice_chunk_keys(meta)
+    transport = env.reader.transport
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+
+    def lookup(keys):
+        if [k.key for k in keys] == [missing, hit]:
+            outcomes = [
+                ItemOutcome(ItemResult.MISS, reason=MissReason.ABSENT),
+                env.outcome(pin=hit),
+            ]
+        else:
+            assert [k.key for k in keys] == [stalled]
+            env.reader.progress()
+            transport.stall()
+            outcomes = [env.outcome(PAGE, pin=stalled)]
+        return outcomes, "server", client.node_epoch
+
+    client._server.lookup_and_pin = lookup
+    run(worker, meta)
+    env.reader.progress()
+    assert worker.take_failed_load_blocks() == set(meta.block_ids)
+    assert worker.get_finished_loading() == {"r1"} and not stream.events
+    assert env.unpins == [hit]
+    (deferred,) = env.reader._pin_waiters
+    assert deferred.outcome.pin_id == stalled and deferred.reason == "cancelled"
+    assert env.reader.snapshot()["kept_slots"] == 1
+    assert env.reader.capacity() == env.reader.slot_count - 1
+
+    assert transport.finish_stalled() == 1
+    env.reader.progress()
+    assert env.unpins == [hit, stalled]
+    assert env.reader.capacity() == env.reader.slot_count
 
 
 def run_sender(client):

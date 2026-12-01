@@ -69,7 +69,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_async_store` | Node advice (`false`) | Asynchronous store completion |
 | `maru_lookup_timeout_ms` | `100` | Foreground Catalog lookup timeout |
 | `maru_credit_wait_ms` | `0` | Engine-thread store credit wait budget per step |
-| `maru_load_read_depth` | `2` | Deferred reads in flight; minimum `1` |
+| `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across deferred loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
 

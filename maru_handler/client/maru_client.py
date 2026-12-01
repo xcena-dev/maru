@@ -1808,11 +1808,25 @@ class MaruClient:
         return [None] * len(out) if self._stopped.is_set() else out
 
     def _drop_chunks(self, chunks):
+        errors = []
         for chunk in chunks:
-            for request in chunk.remote.values():
-                request.cancel()
-                request.result()
-            self.release_retrieved(chunk.out)
+            for index, request in chunk.remote.items():
+                try:
+                    request.cancel()
+                except Exception as e:
+                    errors.append(e)
+                finally:
+                    try:
+                        # Finish and release every request even if one fails.
+                        chunk.out[index] = request.owner.finish(request)
+                    except Exception as e:
+                        errors.append(e)
+            try:
+                self.release_retrieved(chunk.out)
+            except Exception as e:
+                errors.append(e)
+        if errors:
+            raise errors[0]
 
     def last_retrieve_misses(self):
         return dict(getattr(self._retrieve_local, "misses", {}))

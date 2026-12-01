@@ -76,7 +76,9 @@ Unavailable keys, stale locations and failed READs produce a MISS and recomputat
 
 Synchronous loads use the same direct reader on the engine thread. A synchronous load with no free staging slot misses at once. After its READ is posted, the engine step waits for that READ until it completes or reaches its deadline.
 
-Deferred loads run on the loader thread while vLLM keeps the request waiting. Before each batch, a deferred load that is short of staging slots waits for slots that older loads on the same thread hold. It waits for the oldest READ in flight, up to that READ's deadline, or for the GPU copies of the oldest parked batch. It then reads as many chunks as there are free slots. With no free slot, it misses and vLLM recomputes the request.
+Deferred chunk loads share a window of up to `maru_load_read_depth` READ batches on the loader thread. The loader consumes each load's results in batch order. If staging is short, it takes an earlier READ or waits for an earlier batch's GPU copies to free slots. With no free slot, it misses and vLLM recomputes the request. If a batch fails, the loader cancels that load's later READs and vLLM recomputes from the first unconfirmed batch. Cancelled READs leave the window, but their pins and staging slots remain held until transfer completion is confirmed.
+
+For loads with multiple KV cache groups, the loader retrieves each batch and submits its copies before starting the next READ. It reports the load after its last copy event completes.
 
 (node-capacity-lifetimes)=
 
