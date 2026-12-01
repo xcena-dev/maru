@@ -539,7 +539,6 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
     };
     if (requestId == 0) return allocate();
 
-    const int runStatus = handler_.nodeRunStatus(nodeId, epoch);
     std::shared_ptr<PendingNodeAlloc> pending;
     bool first;
     {
@@ -550,7 +549,7 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
         first = inserted;
     }
     if (!first) {
-        int retryStatus = runStatus;
+        int retryStatus = handler_.nodeRunStatus(nodeId, epoch);
         if (retryStatus == 0) {
             const auto &response = pending->reply.get();
             retryStatus = handler_.nodeRunStatus(nodeId, epoch);
@@ -562,7 +561,7 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
     }
 
     CachedResponse cached;
-    const bool replay = runStatus == 0 && cacheFind(key, requestId, cached) &&
+    const bool replay = cacheFind(key, requestId, cached) &&
                         handler_.nodeRunStatus(nodeId, epoch) == 0;
     auto response = replay ? std::move(cached.payload) : allocate();
     {

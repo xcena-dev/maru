@@ -29,6 +29,10 @@ public:
         return std::unique_lock<std::mutex>(server.cacheMutex_);
     }
 
+    static std::unique_lock<std::mutex> lockPendingAllocs(TcpServer &server) {
+        return std::unique_lock<std::mutex>(server.nodeAllocMutex_);
+    }
+
 private:
     static std::string allocKey() {
         return TcpServer::cacheKey(MsgType::NODE_ALLOC_REQ, "test:1", 1, "n1", "e1");
@@ -448,4 +452,43 @@ TEST_F(ChunkRegionTest, AnOldRunCannotJoinAnUnpublishedAllocationReply) {
 
 TEST_F(ChunkRegionTest, AWaitingRetryCannotGetAnAllocationAfterItsRunEnds) {
     expectStaleAllocRetry(true);
+}
+
+TEST_F(ChunkRegionTest, ARetryChecksItsRunAfterLookingUpThePendingAllocation) {
+    using namespace std::chrono_literals;
+
+    auto pm = start();
+    ASSERT_TRUE(claim(*pm, "e1").empty());
+    TcpServer server(*pm, "127.0.0.1", 0);
+    NodeAllocReq request{};
+    request.size = kGranule;
+    std::promise<void> providerEntered;
+    std::promise<void> providerResume;
+    auto resumeAlloc = providerResume.get_future();
+    chunks->duringAllocate = [&] {
+        providerEntered.set_value();
+        resumeAlloc.wait();
+    };
+
+    auto allocate = [&] { return TcpServerTestPeer::alloc(server, request); };
+    auto original = std::async(std::launch::async, allocate);
+    const auto providerStarted = providerEntered.get_future().wait_for(5s);
+    auto pendingLock = TcpServerTestPeer::lockPendingAllocs(server);
+    std::promise<void> retryEntered;
+    auto retry = std::async(std::launch::async, [&] {
+        retryEntered.set_value();
+        return allocate();
+    });
+    EXPECT_EQ(retryEntered.get_future().wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(claim(*pm, "e2").empty());
+    pendingLock.unlock();
+    const auto retryFinished = retry.wait_for(5s);
+    providerResume.set_value();
+
+    EXPECT_EQ(providerStarted, std::future_status::ready);
+    EXPECT_EQ(retryFinished, std::future_status::ready);
+    EXPECT_EQ(allocHeader(retry.get()).status, -ESTALE);
+    EXPECT_EQ(allocHeader(original.get()).status, -ESTALE);
+    EXPECT_EQ(chunks->granted, std::vector<uint64_t>{1});
+    EXPECT_EQ(chunks->released, std::vector<uint64_t>{1});
 }
