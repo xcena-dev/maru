@@ -7,8 +7,11 @@ from typing import Protocol, runtime_checkable
 
 @runtime_checkable
 class ReadLease(Protocol):
-    """Bytes that stay valid until ``release()``; releasing twice does
-    nothing. The caller releases after its last read or GPU copy."""
+    """Release the lease after the last read or GPU copy. Release is idempotent.
+
+    Create tensors directly from ``view``. Never call release() on the view
+    or on a view from another buffer exporter backed by it.
+    """
 
     @property
     def view(self) -> memoryview: ...

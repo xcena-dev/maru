@@ -33,6 +33,7 @@ def env(request):
     settings = getattr(request, "param", {})
     name = uuid.uuid4().hex
     memory = bytearray(b"a" * PAGE + b"b" * PAGE)
+    memory.extend(bytes(settings.get("extra_pages", 0) * PAGE))
     remote = NixlTransport(f"read-{name}", agent=FakeNixlAgent(f"read-{name}"))
     remote.register(buffer_address(memory), len(memory))
     agent = FakeNixlAgent(f"worker-{name}")
@@ -46,6 +47,7 @@ def env(request):
         chunk_size_bytes=PAGE,
         rdma_staging_size=settings.get("slots", 4) * PAGE,
         rdma_timeout_s=1.0,
+        rdma_load_reserve=settings.get("load_reserve", 0.0),
     )
     reader = WorkerRdma(
         config,
@@ -1059,6 +1061,44 @@ def test_a_write_is_published_after_done(env, writer):
     assert env.memory[:PAGE] == b"w" * PAGE
     assert buffer.agent.domain == agent.domain
     assert env.reader.capacity() == 4
+
+
+@pytest.mark.parametrize(
+    "env", [{"extra_pages": 1, "load_reserve": 0.5}], indirect=True
+)
+@pytest.mark.parametrize("reads_first", [0, 2, 3])
+def test_concurrent_reads_and_writes_share_staging(env, writer, reads_first):
+    reader = env.reader
+    _, _, agent, _ = writer
+    credits = [env.outcome(i * PAGE).location for i in range(3)]
+    assert reader.bind_credits(credits, agent, "gpu", "gpu-run")
+    reads = [take(env) for _ in range(reads_first)]
+    writes = []
+    try:
+        available = min(2, 4 - reads_first)
+        for credit in credits[:available]:
+            buffer = reader.alloc_write(credit, PAGE)
+            assert buffer is not None
+            writes.append(buffer)
+        assert reader.alloc_write(credits[available], PAGE) is None
+        if reads_first > 2:
+            reads.pop().release()
+            buffer = reader.alloc_write(credits[available], PAGE)
+            assert buffer is not None
+            writes.append(buffer)
+        while len(reads) < 2:
+            reads.append(take(env))
+        assert all(read is not None for read in reads)
+        assert reader.capacity() == 0
+        for buffer in writes:
+            assert reader.write(buffer) == TransferEnd.DONE
+    finally:
+        for read in reads:
+            if read is not None:
+                read.release()
+        for buffer in writes:
+            reader.release_write(buffer)
+    assert reader.capacity() == reader.slot_count
 
 
 def test_a_unknown_write_fences_its_domain_and_the_worker_gets_a_new_one(env, writer):

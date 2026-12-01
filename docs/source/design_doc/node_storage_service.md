@@ -56,7 +56,7 @@ sequenceDiagram
     Note over M: worker exit, unknown write or lost link:<br/>revoke the domain registration, then reclaim
 ```
 
-The GPU service reports its connected memory node’s ID and epoch to MaruServer on each heartbeat, starting before workers attach. For both PROBE and LOOKUP_AND_PIN, a remote HIT requires a committed copy in an active pool of that memory-node run and live sessions on both nodes. If a key has several copies, MaruServer selects a readable location from the Catalog.
+The GPU service reports its connected memory node's ID and epoch to MaruServer on each heartbeat, starting before workers attach. For both PROBE and LOOKUP_AND_PIN, a remote HIT requires a committed copy in an active pool of that memory-node run and live sessions on both nodes. If a key has several copies, MaruServer selects a readable location from the Catalog.
 
 For a remote read, the worker performs LOOKUP_AND_PIN and validates the pool registration and generation. It issues RDMA READ directly into its staging, then copies the bytes to the GPU. Reads already in progress for the same location can be joined within one worker. Different workers use separate staging and READs. Read bytes are never published or retained as cached copies.
 
@@ -82,6 +82,10 @@ Deferred loads run on the loader thread while vLLM keeps the request waiting. Be
 
 ## Capacity and lifetimes
 
+Create tensors directly from the write handle's `buf` or the read lease's `view`. Never call `release()` on that memoryview or on a view from another buffer exporter backed by it. Release the read lease after the last read or GPU copy completes.
+
+In remote worker staging, writes can hold up to the slot count minus the read reservation. Reads can use any free slot. A store skips the chunk when staging is full or writes already hold their share.
+
 | Store | Owner | Under capacity pressure |
 |---|---|---|
 | GPU `dram` | GPU node | Skip new stores; keep existing keys |
@@ -104,7 +108,7 @@ A timed-out remote read immediately misses. A running worker continues tracking 
 
 Each vLLM instance has a separate write domain within a GPU-node run. Ranks of that instance share the domain on that node. Each domain has its own write agent and registration. All workers share a separate read registration.
 
-A worker exit, stopped worker, uncertain write, lost control connection or `reserve_ttl_s` without a control request triggers revocation. FENCE_DOMAIN revokes only the affected domain. Pages awaiting COMMIT stay with their tickets. A successful WRITE_DONE response follows the Catalog COMMIT result.
+A worker exit, stopped worker, uncertain write, lost control connection or `reserve_ttl_s` without a control request triggers revocation. While a write domain is being prepared, the memory node skips idle expiry for that GPU-node run. FENCE_DOMAIN revokes only the affected domain. Pages awaiting COMMIT stay with their tickets. A successful WRITE_DONE response follows the Catalog COMMIT result.
 
 Time alone is not a fence. At `peer_quarantine_max` the memory node stops granting credit to that GPU node. The limit counts quarantined pages across all its runs. Failed service teardown retains mappings and prevents another run in that process.
 
@@ -116,7 +120,9 @@ A remote worker attaches once per GPU service run. If its connection ends during
 
 ## Restarts and memory generations
 
-A MaruServer restart loses the Catalog. Services and workers need new sessions, and engines recompute misses. A DRAM pool ends with its service run. A `local_cxl` store can adopt regions and registered keys from an earlier run when the MaruServer epoch, boot ID and memory generation still match and earlier holds permit access. This is cache reuse, not persistent storage.
+At startup the StorageService reads the server epoch and the last node epoch for its node ID. MaruServer checks both when applying the initial `NODE_OPEN` (`ms2`). An identical initial request returns the live session with its pool registrations and memory peer. Renewal carries the original pool and RM registrations and the expired session's epochs. The session negotiates its capabilities again. It preserves the run's pools, committed keys and pins. A closed or superseded run cannot renew.
+
+A MaruServer restart loses the Catalog. Services and workers need new sessions, and engines recompute misses. A DRAM pool ends with its service run. After a conditional OPEN succeeds on the same MaruServer and host boot, the Catalog can adopt a listed `local_cxl` region with the same RM domain, region ID, capacity and page size. Earlier holds still govern page reuse.
 
 A memory-node extension can report `memory_generation()`. A changed generation, or an unknown generation beyond the grace period, revokes registrations and ends the run, invalidating old locations. An unknown generation at startup prevents service. HELLO advertises the extension's supported actions, and unsupported actions are rejected. See {doc}`read_hints` for the extension contract.
 
@@ -158,11 +164,12 @@ Each usable `local_cxl` region is one pool. A node registers at most 1,024 pools
 | `key_file` | Required | Shared deployment key readable by the service |
 | `rdma_device` | Empty | UCX chooses the NIC unless a device is specified |
 | `timeout_s` | `30` | Positive transfer/control timeout in seconds |
+| `writer_setup_timeout_s` | `30` | A new write domain gets the larger of this value and `timeout_s` for writer setup, plus the requested `WRITE_WAIT` time for the reply. If setup exceeds its budget and misses the control deadline, the GPU node closes the connection and ends the run. Set the setup budget below the memory node's `reserve_ttl_s`. A connected origin's credit idle period restarts when setup completes. |
 | `staging_size` | `max(1GiB, 64 * page_size)`, rounded up to a multiple of `page_size` | Per worker; at least two whole pages and a multiple of `page_size` |
 | `staging_max_bytes` | `staging_size` | Node-wide admission cap; at least `staging_size` |
 | `quarantine_max` | Half of `staging_size` | Between one page and `staging_size` |
 | `write_hints` | `false` | Send supported advisory write actions during reservation |
-| `write_wait_ms` | `50` | Integer 0–10000; 0 disables preparation waits |
+| `write_wait_ms` | `50` | Integer 0–10000. Zero disables preparation waits. The memory node grants credits immediately if its write-wait thread is busy or the wait reaches or exceeds the remaining credit TTL. |
 
 Set `staging_max_bytes` for the number of simultaneous workers, including TP and DP ranks. The service rejects attachment when another worker's staging would exceed this cap. Remote staging has no `hugepage` option.
 

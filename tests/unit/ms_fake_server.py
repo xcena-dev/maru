@@ -27,6 +27,7 @@ from maru_common.protocol import (
     MessageType,
     NodeCloseResponse,
     NodeHeartbeatResponse,
+    NodeOpenRequest,
     NodeOpenResponse,
     NodeRecoverListResponse,
     ProbeResponse,
@@ -43,6 +44,7 @@ from maru_common.storage_types import (
     MAX_BATCH,
     MEMORY_CAPABILITY,
     MS_PROTOCOL,
+    NODE_OPEN_PROTOCOL,
     POOL_KINDS,
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
@@ -64,6 +66,7 @@ from maru_common.storage_types import (
     generation_epoch_seq,
 )
 from maru_server.ms_service import result_bytes  # MsService's op_bytes_max estimate
+from maru_server.node_registry import matches_initial_open
 
 OP_CODES = {
     MessageType.LOOKUP_AND_PIN,
@@ -106,6 +109,7 @@ class NodeRec:
     epoch_seq: int
     pools: dict[str, PoolInfo]
     last_seen: float
+    initial_open: NodeOpenRequest | None = None
     online: bool = True
     usage: list = field(default_factory=list)
     heartbeats: int = 0
@@ -183,7 +187,6 @@ class FakeMaruServer:
         self.op_window = op_window
         self.op_bytes_max = op_bytes_max
         self.recover_page = recover_page
-        # The legacy HANDSHAKE too (node session renewal asks it)
         self.serializer = Serializer(MESSAGE_CLASSES, MS_MESSAGE_CLASSES)
         self._lock = threading.RLock()
         self._ctx = zmq.Context()
@@ -408,7 +411,13 @@ class FakeMaruServer:
     def _dispatch(self, code: int, decoded):
         request = decoded.request
         if code == MessageType.HANDSHAKE:
-            return HandshakeResponse(success=True, server_epoch=self.server_epoch)
+            node = self.nodes.get(request.node_id)
+            return HandshakeResponse(
+                success=True,
+                server_epoch=self.server_epoch,
+                node_epoch=node.node_epoch if node else None,
+                capabilities=[NODE_OPEN_PROTOCOL],
+            )
         if code == MessageType.ADMIN_DELETE:
             return self._admin_delete(request)  # no session
         _, response_cls = MS_MESSAGE_CLASSES[code]
@@ -510,7 +519,9 @@ class FakeMaruServer:
     # --------------------------------------------------------- node session
 
     def _node_open(self, req, now):
-        if req.protocol != MS_PROTOCOL:
+        if req.expected_server_epoch != self.server_epoch:
+            return NodeOpenResponse(status=Status.EPOCH, server_epoch=self.server_epoch)
+        if req.protocol != NODE_OPEN_PROTOCOL:
             return NodeOpenResponse(status=Status.REJECTED, error="protocol")
         if req.node_epoch in self.ended_epochs:
             return NodeOpenResponse(status=Status.REJECTED, error="node epoch ended")
@@ -530,13 +541,29 @@ class FakeMaruServer:
                 return NodeOpenResponse(
                     status=Status.REJECTED, error=f"pool {pool.pool_id}"
                 )
+        capabilities = [
+            c for c in dict.fromkeys(req.capabilities) if c in self.capabilities
+        ]
         old = self.nodes.get(req.node_id)
+        current = old.node_epoch if old else ""
+        if req.renew and (
+            current != req.node_epoch or current != req.expected_node_epoch
+        ):
+            return NodeOpenResponse(status=Status.REJECTED, error="node_epoch")
+        if current != req.node_epoch and current != req.expected_node_epoch:
+            return NodeOpenResponse(status=Status.REJECTED, error="node_epoch")
         if old is not None and old.node_epoch == req.node_epoch:
-            # Renewal after expiry: same epoch_seq, new token
+            if not matches_initial_open(req, old.initial_open):
+                return NodeOpenResponse(
+                    status=Status.REJECTED, error="registration changed"
+                )
+            if not req.renew and old.online:
+                return self._open_response(old, list(self._adopted_of(old)))
             self.node_sessions.pop(old.session, None)
             old.session = uuid.uuid4().hex
             old.last_seen = now
             old.online = True
+            old.capabilities = capabilities
             old.memory_peer = None
             self.node_sessions[old.session] = req.node_id
             return self._open_response(old, list(self._adopted_of(old)))
@@ -563,13 +590,14 @@ class FakeMaruServer:
             pools[info.pool_id] = info
             self.recover_items[info.pool_id] = list(items)
         self.nodes[req.node_id] = NodeRec(
+            initial_open=req,
             node_id=req.node_id,
             node_epoch=req.node_epoch,
             session=token,
             epoch_seq=seq,
             pools=pools,
             last_seen=now,
-            capabilities=[c for c in req.capabilities if c in self.capabilities],
+            capabilities=capabilities,
         )
         self.node_sessions[token] = req.node_id
         self.adopted_by[req.node_id] = [info for info, _ in adopted]

@@ -5,15 +5,20 @@
 from __future__ import annotations
 
 import collections
+import itertools
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from maru_common.protocol import CommitItem
 from maru_common.remote_protocol import (
+    DEFAULT_WRITER_SETUP_TIMEOUT_S,
     AgentsRequest,
     AgentsResponse,
     CancelRequest,
@@ -57,7 +62,10 @@ class WriterLimitError(ValueError):
 
 
 class WriteRegistrations(Protocol):
-    def writer(self, domain: WriteDomain) -> WriteAgent: ...
+    def writer(
+        self, domain: WriteDomain, deadline: float | None = None
+    ) -> WriteAgent: ...
+    def hold_writer(self, agent: WriteAgent) -> AbstractContextManager[None]: ...
     def fence(self, domain: WriteDomain) -> None: ...
     def agents(self, origin: str, request: AgentsRequest) -> None: ...
     def forget_agents(self, origin: str) -> None: ...
@@ -100,6 +108,12 @@ class PeerOps:
         self.check_memory = check_memory
         self._lock = threading.Lock()
         self.quarantined: collections.Counter[str] = collections.Counter()
+        self._tags = itertools.count()
+        self._setup = ThreadPoolExecutor(thread_name_prefix="maru-writer-setup")
+        self._wait_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="maru-write-wait"
+        )
+        self._pending_wait: Future[None] | None = None
         self._domains: dict[WriteDomain, _Domain] = {}
         self._last_received: dict[str, float] = {}
         self._reserves: dict[tuple[str, int], tuple[WriteDomain, list[Location]]] = {}
@@ -115,7 +129,13 @@ class PeerOps:
         self._sweeper.start()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
+            for domain, entry in self._domains.items():
+                if entry.state == "preparing":
+                    self._fence(domain, entry)
+        self._setup.shutdown(wait=True)
+        self._wait_pool.shutdown(wait=True)
         if (
             self._sweeper is not None
             and self._sweeper is not threading.current_thread()
@@ -154,6 +174,8 @@ class PeerOps:
         origin: str,
         request: ReserveRequest,
         done: Callable[[ReserveResponse], None],
+        *,
+        write_wait: Callable[[list[Location]], None] | None = None,
     ) -> None:
         if not self.check_memory():
             done(
@@ -163,13 +185,67 @@ class PeerOps:
             )
             return
         with self._lock:
-            answer = self._reserve(origin, request)
+            answer = self._reserve(origin, request, write_wait, done)
+            if self._start_write_wait(origin, request, write_wait, done, answer):
+                return
+        if answer is not None:
+            done(answer)
+
+    def _start_write_wait(self, origin, request, write_wait, done, answer) -> bool:
+        if (
+            write_wait is None
+            or answer is None
+            or not answer.credits
+            or (self._pending_wait is not None and not self._pending_wait.done())
+            or not self._wait_fits(origin, request.wait_ms)
+        ):
+            return False
+        self._pending_wait = self._wait_pool.submit(
+            self._write_wait_reply, origin, request, write_wait, done, answer
+        )
+        return True
+
+    def _wait_fits(self, origin: str, wait_ms: int) -> bool:
+        received = self._last_received.get(origin)
+        return (
+            received is not None
+            and self._clock() + wait_ms / 1000 < received + self.reserve_ttl_s
+        )
+
+    def _write_wait_reply(self, origin, request, write_wait, done, answer):
+        with self._lock:
+            entry = self._domains[request.domain]
+            wait = entry.state == "open" and self._wait_fits(origin, request.wait_ms)
+        if wait:
+            write_wait(answer.credits)
+        with self._lock:
+            if entry.state != "open":
+                answer = self._closed_reply(entry)
+            else:
+                answer.credits = [c for c in answer.credits if self._owns(entry, c)]
+                if not answer.credits:
+                    answer.write_agent = None
         done(answer)
 
-    def _reserve(self, origin: str, request: ReserveRequest) -> ReserveResponse:
+    @staticmethod
+    def _closed_reply(entry: _Domain) -> ReserveResponse:
+        return ReserveResponse(
+            Status.REJECTED,
+            error="write domain closed",
+            domain_fenced=entry.state == "fenced",
+        )
+
+    def _reserve(
+        self, origin: str, request: ReserveRequest, write_wait, done
+    ) -> ReserveResponse | None:
         domain = request.domain
         if not self._valid(origin, domain) or not 0 < request.pages <= MAX_BATCH:
             return ReserveResponse(Status.REJECTED, error="invalid reserve/domain")
+        budget = request.writer_setup_timeout_s
+        if budget is not None and (not math.isfinite(budget) or budget <= 0):
+            return ReserveResponse(
+                Status.REJECTED, error="invalid writer setup timeout"
+            )
         assert domain is not None
         self._last_received[origin] = self._clock()
         self._acked(origin, request.op.ack)
@@ -179,41 +255,103 @@ class PeerOps:
         if limit is not None:
             return ReserveResponse(Status.OK, room=room, limit=limit)
         entry = self._domains.get(domain)
+        if entry is not None and entry.state == "preparing":
+            return ReserveResponse(Status.OK)
         if entry is not None and entry.state != "open":
-            return ReserveResponse(
-                Status.REJECTED,
-                error="write domain closed",
-                domain_fenced=entry.state == "fenced",
-            )
+            return self._closed_reply(entry)
         credits = self.pools.credit(origin, request.pages * self.page_size)
         if not credits:
             room, limit = self._room(origin)
             return ReserveResponse(Status.OK, room=room, limit=limit)
-        try:
-            agent = self.registrations.writer(domain)
-        except WriterLimitError:
-            for credit in credits:
-                self.pools.abort(origin, credit)
-            return ReserveResponse(Status.OK)
-        except Exception:
-            logger.exception("write registration failed")
-            agent = None
         if entry is None:
-            entry = self._domains[domain] = _Domain(f"write:{len(self._domains)}")
+            entry = self._domains[domain] = _Domain(
+                f"write:{next(self._tags)}", "preparing"
+            )
         for credit in credits:
             entry.credits[_page_key(credit)] = credit
-        if agent is None:
-            result = self._fence(domain, entry)
-            return ReserveResponse(
-                Status.REJECTED,
-                error="write registration failed",
-                domain_fenced=result == FenceResult.SUCCESS,
+        if entry.state == "preparing":
+            deadline = time.monotonic() + (budget or DEFAULT_WRITER_SETUP_TIMEOUT_S)
+            self._setup.submit(
+                self._prepare,
+                origin,
+                request,
+                entry,
+                credits,
+                deadline,
+                write_wait,
+                done,
             )
-        self._reserves[origin, request.op.seq] = domain, list(credits)
-        room, limit = self._room(origin)
+            return None
+        try:
+            agent = self.registrations.writer(domain)
+            return self._grant(origin, request, entry, credits, agent)
+        except Exception:
+            logger.exception("write registration failed")
+            return self._registration_failed(domain, entry)
+
+    def _prepare(self, origin, request, entry, credits, deadline, write_wait, done):
+        try:
+            try:
+                agent = self.registrations.writer(request.domain, deadline)
+            except WriterLimitError:
+                agent = None
+            current = self.check_memory()
+        except Exception:
+            logger.exception("write registration failed")
+            agent, current = None, False
+        try:
+            with self._lock:
+                try:
+                    answer = self._prepare_reply(
+                        origin, request, entry, credits, agent, current
+                    )
+                except Exception:
+                    logger.exception("write registration failed")
+                    answer = self._registration_failed(request.domain, entry)
+                if origin in self._last_received and not self._stop.is_set():
+                    self._last_received[origin] = self._clock()
+                if self._start_write_wait(origin, request, write_wait, done, answer):
+                    return
+            done(answer)
+        except Exception:
+            logger.exception("completing writer setup failed")
+
+    def _prepare_reply(self, origin, request, entry, credits, agent, memory_current):
+        domain = request.domain
+        if (
+            entry.state != "preparing"
+            or not self._valid(origin, domain)
+            or not memory_current
+        ):
+            return self._registration_failed(domain, entry)
+        if agent is None:
+            for credit in credits:
+                self.pools.abort(origin, credit)
+            del self._domains[domain]
+            return ReserveResponse(Status.OK)
+        return self._grant(origin, request, entry, credits, agent)
+
+    def _registration_failed(self, domain, entry):
+        result = self._fence(domain, entry)
         return ReserveResponse(
-            Status.OK, credits=credits, room=room, limit=limit, write_agent=agent
+            Status.REJECTED,
+            error="write registration failed",
+            domain_fenced=result == FenceResult.SUCCESS,
         )
+
+    def _grant(self, origin, request, entry, credits, agent):
+        with self.registrations.hold_writer(agent):
+            room, limit = self._room(origin)
+            entry.state = "open"
+            if limit is not None or (origin, request.op.seq) in self._tombstones:
+                for credit in credits:
+                    self.pools.abort(origin, credit)
+                    del entry.credits[_page_key(credit)]
+                return ReserveResponse(Status.OK, limit=limit)
+            self._reserves[origin, request.op.seq] = request.domain, list(credits)
+            return ReserveResponse(
+                Status.OK, credits=credits, room=room, limit=limit, write_agent=agent
+            )
 
     def _owns(self, entry: _Domain, location: Location) -> bool:
         return entry.credits.get(_page_key(location)) == location
@@ -365,7 +503,7 @@ class PeerOps:
                 )
             else:
                 entry = self._domains.setdefault(
-                    domain, _Domain(f"write:{len(self._domains)}")
+                    domain, _Domain(f"write:{next(self._tags)}")
                 )
                 result = self._fence(domain, entry)
                 answer = FenceDomainResponse(Status.OK, result=result)
@@ -402,21 +540,20 @@ class PeerOps:
 
     def peer_lost(self, origin: str) -> None:
         with self._lock:
+            self._last_received.pop(origin, None)
             for domain, entry in self._domains.items():
-                if (
-                    peer_origin(domain.node_id, domain.node_epoch) == origin
-                    and entry.state == "open"
-                ):
+                if peer_origin(
+                    domain.node_id, domain.node_epoch
+                ) == origin and entry.state in ("open", "preparing"):
                     self._fence(domain, entry)
 
     def peer_retired(self, origin: str) -> None:
         with self._lock:
             self._retired.add(origin)
             for domain, entry in self._domains.items():
-                if (
-                    peer_origin(domain.node_id, domain.node_epoch) == origin
-                    and entry.state == "open"
-                ):
+                if peer_origin(
+                    domain.node_id, domain.node_epoch
+                ) == origin and entry.state in ("open", "preparing"):
                     self._fence(domain, entry)
             self._acked(origin, float("inf"))
             self._last_received.pop(origin, None)
@@ -428,11 +565,17 @@ class PeerOps:
             return 0
         with self._lock:
             now = self._clock()
+            preparing = {
+                (domain.node_id, domain.node_epoch)
+                for domain, entry in self._domains.items()
+                if entry.state == "preparing"
+            }
             expired = [
                 (domain, entry)
                 for domain, entry in self._domains.items()
                 if entry.state == "open"
                 and entry.credits
+                and (domain.node_id, domain.node_epoch) not in preparing
                 and now
                 - self._last_received[peer_origin(domain.node_id, domain.node_epoch)]
                 >= self.reserve_ttl_s

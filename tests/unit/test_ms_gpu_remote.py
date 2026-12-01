@@ -136,6 +136,11 @@ def pair(monkeypatch, request):
                     ),
                     "quarantine_max": 2 * PAGE,
                     "timeout_s": 0.5,
+                    **(
+                        {"writer_setup_timeout_s": 4}
+                        if profile == "slow_writer"
+                        else {}
+                    ),
                 }
             ],
             "budgets": {}
@@ -148,9 +153,9 @@ def pair(monkeypatch, request):
     )
     nodes, clients = [memory], []
 
-    def start_gpu():
+    def start_gpu(config=gpu_config):
         node = StorageService(
-            gpu_config, rpc_timeout_s=0.3, gpu_drain_grace_s=0.01, evict_interval_s=100
+            config, rpc_timeout_s=0.3, gpu_drain_grace_s=0.01, evict_interval_s=100
         )
         nodes.append(node)
         node.start()
@@ -162,10 +167,17 @@ def pair(monkeypatch, request):
         lambda config, name: FakeTransport(name),
     )
 
-    def client(instance="instance", *, reconnect_s=0.02, **kwargs):
+    def client(
+        instance="instance",
+        *,
+        engine_id=None,
+        reconnect_s=0.02,
+        path=gpu_config.socket,
+        **kwargs,
+    ):
         config = MaruConfig(
-            maru_node=gpu_config.socket,
-            engine_id=f"engine-{len(clients)}",
+            maru_node=path,
+            engine_id=engine_id or f"engine-{len(clients)}",
             cache_namespace="ns",
             instance_id=instance,
             chunk_size_bytes=PAGE,
@@ -339,6 +351,122 @@ def test_worker_can_use_its_last_step_of_credit_while_reserve_is_in_flight(
     finally:
         release.set()
     assert writer.batch_store([f"next-{i}" for i in range(8)], handles) == [True] * 8
+
+
+@pytest.mark.parametrize("pair", ["slow_writer"], indirect=True)
+@pytest.mark.parametrize("delay", ["attach", "worker_metadata"])
+def test_first_reserve_waits_for_writer_setup_before_granting_credit(
+    pair, monkeypatch, delay
+):
+    remote = pair.gpu.store.remote
+    ordinary = remote.options["timeout_s"]
+    entered, release = threading.Event(), threading.Event()
+    parts = pair.memory.role.parts
+    from maru_remote.exporter import NixlExporter
+
+    calls = []
+    reserves = []
+    call = remote.connection.call
+
+    def observe(code, request, timeout):
+        calls.append((code, timeout))
+        reply = call(code, request, timeout)
+        if code == RemoteMessageType.RESERVE:
+            reserves.append((request.domain, reply))
+        return reply
+
+    def pause_first():
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(6)
+
+    if delay == "attach":
+        attach = NixlExporter.attach
+
+        def delayed_attach(exporter, pool_id, mapping):
+            pause_first()
+            return attach(exporter, pool_id, mapping)
+
+        monkeypatch.setattr(NixlExporter, "attach", delayed_attach)
+    else:
+        add = parts._add
+
+        def delayed_metadata(transport, name, metadata):
+            if transport is not parts.transport:
+                pause_first()
+            return add(transport, name, metadata)
+
+        monkeypatch.setattr(parts, "_add", delayed_metadata)
+
+    other = pair.start_gpu(
+        dataclasses.replace(
+            pair.config, node_id="gpu-b", socket=pair.config.socket + ".b"
+        )
+    )
+    other_remote = other.store.remote
+    other_call = other_remote.connection.call
+    completed = []
+
+    def record_other(code, request, timeout):
+        reply = other_call(code, request, timeout)
+        if reply.status == Status.OK:
+            completed.append((code, timeout))
+        return reply
+
+    monkeypatch.setattr(other_remote.connection, "call", record_other)
+    monkeypatch.setattr(remote.connection, "call", observe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        connecting = pool.submit(pair.client, engine_id="tp")
+        try:
+            assert entered.wait(5)
+            readers = [
+                pair.client(engine_id="tp", tp_rank=rank, load_only=True)
+                for rank in (1, 2)
+            ]
+            assert all(reader._rdma.name in parts._agents for reader in readers)
+            other_writer = pair.client("other", path=other.config.socket)
+            handles = [other_writer.alloc(PAGE) for _ in range(4)]
+            assert (
+                other_writer.batch_store([f"other-{i}" for i in range(4)], handles)
+                == [True] * 4
+            )
+            wait_until(lambda: other_writer.credits.unused_bytes >= PAGE)
+            wait_until(lambda: (RemoteMessageType.PING, ordinary) in completed)
+            assert {
+                (RemoteMessageType.RESERVE, ordinary),
+                (RemoteMessageType.WRITE_DONE, ordinary),
+            } <= set(completed)
+            assert not release.wait(ordinary * 2)
+            assert not connecting.done() and not pair.gpu.store._credits
+            assert not remote.connection.closed
+        finally:
+            release.set()
+        worker = connecting.result(5)
+    domain, first = reserves[0]
+    assert first.status == Status.OK and len(first.credits) == 4
+    assert first.write_agent.domain == domain
+    installed = parts._writers[domain].transport.agent.peers
+    assert {reader._rdma.name for reader in readers} <= installed
+    wait_until(lambda: worker.credits.unused_bytes == 4 * PAGE)
+    assert remote.staging.timeout_s == ordinary
+    handles = [worker.alloc(PAGE) for _ in range(4)]
+    keys = [f"cold-{i}" for i in range(4)]
+    for i, handle in enumerate(handles):
+        handle.buf[:] = bytes([i]) * PAGE
+    assert worker.batch_store(keys, handles) == [True] * 4
+    wait_until(lambda: worker.credits.unused_bytes >= PAGE)
+    for reader in readers:
+        reads = reader.batch_retrieve(keys)
+        try:
+            assert [bytes(r.view) for r in reads] == [
+                bytes([i]) * PAGE for i in range(4)
+            ]
+        finally:
+            reader.release_retrieved(reads)
+    budgets = [t for code, t in calls if code == RemoteMessageType.RESERVE]
+    assert budgets[0] == 4 and set(budgets[1:]) == {ordinary}
+    wait_until(lambda: (RemoteMessageType.PING, ordinary) in calls)
+    assert pair.gpu.ended is None and other.ended is None
 
 
 def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch):
@@ -1593,8 +1721,8 @@ def test_refill_after_the_first_writer_registration_fails(pair, monkeypatch):
     parts.domains_max = 1
     register = parts.writer
 
-    def fail(domain):
-        register(domain)
+    def fail(domain, deadline):
+        register(domain, deadline)
         raise RuntimeError("writer metadata unavailable")
 
     with monkeypatch.context() as patch:

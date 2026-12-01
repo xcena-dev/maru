@@ -453,6 +453,7 @@ def test_remote_uses_worker_staging_and_no_local_pool():
     config = parse_node_config(REMOTE_NODE)
     check_servable(config)
     assert config.top.options["write_hints"] is False
+    assert config.top.options["writer_setup_timeout_s"] == 30
     assert config.top.options["write_wait_ms"] == 50
     assert config.top.size is None
     assert config.top.options["staging_size"] == max(1 << 30, 64 * config.page_size)
@@ -512,6 +513,7 @@ def test_remote_credit_overrides_still_bound_the_refill():
         ("size", "1G"),
         ("high_watermark", 0.9),
         ("write_hints", "true"),
+        ("writer_setup_timeout_s", 0),
         ("write_wait_ms", True),
         ("write_wait_ms", 10001),
     ],
@@ -584,6 +586,10 @@ def test_remote_server_settings_are_not_silently_ignored():
     check_servable(config)
     assert config.budgets.credit_max_bytes == G
     assert config.remote_server.peer_quarantine_max == 2 * G
+    gpu = parse_node_config(REMOTE_NODE)
+    assert (
+        gpu.top.options["writer_setup_timeout_s"] < config.remote_server.reserve_ttl_s
+    )
     raw["remote_server"]["peer_quarantine_max"] = "64M"
     assert (
         parse_node_config(raw, role="memory").remote_server.peer_quarantine_max

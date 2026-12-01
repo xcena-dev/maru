@@ -84,6 +84,10 @@ from .worker_rdma import WorkerRdma
 
 logger = logging.getLogger(__name__)
 
+# Drop our reference on return. A tensor may still own the original view.
+_RELEASED_VIEW = memoryview(b"")
+_RELEASED_VIEW.release()
+
 REFILL_IDLE_S = 0.2
 REFILL_EMPTY_S = 0.05
 # A store waiting for its step's CREDIT looks again this often; a step's ask
@@ -174,22 +178,17 @@ def _miss_label(source: str, outcome: ItemOutcome) -> str:
     return f"{source}:{outcome.result.value.lower()}"
 
 
-def _release_view(view: memoryview) -> None:
-    """Release our view; if the caller still exports it, GC releases it later
-    (the pool stays mapped until then: the view count guards the unmap)."""
-    try:
-        view.release()
-    except BufferError:
-        logger.warning("a released buffer is still exported by the caller")
-
-
 class CreditUnavailableError(ValueError):
     """No credit at hand: this store is skipped."""
 
 
 @dataclass(eq=False)
 class CreditHandle:
-    """A credit page lent to the caller; ``buf`` is ``size`` bytes."""
+    """A credit page with ``size`` bytes in ``buf``.
+
+    Create tensors directly from ``buf``. Never call release() on it or
+    on a view from another buffer exporter backed by it.
+    """
 
     buf: memoryview
     location: Location
@@ -202,19 +201,20 @@ class CreditHandle:
 
 @dataclass(eq=False)
 class PinnedRead(CpuReadLease):
-    """A pinned read; release() after the last read or copy."""
+    """Release the lease after the last read or copy.
+
+    Create tensors directly from ``view``. Never call release() on the view
+    or on a view from another buffer exporter backed by it.
+    """
 
     key: str = ""
     pin_id: str = ""
     server_epoch: str = ""
     node_epoch: str | None = None
-    owner: object = None
+    owner: "MaruClient" = field(kw_only=True)
 
     def release(self):
-        if self.owner is None:
-            super().release()
-        else:
-            self.owner.release_retrieved([self])
+        self.owner.release_retrieved([self])
 
 
 @dataclass(eq=False)
@@ -901,7 +901,7 @@ class MaruClient:
             self.attach_info = None
             for handle in self._handles:
                 if handle not in kept:
-                    _release_view(handle.buf)
+                    handle.buf = _RELEASED_VIEW
             self._handles.clear()
             self._cv.notify_all()
         if storage is not None:
@@ -1062,7 +1062,6 @@ class MaruClient:
         if off:
             if remote is not None:
                 self._rdma.release_write(remote)
-            _release_view(view)
             self._return_credits([credit])
             self._count("store_skipped_off")
             raise CreditUnavailableError("Maru is off")
@@ -1106,7 +1105,7 @@ class MaruClient:
         handle.state = state
         if handle.remote is not None:
             self._rdma.release_write(handle.remote)
-        _release_view(handle.buf)
+        handle.buf = _RELEASED_VIEW
         self._handles.discard(handle)
         self._cv.notify_all()
 
@@ -1911,7 +1910,6 @@ class MaruClient:
             # never read, and never unpinned (an ended epoch or the session's
             # end releases the pin)
             self.pins.release([outcome.pin_id], None)
-            _release_view(view)
             self._count(f"{prefix}_off" if off else f"{prefix}_unavailable")
             self._note_miss("off" if off else "unavailable")
             return None
@@ -1926,7 +1924,7 @@ class MaruClient:
         for info in infos:
             if isinstance(info, PinnedRead) and not info._released:
                 info._released = True
-                _release_view(info.view)
+                info.view = _RELEASED_VIEW
                 reads.append(info)
             elif info is not None and not isinstance(info, PinnedRead):
                 info.release()

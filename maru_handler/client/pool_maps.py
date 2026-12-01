@@ -8,10 +8,14 @@ RM hold dropped) on a closer thread, never on the thread that let it go.
 """
 
 import collections
+import ctypes
+import gc
 import logging
 import mmap
 import os
+import sys
 import threading
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -31,7 +35,7 @@ from maru_shm.unholds import Unholds
 
 logger = logging.getLogger(__name__)
 
-# Pools a GPU copy may still write: mapped and registered until the process ends
+# Mappings whose buffers may still be in use.
 _KEPT_UNTIL_EXIT: list["MappedPool"] = []
 
 
@@ -256,53 +260,84 @@ class CxlRegionMapping:
         self._holds.release(self._dax, self._who)
 
 
+class _Export:
+    __slots__ = ("buffer", "span")
+
+    def __init__(self, view, span):
+        # CPython slices and casts retain this managed buffer even after release().
+        (self.buffer,) = gc.get_referents(view)
+        self.span = weakref.ref(span)
+
+    def live(self):
+        # Count views beyond this field and getrefcount's argument.
+        return self.span() is not None or sys.getrefcount(self.buffer) > 2
+
+
+def _can_track_views() -> bool:
+    try:
+        span = (ctypes.c_ubyte * 1)()
+        view = memoryview(span).cast("B")
+        export = _Export(view, span)
+        del span
+        held = export.live()
+        view.release()
+        released = export.live()
+        del view
+        if held and released and not export.live():
+            return True
+    except Exception:
+        pass
+    logger.error("Cannot track buffer views. Keeping pool mappings until exit.")
+    return False
+
+
+_TRACK_VIEWS = _can_track_views()
+
+
+class _ViewRefs:
+    def __init__(self):
+        self._exports: list[_Export] = []
+        self._prune_at = 64
+        self._untracked = False
+
+    def add(self, view, span):
+        if not _TRACK_VIEWS:
+            self._untracked = True
+            return
+        if len(self._exports) >= self._prune_at:
+            self._exports = [export for export in self._exports if export.live()]
+            self._prune_at = max(64, 2 * len(self._exports))
+        self._exports.append(_Export(view, span))
+
+    def __len__(self):
+        return 1 if self._untracked else sum(export.live() for export in self._exports)
+
+
 @dataclass(eq=False)
 class MappedPool:
     info: PoolInfo
     node_epoch: str
     mapping: PoolMapping
-    # Views handed out and not yet released (PEP 688 export count)
-    views: int = 0
-    read_views: int = 0
-    removing: bool = False
-    # Taken out of use while views were held: the last released view closes it
-    retired: bool = False
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    _reads: _ViewRefs = field(default_factory=_ViewRefs)
+    _writes: _ViewRefs = field(default_factory=_ViewRefs)
 
+    @property
+    def read_views(self) -> int:
+        return len(self._reads)
 
-class _PoolSlice:
-    """Part of a mapped pool; its views are counted until released or freed."""
+    @property
+    def views(self) -> int:
+        return self.read_views + len(self._writes)
 
-    def __init__(
-        self, maps: "PoolMaps", mapped: MappedPool, offset: int, length: int, read: bool
-    ):
-        self._maps = maps
-        self._mapped = mapped
-        self._offset = offset
-        self._length = length
-        self._read = read
-
-    def __buffer__(self, flags: int) -> memoryview:
-        mapped = self._mapped
-        with mapped.lock:
-            view = mapped.mapping.view(self._offset, self._length)
-            mapped.views += 1
-            if self._read:
-                mapped.read_views += 1
+    def view(self, offset: int, length: int, read: bool) -> memoryview:
+        """Create tensors directly from this view. Never call release() on it
+        or on views from another exporter backed by it.
+        """
+        backing = self.mapping.view(offset, length)
+        span = (ctypes.c_ubyte * length).from_buffer(backing)
+        view = memoryview(span).cast("B")
+        (self._reads if read else self._writes).add(view, span)
         return view
-
-    def __release_buffer__(self, view: memoryview) -> None:
-        view.release()
-        mapped = self._mapped
-        with mapped.lock:
-            mapped.views -= 1
-            if self._read:
-                mapped.read_views -= 1
-            close = mapped.retired and mapped.views == 0
-            if close:
-                mapped.retired = False
-        if close:
-            self._maps._close_later(mapped)
 
 
 class PoolMaps:
@@ -358,6 +393,8 @@ class PoolMaps:
             mapping.page_lock()
         mapped = MappedPool(info=info, node_epoch=node_epoch, mapping=mapping)
         with self._lock:
+            if not _TRACK_VIEWS:
+                _KEPT_UNTIL_EXIT.append(mapped)
             old = self._pools.get(info.pool_id)
             self._pools[info.pool_id] = mapped
             if old is not None:
@@ -407,15 +444,12 @@ class PoolMaps:
             raise LocationError(f"length {n} is not within the location")
         with self._lock:
             mapped = self.check(location)
-            if mapped.removing:
-                raise LocationError(f"pool {location.pool_id!r} is being unmapped")
             if node_epoch is not None and mapped.node_epoch != node_epoch:
                 raise StaleRunError(
                     f"pool {location.pool_id!r} is mapped for node run "
                     f"{mapped.node_epoch}, not {node_epoch}"
                 )
-            # Counted before the caller sees it
-            return memoryview(_PoolSlice(self, mapped, location.offset, n, read))
+            return mapped.view(location.offset, n, read)
 
     def get(self, pool_id: str) -> MappedPool | None:
         with self._lock:
@@ -430,9 +464,8 @@ class PoolMaps:
         with self._lock:
             for mapped in (*self._pools.values(), *self._detached):
                 if mapped.info.kind == PoolKind.CXL and mapped.node_epoch != node_epoch:
-                    with mapped.lock:
-                        if mapped.read_views:
-                            return True
+                    if mapped.read_views:
+                        return True
         return False
 
     def page_locked(self) -> bool:
@@ -449,13 +482,10 @@ class PoolMaps:
             mapped = self._pools.get(pool_id)
             if mapped is None or (expected is not None and mapped is not expected):
                 return True
-            with mapped.lock:
-                if mapped.views:
-                    return False
-                mapped.removing = True
+            if mapped.views:
+                return False
             del self._pools[pool_id]
-            self._detached.add(mapped)
-            self._queue_close(mapped)
+            self._detach(mapped)
         return True
 
     def remove_all(self) -> list[str]:
@@ -488,13 +518,15 @@ class PoolMaps:
         until the process ends, and wait up to ``timeout`` for the closes
         queued; RuntimeError if views are still held."""
         errors = []
-        for pool_id in self.pool_ids():
-            if pool_id in keep:
-                with self._lock:
-                    _KEPT_UNTIL_EXIT.append(self._pools.pop(pool_id))
-            elif not self.remove(pool_id):
-                errors.append(pool_id)
         with self._lock:
+            for pool_id, mapped in self._pools.items():
+                if pool_id in keep and _TRACK_VIEWS:
+                    _KEPT_UNTIL_EXIT.append(mapped)
+                else:
+                    if _TRACK_VIEWS and mapped.views:
+                        errors.append(pool_id)
+                    self._detach(mapped)
+            self._pools.clear()
             # Detached by a lost connection while a view is held, or queued
             # and not started: kept too, and no later view release closes it
             for mapped in list(self._detached):
@@ -506,8 +538,6 @@ class PoolMaps:
                     self._detached.discard(mapped)
                     if mapped in self._closes:
                         self._closes.remove(mapped)
-                    with mapped.lock:
-                        mapped.retired = False
                     _KEPT_UNTIL_EXIT.append(mapped)
             self._cv.notify_all()
         self.flush(timeout)
@@ -517,29 +547,20 @@ class PoolMaps:
             )
 
     def flush(self, timeout: float) -> bool:
-        """Whether every close queued so far ended within ``timeout``."""
+        """Wait for closes of mappings whose views have been released."""
         with self._cv:
             return self._cv.wait_for(
-                lambda: not self._closes and self._closing is None, timeout
+                lambda: self._closing is None and all(m.views for m in self._closes),
+                timeout,
             )
 
     def _detach(self, mapped: MappedPool) -> None:
         """Retire a mapping removed from _pools. Caller holds the lock."""
         self._detached.add(mapped)
-        with mapped.lock:
-            mapped.removing = True
-            if mapped.views:
-                mapped.retired = True
-                return
-        self._queue_close(mapped)
-
-    def _close_later(self, mapped: MappedPool) -> None:
-        with self._lock:
-            if mapped in self._detached:  # not kept meanwhile
-                self._queue_close(mapped)
-
-    def _queue_close(self, mapped: MappedPool) -> None:
-        """Caller holds the lock."""
+        if not _TRACK_VIEWS:
+            self._failed.add(mapped)
+            self._cv.notify_all()
+            return
         self._closes.append(mapped)
         if self._closer is None:
             self._closer = threading.Thread(
@@ -554,7 +575,12 @@ class PoolMaps:
                 if not self._closes:
                     self._closer = None  # a later close starts a new thread
                     return
-                mapped = self._closing = self._closes.popleft()
+                mapped = next((m for m in self._closes if not m.views), None)
+                if mapped is None:
+                    self._cv.wait(0.05)
+                    continue
+                self._closes.remove(mapped)
+                self._closing = mapped
             closed = True
             try:
                 # No view is left, so the unmap after the CUDA unregister works
@@ -573,8 +599,9 @@ class PoolMaps:
                 self._cv.notify_all()
 
     def views(self, pool_id: str) -> int:
-        mapped = self.get(pool_id)
-        return mapped.views if mapped else 0
+        with self._lock:
+            mapped = self._pools.get(pool_id)
+            return mapped.views if mapped else 0
 
 
 def _check_shape(info: PoolInfo) -> None:

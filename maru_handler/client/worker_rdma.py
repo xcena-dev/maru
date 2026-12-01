@@ -816,7 +816,8 @@ class WorkerRdma:
                 or self.closed
                 or agent is None
                 or agent.domain in self._retired_domains
-                or len(self._free) <= reserve
+                or not self._free
+                or len(self._writing) >= self.slot_count - reserve
             ):
                 return None
             slot = self._free.popleft()

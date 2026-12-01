@@ -3,6 +3,8 @@
 
 import os
 
+from maru_common.remote_protocol import DEFAULT_WRITER_SETUP_TIMEOUT_S
+
 from ..config_fields import (
     NodeConfigError,
     TierContext,
@@ -26,6 +28,11 @@ def parse(raw: dict, ctx: TierContext) -> dict:
     timeout = _number(raw, "timeout_s", ctx.what, 30)
     if timeout <= 0:
         raise NodeConfigError(f"{ctx.what}.timeout_s: must be positive")
+    setup_timeout = _number(
+        raw, "writer_setup_timeout_s", ctx.what, DEFAULT_WRITER_SETUP_TIMEOUT_S
+    )
+    if setup_timeout <= 0:
+        raise NodeConfigError(f"{ctx.what}.writer_setup_timeout_s: must be positive")
     write_hints = _bool(raw, "write_hints", ctx.what, False)
     wait_ms = raw.get("write_wait_ms", 50)
     if type(wait_ms) is not int or not 0 <= wait_ms <= 10_000:
@@ -52,6 +59,7 @@ def parse(raw: dict, ctx: TierContext) -> dict:
             "rdma_device": device,
             "key_file": os.path.expanduser(_str(raw, "key_file", ctx.what)),
             "timeout_s": timeout,
+            "writer_setup_timeout_s": setup_timeout,
             "write_hints": write_hints,
             "write_wait_ms": wait_ms,
             "staging_size": staging,
@@ -84,6 +92,7 @@ SPEC = TierSpec(
             "rdma_device",
             "key_file",
             "timeout_s",
+            "writer_setup_timeout_s",
             "write_hints",
             "write_wait_ms",
             "staging_size",
