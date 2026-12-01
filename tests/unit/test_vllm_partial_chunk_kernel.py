@@ -13,7 +13,7 @@ pytest.importorskip("vllm")
 
 import maru_kv_ops  # noqa: E402
 from tests.unit.vllm_connector_helpers import (  # noqa: E402
-    deferred_req_meta,
+    load_req_meta,
     make_worker,
 )
 
@@ -42,8 +42,8 @@ def _cpu_kernel(monkeypatch, worker, pages):
     ctx = (ops, None, None, BLOCK, HEAD, None)
     worker._packed_load_kernel_ctx = lambda layers, attn: ctx
     stream = Mock()
-    worker._load_stream = worker._deferred_stream = stream
-    worker._load_stream_device = worker._deferred_stream_device = torch.device("cpu")
+    worker._load_stream = worker._async_load_stream = stream
+    worker._load_stream_device = worker._async_load_stream_device = torch.device("cpu")
     worker._pin_slot_mapping_for_async_h2d = lambda slots: slots
     monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
@@ -52,7 +52,7 @@ def _cpu_kernel(monkeypatch, worker, pages):
     return kernel
 
 
-@pytest.mark.parametrize("path", ["deferred", "packed"])
+@pytest.mark.parametrize("path", ["async", "packed"])
 @pytest.mark.parametrize(
     "device,partial",
     [
@@ -79,7 +79,7 @@ def test_packed_load_uses_the_kernel_for_whole_chunks(
     else:
         kernel = Mock(wraps=maru_kv_ops.multi_layer_kv_transfer)
         monkeypatch.setattr(maru_kv_ops, "multi_layer_kv_transfer", kernel)
-        torch.cuda.synchronize()  # Pages are initialized before the deferred stream runs.
+        torch.cuda.synchronize()  # Pages are initialized before the async-load stream runs.
     inject = Mock(wraps=worker._inject_slab_layers)
     worker._inject_slab_layers = inject
 
@@ -87,17 +87,17 @@ def test_packed_load_uses_the_kernel_for_whole_chunks(
         2 * 2 * len(layers) * CHUNK * HEAD, dtype=torch.float32
     ).reshape(2, 2, len(layers), CHUNK, HEAD)
     infos = [SimpleNamespace(view=memoryview(slab.numpy())) for slab in slabs]
-    meta = deferred_req_meta(
+    meta = load_req_meta(
         token_ids=list(range(2 * CHUNK)),
         block_ids=BLOCK_ORDER[:-1] if partial else BLOCK_ORDER,
         num_matched_chunks=2,
-        deferred_load=path == "deferred",
+        async_load=path == "async",
     )
-    if path == "deferred":
+    if path == "async":
         worker._handler.batch_retrieve.return_value = infos
-        worker._deferred_load_job(meta, layers, pages[0].device)
+        worker._async_load_job(meta, layers, pages[0].device)
         assert not worker.take_failed_load_blocks()
-        worker._deferred_events[meta.req_id].synchronize()
+        worker._async_load_events[meta.req_id].synchronize()
         assert worker.get_finished_loading() == {meta.req_id}
     else:
         slots = worker._build_slot_mapping(meta.block_ids, 2 * CHUNK)
