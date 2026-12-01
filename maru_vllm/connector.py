@@ -27,7 +27,7 @@ import logging
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
@@ -8090,15 +8090,14 @@ class MaruWorkerConnector:
             # Its pointer table: uploaded on the caller's stream, read on the
             # load stream
             refs.append(kernel)
-        staged_chunks: dict[str, int] = {}
-        ahead_chunks: dict[str, int] = {}
+        request_counts: list[Counter[str]] = []
         copied_ahead: set[_CopyAhead] = set()
-        taken = 0
         with stream_ctx:
             for req_meta, num_chunks, slot_mapping, slab_infos in prepared_requests:
                 if self._stopped is not None:
                     break
-                taken += 1
+                chunks: Counter[str] = Counter()
+                request_counts.append(chunks)
                 try:
                     if use_stream:
                         slot_mapping = self._pin_slot_mapping_for_async_h2d(
@@ -8145,9 +8144,7 @@ class MaruWorkerConnector:
                             dma = stream is not None and self._node_mode
                             if dma or not slab_host.is_pinned():
                                 slab_src = slab_host.to(dev, non_blocking=True)
-                                staged_chunks[req_meta.req_id] = (
-                                    staged_chunks.get(req_meta.req_id, 0) + 1
-                                )
+                                chunks["staged"] += 1
                             refs.append(slab_src)
                             ops.multi_layer_kv_transfer(
                                 slab_src,
@@ -8161,6 +8158,7 @@ class MaruWorkerConnector:
                                 head_size=head_size,
                             )
                             refs.pop()
+                            chunks["kernel"] += 1
                         else:
                             # Fallback: per-layer slice -> inject (same slab).
                             if self._inject_slab_layers(
@@ -8174,9 +8172,8 @@ class MaruWorkerConnector:
                                 copied_ahead=copied_ahead,
                                 refs=refs,
                             ):
-                                ahead_chunks[req_meta.req_id] = (
-                                    ahead_chunks.get(req_meta.req_id, 0) + 1
-                                )
+                                chunks["copied_ahead"] += 1
+                            chunks["per_layer"] += 1
                 except Exception as e:
                     if self._stop_if_unconfirmed(e, refs, req_id=req_meta.req_id):
                         raise _UnconfirmedCopyError(self._stopped) from e
@@ -8210,16 +8207,21 @@ class MaruWorkerConnector:
             with self._deferred_lock:
                 self._deferred_done.update(ready)
 
-        for req_meta, num_chunks, _, _ in prepared_requests[:taken]:
-            staged = staged_chunks.get(req_meta.req_id, 0)
-            if kernel is None:
-                mode = "fallback"
-                if ahead_chunks.get(req_meta.req_id):
-                    mode += ", copied ahead"
-            elif staged:
-                mode = f"kernel, {staged} unpinned chunks staged"
-            else:
+        for (req_meta, num_chunks, _, _), chunks in zip(
+            prepared_requests, request_counts, strict=False
+        ):
+            if chunks["kernel"] and chunks["per_layer"]:
+                mode = f"kernel, {chunks['per_layer']} per layer"
+            elif chunks["kernel"]:
                 mode = "kernel"
+                if chunks["staged"]:
+                    mode += f", {chunks['staged']} chunks staged"
+            elif chunks["per_layer"]:
+                mode = "fallback"
+                if chunks["copied_ahead"]:
+                    mode += ", copied ahead"
+            else:
+                mode = "0 chunks placed"
             if not wait:
                 mode += ", queued"
             (logger.info if wait else logger.debug)(

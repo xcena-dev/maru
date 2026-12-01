@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Packed CXL loads place only the rows covered by the request's blocks."""
 
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -61,7 +62,7 @@ def _cpu_kernel(monkeypatch, worker, pages):
     ],
 )
 def test_packed_load_uses_the_kernel_for_whole_chunks(
-    monkeypatch, path, device, partial
+    monkeypatch, caplog, path, device, partial
 ):
     worker = make_worker(
         BLOCK, CHUNK, num_kv_heads=1, head_size=HEAD, kv_cache_layout="LBHNC"
@@ -100,7 +101,12 @@ def test_packed_load_uses_the_kernel_for_whole_chunks(
         assert worker.get_finished_loading() == {meta.req_id}
     else:
         slots = worker._build_slot_mapping(meta.block_ids, 2 * CHUNK)
-        assert worker._load_packed(layers, [(meta, 2, slots, infos)], None) == set()
+        with caplog.at_level(logging.INFO, logger="maru_vllm.connector"):
+            assert worker._load_packed(layers, [(meta, 2, slots, infos)], None) == set()
+        if partial:
+            assert (
+                "2 chunks (16 tokens) for req r1 (kernel, 1 per layer)" in caplog.text
+            )
 
     assert [call.args[2].numel() for call in kernel.call_args_list] == (
         [CHUNK] if partial else [CHUNK, CHUNK]
