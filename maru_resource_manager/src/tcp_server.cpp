@@ -539,6 +539,7 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
     };
     if (requestId == 0) return allocate();
 
+    const int runStatus = handler_.nodeRunStatus(nodeId, epoch);
     std::shared_ptr<PendingNodeAlloc> pending;
     bool first;
     {
@@ -549,16 +550,21 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
         first = inserted;
     }
     if (!first) {
-        const int runStatus = handler_.nodeRunStatus(nodeId, epoch);
-        if (runStatus == 0) return pending->reply.get();
+        int retryStatus = runStatus;
+        if (retryStatus == 0) {
+            const auto &response = pending->reply.get();
+            retryStatus = handler_.nodeRunStatus(nodeId, epoch);
+            if (retryStatus == 0) return response;
+        }
         AllocResp refusal{};
-        refusal.status = runStatus == -EINVAL ? -EINVAL : -ESTALE;
+        refusal.status = retryStatus == -EINVAL ? -EINVAL : -ESTALE;
         return serializeAllocResp(refusal, "", "");
     }
 
     CachedResponse cached;
-    auto response = handler_.nodeRunStatus(nodeId, epoch) == 0 && cacheFind(key, requestId, cached)
-                        ? std::move(cached.payload) : allocate();
+    const bool replay = runStatus == 0 && cacheFind(key, requestId, cached) &&
+                        handler_.nodeRunStatus(nodeId, epoch) == 0;
+    auto response = replay ? std::move(cached.payload) : allocate();
     {
         std::lock_guard<std::mutex> lock(nodeAllocMutex_);
         pending->result.set_value(response);

@@ -161,6 +161,7 @@ protected:
         EXPECT_NE(p, MAP_FAILED);
         return p;
     }
+    void expectStaleAllocRetry(bool joinsBeforeTakeover);
 };
 }  // namespace
 
@@ -400,7 +401,7 @@ TEST_F(ChunkRegionTest, OverlappingNodeAllocRetryUsesTheFirstGrant) {
     EXPECT_EQ(chunks->granted, std::vector<uint64_t>{1});
 }
 
-TEST_F(ChunkRegionTest, AnOldRunCannotJoinAnUnpublishedAllocationReply) {
+void ChunkRegionTest::expectStaleAllocRetry(bool joinsBeforeTakeover) {
     using namespace std::chrono_literals;
 
     auto pm = start();
@@ -424,13 +425,27 @@ TEST_F(ChunkRegionTest, AnOldRunCannotJoinAnUnpublishedAllocationReply) {
 
     EXPECT_EQ(started, std::future_status::ready);
     EXPECT_TRUE(waitUntil([&] { return pm->allocationCount() == 1; }));
+    std::future<std::vector<uint8_t>> retry;
+    if (joinsBeforeTakeover) {
+        retry = std::async(std::launch::async, allocate);
+        EXPECT_TRUE(waitUntil([&] { return TcpServerTestPeer::hasAllocRetry(server); }));
+    }
     EXPECT_EQ(claim(*pm, "e2").size(), 1u);
-    auto retry = std::async(std::launch::async, allocate);
-    const auto refused = retry.wait_for(5s);
+    if (!joinsBeforeTakeover) {
+        retry = std::async(std::launch::async, allocate);
+        EXPECT_EQ(retry.wait_for(5s), std::future_status::ready);
+    }
     cacheLock.unlock();
 
     EXPECT_EQ(allocHeader(original.get()).status, 0);
-    EXPECT_EQ(refused, std::future_status::ready);
     EXPECT_EQ(allocHeader(retry.get()).status, -ESTALE);
     EXPECT_EQ(chunks->granted, std::vector<uint64_t>{1});
+}
+
+TEST_F(ChunkRegionTest, AnOldRunCannotJoinAnUnpublishedAllocationReply) {
+    expectStaleAllocRetry(false);
+}
+
+TEST_F(ChunkRegionTest, AWaitingRetryCannotGetAnAllocationAfterItsRunEnds) {
+    expectStaleAllocRetry(true);
 }

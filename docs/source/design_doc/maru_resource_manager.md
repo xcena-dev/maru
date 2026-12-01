@@ -145,7 +145,8 @@ On some hosts another allocator already keeps the ledger of who owns which bytes
 
 **Restarts (ABI version 1).**
 - A plugin's chunks live as long as the RM process: when the RM exits, the allocator takes them back once nothing maps them.
-- The ledger still records chunk regions in the WAL, so their region IDs are never issued again. At the next start the RM drops them and ends the run of every node that owned one. That node's StorageService gets `-EKEYEXPIRED` at its next `NODE_RENEW` and claims the node again with a new run, and the node's `local_cxl` KV is then a miss.
+- The ledger still records chunk regions in the WAL, so their region IDs are never issued again. At the next start the RM drops their records and ends the current run of each node that still owned a chunk region. If all of a node's lost chunk regions were already freed and waiting for their last holds to drop, its current run continues.
+- The StorageService of an ended run gets `-EKEYEXPIRED` at its next `NODE_RENEW` and claims the node again with a new run. The node's `local_cxl` KV is then a miss.
 - A StorageService restart keeps the regions, as for DAX regions.
 - The ABI keeps room (`reserved`) for re-attaching chunks after an RM restart.
 
