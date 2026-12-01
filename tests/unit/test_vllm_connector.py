@@ -1709,7 +1709,7 @@ class TestPackedStoreLoadRoundtrip:
         assert not worker._unsound_kv_req_ids
 
     def test_an_async_load_failing_on_the_loader_thread_still_stores(self):
-        """The loader hands an async remote load's batches on as sync-load parts."""
+        """A failed batch of an async load does not stop storing its request."""
         worker = self._make_worker(self._source_caches())
         part = load_req_meta(
             token_ids=list(range(self.PROMPT)),
@@ -6025,7 +6025,7 @@ class TestAsyncLoadAdmissionFitsCache:
         # 17 blocks including lookahead, both fit the 67 usable blocks, so
         # Maru admits both. vLLM 0.31+ also reserves big's draft slots
         # itself and may hold small back on its own account.
-        assert sched._async_load_blocks.get("big") == 50
+        assert sched._resume_blocks_by_req.get("big") == 50
         assert not sched._admission_waiters
         assert requests[0].status == RequestStatus.WAITING_FOR_REMOTE_KVS
         if not hasattr(engine, "_spec_decode_step_blocks"):
@@ -6151,7 +6151,7 @@ class TestAsyncLoadAdmissionFitsCache:
         engine.schedule()
         assert "big" not in sched._last_match_result
         assert "big" not in sched._admission_waiters
-        assert "big" not in sched._async_load_blocks
+        assert "big" not in sched._resume_blocks_by_req
 
     def test_failed_load_asked_again_drops_its_old_room(self):
         # A failed load that invalidates the first block sends the request

@@ -2663,7 +2663,7 @@ class MaruSchedulerConnector:
         # Track the full prompt and lookahead until the request resumes. While
         # waiting for KV it holds only its prefix blocks. If the waiting requests
         # fill the cache, none can resume and free blocks for the others.
-        self._async_load_blocks: dict[str, int] = {}
+        self._resume_blocks_by_req: dict[str, int] = {}
         # Requests told to wait for room, oldest first, with the blocks they
         # need. Their room is kept ahead of later requests so a long prompt
         # is not passed over indefinitely. A request leaves once vLLM gives it
@@ -3294,7 +3294,7 @@ class MaruSchedulerConnector:
         """
         # vLLM asks only about a request that holds no async-load blocks. One
         # still on record had its load fail and its blocks freed.
-        self._async_load_blocks.pop(request.request_id, None)
+        self._resume_blocks_by_req.pop(request.request_id, None)
         # vLLM asks a waiting request again every step. Until the budget has
         # room for it, answer from the budget alone: no lookup, no hit log.
         if (
@@ -3352,7 +3352,7 @@ class MaruSchedulerConnector:
             return True
         req_id = request.request_id
         need = self._resume_blocks(request)
-        ahead = sum(n for r, n in self._async_load_blocks.items() if r != req_id)
+        ahead = sum(n for r, n in self._resume_blocks_by_req.items() if r != req_id)
         for waiter, blocks in self._admission_waiters.items():
             if waiter == req_id:
                 break
@@ -3541,7 +3541,7 @@ class MaruSchedulerConnector:
         if num_external_tokens <= 0:
             self._load_starts.pop(request.request_id, None)
             # The request was given its blocks to run: it waits no longer.
-            self._async_load_blocks.pop(request.request_id, None)
+            self._resume_blocks_by_req.pop(request.request_id, None)
             # Second call after an async load completed (extra blocks for
             # the tail). Packed layerwise overlap uses it as the scheduler-side
             # handoff: the next scheduled forward must activate the CXL views
@@ -3568,7 +3568,7 @@ class MaruSchedulerConnector:
             self._active_async_load_req_ids.add(request.request_id)
             self._awaiting_async_load_recv.add(request.request_id)
             if self._num_gpu_blocks is not None:
-                self._async_load_blocks[request.request_id] = self._resume_blocks(
+                self._resume_blocks_by_req[request.request_id] = self._resume_blocks(
                     request
                 )
             self._pending_async_loads[request.request_id] = (
@@ -3892,7 +3892,7 @@ class MaruSchedulerConnector:
             self._awaiting_async_load_recv.discard(rid)
             self._async_layerwise_waiting.discard(rid)
             self._async_layerwise_ready.discard(rid)
-            self._async_load_blocks.pop(rid, None)
+            self._resume_blocks_by_req.pop(rid, None)
             self._admission_waiters.pop(rid, None)
             self._last_match_result.pop(rid, None)
             self._maru_hits.pop(rid, None)
@@ -7007,6 +7007,10 @@ class MaruWorkerConnector:
                     )
                 failed = {req_meta.req_id}
             else:
+                # One batch of the async load, not a sync load. With
+                # async_load=False, _load_packed only copies it and does not
+                # report the load finished; the loader thread does that once
+                # every batch's copy has ended.
                 part = replace(
                     req_meta,
                     load_start_token=batch.lo,
@@ -7467,11 +7471,19 @@ class MaruWorkerConnector:
     def _note_failed_sync_load(self, req_meta: MaruReqMeta) -> None:
         """Stop storing a request whose sync load failed.
 
+        A sync load fills its request's KV in the step that computes it, so
+        after a failure the forward pass reads blocks the load never filled.
         An async load fails before its request computes anything, and vLLM
         recomputes the request, so what it stores afterwards is sound; a
-        layerwise-overlap activation records its own failures. The loader
-        thread hands an async remote load's batches to ``_load_packed`` as
-        sync-load parts, so in-flight async loads are told apart by id.
+        layerwise-overlap activation records its own failures.
+
+        The loader thread copies an async load in batches through
+        ``_load_packed``, the routine sync loads use. ``_load_packed`` reports
+        a request with ``async_load`` finished when it returns, so each batch
+        goes with ``async_load=False`` and the loader thread reports the load
+        once every batch's copy has ended. A failed batch thus looks like a
+        sync load here; its request's id, whose async load is in flight, tells
+        it apart.
         """
         if req_meta.is_store or req_meta.async_load:
             return

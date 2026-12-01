@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check that vLLM code, tests and docs use the current load terminology."""
+"""Check that docs and vLLM connector logs use the current load-mode names."""
 
 from __future__ import annotations
 
+import ast
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,13 +15,15 @@ ROOT = Path(__file__).resolve().parents[2]
 # Deprecated knob names users may still pass; they keep their spelling.
 ALLOWED_TOKENS = ("maru_enable_deferred_loading", "maru_enable_write_behind")
 
-
-def term(*words: str) -> str:
-    """Match any of ``words`` as a whole word, also inside snake_case names.
-
-    ``\\b`` treats ``_`` as part of a word, so it would miss ``_parked_blocks``.
-    """
-    return rf"(?<![a-z])(?:{'|'.join(words)})(?![a-z])"
+# The retired names of the two load modes, as docs and logs used them: "parked
+# load", "deferred-load", "inline remote loads", "deferred retrieve" and "loads
+# are parked". Words for a state or a timing ("a parked request", "deferred
+# free") are not mode names and pass.
+MODE_NAMES = (
+    r"(?<![a-z])(?:parked|deferred|inline)[ _-](?:[a-z]+[ _-])?"
+    r"(?:load(?:s|ed|ing|er)?|retriev(?:e|es|al))(?![a-z])"
+    r"|(?<![a-z])loads? (?:are|is|were|was|get|gets) (?:parked|deferred)(?![a-z])"
+)
 
 
 @dataclass(frozen=True)
@@ -33,19 +36,9 @@ class Rule:
 RULES: list[Rule] = [
     Rule(
         "async-load",
-        term(
-            r"(un)?park(s|ed|ing)?",
-            "deferred",
-            # "inline" plus at most one word before what it loads: "inline
-            # load", "inline_reader", "inline remote loads", "inline_node_copy".
-            r"inline[ _-](?:[a-z]+[ _-])?(?:loads?|loading|parts?|requests?"
-            r"|layerwise|roundtrips?|reads?|readers?|retriev(?:e|al)s?|cop(?:y|ies))",
-        ),
+        MODE_NAMES,
         (
             "maru_vllm/**/*.py",
-            "tests/unit/test_vllm_*.py",
-            "tests/unit/vllm_connector_helpers.py",
-            "tests/unit/test_ms_remote_sync_load.py",
             "docs/source/api_reference/config.md",
             "docs/source/design_doc/node_storage_service.md",
             "docs/source/design_doc/read_hints.md",
@@ -57,18 +50,53 @@ RULES: list[Rule] = [
 ]
 
 
+def _strings(source: str) -> list[tuple[int, str]]:
+    """The string literals of Python ``source``, with their line numbers.
+
+    Logs, errors and thread names are strings. Names, comments and docstrings
+    are for developers and are not checked.
+    """
+    tree = ast.parse(source)
+    docstrings = {
+        id(node.body[0].value)
+        for node in ast.walk(tree)
+        if isinstance(
+            node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        )
+        and node.body
+        and isinstance(node.body[0], ast.Expr)
+        and isinstance(node.body[0].value, ast.Constant)
+        and isinstance(node.body[0].value.value, str)
+    }
+    return [
+        (node.lineno, node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and id(node) not in docstrings
+    ]
+
+
+def _checked_text(path: Path) -> list[tuple[int, str]]:
+    """What readers see: every line of a doc, the strings of a Python file."""
+    text = path.read_text()
+    if path.suffix == ".py":
+        return _strings(text)
+    return list(enumerate(text.splitlines(), start=1))
+
+
 def _find_retired_terms(rule: Rule) -> list[str]:
     pattern = re.compile(rule.pattern, re.IGNORECASE)
     files = sorted({p for glob in rule.paths for p in ROOT.glob(glob) if p.is_file()})
     found = []
     for path in files:
-        if pattern.search(path.name):
+        if path.suffix != ".py" and pattern.search(path.name):
             found.append(str(path.relative_to(ROOT)))
-        for number, line in enumerate(path.read_text().splitlines(), start=1):
+        for number, text in _checked_text(path):
             for token in ALLOWED_TOKENS:
-                line = line.replace(token, "")
-            if pattern.search(line):
-                found.append(f"{path.relative_to(ROOT)}:{number}: {line.strip()}")
+                text = text.replace(token, "")
+            if pattern.search(text):
+                found.append(f"{path.relative_to(ROOT)}:{number}: {text.strip()}")
     return found
 
 
@@ -79,23 +107,19 @@ def _rule(name: str) -> re.Pattern[str]:
 @pytest.mark.parametrize(
     "text",
     [
-        "self._parked_blocks",
-        "def test_a_parked_load_runs",
-        "_admit_parked(",
-        "_note_failed_inline_load",
-        "def test_inline_loads_of_groups",
-        "test_vllm_inline_retrieve_failure.py",
-        "def test_inline_roundtrip_with_pin_states",
+        "Maru: TP=%d, so loads are parked (maru_async_load=true)",
+        "Maru deferred load failed for req %s: %s",
+        "Maru: %d inline load(s) without attention metadata; skipping",
+        "maru-deferred-load",
+        "Maru: deferred-loaded %d objects (%d chunks) for req %s",
+        "Maru deferred retrieve returned %d infos for %d keys",
+        "a failed inline load is reported after vLLM has scheduled",
+        "A parked load waits for its KV",
         "Inline CXL retrieval failures",
-        "self._deferred_lock",
-        "A parked request",
-        "def inline_reader(reads: list):",
-        "def test_an_inline_node_copy_cuda_error_stops",
-        "refuses_inline_remote_loads",
         "Inline connector loads use the worker's reader",
     ],
 )
-def test_async_load_rule_catches_retired_terms(text: str) -> None:
+def test_async_load_rule_catches_retired_mode_names(text: str) -> None:
     assert _rule("async-load").search(text)
 
 
@@ -107,10 +131,25 @@ def test_async_load_rule_catches_retired_terms(text: str) -> None:
         "an inline scale",
         "inline quantization scales",
         "pins released inline by a request",
+        "A parked request",
+        "the scheduler parked the request in WAITING_FOR_REMOTE_KVS",
+        "deferred free",
+        "deferred freeing",
+        "Maru: async load of %d chunks in %d batch(es)",
     ],
 )
 def test_async_load_rule_leaves_other_words_alone(text: str) -> None:
     assert not _rule("async-load").search(text)
+
+
+def test_python_files_are_checked_only_in_their_strings() -> None:
+    source = (
+        '"""A deferred load."""\n'
+        "# a parked load\n"
+        "parked_load = 1\n"
+        'logger.info("Maru: " "deferred load of %d chunks", 3)\n'
+    )
+    assert _strings(source) == [(4, "Maru: deferred load of %d chunks")]
 
 
 @pytest.mark.parametrize("rule", RULES, ids=lambda r: r.name)
