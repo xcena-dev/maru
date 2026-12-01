@@ -148,7 +148,7 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 | Store key | Default | Rule |
 |---|---|---|
 | `dram.size` | Required | At least one page; capacity uses whole pages |
-| `dram.hugepage` | `true` | Huge pages must be available; `false` uses ordinary pages |
+| `dram.hugepage` | `false` | Uses ordinary memfd pages by default. Set to `true` with huge pages reserved for the pool. |
 | `local_cxl.size` | Required to serve | Store size limit, at least `region_size`. The service requests regions up to this size. Whole regions can take usable capacity above it. |
 | `local_cxl.region_size` | `max(1GiB, ceil(size / 1024))`, rounded up to a multiple of `page_size` | At least one page and a multiple of `page_size` |
 | `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address |
