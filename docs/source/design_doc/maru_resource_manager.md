@@ -88,6 +88,8 @@ Instead of passing file descriptors via `SCM_RIGHTS` (which only works over UDS)
 
 A node region from a chunk provider has no device path. `NODE_ALLOC_RESP`, and each region of `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP`, mark it with access type `FD` (2; `NodeRegionInfo.accessType`, formerly a reserved zero) and an empty path. A process maps it through the fd that a successful `NODE_HOLD_RESP` carries (`SCM_RIGHTS`) on the Unix socket. Over TCP, `NODE_HOLD` of such a region answers `-EOPNOTSUPP` and records no hold, and `GET_ACCESS`, `HOLD` and `MAP_HOLD` answer `-EOPNOTSUPP` on either socket.
 
+Using provider regions for `local_cxl` requires FD mapping support in both StorageService and its workers.
+
 ### Client identity
 
 Requests that require owner tracking (`ALLOC_REQ`, `FREE_REQ`) include a `client_id` field in the payload (`hostname:pid` format). The server extracts the PID for allocation ownership and Reaper tracking.

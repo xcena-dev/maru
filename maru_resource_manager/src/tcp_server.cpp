@@ -523,6 +523,50 @@ void TcpServer::cacheInsert(const std::string &key, uint64_t requestId, uint16_t
     }
 }
 
+std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
+                                                const std::string &nodeId,
+                                                const std::string &epoch,
+                                                const std::string &daxPath,
+                                                const std::string &key, uint64_t requestId) {
+    auto allocate = [&] {
+        const auto result = handler_.handleNodeAlloc(req, nodeId, epoch, daxPath);
+        auto response = serializeAllocResp(result.resp, result.devicePath, result.deviceUuid);
+        if (result.resp.status != -EAGAIN) {
+            cacheInsert(key, requestId, static_cast<uint16_t>(MsgType::NODE_ALLOC_RESP),
+                        response.data(), response.size());
+        }
+        return response;
+    };
+    if (requestId == 0) return allocate();
+
+    std::shared_ptr<PendingNodeAlloc> pending;
+    bool first;
+    {
+        std::lock_guard<std::mutex> lock(nodeAllocMutex_);
+        auto [entry, inserted] = pendingNodeAllocs_.try_emplace(key);
+        if (inserted) entry->second = std::make_shared<PendingNodeAlloc>();
+        pending = entry->second;
+        first = inserted;
+    }
+    if (!first) {
+        const int runStatus = handler_.nodeRunStatus(nodeId, epoch);
+        if (runStatus == 0) return pending->reply.get();
+        AllocResp refusal{};
+        refusal.status = runStatus == -EINVAL ? -EINVAL : -ESTALE;
+        return serializeAllocResp(refusal, "", "");
+    }
+
+    CachedResponse cached;
+    auto response = handler_.nodeRunStatus(nodeId, epoch) == 0 && cacheFind(key, requestId, cached)
+                        ? std::move(cached.payload) : allocate();
+    {
+        std::lock_guard<std::mutex> lock(nodeAllocMutex_);
+        pending->result.set_value(response);
+        pendingNodeAllocs_.erase(key);
+    }
+    return response;
+}
+
 // =============================================================================
 // Request handling — processes a single request on the connection
 // =============================================================================
@@ -807,10 +851,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
                type == MsgType::NODE_FREE_REQ || type == MsgType::NODE_RENEW_REQ ||
                type == MsgType::NODE_RELEASE_REQ || type == MsgType::NODE_HOLD_REQ ||
                type == MsgType::NODE_HOLDS_REQ) {
-        // Node ID and epoch follow the fixed part (NODE_ALLOC: then the DAX
-        // path; NODE_HOLD: the holder and boot ID), then client_id and
-        // request id. Every response but NODE_HOLDS's (read only) is cached
-        // so that a retransmit is never applied twice.
         size_t fixedSize = sizeof(NodeReq);
         if (type == MsgType::NODE_ALLOC_REQ) {
             fixedSize = sizeof(NodeAllocReq);
@@ -886,6 +926,12 @@ bool TcpServer::handleOneRequest(int clientFd) {
         }
         uint64_t requestId = parseRequestId(payload, cidEnd);
         const std::string key = cacheKey(type, cid, requestId, nodeId, epoch);
+        if (type == MsgType::NODE_ALLOC_REQ) {
+            const auto response = nodeAllocResponse(allocReq, nodeId, epoch, daxPath,
+                                                    key, requestId);
+            return sendResp(clientFd, MsgType::NODE_ALLOC_RESP, response.data(),
+                            response.size()) == 0;
+        }
         const bool current = type == MsgType::NODE_RELEASE_REQ ||
                              handler_.nodeRunStatus(nodeId, epoch) == 0;
         CachedResponse cached;
@@ -909,10 +955,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
         bool cacheResponse = !replayFd;
         if (type == MsgType::NODE_CLAIM_REQ) {
             resp = handler_.handleNodeClaim(nodeId, epoch, cid);
-        } else if (type == MsgType::NODE_ALLOC_REQ) {
-            auto result = handler_.handleNodeAlloc(allocReq, nodeId, epoch, daxPath);
-            resp = serializeAllocResp(result.resp, result.devicePath, result.deviceUuid);
-            cacheResponse = result.resp.status != -EAGAIN;
         } else if (type == MsgType::NODE_FREE_REQ) {
             auto r = handler_.handleNodeFree(freeReq, nodeId, epoch);
             resp.assign(reinterpret_cast<uint8_t *>(&r), reinterpret_cast<uint8_t *>(&r + 1));

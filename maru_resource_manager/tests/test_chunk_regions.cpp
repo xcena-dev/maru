@@ -2,14 +2,62 @@
 
 #include <sys/mman.h>
 
+#include <cstring>
 #include <functional>
+#include <future>
 #include <memory>
+#include <thread>
 
 #include "chunk_source.h"
+#include "tcp_server.h"
+
+namespace maru {
+
+class TcpServerTestPeer {
+public:
+    static std::vector<uint8_t> alloc(TcpServer &server, const NodeAllocReq &request) {
+        return server.nodeAllocResponse(request, "n1", "e1", "", allocKey(), 1);
+    }
+
+    static bool hasAllocRetry(TcpServer &server) {
+        std::lock_guard<std::mutex> lock(server.nodeAllocMutex_);
+        const auto it = server.pendingNodeAllocs_.find(allocKey());
+        return it != server.pendingNodeAllocs_.end() && it->second.use_count() >= 3;
+    }
+
+    static std::unique_lock<std::mutex> lockCache(TcpServer &server) {
+        return std::unique_lock<std::mutex>(server.cacheMutex_);
+    }
+
+private:
+    static std::string allocKey() {
+        return TcpServer::cacheKey(MsgType::NODE_ALLOC_REQ, "test:1", 1, "n1", "e1");
+    }
+};
+
+}  // namespace maru
 
 namespace {
 const std::string kBoot = "11111111-1111-4111-8111-111111111111";
 constexpr uint64_t kGranule = 2ULL << 20;
+
+template <typename Predicate>
+bool waitUntil(Predicate ready) {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!ready()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(1ms);
+    }
+    return true;
+}
+
+AllocResp allocHeader(const std::vector<uint8_t> &reply) {
+    AllocResp header{};
+    EXPECT_GE(reply.size(), sizeof(header));
+    if (reply.size() >= sizeof(header)) std::memcpy(&header, reply.data(), sizeof(header));
+    return header;
+}
 
 struct FakeChunks {
     uint64_t nextId{1};
@@ -24,6 +72,7 @@ class FakeChunkSource : public ChunkSource {
 public:
     explicit FakeChunkSource(std::shared_ptr<FakeChunks> chunks) : chunks_(std::move(chunks)) {}
     int allocate(uint64_t size, Chunk &out) override {
+        std::lock_guard<std::mutex> lock(allocateMutex_);
         if (const auto during = std::exchange(chunks_->duringAllocate, {})) during();
         if (chunks_->failWith) return chunks_->failWith;
         if (size > kGranule) return -EINVAL;
@@ -46,6 +95,7 @@ public:
 private:
     const std::string path_{"fake"};
     std::shared_ptr<FakeChunks> chunks_;
+    std::mutex allocateMutex_;
 };
 
 class ChunkRegionTest : public HeaderRecoveryTest {
@@ -297,4 +347,90 @@ TEST_F(ChunkRegionTest, ARestartEndsTheRunAndNeverReusesItsRegionIds) {
             ASSERT_EQ(pm->checkpoint(), 0);
         }
     }
+}
+
+TEST_F(ChunkRegionTest, ARestartKeepsTheRunThatDidNotOwnTheDrainingChunk) {
+    auto pm = start();
+    ASSERT_TRUE(claim(*pm, "e1").empty());
+    const auto handle = alloc(*pm, "e1").handle;
+    UniqueFd fd;
+    ASSERT_EQ(hold(*pm, handle, "old-worker", true, fd), 0);
+    ASSERT_EQ(pm->nodeFree(handle, "n1", "e1"), 0);
+    ASSERT_TRUE(claim(*pm, "e2").empty());
+    EXPECT_EQ(PoolManagerTestPeer::holders(*pm, handle.regionId),
+              std::vector<std::string>{"old-worker"});
+    pm.reset();
+
+    pm = start();
+    EXPECT_EQ(pm->nodeRenew("n1", "e2"), 0);
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, handle.regionId).empty());
+    EXPECT_GT(alloc(*pm, "e2").handle.regionId, handle.regionId);
+}
+
+TEST_F(ChunkRegionTest, OverlappingNodeAllocRetryUsesTheFirstGrant) {
+    using namespace std::chrono_literals;
+
+    auto pm = start();
+    ASSERT_TRUE(claim(*pm, "e1").empty());
+    TcpServer server(*pm, "127.0.0.1", 0);
+    NodeAllocReq request{};
+    request.size = kGranule;
+    std::promise<void> entered;
+    std::promise<void> resume;
+    auto resumeAlloc = resume.get_future();
+    chunks->duringAllocate = [&] {
+        entered.set_value();
+        resumeAlloc.wait();
+    };
+
+    auto allocate = [&] { return TcpServerTestPeer::alloc(server, request); };
+    auto original = std::async(std::launch::async, allocate);
+    const auto started = entered.get_future().wait_for(5s);
+    auto retry = std::async(std::launch::async, allocate);
+    const bool shared = waitUntil([&] { return TcpServerTestPeer::hasAllocRetry(server); });
+    resume.set_value();
+
+    ASSERT_EQ(started, std::future_status::ready);
+    const auto firstReply = original.get();
+    EXPECT_EQ(retry.get(), firstReply);
+    EXPECT_TRUE(shared);
+    const auto header = allocHeader(firstReply);
+    EXPECT_EQ(header.status, 0);
+    EXPECT_NE(header.handle.regionId, 0u);
+    EXPECT_EQ(chunks->granted, std::vector<uint64_t>{1});
+}
+
+TEST_F(ChunkRegionTest, AnOldRunCannotJoinAnUnpublishedAllocationReply) {
+    using namespace std::chrono_literals;
+
+    auto pm = start();
+    ASSERT_TRUE(claim(*pm, "e1").empty());
+    TcpServer server(*pm, "127.0.0.1", 0);
+    NodeAllocReq request{};
+    request.size = kGranule;
+    std::promise<void> entered;
+    std::promise<void> resume;
+    auto resumeAlloc = resume.get_future();
+    chunks->duringAllocate = [&] {
+        entered.set_value();
+        resumeAlloc.wait();
+    };
+
+    auto allocate = [&] { return TcpServerTestPeer::alloc(server, request); };
+    auto original = std::async(std::launch::async, allocate);
+    const auto started = entered.get_future().wait_for(5s);
+    auto cacheLock = TcpServerTestPeer::lockCache(server);
+    resume.set_value();
+
+    EXPECT_EQ(started, std::future_status::ready);
+    EXPECT_TRUE(waitUntil([&] { return pm->allocationCount() == 1; }));
+    EXPECT_EQ(claim(*pm, "e2").size(), 1u);
+    auto retry = std::async(std::launch::async, allocate);
+    const auto refused = retry.wait_for(5s);
+    cacheLock.unlock();
+
+    EXPECT_EQ(allocHeader(original.get()).status, 0);
+    EXPECT_EQ(refused, std::future_status::ready);
+    EXPECT_EQ(allocHeader(retry.get()).status, -ESTALE);
+    EXPECT_EQ(chunks->granted, std::vector<uint64_t>{1});
 }

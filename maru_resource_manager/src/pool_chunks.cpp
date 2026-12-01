@@ -153,6 +153,7 @@ int PoolManager::dropChunkRegionsLocked(bool &dropped)
     {
         if (allocation.poolId != kChunkPoolId) continue;
         lost.push_back(id);
+        if (isDraining(id)) continue;
         const std::string nodeId = nodeIdOfOwner(allocation.clientId);
         auto it = nodes_.find(nodeId);
         if (it == nodes_.end() || it->second.epoch.empty() || it->second.releasing) continue;
