@@ -1,6 +1,6 @@
 # MaruResourceManager Architecture
 
-The `MaruResourceManager` is a server that manages physical CXL DAX device pools for the Maru system. It provides memory allocation, deallocation, and region handle issuance to clients via TCP RPC. It handles two device types — DEV_DAX (character devices) and FS_DAX (filesystem-backed DAX mounts) — and ensures durability through write-ahead logging and periodic checkpoints. A background reaper automatically reclaims leaked allocations from terminated client processes.
+The `MaruResourceManager` is a server that manages physical CXL DAX device pools for the Maru system. It provides memory allocation, deallocation, and region handle issuance to clients over TCP or a Unix socket. It handles two device types — DEV_DAX (character devices) and FS_DAX (filesystem-backed DAX mounts) — and ensures durability through write-ahead logging and periodic checkpoints. A background reaper automatically reclaims leaked allocations from terminated client processes.
 
 ## 1. Component Architecture
 
@@ -84,6 +84,10 @@ Instead of passing file descriptors via `SCM_RIGHTS` (which only works over UDS)
 | DEV_DAX | `/dev/dax0.0` | Real byte offset within device | Aligned allocation size |
 | FS_DAX | `/mnt/pmem0/maru_42.dat` | 0 (file per allocation) | File size |
 
+### Region fds
+
+A node region from a chunk provider has no device path. `NODE_ALLOC_RESP`, and each region of `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP`, mark it with access type `FD` (2; `NodeRegionInfo.accessType`, formerly a reserved zero) and an empty path. A process maps it through the fd that a successful `NODE_HOLD_RESP` carries (`SCM_RIGHTS`) on the Unix socket. Over TCP, `NODE_HOLD` of such a region answers `-EOPNOTSUPP` and records no hold, and `GET_ACCESS`, `HOLD` and `MAP_HOLD` answer `-EOPNOTSUPP` on either socket.
+
 ### Client identity
 
 Requests that require owner tracking (`ALLOC_REQ`, `FREE_REQ`) include a `client_id` field in the payload (`hostname:pid` format). The server extracts the PID for allocation ownership and Reaper tracking.
@@ -109,6 +113,43 @@ Each discovered CXL device becomes a **pool** with a sorted free list of extents
 For **DEV_DAX** pools, a single character device (`/dev/daxX.Y`) is shared by all allocations. The Handle's offset field contains the real byte offset within the device. For **FS_DAX** pools, each allocation creates a dedicated file (`<mountpoint>/maru_<regionId>.dat`) of the requested size, and the Handle's offset is always zero. The file is unlinked on free.
 
 All allocation sizes are rounded up to the pool's alignment boundary. For DEV_DAX, the alignment is read from the sysfs `align` attribute (typically 2 MiB). For FS_DAX, it is determined from the block device's logical block size, with a 2 MiB minimum.
+
+### Chunk provider plugins
+
+On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. With `--chunk-provider PATH`, the RM scans no DAX devices and takes its node regions from a plugin that asks that allocator.
+
+**Loading.**
+- `PATH` is the absolute path of a shared object that exports `maru_chunk_provider_v1()` (`maru_resource_manager/include/maru/chunk_provider.h`).
+- The RM runs as root, so the plugin is root code. The RM opens the file with `O_NOFOLLOW` and checks with `fstat` that it is a regular file, owned by root or by the RM's user, with no group or other write permission. It then loads that same open file through `/proc/self/fd/N`, so the file it checked is the file it loads.
+- It checks `abi_version` and `struct_size`, and calls `open()` with the `--chunk-provider-config` string, which only the plugin reads. Any failure stops the RM at start.
+- `open()` does not reach the backing allocator, so the RM starts while that allocator is still starting or restarting. Until the plugin reaches it, `NODE_ALLOC` answers `-EAGAIN`.
+
+**Regions.**
+- `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it a region of the chunk's size, of access type `FD` (no path; see "Region fds" in §2).
+- The plugin's errors reach the StorageService unchanged:
+
+  | Error | Meaning |
+  |---|---|
+  | `-EAGAIN` | nothing ready, or the allocator cannot be reached; try again later |
+  | `-ENOMEM` | no capacity left |
+  | `-EINVAL` | the size or another condition of the request cannot be met |
+  | `-ENODEV` | no pool to allocate from |
+  | `-EIO` | any other failure |
+
+- The RM keeps each chunk's fd for as long as the region lives and hands a copy to each `NODE_HOLD` on the Unix socket.
+- Once a region is freed and its last hold dropped, the RM closes its fd and the reaper calls `release()`. The plugin must not give a chunk's bytes to anyone else while any fd or mapping of it exists, so a worker that has not unmapped yet keeps valid memory.
+
+**Open files.** Each live chunk region, and each chunk waiting for release, keeps one open fd in the RM. At start the RM raises its soft open file limit to the hard one. It warns if that is below `max_chunks()` plus `--max-clients`; under systemd, raise `LimitNOFILE` then.
+
+**Restarts (ABI version 1).**
+- A plugin's chunks live as long as the RM process: when the RM exits, the allocator takes them back once nothing maps them.
+- The ledger still records chunk regions in the WAL, so their region IDs are never issued again. At the next start the RM drops them and ends the run of every node that owned one. That node's StorageService gets `-EKEYEXPIRED` at its next `NODE_RENEW` and claims the node again with a new run, and the node's `local_cxl` KV is then a miss.
+- A StorageService restart keeps the regions, as for DAX regions.
+- The ABI keeps room (`reserved`) for re-attaching chunks after an RM restart.
+
+**Status.** `maru-rm-ctl status` prints `chunk_provider=PATH` and then the plugin's `status()` lines. `allocations` prints `device=provider chunk=<id>` for each chunk region.
+
+**Testing.** `maru_resource_manager/tests/memfd_chunk_provider.cpp` is a provider over memfd chunks, built with the tests. Its config sets the capacity, makes the release of a mapped chunk wait as a real allocator would, and makes the allocator unreachable while a given file is absent.
 
 ---
 
@@ -177,9 +218,12 @@ The secret is generated on first start and persisted to the state directory. On 
 
 **PID reuse tracking:** The Reaper compares local process start times and uses a disconnect grace period for remote clients. This controls allocation ownership; valid handles may also be held by metadata services or readers. NIC registrations and mappings have the separate RM hold/draining lifetime described in §5.
 
-**Device permissions:** Since clients open device paths directly (instead of receiving FDs from the server), client processes must have read/write access to the CXL device files. Configure via `chmod` or group-based permissions.
+**Device permissions:** For path-backed DAX regions, clients open device paths directly and need read/write access to the CXL device files. Configure via `chmod` or group-based permissions.
 
 **Client Unix socket.** When enabled, the socket is mode 0600. With `--socket-group GROUP`, it is mode 0660 and owned by that group. The RM creates it privately and publishes it with the final permissions. A denied client gets an error naming `--socket-group`. Clients need search permission on the directories leading to the socket.
+
+- *Region fds.* With `--chunk-provider`, clients get chunk fds from the RM instead of opening a device file, so the RM decides who reaches the memory. Any process that can connect to the Unix socket can claim a node and receive its regions' read/write fds. The socket is therefore mode 0600 unless `--socket-group GROUP` names the group allowed in; it is then mode 0660 and owned by that group.
+- *Plugins.* The plugin runs as root inside the RM. See "Loading" above for the checks.
 
 ---
 
@@ -196,10 +240,12 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--num-workers`, `-w` | `32` | Worker thread pool size |
 | `--grace-period`, `-g` | `30` | Seconds to wait before reaping a disconnected remote client's allocations |
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
-| `--socket` | Off | Enable the client Unix socket at this path. Mode 0600 by default. |
+| `--socket` | Off in DAX mode. `<state-dir>/rm.sock` in provider mode. | Enable the client Unix socket at this path. Mode 0600 by default. |
 | `--socket-group` | (none) | Set the enabled client socket's group (name or gid) and mode 0660. With the socket off, the RM logs a warning. |
+| `--chunk-provider` | (none) | Take node regions from this chunk provider plugin instead of DAX devices, which are then not scanned |
+| `--chunk-provider-config` | (empty) | String passed to the plugin's `open()` |
 
-TCP and the admin socket start by default. Startup requires the client Unix socket when you set `--socket PATH`. Socket paths cannot contain line breaks.
+TCP and the admin socket start by default. Startup requires the client Unix socket when you set `--socket PATH` or run with a chunk provider. Socket paths cannot contain line breaks.
 
 Use an existing client socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on that directory and keeps a private `.maru-socket-locks` directory there. The state directory holds `admin.sock` and needs read permission for recovery.
 

@@ -55,7 +55,7 @@ from .types import (
     RetryableNodeError,
     StaleNodeEpochError,
 )
-from .uds_helpers import read_full, write_full
+from .uds_helpers import close_fds, read_full, read_full_with_fds, write_full
 
 logger = logging.getLogger(__name__)
 
@@ -83,6 +83,7 @@ _NOT_RETRYABLE = (
     -errno.EACCES,
     -errno.EPERM,
     -errno.ENOENT,
+    -errno.EOPNOTSUPP,
 )
 
 _UNIX_PREFIX = "unix:"
@@ -343,6 +344,13 @@ class MaruShmClient:
             self._sock = None
 
     def _rpc(self, msg_type: MsgType, payload: bytes) -> tuple[MsgHeader, bytes]:
+        hdr, resp, fds = self._rpc_with_fds(msg_type, payload)
+        close_fds(fds)
+        return hdr, resp
+
+    def _rpc_with_fds(
+        self, msg_type: MsgType, payload: bytes
+    ) -> tuple[MsgHeader, bytes, list[int]]:
         """Execute a single RPC: send request, receive response.
 
         Thread-safe: the entire send+recv cycle is serialized by _conn_lock.
@@ -351,23 +359,30 @@ class MaruShmClient:
         the server deduplicates by request_id and returns cached responses.
 
         Returns:
-            (response_header, response_payload)
+            Response header, payload, and any received fds, owned by the caller.
         """
         result = self._rpc_once(msg_type, payload)
-        if self._unhold_pending:
-            # The RM answers: drop the holds it could not be told to drop.
-            # Not while another thread maps or unmaps: that one flushes.
-            if self._hold_lock.acquire(blocking=False):
-                try:
-                    self._flush_unholds(force=self._unhold_forceable)
-                finally:
-                    self._hold_lock.release()
+        try:
+            if self._unhold_pending:
+                # The RM answers: drop the holds it could not be told to drop.
+                # Not while another thread maps or unmaps: that one flushes.
+                if self._hold_lock.acquire(blocking=False):
+                    try:
+                        self._flush_unholds(force=self._unhold_forceable)
+                    finally:
+                        self._hold_lock.release()
+        except BaseException:
+            close_fds(result[2])
+            raise
         return result
 
-    def _rpc_once(self, msg_type: MsgType, payload: bytes) -> tuple[MsgHeader, bytes]:
+    def _rpc_once(
+        self, msg_type: MsgType, payload: bytes
+    ) -> tuple[MsgHeader, bytes, list[int]]:
         for attempt in range(2):
             with self._conn_lock:
                 sock = self._ensure_conn()
+                fds: list[int] = []
                 try:
                     # Send
                     hdr = MsgHeader(msg_type=msg_type, payload_len=len(payload))
@@ -376,7 +391,10 @@ class MaruShmClient:
                         write_full(sock, payload)
 
                     # Receive
-                    resp_data = read_full(sock, HEADER_SIZE)
+                    if sock.family == socket.AF_UNIX:
+                        resp_data, fds = read_full_with_fds(sock, HEADER_SIZE)
+                    else:
+                        resp_data = read_full(sock, HEADER_SIZE)
                     resp_hdr = MsgHeader.unpack(resp_data)
                     if not resp_hdr.validate():
                         raise ConnectionError(
@@ -387,11 +405,12 @@ class MaruShmClient:
                     if resp_hdr.payload_len > 0:
                         resp_payload = read_full(sock, resp_hdr.payload_len)
 
-                    return resp_hdr, resp_payload
+                    return resp_hdr, resp_payload, fds
 
-                except (ConnectionError, OSError):
+                except BaseException as error:
+                    close_fds(fds)
                     self._close_conn()
-                    if attempt == 1:
+                    if attempt == 1 or not isinstance(error, OSError):
                         raise
 
     def _check_error(self, hdr: MsgHeader, payload: bytes, context: str) -> None:
@@ -820,6 +839,7 @@ class MaruShmClient:
             requested_size=resp.requested_size,
             dax_path=resp.dax_path,
             device_uuid=resp.device_uuid,
+            access_type=resp.access_type,
         )
 
     def node_free(self, node_id: str, node_epoch: str, handle: MaruHandle) -> None:
@@ -929,6 +949,8 @@ class MaruShmClient:
 
         Returns:
             The device path, device UUID, offset and length of the region.
+            On the Unix socket an FD region has an empty path and returns
+            ``map_fd`` at offset 0. The caller owns the fd and must close it.
 
         Raises:
             StaleNodeEpochError: if ``node_epoch`` is not the node's current run.
@@ -948,10 +970,34 @@ class MaruShmClient:
             client_id=self._client_id,
             request_id=_next_request_id(),
         )
-        hdr, payload = self._rpc(MsgType.NODE_HOLD_REQ, req.pack())
-        self._check_node_error(hdr, payload, "Node hold failed")
-        resp = GetAccessResp.unpack(payload)
-        self._check_node_status(resp.status, "Node hold failed", retryable=True)
+        fds: list[int] = []
+        if is_unix_rm_address(self._address):
+            hdr, payload, fds = self._rpc_with_fds(MsgType.NODE_HOLD_REQ, req.pack())
+        else:
+            hdr, payload = self._rpc(MsgType.NODE_HOLD_REQ, req.pack())
+        try:
+            self._check_node_error(hdr, payload, "Node hold failed")
+            resp = GetAccessResp.unpack(payload)
+            self._check_node_status(resp.status, "Node hold failed", retryable=True)
+            if hdr.msg_type != MsgType.NODE_HOLD_RESP:
+                raise RuntimeError("Node hold failed: unexpected response type")
+            if fds:
+                if (
+                    len(fds) != 1
+                    or resp.dax_path
+                    or resp.device_uuid
+                    or resp.offset != 0
+                    or resp.length != handle.length
+                ):
+                    raise RuntimeError(
+                        "Node hold failed: invalid FD region in the reply"
+                    )
+                resp.map_fd = fds[0]
+            elif not resp.dax_path:
+                raise RuntimeError("Node hold failed: missing region fd")
+        except BaseException:
+            close_fds(fds)
+            raise
         return resp
 
     def _check_node_error(self, hdr: MsgHeader, payload: bytes, context: str) -> None:

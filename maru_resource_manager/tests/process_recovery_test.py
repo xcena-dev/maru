@@ -7,8 +7,10 @@ The daemon must be the CMake test-only target, never an installed/live RM.
 import errno
 import fcntl
 import grp
+import mmap
 import os
 import resource
+import shutil
 import signal
 import socket
 import stat
@@ -96,6 +98,8 @@ class ProcessRecoveryTest(unittest.TestCase):
         deny_socket_probe=False,
         umask=-1,
         expect_tcp_bind=False,
+        chunk_provider=None,
+        chunk_provider_config=None,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -123,6 +127,12 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
         if deny_socket_probe:
             env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
+        env.pop("MARU_TEST_CHUNK_PROVIDER", None)
+        env.pop("MARU_TEST_CHUNK_PROVIDER_CONFIG", None)
+        if chunk_provider is not None:
+            env["MARU_TEST_CHUNK_PROVIDER"] = str(chunk_provider)
+        if chunk_provider_config is not None:
+            env["MARU_TEST_CHUNK_PROVIDER_CONFIG"] = chunk_provider_config
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)],
@@ -164,20 +174,27 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.connection.close()
         self.connection = None
 
-    def receive(self, size):
+    def receive(self, size, fds=None):
         data = bytearray()
         while len(data) < size:
-            part = self.connection.recv(size - len(data))
+            if fds is None:
+                part = self.connection.recv(size - len(data))
+            else:
+                part, received, flags, _ = socket.recv_fds(
+                    self.connection, size - len(data), 1
+                )
+                fds.extend(received)
+                self.assertFalse(flags & socket.MSG_CTRUNC)
             self.assertTrue(part, "RM closed the connection before responding")
             data.extend(part)
         return bytes(data)
 
-    def request(self, kind, payload=b"", expected_kind=None):
+    def request(self, kind, payload=b"", expected_kind=None, fds=None):
         self.connection.sendall(
             WIRE_HEADER.pack(0x4D415255, 2, kind, len(payload)) + payload
         )
         magic, version, response_kind, size = WIRE_HEADER.unpack(
-            self.receive(WIRE_HEADER.size)
+            self.receive(WIRE_HEADER.size, fds)
         )
         self.assertEqual((magic, version), (0x4D415255, 2))
         self.assertLess(size, 1 << 20)
@@ -668,14 +685,14 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertEqual(offset, len(response))
         return status, rm_id, lease_ms, regions
 
-    def node_alloc(self, node, epoch, request_id, status=0):
-        path = b"/dev/dax0.0"
+    def node_alloc(self, node, epoch, request_id, status=0, path=b"/dev/dax0.0"):
         response = self.node_request(
             19, node, epoch, request_id, struct.pack("<Q", ALIGN), path
         )
         self.assertEqual(struct.unpack_from("<i", response)[0], status)
         handle = HANDLE.unpack_from(response, 8)
         if status == 0:
+            self.assertEqual(struct.unpack_from("<I", response, 4)[0], 0 if path else 2)
             path_len = struct.unpack_from("<I", response, 48)[0]
             self.assertEqual(response[52 : 52 + path_len], path)
         return handle
@@ -683,6 +700,151 @@ class ProcessRecoveryTest(unittest.TestCase):
     def node_status(self, kind, node, epoch, request_id, head=b""):
         response = self.node_request(kind, node, epoch, request_id, head)
         return struct.unpack_from("<i", response)[0]
+
+    def install_test_provider(self, name="memfd_chunk_provider.so"):
+        destination = self.root / name
+        shutil.copyfile(DAEMON.with_name(name), destination)
+        destination.chmod(0o644)
+        return destination
+
+    def test_chunk_provider_backing_can_start_late(self):
+        plugin = self.install_test_provider()
+        backing = self.root / "backing"
+        self.start(chunk_provider=plugin, chunk_provider_config=f"backing={backing}")
+        self.assertEqual(self.stats(), {})
+        with (self.root / "dev/dax0.0").open("rb") as device:
+            self.assertEqual(device.read(8), b"\0" * 8)
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"chunk_provider={plugin}\nstate=down\n", output)
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc(b"node-a", b"e1", 2, -errno.EAGAIN, path=b"")
+        backing.touch()
+        self.node_alloc(b"node-a", b"e1", 2, path=b"")
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertIn("state=up\n", output)
+        code, output = self.ctl("allocations")
+        self.assertEqual(code, 0, output)
+        self.assertIn("device=provider chunk=1 ", output)
+        self.stop()
+
+    def test_chunk_provider_hold_and_delayed_release(self):
+        plugin = self.install_test_provider()
+        self.start(chunk_provider=plugin, chunk_provider_config="capacity=1,busy=1")
+        node, epoch, holder = b"node-a", b"e1", b"w1"
+        self.assertEqual(self.node_claim(node, epoch, 1)[0], 0)
+        handle = self.node_alloc(node, epoch, 2, path=b"")
+        me = (os.getpid(), self.pid_start(os.getpid()))
+        self.assertEqual(
+            self.node_hold(node, epoch, handle, holder, 3, *me)[0],
+            -errno.EOPNOTSUPP,
+        )
+        self.assertEqual(self.node_claim(node, epoch, 4)[3][0][-1], [])
+        holds = self.node_request(29, node, epoch, 5)
+        self.assertEqual(struct.unpack_from("<iI", holds), (0, 1))
+        self.assertEqual(struct.unpack_from("<I", holds, 8 + 52)[0], 2)
+        claim = self.node_request(17, node, epoch, 6)
+        rm_id_len = struct.unpack_from("<I", claim, 4)[0]
+        self.assertEqual(struct.unpack_from("<I", claim, 24 + rm_id_len + 52)[0], 2)
+
+        self.connection.close()
+        self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.connection.settimeout(REQUEST_S)
+        self.connection.connect(str(self.state / "rm.sock"))
+        fds = []
+
+        def close_fds():
+            while fds:
+                os.close(fds.pop())
+
+        self.addCleanup(close_fds)
+        status, reply = self.node_hold(node, epoch, handle, holder, 3, *me, fds=fds)
+        self.assertEqual(status, 0)
+        self.assertEqual(struct.unpack_from("<iIQQ", reply), (0, 0, 0, ALIGN))
+        self.assertEqual(len(fds), 1)
+        with mmap.mmap(fds[0], ALIGN, flags=mmap.MAP_SHARED) as view:
+            view[:7] = b"persist"
+            self.assertEqual(
+                self.node_hold(node, epoch, handle, holder, 3, *me, fds=fds)[0], 0
+            )
+            self.assertEqual(len(fds), 2)
+            self.assertEqual(os.pread(fds[1], 7, 0), b"persist")
+            close_fds()
+
+            self.assertEqual(
+                self.node_status(21, node, epoch, 7, HANDLE.pack(*handle)), 0
+            )
+            self.node_alloc(node, epoch, 8, -errno.ENOMEM, path=b"")
+            self.assertEqual(self.unhold(handle, holder, holder), 0)
+            self.assertEqual(
+                self.node_hold(node, epoch, handle, holder, 3, *me, fds=fds)[0],
+                -errno.ENOENT,
+            )
+            self.assertEqual(fds, [])
+            deadline = time.monotonic() + REQUEST_S
+            while True:
+                code, output = self.ctl("status")
+                self.assertEqual(code, 0, output)
+                if "busy_releases=1\n" in output:
+                    break
+                self.assertLess(time.monotonic(), deadline, output)
+                time.sleep(0.05)
+            self.node_alloc(node, epoch, 9, -errno.ENOMEM, path=b"")
+            self.assertEqual(view[:7], b"persist")
+        self.node_alloc(node, epoch, 10, path=b"")
+        self.stop()
+
+    def test_chunk_provider_recovery_persists_lost_regions(self):
+        plugin = self.install_test_provider()
+        node = b"node-a"
+        self.start(chunk_provider=plugin)
+        self.assertEqual(self.node_claim(node, b"e1", 1)[0], 0)
+        first = self.node_alloc(node, b"e1", 2, path=b"")
+        self.stop(signal.SIGKILL)
+
+        self.start(chunk_provider=plugin)
+        self.assertEqual(self.node_status(23, node, b"e1", 3), -errno.EKEYEXPIRED)
+        self.assertEqual(self.node_claim(node, b"e2", 4)[3], [])
+        self.checkpoint(0, first[0] + 1)
+        self.stop(signal.SIGKILL)
+
+        self.start(chunk_provider=plugin)
+        self.assertEqual(self.node_status(23, node, b"e2", 5), 0)
+        self.assertGreater(self.node_alloc(node, b"e2", 6, path=b"")[0], first[0])
+        self.stop()
+
+    def test_chunk_provider_refuses_unsafe_files_and_bad_plugins(self):
+        plugin = self.install_test_provider()
+        bad_abi = self.install_test_provider("memfd_chunk_provider_bad_abi.so")
+        symlink = self.root / "plugin-link.so"
+        symlink.symlink_to(plugin)
+        group_write = self.root / "plugin-group.so"
+        shutil.copyfile(plugin, group_write)
+        group_write.chmod(0o664)
+        other_write = self.root / "plugin-other.so"
+        shutil.copyfile(plugin, other_write)
+        other_write.chmod(0o646)
+        fifo = self.root / "plugin-fifo.so"
+        os.mkfifo(fifo)
+        for path, config, error in (
+            (symlink, None, "cannot open chunk provider"),
+            (group_write, None, "unsafe chunk provider file"),
+            (other_write, None, "unsafe chunk provider file"),
+            (fifo, None, "unsafe chunk provider file"),
+            (bad_abi, None, "invalid chunk provider ABI"),
+            (plugin, "capacity=0", "chunk provider open failed"),
+            ("relative.so", None, "--chunk-provider needs an absolute path"),
+            (None, "", "--chunk-provider-config requires --chunk-provider"),
+        ):
+            with self.subTest(path=path, config=config):
+                self.start(
+                    expected_failure=True,
+                    chunk_provider=path,
+                    chunk_provider_config=config,
+                )
+                self.assertIn(error, self.log.read_text())
+                self.assertFalse((self.state / "rm.sock").exists())
 
     def test_node_ownership_over_tcp(self):
         self.start()
@@ -856,7 +1018,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         return int(stat[stat.rindex(")") + 2 :].split()[19])
 
     def node_hold(
-        self, node, epoch, handle, holder, request_id, pid=2147483647, start=1
+        self, node, epoch, handle, holder, request_id, pid=2147483647, start=1, fds=None
     ):
         """A worker on this host, in this boot and pid namespace; by default
         one whose process is gone. Returns the status and the reply."""
@@ -874,7 +1036,7 @@ class ProcessRecoveryTest(unittest.TestCase):
             ns,
         )
         payload = fixed + node + epoch + holder + boot + self.client_id
-        response = self.request(27, payload + struct.pack("<Q", request_id))
+        response = self.request(27, payload + struct.pack("<Q", request_id), fds=fds)
         return struct.unpack_from("<i", response)[0], response
 
     def map_hold(self, handle, holder, pid=2147483647, start=1, expected_kind=None):

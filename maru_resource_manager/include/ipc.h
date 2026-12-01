@@ -13,6 +13,11 @@ static constexpr uint16_t kVersion = 2;
 enum class AccessType : uint32_t {
   LOCAL  = 0,   // client opens device path directly + mmap (current)
   REMOTE = 1,   // reserved: RDMA or software-based remote memory access
+  /// A node region backed by a provider chunk. It has no path: a process
+  /// maps it through the fd that NODE_HOLD_RESP carries (SCM_RIGHTS) on the
+  /// RM's Unix socket, from offset 0. GET_ACCESS, HOLD, MAP_HOLD and a
+  /// NODE_HOLD over TCP answer -EOPNOTSUPP for it.
+  FD     = 2,
 };
 
 enum class MsgType : uint16_t {
@@ -156,7 +161,10 @@ struct NodeFreeReq {
 /// A process maps a node's region. Followed by the node ID, epoch, holder
 /// (that process's name in this run) and boot ID bytes. pidStart is field 22 of
 /// /proc/<pid>/stat, pidNs the inode of /proc/<pid>/ns/pid. Answered with a
-/// GetAccessResp payload (NODE_HOLD_RESP), as HOLD.
+/// GetAccessResp payload (NODE_HOLD_RESP), as HOLD. For an AccessType::FD
+/// region the path is empty, the offset 0, and a successful reply on the
+/// RM's Unix socket carries one fd of the region (SCM_RIGHTS) that the
+/// process owns.
 struct NodeHoldReq {
   Handle handle;
   uint32_t nodeIdLen;
@@ -195,14 +203,15 @@ struct NodeClaimResp {
 };
 
 /// Followed by the device path bytes, the device UUID bytes (both empty
-/// while the region's pool is not served), then numHolders NodeHolderInfo.
+/// while the region's pool is not served, and for an AccessType::FD region),
+/// then numHolders NodeHolderInfo.
 struct NodeRegionInfo {
   Handle handle;
   uint64_t requestedSize;
   uint32_t pathLen;
   uint32_t uuidLen;
   uint32_t numHolders;
-  uint32_t reserved;
+  uint32_t accessType; // AccessType: LOCAL or FD
 };
 
 /// One hold of the region. Followed by the holder, node epoch, host and boot

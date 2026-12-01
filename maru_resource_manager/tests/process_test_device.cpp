@@ -83,6 +83,14 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back("--socket");
         args.push_back(fakeRoot + "/" + name);
     }
+    if (const char *path = std::getenv("MARU_TEST_CHUNK_PROVIDER")) {
+        args.push_back("--chunk-provider");
+        args.push_back(path);
+    }
+    if (const char *config = std::getenv("MARU_TEST_CHUNK_PROVIDER_CONFIG")) {
+        args.push_back("--chunk-provider-config");
+        args.push_back(config);
+    }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);

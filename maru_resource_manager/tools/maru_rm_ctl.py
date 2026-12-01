@@ -4,7 +4,7 @@
 Commands talk to the running RM over <state-dir>/admin.sock (root or the RM's
 own user only):
 
-  status                       pools, excluded devices, checkpoint state
+  status                       pools, excluded devices, checkpoint and provider status
   allocations [daxN.M]         live allocations, whether their owner runs,
                                and who holds them (a worker with its identity)
   exclude daxN.M               stop using a device for good (e.g. for ROOF);
@@ -156,7 +156,9 @@ def parser() -> argparse.ArgumentParser:
     )
     target.add_argument("--socket", help="admin socket path (overrides --state-dir)")
     commands = root.add_subparsers(dest="command", required=True)
-    commands.add_parser("status", help="show pools and excluded devices")
+    commands.add_parser(
+        "status", help="show pools, excluded devices and provider status"
+    )
     listing = commands.add_parser("allocations", help="list live allocations")
     listing.add_argument("device", nargs="?", type=device_name)
     exclude = commands.add_parser("exclude", help="stop using a device")
