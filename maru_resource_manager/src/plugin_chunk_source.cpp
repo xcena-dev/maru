@@ -1,5 +1,6 @@
 #include "plugin_chunk_source.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -8,27 +9,134 @@
 #include <cerrno>
 #include <cstring>
 #include <iterator>
+#include <string_view>
+#include <vector>
 
 #include "log.h"
 
 namespace maru {
 
-std::unique_ptr<PluginChunkSource> PluginChunkSource::load(const std::string &path,
-                                                          const std::string &config) {
-    std::unique_ptr<PluginChunkSource> plugin(new PluginChunkSource(path));
-    if (path.empty() || path.front() != '/') {
-        logf(LogLevel::Error, "chunk provider path must be absolute: %s", path.c_str());
+static bool trustedOwnerAndMode(const struct stat &st) {
+    return (st.st_uid == 0 || st.st_uid == ::geteuid()) && !(st.st_mode & (S_IWGRP | S_IWOTH));
+}
+
+static int providerFiles(DIR *directory, std::vector<std::string> &files) {
+    constexpr std::string_view suffix = ".so";
+    for (;;) {
+        errno = 0;
+        const auto *entry = ::readdir(directory);
+        if (!entry) return -errno;
+        const std::string_view name(entry->d_name);
+        if (name.size() >= suffix.size() && name.substr(name.size() - suffix.size()) == suffix)
+            files.emplace_back(name);
+    }
+}
+
+int PluginChunkSource::select(const std::string &directory, const std::string &name,
+                               const std::string &config, std::unique_ptr<ChunkSource> &out) {
+    out.reset();
+    if (name == "none") return 0;
+    if (name.find_first_of("/\r\n") != std::string::npos) {
+        logf(LogLevel::Error, "--chunk-provider needs a name without a path or line breaks");
+        return -EINVAL;
+    }
+
+    UniqueFd fd(::open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (!fd.valid()) {
+        const int error = errno;
+        if (error == ENOENT && name.empty()) return 0;
+        logf(LogLevel::Error, "cannot open chunk provider directory %s: %s",
+             directory.c_str(), std::strerror(error));
+        return -error;
+    }
+    struct stat st{};
+    if (::fstat(fd.get(), &st) != 0 || !S_ISDIR(st.st_mode) || !trustedOwnerAndMode(st)) {
+        logf(LogLevel::Error, "unsafe chunk provider directory type, owner or mode: %s",
+             directory.c_str());
+        return -EACCES;
+    }
+
+    const auto closeDirectory = [](DIR *dir) { ::closedir(dir); };
+    std::unique_ptr<DIR, decltype(closeDirectory)> entries(::fdopendir(fd.get()), closeDirectory);
+    if (!entries) {
+        const int error = errno;
+        logf(LogLevel::Error, "cannot read chunk provider directory %s: %s",
+             directory.c_str(), std::strerror(error));
+        return -error;
+    }
+    const int directoryFd = fd.release();
+    std::vector<std::string> files;
+    if (name.empty()) {
+        const int rc = providerFiles(entries.get(), files);
+        if (rc != 0) {
+            logf(LogLevel::Error, "cannot read chunk provider directory %s: %s",
+                 directory.c_str(), std::strerror(-rc));
+            return rc;
+        }
+        std::sort(files.begin(), files.end());
+    } else {
+        files.push_back(name + ".so");
+    }
+
+    // INTENTIONAL: a library may stay loaded after dlclose, so do not reuse its /proc/self/fd path during discovery.
+    std::vector<UniqueFd> probedFiles;
+    std::unique_ptr<PluginChunkSource> selected;
+    for (const auto &fileName : files) {
+        auto plugin = load(directoryFd, directory, fileName);
+        if (!plugin) return -EINVAL;
+        const int present = plugin->ops_->probe();
+        if (present < 0 || present > 1) {
+            logf(LogLevel::Error, "chunk provider probe failed for %s (status=%d)",
+                 plugin->path().c_str(), present);
+            return present < 0 ? present : -EINVAL;
+        }
+        if (present == 0) {
+            if (!name.empty()) {
+                logf(LogLevel::Error, "backing allocator is not installed for chunk provider %s",
+                     plugin->path().c_str());
+                return -ENODEV;
+            }
+            probedFiles.push_back(std::move(plugin->file_));
+            continue;
+        }
+        if (selected) {
+            logf(LogLevel::Error, "multiple chunk providers detected: %s and %s; select a name",
+                 selected->path().c_str(), plugin->path().c_str());
+            return -EEXIST;
+        }
+        selected = std::move(plugin);
+    }
+    if (!selected) return 0;
+    const int rc = selected->ops_->open(config.c_str(), &selected->context_);
+    if (rc != 0) {
+        logf(LogLevel::Error, "chunk provider open failed for %s (status=%d)",
+             selected->path().c_str(), rc);
+        return rc;
+    }
+    selected->opened_ = true;
+    logf(LogLevel::Info, "using chunk provider %s", selected->path().c_str());
+    out = std::move(selected);
+    return 0;
+}
+
+std::unique_ptr<PluginChunkSource> PluginChunkSource::load(int directoryFd,
+                                                          const std::string &directory,
+                                                          const std::string &fileName) {
+    if (fileName.find_first_of("\r\n") != std::string::npos) {
+        logf(LogLevel::Error, "chunk provider file name contains a line break");
         return nullptr;
     }
-    plugin->file_.reset(::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
+    const std::string path = directory + "/" + fileName;
+    std::unique_ptr<PluginChunkSource> plugin(new PluginChunkSource(path));
+    plugin->file_.reset(::openat(directoryFd, fileName.c_str(),
+                                 O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     struct stat st{};
     if (!plugin->file_.valid() || ::fstat(plugin->file_.get(), &st) != 0) {
         logf(LogLevel::Error, "cannot open chunk provider %s: %s",
              path.c_str(), std::strerror(errno));
         return nullptr;
     }
-    if (!S_ISREG(st.st_mode) || (st.st_uid != 0 && st.st_uid != ::geteuid()) ||
-        (st.st_mode & (S_IWGRP | S_IWOTH))) {
+    if (!S_ISREG(st.st_mode) || !trustedOwnerAndMode(st)) {
         logf(LogLevel::Error, "unsafe chunk provider file type, owner or mode: %s", path.c_str());
         return nullptr;
     }
@@ -43,15 +151,10 @@ std::unique_ptr<PluginChunkSource> PluginChunkSource::load(const std::string &pa
     const auto *ops = entry ? entry() : nullptr;
     if (!ops || ops->abi_version != MARU_CHUNK_PROVIDER_ABI_VERSION ||
         ops->struct_size < sizeof(*ops) || !ops->open || !ops->close || !ops->allocate ||
-        !ops->release || !ops->status || !ops->max_chunks ||
+        !ops->release || !ops->status || !ops->max_chunks || !ops->probe ||
         std::any_of(std::begin(ops->reserved), std::end(ops->reserved),
                     [](const void *slot) { return slot != nullptr; })) {
         logf(LogLevel::Error, "invalid chunk provider ABI or operations: %s", path.c_str());
-        return nullptr;
-    }
-    const int rc = ops->open(config.c_str(), &plugin->context_);
-    if (rc != 0) {
-        logf(LogLevel::Error, "chunk provider open failed for %s (status=%d)", path.c_str(), rc);
         return nullptr;
     }
     plugin->ops_ = ops;
@@ -59,7 +162,7 @@ std::unique_ptr<PluginChunkSource> PluginChunkSource::load(const std::string &pa
 }
 
 PluginChunkSource::~PluginChunkSource() {
-    if (ops_) ops_->close(context_);
+    if (opened_) ops_->close(context_);
     if (library_) ::dlclose(library_);
 }
 

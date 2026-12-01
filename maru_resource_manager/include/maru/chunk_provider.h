@@ -5,11 +5,11 @@
  * @brief ABI of a chunk provider plugin for the Maru resource manager.
  *
  * A chunk provider gives the resource manager (RM) memory from an allocator
- * outside Maru, one chunk at a time, as a file descriptor. The RM loads the
- * plugin given by `--chunk-provider PATH` and passes the string given by
- * `--chunk-provider-config` to open(). Each chunk becomes one node region of
- * access type FD; processes map it through the fd that NODE_HOLD returns on
- * the RM's Unix socket.
+ * outside Maru, one chunk at a time, as a file descriptor. At startup the RM
+ * looks for providers in its configured library directory. It uses probe()
+ * to find an installed backing allocator and calls open() on the selected
+ * provider. Each chunk becomes an FD node region. Processes map it through
+ * the fd that NODE_HOLD returns on the RM's Unix socket.
  *
  * The RM makes one call at a time per context, so a provider need not be
  * thread-safe. allocate() may block; the RM calls it without holding its own
@@ -51,6 +51,8 @@ typedef struct maru_chunk_provider_ops {
    * Does no I/O to the backing allocator: the RM has to start while that
    * allocator is still starting or restarting.
    *
+   * @param config Provider-specific override from `--chunk-provider-config`.
+   *               An empty string asks the provider to use its own settings.
    * @return 0, or -errno; the RM then refuses to start.
    */
   int (*open)(const char *config, void **ctx);
@@ -96,6 +98,15 @@ typedef struct maru_chunk_provider_ops {
    * file limit; 0 when not known yet (e.g. never connected).
    */
   uint64_t (*max_chunks)(void *ctx);
+
+  /**
+   * Check whether the backing allocator is installed on this host. May read
+   * local installation metadata. Do not connect to the allocator or check
+   * whether it is running.
+   *
+   * @return 1 if installed, 0 if absent, or -errno if the check failed.
+   */
+  int (*probe)(void);
 
   /** For re-attaching chunks after an RM restart. NULL in version 1. */
   void *reserved[4];

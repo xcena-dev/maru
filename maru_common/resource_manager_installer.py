@@ -146,6 +146,7 @@ def _do_install(args: argparse.Namespace) -> int:
         "-B",
         str(build_dir),
         "-DCMAKE_BUILD_TYPE=Release",
+        f"-DCMAKE_INSTALL_PREFIX={args.prefix}",
     ]
     _run(configure_cmd)
 

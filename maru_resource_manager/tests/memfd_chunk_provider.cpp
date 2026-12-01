@@ -119,6 +119,14 @@ uint64_t maxChunks(void *ctx) {
     return provider.connected ? provider.capacity : 0;
 }
 
+int probe() {
+#ifdef MARU_TEST_PROVIDER_PROBE_RESULT
+    return MARU_TEST_PROVIDER_PROBE_RESULT;
+#else
+    return 1;
+#endif
+}
+
 }  // namespace
 
 extern "C" const maru_chunk_provider_ops *maru_chunk_provider_v1() {
@@ -128,6 +136,7 @@ extern "C" const maru_chunk_provider_ops *maru_chunk_provider_v1() {
     constexpr uint32_t version = MARU_CHUNK_PROVIDER_ABI_VERSION;
 #endif
     static const maru_chunk_provider_ops ops{
-        version, sizeof(ops), openProvider, closeProvider, allocate, release, status, maxChunks, {}};
+        version, sizeof(ops), openProvider, closeProvider, allocate, release, status, maxChunks,
+        probe, {}};
     return &ops;
 }

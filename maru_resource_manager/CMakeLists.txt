@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
 
+set_source_files_properties(src/main.cpp PROPERTIES COMPILE_DEFINITIONS
+    "MARU_CHUNK_PROVIDER_DIRECTORY=\"${CMAKE_INSTALL_FULL_LIBDIR}/maru/chunk-providers\"")
+
 find_package(OpenSSL REQUIRED)
 
 add_executable(maru_resource_manager
@@ -140,17 +143,22 @@ if(MARU_BUILD_TESTS)
     # Real main, signals, TCP and persistence, with device paths redirected to
     # temporary files. This fixture executable is not an install target.
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
-    foreach(provider IN ITEMS memfd_chunk_provider memfd_chunk_provider_bad_abi)
+    set(TEST_CHUNK_PROVIDERS memfd_chunk_provider memfd_chunk_provider_bad_abi
+        memfd_chunk_provider_absent memfd_chunk_provider_probe_error)
+    foreach(provider IN LISTS TEST_CHUNK_PROVIDERS)
         add_library(${provider} MODULE tests/memfd_chunk_provider.cpp)
         set_target_properties(${provider} PROPERTIES PREFIX "")
         target_include_directories(${provider} PRIVATE include src)
         target_compile_options(${provider} PRIVATE -Wall -Wextra -Wpedantic)
     endforeach()
     target_compile_definitions(memfd_chunk_provider_bad_abi PRIVATE MARU_TEST_BAD_PROVIDER_ABI)
+    target_compile_definitions(memfd_chunk_provider_absent PRIVATE MARU_TEST_PROVIDER_PROBE_RESULT=0)
+    target_compile_definitions(memfd_chunk_provider_probe_error PRIVATE MARU_TEST_PROVIDER_PROBE_RESULT=-EIO)
+    target_link_options(memfd_chunk_provider_absent PRIVATE -Wl,-z,nodelete)
     add_executable(maru_rm_process_test_daemon
         src/main.cpp tests/process_test_device.cpp tests/fake_dax_fs.cpp
         tests/checkpoint_fault.cpp ${RM_LIB_SOURCES})
-    add_dependencies(maru_rm_process_test_daemon memfd_chunk_provider memfd_chunk_provider_bad_abi)
+    add_dependencies(maru_rm_process_test_daemon ${TEST_CHUNK_PROVIDERS})
     target_include_directories(maru_rm_process_test_daemon PRIVATE include src)
     target_compile_options(maru_rm_process_test_daemon PRIVATE -Wall -Wextra -Wpedantic)
     target_link_options(maru_rm_process_test_daemon PRIVATE

@@ -19,8 +19,8 @@
 
 #include "checkpoint_fault.h"
 #include "fake_dax_fs.h"
+#include "resource_manager_main.h"
 
-extern "C" int __real_main(int, char **);
 extern "C" int __real_bind(int, const struct sockaddr *, socklen_t);
 extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
 
@@ -83,9 +83,9 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back("--socket");
         args.push_back(fakeRoot + "/" + name);
     }
-    if (const char *path = std::getenv("MARU_TEST_CHUNK_PROVIDER")) {
+    if (const char *name = std::getenv("MARU_TEST_CHUNK_PROVIDER")) {
         args.push_back("--chunk-provider");
-        args.push_back(path);
+        args.push_back(name);
     }
     if (const char *config = std::getenv("MARU_TEST_CHUNK_PROVIDER_CONFIG")) {
         args.push_back("--chunk-provider-config");
@@ -94,7 +94,8 @@ extern "C" int __wrap_main(int, char **) {
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
-    return __real_main(static_cast<int>(args.size()), argv.data());
+    return maru::runResourceManager(static_cast<int>(args.size()), argv.data(),
+                                    fakeRoot + "/chunk-providers");
 }
 
 extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t size) {

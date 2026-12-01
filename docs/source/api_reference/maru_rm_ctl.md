@@ -43,7 +43,7 @@ A freed region stays out of use until its last hold ends. On the same boot, the 
 
 ## Reading `status`
 
-When the RM starts with `--chunk-provider`, `status` shows `chunk_provider=PATH` followed by the provider's own status lines. `state=down` means the provider has yet to connect to its backing allocator or cannot currently reach it. `allocations` shows each provider region as `device=provider chunk=<id>`.
+When the RM selects a chunk provider, `status` shows `chunk_provider=PATH` followed by the provider's own status lines. `state=down` means the provider has yet to connect to its backing allocator or cannot currently reach it. `allocations` shows each provider region as `device=provider chunk=<id>`.
 
 ```text
 pool=0 device=/dev/dax0.0 state=active total=1000725282816 free=1000723185664 allocations=1

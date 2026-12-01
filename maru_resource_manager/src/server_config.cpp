@@ -110,8 +110,8 @@ void printUsage(const char *prog) {
         "      --socket PATH         Enable the client Unix socket at PATH (mode 0600)\n"
         "                            Default: STATE_DIR/rm.sock with a provider, off otherwise.\n"
         "      --socket-group GROUP  Make the enabled socket mode 0660 and owned by GROUP (name or gid)\n"
-        "      --chunk-provider PATH Use this plugin for node regions and skip DAX discovery\n"
-        "      --chunk-provider-config STRING  Pass this string to the plugin (default: empty)\n"
+        "      --chunk-provider NAME Select NAME.so, or none for DAX (default: auto-detect)\n"
+        "      --chunk-provider-config STRING  Override the selected plugin's settings\n"
         "  -h, --help                Show this help\n",
         prog);
 }
@@ -169,7 +169,6 @@ static constexpr int kOptChunkProviderConfig = 1003;
 
 ServerConfig parseArgs(int argc, char **argv) {
     ServerConfig cfg;
-    bool providerConfigSet = false;
     static struct option longOpts[] = {
         {"host",         required_argument, nullptr, 'H'},
         {"port",         required_argument, nullptr, 'p'},
@@ -260,23 +259,17 @@ ServerConfig parseArgs(int argc, char **argv) {
             break;
         case kOptChunkProvider:
             cfg.chunkProvider = optarg;
-            if (cfg.chunkProvider.empty() || cfg.chunkProvider.front() != '/' ||
-                cfg.chunkProvider.find_first_of("\r\n") != std::string::npos) {
-                std::fprintf(stderr, "--chunk-provider needs an absolute path without line breaks\n");
+            if (cfg.chunkProvider.empty()) {
+                std::fprintf(stderr, "--chunk-provider needs a name or none\n");
                 std::exit(1);
             }
             break;
         case kOptChunkProviderConfig:
             cfg.chunkProviderConfig = optarg;
-            providerConfigSet = true;
             break;
         case 'h': printUsage(argv[0]); std::exit(0);
         default:  printUsage(argv[0]); std::exit(1);
         }
-    }
-    if (providerConfigSet && cfg.chunkProvider.empty()) {
-        std::fprintf(stderr, "--chunk-provider-config requires --chunk-provider\n");
-        std::exit(1);
     }
     if (cfg.socketPath.find_first_of("\r\n") != std::string::npos) {
         std::fprintf(stderr, "--socket path must not contain line breaks\n");

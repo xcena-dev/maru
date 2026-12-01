@@ -50,6 +50,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         (self.root / ".rm-test-fixture").touch()
         self.state = self.root / "state"
         self.state.mkdir(mode=0o755)
+        self.providers = self.root / "chunk-providers"
         self.sysfs = self.root / "sys/bus/dax/devices"
         self.sysfs.mkdir(parents=True)
         (self.root / "sys/class/block").mkdir(parents=True)
@@ -701,16 +702,25 @@ class ProcessRecoveryTest(unittest.TestCase):
         response = self.node_request(kind, node, epoch, request_id, head)
         return struct.unpack_from("<i", response)[0]
 
-    def install_test_provider(self, name="memfd_chunk_provider.so"):
-        destination = self.root / name
-        shutil.copyfile(DAEMON.with_name(name), destination)
+    def install_test_provider(self, module="memfd_chunk_provider.so", name=None):
+        self.providers.mkdir(mode=0o755, exist_ok=True)
+        destination = self.providers / (name or module)
+        shutil.copyfile(DAEMON.with_name(module), destination)
         destination.chmod(0o644)
         return destination
 
+    def assert_provider_refused(self, message, **options):
+        self.start(expected_failure=True, **options)
+        self.assertIn(message, self.log.read_text())
+        self.assertFalse((self.state / "rm.sock").exists())
+        with (self.root / "dev/dax0.0").open("rb") as device:
+            self.assertEqual(device.read(8), b"\0" * 8)
+
     def test_chunk_provider_backing_can_start_late(self):
-        plugin = self.install_test_provider()
+        self.install_test_provider("memfd_chunk_provider_absent.so", "a-absent.so")
+        plugin = self.install_test_provider(name="b-present.so")
         backing = self.root / "backing"
-        self.start(chunk_provider=plugin, chunk_provider_config=f"backing={backing}")
+        self.start(chunk_provider_config=f"backing={backing}")
         self.assertEqual(self.stats(), {})
         with (self.root / "dev/dax0.0").open("rb") as device:
             self.assertEqual(device.read(8), b"\0" * 8)
@@ -730,8 +740,8 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.stop()
 
     def test_chunk_provider_hold_and_delayed_release(self):
-        plugin = self.install_test_provider()
-        self.start(chunk_provider=plugin, chunk_provider_config="capacity=1,busy=1")
+        self.install_test_provider()
+        self.start(chunk_provider_config="capacity=1,busy=1")
         node, epoch, holder = b"node-a", b"e1", b"w1"
         self.assertEqual(self.node_claim(node, epoch, 1)[0], 0)
         handle = self.node_alloc(node, epoch, 2, path=b"")
@@ -796,55 +806,117 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.stop()
 
     def test_chunk_provider_recovery_persists_lost_regions(self):
-        plugin = self.install_test_provider()
+        self.install_test_provider()
         node = b"node-a"
-        self.start(chunk_provider=plugin)
+        self.start()
         self.assertEqual(self.node_claim(node, b"e1", 1)[0], 0)
         first = self.node_alloc(node, b"e1", 2, path=b"")
         self.stop(signal.SIGKILL)
 
-        self.start(chunk_provider=plugin)
+        self.start()
         self.assertEqual(self.node_status(23, node, b"e1", 3), -errno.EKEYEXPIRED)
         self.assertEqual(self.node_claim(node, b"e2", 4)[3], [])
         self.checkpoint(0, first[0] + 1)
         self.stop(signal.SIGKILL)
 
-        self.start(chunk_provider=plugin)
+        self.start()
         self.assertEqual(self.node_status(23, node, b"e2", 5), 0)
         self.assertGreater(self.node_alloc(node, b"e2", 6, path=b"")[0], first[0])
         self.stop()
 
     def test_chunk_provider_refuses_unsafe_files_and_bad_plugins(self):
-        plugin = self.install_test_provider()
-        bad_abi = self.install_test_provider("memfd_chunk_provider_bad_abi.so")
-        symlink = self.root / "plugin-link.so"
+        self.providers.mkdir(mode=0o755)
+        plugin = self.root / "safe.so"
+        shutil.copyfile(DAEMON.with_name("memfd_chunk_provider.so"), plugin)
+        plugin.chmod(0o644)
+        symlink = self.providers / "plugin-link.so"
         symlink.symlink_to(plugin)
-        group_write = self.root / "plugin-group.so"
-        shutil.copyfile(plugin, group_write)
-        group_write.chmod(0o664)
-        other_write = self.root / "plugin-other.so"
-        shutil.copyfile(plugin, other_write)
-        other_write.chmod(0o646)
-        fifo = self.root / "plugin-fifo.so"
+        self.assert_provider_refused("cannot open chunk provider")
+        symlink.unlink()
+        bad_mode = self.providers / "plugin-mode.so"
+        shutil.copyfile(plugin, bad_mode)
+        for mode in (0o664, 0o646):
+            with self.subTest(mode=oct(mode)):
+                bad_mode.chmod(mode)
+                self.assert_provider_refused("unsafe chunk provider file")
+        bad_mode.unlink()
+        fifo = self.providers / "plugin-fifo.so"
         os.mkfifo(fifo)
-        for path, config, error in (
-            (symlink, None, "cannot open chunk provider"),
-            (group_write, None, "unsafe chunk provider file"),
-            (other_write, None, "unsafe chunk provider file"),
-            (fifo, None, "unsafe chunk provider file"),
-            (bad_abi, None, "invalid chunk provider ABI"),
-            (plugin, "capacity=0", "chunk provider open failed"),
-            ("relative.so", None, "--chunk-provider needs an absolute path"),
-            (None, "", "--chunk-provider-config requires --chunk-provider"),
+        self.assert_provider_refused("unsafe chunk provider file")
+        fifo.unlink()
+        broken = self.providers / "broken.so"
+        broken.write_text("not a shared object")
+        broken.chmod(0o644)
+        self.assert_provider_refused("cannot load chunk provider")
+        broken.unlink()
+        bad_abi = self.install_test_provider("memfd_chunk_provider_bad_abi.so")
+        self.assert_provider_refused("invalid chunk provider ABI")
+        bad_abi.unlink()
+        self.install_test_provider()
+        self.assert_provider_refused(
+            "chunk provider open failed", chunk_provider_config="capacity=0"
+        )
+
+    def test_chunk_provider_no_match_uses_dax(self):
+        self.install_test_provider("memfd_chunk_provider_absent.so")
+        (self.providers / "README").write_text("ignored by discovery")
+        self.start(chunk_provider_config="capacity=0")
+        self.check_stats()
+        self.assertNotIn("chunk_provider=", self.ctl("status")[1])
+        self.stop()
+
+    def test_chunk_provider_rejects_multiple_matches(self):
+        self.install_test_provider(name="a.so")
+        self.install_test_provider(name="b.so")
+        self.assert_provider_refused("multiple chunk providers detected")
+
+    def test_chunk_provider_rejects_probe_error(self):
+        self.install_test_provider(name="a-present.so")
+        self.install_test_provider("memfd_chunk_provider_probe_error.so", "b-error.so")
+        self.assert_provider_refused("chunk provider probe failed")
+
+    def test_chunk_provider_rejects_unsafe_directory(self):
+        self.install_test_provider()
+        for mode in (0o775, 0o757):
+            with self.subTest(mode=oct(mode)):
+                self.providers.chmod(mode)
+                self.assert_provider_refused("unsafe chunk provider directory")
+        self.providers.chmod(0o755)
+        target = self.root / "provider-dir"
+        self.providers.rename(target)
+        self.providers.symlink_to(target, target_is_directory=True)
+        self.assert_provider_refused("cannot open chunk provider directory")
+
+    def test_chunk_provider_none_forces_dax(self):
+        self.install_test_provider()
+        self.providers.chmod(0o775)
+        self.start(chunk_provider="none")
+        self.check_stats()
+        self.assertNotIn("chunk_provider=", self.ctl("status")[1])
+        self.stop()
+
+    def test_chunk_provider_name_limits_discovery(self):
+        self.install_test_provider(name="a.so")
+        chosen = self.install_test_provider(name="b.so")
+        self.install_test_provider("memfd_chunk_provider_bad_abi.so")
+        self.start(chunk_provider="b")
+        self.assertEqual(self.stats(), {})
+        self.assertIn(f"chunk_provider={chosen}\n", self.ctl("status")[1])
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc(b"node-a", b"e1", 2, path=b"")
+        self.stop()
+
+    def test_chunk_provider_rejects_unavailable_name(self):
+        self.install_test_provider("memfd_chunk_provider_absent.so", "absent.so")
+        self.install_test_provider("memfd_chunk_provider_probe_error.so", "error.so")
+        for name, message in (
+            ("missing", "cannot open chunk provider"),
+            ("absent", "backing allocator is not installed"),
+            ("error", "chunk provider probe failed"),
+            (str(self.root / "provider.so"), "--chunk-provider needs a name"),
         ):
-            with self.subTest(path=path, config=config):
-                self.start(
-                    expected_failure=True,
-                    chunk_provider=path,
-                    chunk_provider_config=config,
-                )
-                self.assertIn(error, self.log.read_text())
-                self.assertFalse((self.state / "rm.sock").exists())
+            with self.subTest(name=name):
+                self.assert_provider_refused(message, chunk_provider=name)
 
     def test_node_ownership_over_tcp(self):
         self.start()

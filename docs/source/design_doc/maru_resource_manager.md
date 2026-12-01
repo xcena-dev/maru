@@ -118,13 +118,15 @@ All allocation sizes are rounded up to the pool's alignment boundary. For DEV_DA
 
 ### Chunk provider plugins
 
-On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. With `--chunk-provider PATH`, the RM scans no DAX devices and takes its node regions from a plugin that asks that allocator.
+On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects a chunk provider, it skips DAX discovery and gets its node regions from the provider.
 
 **Loading.**
-- `PATH` is the absolute path of a shared object that exports `maru_chunk_provider_v1()` (`maru_resource_manager/include/maru/chunk_provider.h`).
-- The RM runs as root, so the plugin is root code. The RM opens the file with `O_NOFOLLOW` and checks with `fstat` that it is a regular file, owned by root or by the RM's user, with no group or other write permission. It then loads that same open file through `/proc/self/fd/N`, so the file it checked is the file it loads.
-- It checks `abi_version` and `struct_size`, and calls `open()` with the `--chunk-provider-config` string, which only the plugin reads. Any failure stops the RM at start.
-- `open()` does not reach the backing allocator, so the RM starts while that allocator is still starting or restarting. Until the plugin reaches it, `NODE_ALLOC` answers `-EAGAIN`.
+- At startup the RM looks for `.so` files in `<libdir>/maru/chunk-providers/`. CMake sets `<libdir>` from the install prefix and library directory at build time. For a custom install location, set `CMAKE_INSTALL_PREFIX` or `CMAKE_INSTALL_LIBDIR` when configuring the build.
+- The plugin runs inside the RM with the RM's privileges. The RM opens the directory and each candidate with `O_NOFOLLOW`. It checks with `fstat` that the directory and regular files are owned by root or the RM's user, with group and other write permission disabled. It opens candidates relative to the checked directory fd and loads the checked file through `/proc/self/fd/N`.
+- Each plugin exports `maru_chunk_provider_v1()`; see `maru_resource_manager/include/maru/chunk_provider.h`. After checking the ABI and required callbacks, the RM calls `probe()` for each candidate. It reports whether the backing allocator is installed on this host (`1` or `0`) or returns `-errno` if the check fails. It checks installation independently of whether the allocator is running.
+- If exactly one provider reports an installed allocator, the RM selects it. With no match or a missing provider directory, the RM uses DAX. Multiple matches, an unsafe or unreadable directory, a candidate that fails to load, or a failed probe stop startup. The RM fails closed here because falling back to DAX could let two allocators hand out the same memory. Handler plugins supply optional hooks and can soft-fail.
+- `--chunk-provider=NAME` checks only `NAME.so` and requires its `probe()` to report an installed allocator. `--chunk-provider=none` skips discovery and forces DAX mode.
+- Only the selected provider gets an `open()` call. With no `--chunk-provider-config` override, the provider uses its own settings. `probe()` and `open()` leave connecting to `allocate()`, so the RM can start while its allocator is still starting or restarting. Until the plugin reaches it, `NODE_ALLOC` answers `-EAGAIN`.
 
 **Regions.**
 - `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it a region of the chunk's size, of access type `FD` (no path; see "Region fds" in §2).
@@ -173,7 +175,7 @@ Each pool also has a record, `pool_N.meta` (version 7), holding the device's UUI
 | Holds another pool's UUID, an unknown header version, a record from a newer resource manager, or a UUID another device also holds | Refused |
 | Formatted by ROOF, excluded, or not answering, or the pool records cannot be listed | Skipped (excluded devices are never opened) |
 
-An owner counts as gone only when it is a local process whose PID no longer exists, or one recorded in an earlier boot (the `boot_id=` line of `rm.conf`). Remote owners are never assumed gone by recovery. Startup exits only when the ledger itself cannot be trusted or the state directory cannot be written: an unreadable `global.meta`, WAL or excluded device list; pool records without `global.meta` (unless the WAL reaches back to region 1); one region ID claimed by two different records (possible only in a WAL in which a resource manager before #91 reused region IDs; stop every client, move the WAL aside and restart); a missing secret with live allocations. Devices are rejudged at every rescan (every 10 s and on SIGHUP), so a refused device whose last local owner exits starts over automatically.
+An owner counts as gone only when it is a local process whose PID no longer exists, or one recorded in an earlier boot (the `boot_id=` line of `rm.conf`). Remote owners are never assumed gone by recovery. Ledger recovery stops startup when it cannot trust the ledger or write the state directory: an unreadable `global.meta`, WAL or excluded device list; pool records without `global.meta` (unless the WAL reaches back to region 1); one region ID claimed by two different records (possible only in a WAL in which a resource manager before #91 reused region IDs; stop every client, move the WAL aside and restart); a missing secret with live allocations. Devices are rejudged at every rescan (every 10 s and on SIGHUP), so a refused device whose last local owner exits starts over automatically.
 
 **Identity tags.** The reserved area after the 32-byte header holds, every 256 bytes up to 2 MiB, a tag with the device UUID and its own offset. A region whose interleave members were swapped, reordered or reset keeps its header but no longer has consistent tags, and is treated as a changed layout.
 
@@ -225,8 +227,8 @@ The secret is generated on first start and persisted to the state directory. On 
 
 **Client Unix socket.** When enabled, the socket is mode 0600. With `--socket-group GROUP`, it is mode 0660 and owned by that group. The RM creates it privately and publishes it with the final permissions. A denied client gets an error naming `--socket-group`. Clients need search permission on the directories leading to the socket.
 
-- *Region fds.* With `--chunk-provider`, clients get chunk fds from the RM instead of opening a device file, so the RM decides who reaches the memory. Any process that can connect to the Unix socket can claim a node and receive its regions' read/write fds. The socket is therefore mode 0600 unless `--socket-group GROUP` names the group allowed in; it is then mode 0660 and owned by that group.
-- *Plugins.* The plugin runs as root inside the RM. See "Loading" above for the checks.
+- *Region fds.* In provider mode, the RM gives clients chunk fds and controls access to the memory. Any process that can connect to the Unix socket can claim a node and receive its regions' read/write fds. The socket is therefore mode 0600 unless `--socket-group GROUP` names the group allowed in; it is then mode 0660 and owned by that group.
+- *Plugins.* Plugins run with the RM's privileges. See "Loading" above for the checks.
 
 ---
 
@@ -245,8 +247,8 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
 | `--socket` | Off in DAX mode. `<state-dir>/rm.sock` in provider mode. | Enable the client Unix socket at this path. Mode 0600 by default. |
 | `--socket-group` | (none) | Set the enabled client socket's group (name or gid) and mode 0660. With the socket off, the RM logs a warning. |
-| `--chunk-provider` | (none) | Take node regions from this chunk provider plugin instead of DAX devices, which are then not scanned |
-| `--chunk-provider-config` | (empty) | String passed to the plugin's `open()` |
+| `--chunk-provider` | Automatic discovery | Select `NAME.so` by name, or use `none` to force DAX |
+| `--chunk-provider-config` | Plugin settings | Pass an override string to the selected plugin's `open()` |
 
 TCP and the admin socket start by default. Startup requires the client Unix socket when you set `--socket PATH` or run with a chunk provider. Socket paths cannot contain line breaks.
 

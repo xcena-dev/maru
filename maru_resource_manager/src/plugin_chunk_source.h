@@ -10,8 +10,8 @@ namespace maru {
 
 class PluginChunkSource final : public ChunkSource {
 public:
-    static std::unique_ptr<PluginChunkSource> load(const std::string &path,
-                                                   const std::string &config);
+    static int select(const std::string &directory, const std::string &name,
+                      const std::string &config, std::unique_ptr<ChunkSource> &out);
     ~PluginChunkSource() override;
 
     int allocate(uint64_t size, Chunk &out) override;
@@ -22,12 +22,16 @@ public:
 
 private:
     explicit PluginChunkSource(const std::string &path) : path_(path) {}
+    static std::unique_ptr<PluginChunkSource> load(int directoryFd,
+                                                   const std::string &directory,
+                                                   const std::string &fileName);
 
     const std::string path_;
     UniqueFd file_;
     void *library_{nullptr};
     const maru_chunk_provider_ops *ops_{nullptr};
     void *context_{nullptr};
+    bool opened_{false};
     std::mutex mutex_;
 };
 

@@ -15,6 +15,7 @@
 #include "plugin_chunk_source.h"
 #include "pool_manager.h"
 #include "reaper.h"
+#include "resource_manager_main.h"
 #include "server_config.h"
 #include "tcp_server.h"
 #include "util.h"
@@ -52,7 +53,7 @@ static void raiseOpenFileLimit(int maxClients, uint64_t maxChunks) {
     }
 }
 
-int main(int argc, char **argv) {
+int maru::runResourceManager(int argc, char **argv, const std::string &providerDirectory) {
     maru::ServerConfig cfg = maru::parseArgs(argc, argv);
     maru::setLogLevel(cfg.logLevel);
 
@@ -79,10 +80,9 @@ int main(int argc, char **argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
     std::unique_ptr<maru::ChunkSource> chunkSource;
-    if (!cfg.chunkProvider.empty()) {
-        chunkSource = maru::PluginChunkSource::load(cfg.chunkProvider, cfg.chunkProviderConfig);
-        if (!chunkSource) return 1;
-        raiseOpenFileLimit(cfg.maxClients, chunkSource->maxChunks());
+    if (maru::PluginChunkSource::select(providerDirectory, cfg.chunkProvider,
+                                        cfg.chunkProviderConfig, chunkSource) != 0) {
+        return 1;
     }
     const bool providerMode = chunkSource != nullptr;
     if (providerMode && cfg.socketPath.empty()) {
@@ -91,6 +91,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         cfg.socketPath = cfg.stateDir + "/rm.sock";
+    }
+    if (providerMode) {
+        raiseOpenFileLimit(cfg.maxClients, chunkSource->maxChunks());
     }
     if (maru::resolveSocketGroup(cfg) != 0) return 1;
 
@@ -200,4 +203,8 @@ int main(int argc, char **argv) {
     }
     maru::logf(maru::LogLevel::Info, "shutdown complete");
     return 0;
+}
+
+int main(int argc, char **argv) {
+    return maru::runResourceManager(argc, argv, MARU_CHUNK_PROVIDER_DIRECTORY);
 }
