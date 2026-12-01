@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -1062,6 +1063,17 @@ elif command == "reattach":
             staging.close()
 
 
+def request_ending_run(pair, worker, code, request):
+    """Read the operation result even if teardown closes the worker socket first."""
+    ledger = pair.gpu.store.ledger
+    with patch.object(ledger, "finish", wraps=ledger.finish) as finish:
+        worker.conn.submit(code, worker.stamp(request))
+        assert pair.gpu.wait_finished(5)
+    finish.assert_called_once()
+    _, _, response = finish.call_args.args
+    return response
+
+
 def test_reserve_reply_loss_cancels_by_sequence_and_keeps_the_gpu_run_closed(
     pair, monkeypatch
 ):
@@ -1084,13 +1096,18 @@ def test_reserve_reply_loss_cancels_by_sequence_and_keeps_the_gpu_run_closed(
 
     monkeypatch.setattr(connection, "call", lose)
     monkeypatch.setattr(connection, "submit", record)
-    assert worker.credit(PAGE).credits == []
+    result = request_ending_run(
+        pair,
+        worker,
+        NodeMessageType.CREDIT,
+        CreditRequest(PLACEHOLDER_OP, "session", PAGE),
+    )
+    assert result.credits == []
     assert seen
     assert any(
         code == RemoteMessageType.CANCEL and request.reserve_seq == seen[0]
         for code, request in sent
     )
-    wait_until(lambda: pair.gpu.wait_finished(0))
     assert not pair.gpu.store._credits
     wait_until(lambda: pair.memory.pools.bytes_in(PageState.CREDITED) == 0)
 
@@ -1365,9 +1382,10 @@ def test_unknown_credit_waits_for_fence_success(pair, monkeypatch, failure):
     credit = grant.credits[0]
     domain = grant.write_agent.domain
     called = []
-    call = service.remote.call
+    connection = service.remote.connection
+    call = connection.call
 
-    def unconfirmed(code, request, **kwargs):
+    def unconfirmed(code, request, timeout):
         if code == RemoteMessageType.FENCE_DOMAIN:
             called.append((request.domain, set(service._credits)))
             if failure == "timeout":
@@ -1375,9 +1393,9 @@ def test_unknown_credit_waits_for_fence_success(pair, monkeypatch, failure):
             from maru_common.remote_protocol import FenceDomainResponse, FenceResult
 
             return FenceDomainResponse(Status.OK, result=FenceResult.FAILURE)
-        return call(code, request, **kwargs)
+        return call(code, request, timeout)
 
-    monkeypatch.setattr(service.remote, "call", unconfirmed)
+    monkeypatch.setattr(connection, "call", unconfirmed)
     req = WriteDoneRequest(
         PLACEHOLDER_OP,
         [
@@ -1386,7 +1404,7 @@ def test_unknown_credit_waits_for_fence_success(pair, monkeypatch, failure):
             )
         ],
     )
-    result = first.request(NodeMessageType.WRITE_DONE, first.stamp(req))
+    result = request_ending_run(pair, first, NodeMessageType.WRITE_DONE, req)
     assert result.items[0].result == ItemResult.OK
     assert called == [(domain, set(grant.credits))]
     assert set(service._credits) == set(grant.credits)
@@ -1877,10 +1895,11 @@ def test_mixed_write_done_keeps_rejected_credit_until_fenced(
         )
         expected.append(ItemResult.ADDED)
         retained.remove(grant.credits[2])
-    result = worker.request(
-        NodeMessageType.WRITE_DONE,
-        worker.stamp(WriteDoneRequest(PLACEHOLDER_OP, items)),
-    )
+    request = WriteDoneRequest(PLACEHOLDER_OP, items)
+    if fence_fails:
+        result = request_ending_run(pair, worker, NodeMessageType.WRITE_DONE, request)
+    else:
+        result = worker.request(NodeMessageType.WRITE_DONE, worker.stamp(request))
     assert [outcome.result for outcome in result.items] == expected
     assert before == [(retained, len(retained) * PAGE)]
     assert set(service._credits) == (retained if fence_fails else set())
