@@ -13,6 +13,9 @@
 namespace maru {
 class PoolManagerTestPeer {
 public:
+    static std::mutex::native_handle_type stateMutex(PoolManager &pm) {
+        return pm.mu_.native_handle();
+    }
     static void closeChunkFd(PoolManager &pm, uint64_t regionId) {
         std::lock_guard<std::mutex> lock(pm.mu_);
         pm.chunks_.at(regionId).fd.reset();

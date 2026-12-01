@@ -131,7 +131,8 @@ if(MARU_BUILD_TESTS)
         tests/checkpoint_fault.cpp ${RM_LIB_SOURCES})
     target_include_directories(maru_rm_recovery_tests PRIVATE include src)
     target_compile_options(maru_rm_recovery_tests PRIVATE -Wall -Wextra -Wpedantic)
-    target_link_options(maru_rm_recovery_tests PRIVATE ${TEST_SYSCALL_WRAPS})
+    target_link_options(maru_rm_recovery_tests PRIVATE ${TEST_SYSCALL_WRAPS}
+        -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_unlock)
     target_link_libraries(maru_rm_recovery_tests PRIVATE GTest::gtest_main pthread
         OpenSSL::Crypto ${CMAKE_DL_LIBS})
     gtest_discover_tests(maru_rm_recovery_tests)

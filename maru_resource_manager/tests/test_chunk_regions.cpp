@@ -1,5 +1,6 @@
 #include "recovery_fixture.h"
 
+#include <pthread.h>
 #include <sys/mman.h>
 
 #include <cstring>
@@ -7,9 +8,45 @@
 #include <future>
 #include <memory>
 #include <thread>
+#include <utility>
 
 #include "chunk_source.h"
 #include "tcp_server.h"
+
+namespace {
+
+enum class MutexEvent { BeforeLock, AfterUnlock };
+
+struct MutexProbe {
+    pthread_mutex_t *mutex{nullptr};
+    MutexEvent event{MutexEvent::BeforeLock};
+    std::promise<void> *reached{nullptr};
+};
+
+thread_local MutexProbe mutexProbe;
+
+void signalMutexEvent(pthread_mutex_t *mutex, MutexEvent event) {
+    if (mutexProbe.reached && mutexProbe.mutex == mutex && mutexProbe.event == event) {
+        auto *reached = std::exchange(mutexProbe.reached, nullptr);
+        reached->set_value();
+    }
+}
+
+}  // namespace
+
+extern "C" int __real_pthread_mutex_lock(pthread_mutex_t *mutex);
+extern "C" int __real_pthread_mutex_unlock(pthread_mutex_t *mutex);
+
+extern "C" int __wrap_pthread_mutex_lock(pthread_mutex_t *mutex) {
+    signalMutexEvent(mutex, MutexEvent::BeforeLock);
+    return __real_pthread_mutex_lock(mutex);
+}
+
+extern "C" int __wrap_pthread_mutex_unlock(pthread_mutex_t *mutex) {
+    const int rc = __real_pthread_mutex_unlock(mutex);
+    if (rc == 0) signalMutexEvent(mutex, MutexEvent::AfterUnlock);
+    return rc;
+}
 
 namespace maru {
 
@@ -429,10 +466,16 @@ void ChunkRegionTest::expectStaleAllocRetry(bool joinsBeforeTakeover) {
 
     EXPECT_EQ(started, std::future_status::ready);
     EXPECT_TRUE(waitUntil([&] { return pm->allocationCount() == 1; }));
+    std::promise<void> runStatusRead;
     std::future<std::vector<uint8_t>> retry;
     if (joinsBeforeTakeover) {
-        retry = std::async(std::launch::async, allocate);
-        EXPECT_TRUE(waitUntil([&] { return TcpServerTestPeer::hasAllocRetry(server); }));
+        auto read = runStatusRead.get_future();
+        retry = std::async(std::launch::async, [&] {
+            mutexProbe = {PoolManagerTestPeer::stateMutex(*pm), MutexEvent::AfterUnlock,
+                          &runStatusRead};
+            return allocate();
+        });
+        EXPECT_EQ(read.wait_for(5s), std::future_status::ready);
     }
     EXPECT_EQ(claim(*pm, "e2").size(), 1u);
     if (!joinsBeforeTakeover) {
@@ -474,12 +517,14 @@ TEST_F(ChunkRegionTest, ARetryChecksItsRunAfterLookingUpThePendingAllocation) {
     auto original = std::async(std::launch::async, allocate);
     const auto providerStarted = providerEntered.get_future().wait_for(5s);
     auto pendingLock = TcpServerTestPeer::lockPendingAllocs(server);
-    std::promise<void> retryEntered;
+    auto *pendingMutex = pendingLock.mutex()->native_handle();
+    std::promise<void> pendingLookupStarted;
+    auto lookupStarted = pendingLookupStarted.get_future();
     auto retry = std::async(std::launch::async, [&] {
-        retryEntered.set_value();
+        mutexProbe = {pendingMutex, MutexEvent::BeforeLock, &pendingLookupStarted};
         return allocate();
     });
-    EXPECT_EQ(retryEntered.get_future().wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(lookupStarted.wait_for(5s), std::future_status::ready);
     EXPECT_TRUE(claim(*pm, "e2").empty());
     pendingLock.unlock();
     const auto retryFinished = retry.wait_for(5s);
