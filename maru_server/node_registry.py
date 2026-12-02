@@ -423,6 +423,8 @@ class NodeRegistry:
             return "pool_generation starts at 1"
         if info.page_size <= 0 or info.capacity < info.page_size:
             return "needs page_size > 0 and capacity >= page_size"
+        if POOL_KINDS[info.kind].service_io:
+            return "service I/O pools are not served"
         if info.kind == PoolKind.DRAM:
             expected = f"dram:{req.node_id}:{req.node_epoch}"
         else:

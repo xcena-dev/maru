@@ -73,6 +73,7 @@ class PoolKind(StrEnum):
 
     DRAM = "dram"
     CXL = "cxl"
+    SSD = "ssd"
 
     @classmethod
     def _missing_(cls, value):
@@ -92,11 +93,17 @@ class KindTraits:
     remote_rank: int
     run_scoped: bool
     rm_region: bool
+    service_io: bool = False
+
+    @property
+    def gives_credit(self) -> bool:
+        return self.mappable or self.service_io
 
 
 POOL_KINDS = {
     PoolKind.DRAM: KindTraits(True, 0, 2, True, False),
     PoolKind.CXL: KindTraits(True, 1, 2, False, True),
+    PoolKind.SSD: KindTraits(False, 3, 4, False, False, True),
 }
 
 
@@ -247,6 +254,7 @@ class PoolInfo:
     device_id: str | None = None
     # CXL only; fields that do not apply to a pool are None
     visibility: Visibility | None = None
+    path: str | None = None
 
 
 @dataclass(frozen=True)
