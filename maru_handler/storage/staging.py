@@ -3,8 +3,12 @@
 
 from __future__ import annotations
 
+import ctypes
+import fcntl
 import logging
 import mmap
+import os
+import sys
 import threading
 from collections import deque
 
@@ -105,16 +109,7 @@ class StagingBuffer:
 
     def close(self) -> bool:
         """Return whether the mapping was released before returning."""
-        if self.cuda_registered:
-            import torch
-
-            from maru_handler.memory.mapper import _clear_cuda_sticky_error, _cuda_rc
-
-            rc = _cuda_rc(torch.cuda.cudart().cudaHostUnregister(self.address))
-            if rc != 0:
-                _clear_cuda_sticky_error()
-                raise RuntimeError(f"cudaHostUnregister of worker staging failed: {rc}")
-            self.cuda_registered = False
+        self.cuda_unregister(self.address)
         if self._mapping is None:
             return False
         self._view.release()
@@ -126,3 +121,100 @@ class StagingBuffer:
             self._mapping = None
             return False
         return True
+
+    def cuda_unregister(self, address):
+        if self.cuda_registered:
+            import torch
+
+            from maru_handler.memory.mapper import _clear_cuda_sticky_error, _cuda_rc
+
+            rc = _cuda_rc(torch.cuda.cudart().cudaHostUnregister(address))
+            if rc != 0:
+                _clear_cuda_sticky_error()
+                raise RuntimeError(f"cudaHostUnregister of worker staging failed: {rc}")
+            self.cuda_registered = False
+
+
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.mmap.argtypes = [
+    ctypes.c_void_p,
+    ctypes.c_size_t,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_long,
+]
+_libc.mmap.restype = ctypes.c_void_p
+_libc.madvise.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+_libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+
+
+class SharedStaging:
+    """One sealed ATTACH mapping. Only its backing owns exported memory."""
+
+    cuda_register = StagingBuffer.cuda_register
+    cuda_unregister = StagingBuffer.cuda_unregister
+
+    def __init__(self, fd, size, page):
+        self.nbytes, self.slot_bytes = size, page
+        self.cuda_registered = False
+        try:
+            seals = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+            if (
+                page <= 0
+                or size < 2 * page
+                or size % page
+                or os.fstat(fd).st_size != size
+                or fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals != seals
+            ):
+                raise ValueError("invalid SSD staging descriptor")
+            self.count = size // page
+            addr = _libc.mmap(
+                None, size, mmap.PROT_READ | mmap.PROT_WRITE, mmap.MAP_SHARED, fd, 0
+            )
+            if addr == ctypes.c_void_p(-1).value:
+                raise OSError(ctypes.get_errno(), "SSD staging mmap failed")
+            try:
+                if _libc.madvise(addr, size, mmap.MADV_DONTFORK):
+                    raise OSError(ctypes.get_errno(), "SSD staging madvise failed")
+                self.backing = (ctypes.c_ubyte * size).from_address(addr)
+                self.address = addr
+            except BaseException:
+                _libc.munmap(addr, size)
+                raise
+        finally:
+            os.close(fd)
+        if self.references() != _BASE_REFS:
+            logger.error("unexpected SSD staging backing references")
+
+    def references(self):
+        return sys.getrefcount(self.backing)
+
+    def view(self, slot):
+        if not self.address:
+            raise ValueError("SSD staging retired")
+        start = slot * self.slot_bytes
+        return memoryview(self.backing).cast("B")[start : start + self.slot_bytes]
+
+    def take_address(self):
+        if self.address and self.references() == _BASE_REFS:
+            addr, self.address = self.address, 0
+            return addr
+        if self.address and self.references() < _BASE_REFS:
+            logger.error("SSD staging reference count below baseline")
+        return None
+
+    def unmap(self, addr):
+        self.cuda_unregister(addr)
+        if _libc.munmap(addr, self.nbytes):
+            raise OSError(ctypes.get_errno(), "SSD staging munmap failed")
+        self.backing = None
+
+
+def _probe_refs():
+    probe = SharedStaging.__new__(SharedStaging)
+    probe.backing = ctypes.c_ubyte()
+    return probe.references()
+
+
+_BASE_REFS = _probe_refs()

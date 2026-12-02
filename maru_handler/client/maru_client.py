@@ -36,6 +36,7 @@ from maru_common.node_protocol import (
     Notify,
     Peers,
     ReadJoinRequest,
+    SsdMapped,
     UnmapAckRequest,
     WriteDoneItem,
     WriteDoneRequest,
@@ -46,6 +47,7 @@ from maru_common.storage_types import (
     HINT_CAPABILITY,
     MAX_BATCH,
     MS_PROTOCOL,
+    SSD_STAGE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -54,6 +56,7 @@ from maru_common.storage_types import (
     Location,
     MissReason,
     NotifyKind,
+    PoolKind,
     SessionRole,
     Status,
     StorageLocation,
@@ -63,6 +66,7 @@ from maru_common.storage_types import (
 
 from ..storage.cpu import CpuReadLease
 from ..storage.lease import RELEASED_VIEW
+from ..storage.staging import SharedStaging
 from .credit_cache import CreditCache
 from .pin_table import PinTable
 from .pool_maps import (
@@ -82,6 +86,7 @@ from .storage_conn import (
     close_fds,
 )
 from .worker_rdma import WorkerRdma
+from .worker_ssd import WorkerSsd
 
 logger = logging.getLogger(__name__)
 
@@ -156,7 +161,19 @@ def _reset_deadlines():
     _deadline_queue = None
 
 
-os.register_at_fork(after_in_child=_reset_deadlines)
+_attach_fd_lock = threading.Lock()
+
+
+def _after_fork():
+    _attach_fd_lock.release()
+    _reset_deadlines()
+
+
+os.register_at_fork(
+    before=_attach_fd_lock.acquire,
+    after_in_parent=_attach_fd_lock.release,
+    after_in_child=_after_fork,
+)
 
 
 def _deadlines():
@@ -191,9 +208,10 @@ class CreditHandle:
     location: Location
     node_epoch: str
     size: int
-    # writing -> submitted -> done; or writing -> freed / dropped
+    # SSD handles enter "sending" once the sender claims their pages.
     state: str = "writing"
     remote: object = None
+    ssd_page: object = None
 
 
 @dataclass(eq=False)
@@ -237,9 +255,11 @@ class PendingRetrieve:
         self.hint_id = ""
 
     def done(self):
+        self._client._check_process()
         return all(r.done() for c in self._chunks for r in c.remote.values())
 
     def result(self):
+        self._client._check_process()
         try:
             return self._client._finish_retrieve(self)
         finally:
@@ -247,6 +267,7 @@ class PendingRetrieve:
                 self._client.end_read_hint(self.hint_id)
 
     def cancel(self):
+        self._client._check_process()
         chunks, self._chunks = self._chunks, []
         try:
             self._client._drop_chunks(chunks)
@@ -333,6 +354,14 @@ class MaruClient:
         self._attaching_epoch: str | None = None
         self._handles: set[CreditHandle] = set()
         self._reads: set[PinnedRead] = set()
+        self._pid = os.getpid()
+        self._ssd = None
+        self._ssd_drained = False
+        self._attach_attempt = threading.Lock()
+        self._ssd_mappings = []
+        self._uninstalled_ssd = {}
+        self._unknown_ssd_read = threading.Event()
+        self._report_seq = 0
         self._staging_id = uuid.uuid4().hex
         self._rdma: WorkerRdma | None = None
         self._stopped = threading.Event()
@@ -376,7 +405,10 @@ class MaruClient:
 
     def stop(self):
         """Freeze ownership after a CUDA error."""
+        self._check_process()
         self._stopped.set()
+        for ssd in self._ssd_mappings:
+            ssd.stop()
         self._closing.set()
         self._refill_wake.set()
         self._lost.set()
@@ -393,6 +425,7 @@ class MaruClient:
     # ------------------------------------------------------------- lifecycle
 
     def connect(self) -> bool:
+        self._check_process()
         with self._lock:
             if self._closing.is_set():
                 raise RuntimeError("Create a fresh handler after close")
@@ -400,8 +433,7 @@ class MaruClient:
                 return True
         server = None
         try:
-            conn, response, fds = self._first_attach()
-            self._take_attach(conn, response, fds, first=True)
+            conn, response = self._install_connection(first=True, wait_for_node=True)
             server = ServerConn(
                 response.server,
                 self.identity,
@@ -415,6 +447,7 @@ class MaruClient:
                 role=self.role,
             )
             server.on_server_epoch.append(self._server_epoch_changed)
+            server.on_ssd_refusal = self._ssd_refused
             server.on_stale_node.append(self._stale_node)
             server.open()
             with self._lock:
@@ -445,6 +478,7 @@ class MaruClient:
         map the pools once, then open the worker session. ``connected`` turns
         True once both are done; a MaruServer outage never unmaps the pools.
         A refusal by the node stops it (``refused``, ``wait_attached``)."""
+        self._check_process()
         with self._lock:
             if self._closing.is_set():
                 raise RuntimeError("Create a fresh handler after close")
@@ -506,10 +540,7 @@ class MaruClient:
         pause = 0.05
         while True:
             try:
-                conn, response, fds = self._attach(
-                    max(self.config.node_connect_timeout_s, self.rpc_timeout_s)
-                )
-                self._take_attach(conn, response, fds, first=True)
+                conn, response = self._install_connection(first=True)
                 break
             except AttachRefusedError as e:
                 self.refused = e
@@ -553,6 +584,7 @@ class MaruClient:
                         role=self.role,
                     )
                     server.on_server_epoch.append(self._server_epoch_changed)
+                    server.on_ssd_refusal = self._ssd_refused
                 else:
                     # The node may have restarted meanwhile
                     server.node_epoch = info.node_epoch
@@ -585,7 +617,14 @@ class MaruClient:
         logger.info("connected to the StorageService and MaruServer")
 
     def _attach_request(self) -> AttachRequest:
-        pid = os.getpid()
+        self._check_process()
+        pid = self._pid
+        if self._ssd and self._ssd.conn.closed:
+            self._ssd.retire()
+        self._ssd_mappings = [s for s in self._ssd_mappings if not s.unmapped.is_set()]
+        if any(s.has_copies() for s in self._ssd_mappings):
+            raise StorageUnavailableError("SSD staging has active copies")
+        self._report_seq += 1
         return AttachRequest(
             engine_id=self.identity.engine_id,
             dp_index=self.identity.dp_index,
@@ -603,7 +642,16 @@ class MaruClient:
                 )
             ],
             protocol=MS_PROTOCOL,
-            capabilities=[WORKER_RDMA_CAPABILITY, HINT_CAPABILITY],
+            capabilities=[
+                WORKER_RDMA_CAPABILITY,
+                HINT_CAPABILITY,
+                SSD_STAGE_CAPABILITY,
+            ],
+            ssd_report_seq=self._report_seq,
+            ssd_mapped=[
+                SsdMapped(s.desc.staging_id, s.desc.size) for s in self._ssd_mappings
+            ]
+            + [SsdMapped(key, m.nbytes) for key, m in self._uninstalled_ssd.items()],
             instance=self.config.instance_id,
             staging_id=self._staging_id,
             role=self.role,
@@ -629,6 +677,19 @@ class MaruClient:
                     ) from e
                 pause = min(pause * 2, 0.5)
 
+    def _install_connection(self, *, first, wait_for_node=False):
+        with self._attach_attempt:
+            if self.storage_connected:
+                return self._storage, self.attach_info
+            if wait_for_node:
+                conn, response, fds = self._first_attach()
+            else:
+                conn, response, fds = self._attach(
+                    max(self.config.node_connect_timeout_s, self.rpc_timeout_s)
+                )
+            self._take_attach(conn, response, fds, first)
+            return conn, response
+
     def _attach(
         self, timeout_s: float
     ) -> tuple[StorageConn, AttachResponse, list[int]]:
@@ -641,7 +702,34 @@ class MaruClient:
                 raise StorageUnavailableError("the client is closed")
             self._connecting = conn
         try:
-            response, fds = conn.connect(self._attach_request(), timeout_s)
+            with _attach_fd_lock:
+                response, fds = conn.connect(self._attach_request(), timeout_s)
+                try:
+                    desc = response.ssd
+                    if desc:
+                        if (
+                            SSD_STAGE_CAPABILITY not in response.capabilities
+                            or not desc.staging_id
+                            or not desc.pool_id
+                            or desc.pool_generation < 1
+                            or desc.offset_align < 1
+                            or response.page_size % desc.offset_align
+                            or not 0 < desc.timeout_s < float("inf")
+                            or type(desc.max_frame_items) is not int
+                            or not 1 <= desc.max_frame_items <= MAX_BATCH
+                            or self.role != SessionRole.WORKER
+                            or response.pools
+                            or response.staging
+                        ):
+                            raise AttachRefusedError("invalid SSD ATTACH")
+                        fd, fds[desc.memfd] = fds[desc.memfd], -1
+                        conn.ssd_mapping = SharedStaging(
+                            fd, desc.size, response.page_size
+                        )
+                except BaseException:
+                    close_fds(fds)
+                    conn.close()
+                    raise
         finally:
             with self._lock:
                 self._connecting = None
@@ -653,6 +741,7 @@ class MaruClient:
         """Take in an ATTACH reply (pools, credit and ops of its run); after
         close() nothing is installed (a re-attach close() gave up waiting on)."""
         added: list[str] = []
+        ssd = None
         try:
             if self._closing.is_set():
                 raise StorageUnavailableError("the client is closed")
@@ -733,6 +822,19 @@ class MaruClient:
                 else:
                     continue
                 added.append(descriptor.pool.pool_id)
+            if response.ssd:
+                mapping = conn.ssd_mapping
+                mapping.cuda_register()
+                ssd = WorkerSsd(
+                    self.config,
+                    mapping,
+                    conn,
+                    response.ssd,
+                    response.node_epoch,
+                    self.identity.incarnation,
+                    self._stopped,
+                    self._unknown_ssd_read,
+                )
             close_fds(fds)  # those of pools still mapped
             if self._rdma is not None:
                 self._rdma.attach_connection(conn, drop_credits=not same_run)
@@ -740,7 +842,7 @@ class MaruClient:
             with self._lock:
                 self._attaching_epoch = None
             close_fds(fds)
-            conn.close()
+            self._discard_attach(conn, response)
             raise
         with self._lock:
             self._attaching_epoch = None
@@ -762,12 +864,19 @@ class MaruClient:
                     )
                     self._credit_op = None
                     self._returns.clear()
+                if ssd:
+                    ssd.activate()
+                    self._ssd_mappings.append(ssd)
+                self._ssd = ssd
+                self._ssd_drained = (
+                    SSD_STAGE_CAPABILITY in response.capabilities and ssd is None
+                )
                 self.attach_info = response
                 self._storage = conn
                 self._count("attach")
                 self._cv.notify_all()
         if closed:
-            conn.close()
+            self._discard_attach(conn, response)
             for pool_id in added:
                 self.pools.remove(pool_id)
             raise StorageUnavailableError("closed during attach")
@@ -782,11 +891,27 @@ class MaruClient:
             self._refill_wake.set()
             self._unmap_unused_old_pools()
 
+    def _discard_attach(self, conn, response):
+        try:
+            mapping = getattr(conn, "ssd_mapping", None)
+            if mapping is not None:
+                key = response.ssd.staging_id
+                self._uninstalled_ssd[key] = mapping
+                addr = mapping.take_address()
+                if addr is not None:
+                    mapping.unmap(addr)
+                    del self._uninstalled_ssd[key]
+        except Exception:
+            logger.exception("closing uninstalled SSD staging failed")
+        finally:
+            conn.close()
+
     def close(self) -> None:
         """Return unused credit, WORKER_CLOSE, DETACH and unmap the pools.
         Pools of allocations a copy may still write, and of reads not yet
         released, stay mapped and registered until the process ends, so each
         such close() keeps them."""
+        self._check_process()
         if self._stopped.is_set():
             from .worker_rdma import _KEPT_UNTIL_EXIT
 
@@ -834,6 +959,13 @@ class MaruClient:
             threads = list(self._threads)
         for thread in threads:
             thread.join(timeout=CLOSE_TIMEOUT_S)
+        with self._lock:
+            for handle in list(self._handles):
+                if self._stopped.is_set():
+                    break
+                if handle.ssd_page is not None and handle.state == "submitted":
+                    self._finish_handle(handle, "freed")
+                    self.credits.put([handle.location], handle.node_epoch)
         storage = self._storage
         if storage is not None and not storage.closed:
             unused = self.credits.take_all()
@@ -850,7 +982,16 @@ class MaruClient:
         # node reports once this process ends. A DETACH makes the node forget
         # us, so it goes only once MaruServer holds nothing of ours.
         staging_released = self._rdma is not None and self._rdma.close()
-        owned = handles or reads or (self._rdma is not None and self._rdma.has_owners())
+        ssd_owned = self._unknown_ssd_read.is_set()
+        for ssd in self._ssd_mappings:
+            ssd.retire()
+            ssd_owned |= ssd.has_copies() or bool(ssd._flights)
+        owned = (
+            ssd_owned
+            or handles
+            or reads
+            or (self._rdma is not None and self._rdma.has_owners())
+        )
         with self._lock:
             server, self._server = self._server, None
         ended = (
@@ -890,6 +1031,8 @@ class MaruClient:
         kept = set(writing or ())
         with self._lock:
             storage, self._storage = self._storage, None
+            if self._ssd:
+                self._ssd.retire()
             server, self._server = self._server, None
             self._connected = False
             # A later connect() starts as a new run: its pools get mapped
@@ -922,12 +1065,18 @@ class MaruClient:
         with self._lock:
             return self._storage is not None and not self._storage.closed
 
+    def _check_process(self):
+        if os.getpid() != self._pid:
+            raise StorageUnavailableError("create a fresh client after fork")
+
     def _ensure(self, data: bool = True) -> None:
+        self._check_process()
         if self._stopped.is_set() or not self.connected:
             raise StorageUnavailableError("the maru_node client is not connected")
 
     def healthcheck(self) -> bool:
         """Both connections are up and MaruServer answers a heartbeat."""
+        self._check_process()
         server = self._server
         return bool(
             self.connected
@@ -968,6 +1117,8 @@ class MaruClient:
 
     def storage_gpu_accessible(self) -> bool:
         """Whether every mapped pool is page-locked for GPU copy kernels."""
+        if self._ssd:
+            return not self._ssd.closed and self._ssd.staging.cuda_registered
         mapped = (
             self.pools.page_locked()
             if self.pools.pool_ids()
@@ -999,16 +1150,16 @@ class MaruClient:
             raise ValueError(
                 f"an allocation holds 1..{self.config.chunk_size_bytes} bytes"
             )
-        if not self.storage_connected:
+        if not self.storage_connected or self._ssd_drained:
             self._count("store_skipped_unavailable")
             raise CreditUnavailableError(
                 "the StorageService is unreachable; skipping this store"
             )
         taken = self.credits.take()
-        if taken is None and wait_s > 0:
+        if taken is None and self._ssd is None and wait_s > 0:
             self._refill_wake.set()
             taken = self.credits.take(wait_s)
-        elif taken is None:
+        elif taken is None and self._ssd is None:
             taken = self._wait_step_credit()
         if taken is None:
             self._count(
@@ -1021,8 +1172,16 @@ class MaruClient:
             if self._demand:
                 self._demand_taken += credit.length
         remote = None
+        ssd_page = None
         try:
-            if self._rdma is not None and self._rdma.owns_credit(credit):
+            if credit.kind == PoolKind.SSD:
+                reader = self._ssd
+                ssd_page = reader.alloc_write(credit, node_epoch) if reader else None
+                if ssd_page is None:
+                    self.credits.put([credit], node_epoch)
+                    raise CreditUnavailableError("no SSD staging page")
+                view = ssd_page.view
+            elif self._rdma is not None and self._rdma.owns_credit(credit):
                 if node_epoch != self.node_epoch:
                     raise StaleRunError("credit run ended")
                 remote = self._rdma.alloc_write(credit, size)
@@ -1049,7 +1208,12 @@ class MaruClient:
             self._count("store_skipped_unmapped")
             raise CreditUnavailableError(f"credit of an unmapped pool: {e}") from e
         handle = CreditHandle(
-            buf=view, location=credit, node_epoch=node_epoch, size=size, remote=remote
+            buf=view,
+            location=credit,
+            node_epoch=node_epoch,
+            size=size,
+            remote=remote,
+            ssd_page=ssd_page,
         )
         with self._lock:
             # Against Maru turning off (under this lock), which ends the
@@ -1059,6 +1223,8 @@ class MaruClient:
                 self._handles.add(handle)
             info = self.attach_info
         if off:
+            if ssd_page:
+                ssd_page.owner.release_write(ssd_page)
             if remote is not None:
                 self._rdma.release_write(remote)
             self._return_credits([credit])
@@ -1080,6 +1246,7 @@ class MaruClient:
 
     def free(self, handle: CreditHandle) -> None:
         """Give back an unstored allocation; a stored one is left alone."""
+        self._check_process()
         if self._stopped.is_set():
             return
         with self._lock:
@@ -1102,6 +1269,10 @@ class MaruClient:
         if self._stopped.is_set():
             return
         handle.state = state
+        if handle.ssd_page is not None:
+            handle.ssd_page.owner.release_write(
+                handle.ssd_page, unknown=state == "unknown"
+            )
         if handle.remote is not None:
             self._rdma.release_write(handle.remote)
         handle.buf = RELEASED_VIEW
@@ -1162,26 +1333,37 @@ class MaruClient:
         then queue WRITE_DONE in batches."""
         if len(keys) != len(handles):
             raise ValueError("keys and handles must have the same length")
-        self._ensure()
         if len({id(h) for h in handles}) != len(handles):
             raise ValueError("An allocation can only be stored once per batch")
         for key in keys:
             if not isinstance(key, str) or not key or len(key) > 4096:
                 raise ValueError("Invalid key")
         with self._lock:
+            self._ensure()
             for handle in handles:
                 self._own(handle)
                 if handle.state != "writing":
                     raise ValueError("The allocation was already submitted")
             for handle in handles:
                 handle.state = "submitted"
-        chunks = []
-        for i in range(0, len(keys), MAX_BATCH):
-            future: Future = Future()
-            chunks.append((i, future))
-            self._queue_store(
-                keys[i : i + MAX_BATCH], handles[i : i + MAX_BATCH], future
-            )
+        reader = self._ssd
+        limit = reader.desc.max_frame_items if reader else MAX_BATCH
+        chunks = [(i, Future()) for i in range(0, len(keys), limit)]
+        frames = iter(
+            [
+                (keys[i : i + limit], handles[i : i + limit], future)
+                for i, future in chunks
+            ]
+        )
+
+        def queue_frames(_=None):
+            for frame_keys, frame_handles, future in frames:
+                self._queue_store(frame_keys, frame_handles, future)
+                if reader and future is not chunks[-1][1] and not future.done():
+                    future.add_done_callback(queue_frames)
+                    return
+
+        queue_frames()
         return chunks
 
     def _queue_store(self, keys, handles, future: Future) -> None:
@@ -1225,6 +1407,9 @@ class MaruClient:
         results = [False] * len(keys)
         if self._stopped.is_set():
             future.set_result(results)
+            return
+        if any(h.ssd_page is not None for h in handles):
+            self._store_ssd(keys, handles, future)
             return
         live = []
         returns: list[Location] = []
@@ -1329,6 +1514,73 @@ class MaruClient:
             future.set_result(results)
 
         reply.add_done_callback(done)
+
+    def _store_ssd(self, keys, handles, future):
+        results = [False] * len(keys)
+        items = []
+        indices = []
+        reader = self._ssd
+        with self._lock:
+            for i, (key, handle) in enumerate(zip(keys, handles, strict=True)):
+                if self._stopped.is_set():
+                    future.set_result(results)
+                    return
+                if handle.state != "submitted":
+                    continue
+                page = handle.ssd_page
+                if not (
+                    reader
+                    and page
+                    and page.owner is reader
+                    and not reader.closed
+                    and not reader.conn.closed
+                ):
+                    self._finish_handle(handle, "dropped")
+                    self.credits.put([handle.location], handle.node_epoch)
+                    continue
+                handle.state = "sending"
+                items.append((Key(self.identity.namespace, key), handle))
+                indices.append(i)
+
+        def complete(sent):
+            returns = []
+            rejected = []
+            try:
+                reply = sent.result() if sent else None
+                unknown = False
+            except Exception:
+                reply, unknown = None, True
+            with self._lock:
+                for j, i in enumerate(indices):
+                    if self._stopped.is_set():
+                        break
+                    handle = handles[i]
+                    self._finish_handle(handle, "unknown" if unknown else "done")
+                    if handle.node_epoch != self.node_epoch:
+                        continue
+                    if unknown:
+                        returns.append(handle.location)
+                    elif reply is None:
+                        self.credits.put([handle.location], handle.node_epoch)
+                    elif reply.items[j].result in (
+                        ItemResult.ADDED,
+                        ItemResult.DUPLICATE,
+                    ):
+                        results[i] = True
+                    else:
+                        rejected.append(handle.location)
+            if returns:
+                self._post(lambda: self._return_credits(returns))
+            if rejected:
+                self._abort(rejected)
+            self._refill_wake.set()
+            future.set_result(results)
+
+        sent = reader.store(items) if items else None
+        if sent is not None:
+            sent.add_done_callback(complete)
+        else:
+            complete(None)
 
     def _abort(self, credits: list[Location]) -> None:
         """ABORT refused credits (from the sender thread); never written again."""
@@ -1503,7 +1755,13 @@ class MaruClient:
             mapped = [
                 c
                 for c in response.credits
-                if self.pools.get(c.pool_id) or c in remote_credits
+                if self.pools.get(c.pool_id)
+                or c in remote_credits
+                or (
+                    info.ssd
+                    and c.kind == PoolKind.SSD
+                    and c.pool_id == info.ssd.pool_id
+                )
             ]
             if len(mapped) < len(response.credits):
                 # A pool this worker could not map: given back at once
@@ -1690,20 +1948,34 @@ class MaruClient:
             server.prepare_read_thread()
 
     def retrieve_capacity(self, wanted=None):
-        return self._rdma.capacity() if self._rdma is not None else None
+        self._check_process()
+        reader = self._ssd or self._rdma
+        return reader.capacity() if reader is not None else None
 
-    def batch_retrieve(self, keys, route_key=None):
-        return self.start_retrieve(keys, route_key).result()
+    def batch_retrieve(self, keys, route_key=None, *, deadline=None, offthread=False):
+        return self.start_retrieve(
+            keys, route_key, deadline=deadline, offthread=offthread
+        ).result()
 
-    def start_retrieve(self, keys, route_key=None):
+    def start_retrieve(self, keys, route_key=None, *, deadline=None, offthread=False):
+        self._check_process()
         pending = PendingRetrieve(self)
         self._retrieve_local.misses = pending.misses
-        rdma = self._rdma
+        ssd = self._ssd
+        if ssd:
+            now = time.monotonic()
+            if deadline is None:
+                deadline = (
+                    now + 0.05 + len(keys) * self.config.chunk_size_bytes / (1 << 30)
+                )
+            deadline = min(deadline, now + ssd.desc.timeout_s)
+        rdma = ssd or self._rdma
         server = self._server
         generation = None
         if (
             self.off is not None
             or self._stopped.is_set()
+            or self._ssd_drained
             or (server is not None and server.session_node_epoch != self.node_epoch)
             or (rdma is not None and (generation := rdma.capture()) is None)
         ):
@@ -1715,14 +1987,24 @@ class MaruClient:
             pending.misses["unavailable"] += len(keys)
             return pending
         self._ensure()
+        ssd_flights = []
         try:
             if self.read_hints_enabled and self.role == SessionRole.WORKER:
                 pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
                 self.hint_read(pending.hint_id, keys)
             for i in range(0, len(keys), MAX_BATCH):
                 pending._chunks.append(
-                    self._start_chunk(keys[i : i + MAX_BATCH], generation)
+                    self._start_chunk(
+                        keys[i : i + MAX_BATCH],
+                        generation,
+                        ssd,
+                        deadline,
+                        offthread,
+                        ssd_flights,
+                    )
                 )
+            if ssd_flights:
+                ssd.post_reads(ssd_flights)
         except BaseException:
             try:
                 pending.cancel()
@@ -1731,24 +2013,55 @@ class MaruClient:
             raise
         return pending
 
-    def _start_chunk(self, keys, generation):
+    def _start_chunk(self, keys, generation, ssd, deadline, offthread, ssd_flights):
         server = self._server
         if not keys or server is None or not self.storage_connected:
             self._count("retrieve_unavailable", len(keys))
             return _ChunkRead([None] * len(keys))
-        answered = server.lookup_and_pin(
-            [Key(self.identity.namespace, k) for k in keys]
+        query = [Key(self.identity.namespace, k) for k in keys]
+        answered = (
+            server.lookup_and_pin(query, deadline=deadline, with_session=True)
+            if ssd
+            else server.lookup_and_pin(query)
         )
         if answered is None:
             self._count("retrieve_unavailable", len(keys))
             self._note_miss("lookup:unavailable", len(keys))
             return _ChunkRead([None] * len(keys))
-        outcomes, epoch, node_epoch = answered
+        outcomes, epoch, node_epoch, *tokens = answered
+        session = tokens[0] if ssd else ""
         chunk = _ChunkRead([], server, keys, outcomes, epoch, node_epoch)
         batch = []
         try:
             for key, outcome in zip(keys, outcomes, strict=True):
                 if (
+                    ssd
+                    and outcome.result == ItemResult.HIT
+                    and outcome.location
+                    and outcome.location.kind == PoolKind.SSD
+                ):
+                    chunk.remote[len(chunk.out)] = ssd.start(
+                        outcome,
+                        generation,
+                        lambda pins: server.unpin(pins, epoch=epoch),
+                        key=Key(self.identity.namespace, key),
+                        batch=ssd_flights,
+                        deadline=deadline,
+                        session=session,
+                        offthread=offthread,
+                        current=lambda: (
+                            server.server_epoch == epoch
+                            and epoch not in self._ended_epochs
+                            and epoch not in server.ended_epochs
+                            and (epoch, node_epoch) not in server.ended_runs
+                            and session not in server.suspect_sessions
+                            and self.node_epoch == node_epoch
+                            and not self._closing.is_set()
+                            and self.off is None
+                        ),
+                    )
+                    chunk.out.append(None)
+                elif (
                     self._rdma is not None
                     and outcome.result == ItemResult.HIT
                     and outcome.location is not None
@@ -1779,9 +2092,14 @@ class MaruClient:
             if batch:
                 self._rdma.post_reads(batch)
         except BaseException:
-            self._drop_chunks([chunk])
-            if not self._stopped.is_set():
-                server.unpin([o.pin_id for o in outcomes[len(chunk.out) :] if o.pin_id])
+            try:
+                self._drop_chunks([chunk])
+            finally:
+                if not self._stopped.is_set():
+                    server.unpin(
+                        [o.pin_id for o in outcomes[len(chunk.out) :] if o.pin_id],
+                        epoch=epoch,
+                    )
             raise
         return chunk
 
@@ -1857,13 +2175,13 @@ class MaruClient:
             if outcome.pin_id is not None:
                 pins.append(outcome.pin_id)
             if pins:
-                server.unpin(pins)
+                server.unpin(pins, epoch=server_epoch)
             return None
         if outcome.location is None or outcome.pin_id is None:
             logger.error("a HIT without location or pin for %s", key)
             self._note_miss(f"{source}:bad_hit")
             if outcome.pin_id is not None:
-                server.unpin([outcome.pin_id])
+                server.unpin([outcome.pin_id], epoch=server_epoch)
             return None
         if self.pins.holds(outcome.pin_id):
             # Never unpin it: it belongs to a read already handed out
@@ -1878,19 +2196,19 @@ class MaruClient:
             logger.debug("a lookup of %s from another node run: %s", key, e)
             self._count(f"{prefix}_unavailable")
             self._note_miss("unavailable")
-            server.unpin([outcome.pin_id])
+            server.unpin([outcome.pin_id], epoch=server_epoch)
             return None
         except LocationError as e:
             if not self.storage_connected:  # unmapped with the connection
                 self._count(f"{prefix}_unavailable")
                 self._note_miss("unavailable")
-                server.unpin([outcome.pin_id])
+                server.unpin([outcome.pin_id], epoch=server_epoch)
                 return None
             # #59: never touch bytes outside a mapped pool
             logger.error("MaruServer gave %s for %s: %s", outcome.location, key, e)
             self._count(f"{prefix}_bad_location")
             self._note_miss(f"{source}:bad_location")
-            server.unpin([outcome.pin_id])
+            server.unpin([outcome.pin_id], epoch=server_epoch)
             return None
         self.pins.add(
             outcome.pin_id,
@@ -1935,6 +2253,7 @@ class MaruClient:
 
     def release_retrieved(self, infos: list) -> None:
         """Return reads after the caller finished every CPU read or GPU copy."""
+        self._check_process()
         if self._stopped.is_set():
             return
         reads = []
@@ -1955,7 +2274,7 @@ class MaruClient:
         epoch = server.server_epoch if server is not None else None
         unpins = self.pins.release([r.pin_id for r in reads], epoch)
         if unpins and server is not None:
-            server.unpin(unpins)
+            server.unpin(unpins, epoch=epoch)
         with self._lock:
             for read in reads:
                 self._reads.discard(read)
@@ -1966,6 +2285,7 @@ class MaruClient:
 
     def batch_exists(self, keys: list[str], route_key: str | None = None) -> list[bool]:
         """PROBE each key (a hint, no pin)."""
+        self._check_process()
         if self.off is not None or self._stopped.is_set():
             return [False] * len(keys)
         self._ensure(data=False)
@@ -2009,9 +2329,18 @@ class MaruClient:
         else:
             self._count(f"{prefix}_{result.value.lower()}")
 
+    def _ssd_refused(self):
+        reader = self._ssd
+        if reader:
+            reader.invalidate_reads()
+
     def _server_epoch_changed(self, old: str, new: str) -> None:
         with self._lock:
+            if old in self._ended_epochs:
+                return
             self._ended_epochs.add(old)
+            if self._ssd:
+                self._ssd.invalidate_reads()
             if self._rdma is not None:
                 self._rdma.advance()
         dead = self.pins.drop_epoch(old)
@@ -2026,6 +2355,9 @@ class MaruClient:
     # ------------------------------------------------------- connection loss
 
     def _on_lost(self, conn: StorageConn) -> None:
+        ssd = self._ssd
+        if ssd and ssd.conn is conn:
+            ssd.retire()
         if self._rdma is not None:
             self._rdma.connection_lost(conn)
         with self._lock:
@@ -2059,10 +2391,7 @@ class MaruClient:
                 self._on_lost(storage)
             self._unmap_on_loss()
             try:
-                conn, response, fds = self._attach(
-                    max(self.config.node_connect_timeout_s, self.rpc_timeout_s)
-                )
-                self._take_attach(conn, response, fds, first=False)
+                conn, response = self._install_connection(first=False)
             except AttachRefusedError as e:
                 self._turn_off(e)
                 while self._rdma is not None and self._server is not None:
@@ -2116,6 +2445,8 @@ class MaruClient:
                 or self._reads
                 or self._stopped.is_set()
                 or (self._rdma is not None and self._rdma.has_owners())
+                or self._unknown_ssd_read.is_set()
+                or any(s.has_copies() or s._flights for s in self._ssd_mappings)
                 or any(h.state == "writing" for h in self._handles)
             ):
                 return

@@ -306,7 +306,7 @@ def test_a_late_or_malformed_lookup_unpins_without_reading():
         )
         assert conn.heartbeat_once()
         conn._resolve_lookups()
-        assert conn.late_hits == 2 and conn._unpins == ["a", "b"]
+        assert conn.late_hits == 2 and conn._unpins == [("old", "a"), ("old", "b")]
         conn._unpins.clear()
         answers.append(
             LookupAndPinResponse(
@@ -314,6 +314,6 @@ def test_a_late_or_malformed_lookup_unpins_without_reading():
             )
         )
         assert conn.lookup_and_pin(KEYS * 2) is None
-        assert conn._unpins == ["c"]
+        assert conn._unpins == [("old", "c")]
     finally:
         conn._rpc.close()

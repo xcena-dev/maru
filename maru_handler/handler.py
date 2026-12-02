@@ -1040,7 +1040,12 @@ class MaruHandler:
     # =========================================================================
 
     def batch_retrieve(
-        self, keys: list[str], route_key: str | None = None
+        self,
+        keys: list[str],
+        route_key: str | None = None,
+        *,
+        deadline=None,
+        offthread=False,
     ) -> list[MemoryInfo | ReadLease | None]:
         """Retrieve mapped views or node read buffers in batch.
 
@@ -1065,6 +1070,10 @@ class MaruHandler:
         if self._config.metadata_only:
             raise RuntimeError("A metadata-only handler cannot access stored buffers")
         if self._cpu is not None:
+            if self.ssd_load_timeout is not None:
+                return self._cpu.batch_retrieve(
+                    keys, route_key=route_key, deadline=deadline, offthread=offthread
+                )
             return self._cpu.batch_retrieve(keys, route_key=route_key)
         self._ensure_connected()
         t0 = time.monotonic()
@@ -1738,12 +1747,35 @@ class MaruHandler:
         capacity = getattr(self._cpu, "retrieve_capacity", None)
         return capacity(wanted) if capacity is not None else None
 
-    def start_retrieve(self, keys: list[str], route_key: str | None = None):
+    @property
+    def ssd_max_frame_items(self) -> int:
+        info = getattr(self._cpu, "attach_info", None)
+        return info.ssd.max_frame_items if info and info.ssd else 1
+
+    @property
+    def ssd_load_timeout(self):
+        info = getattr(self._cpu, "attach_info", None)
+        if info and getattr(info, "ssd", None):
+            return info.ssd.timeout_s
+        return 0.0 if getattr(self._cpu, "_ssd_drained", False) is True else None
+
+    def start_retrieve(
+        self,
+        keys: list[str],
+        route_key: str | None = None,
+        *,
+        deadline=None,
+        offthread=False,
+    ):
         """Start a node retrieve; result() hands over its read ownership."""
         if self._config.metadata_only:
             raise RuntimeError("A metadata-only handler cannot access stored buffers")
         start = getattr(self._cpu, "start_retrieve", None)
         if start is not None:
+            if self.ssd_load_timeout is not None:
+                return start(
+                    keys, route_key=route_key, deadline=deadline, offthread=offthread
+                )
             return start(keys, route_key=route_key)
         retrieved: Future = Future()
         retrieved.set_result(self.batch_retrieve(keys, route_key=route_key))

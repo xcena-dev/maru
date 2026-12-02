@@ -106,7 +106,11 @@ class ServerConn:
         # Lookups whose result is unknown: op seq -> request
         self._unresolved: dict[int, LookupAndPinRequest] = {}
         # Pins to unpin that MaruServer has not confirmed yet
-        self._unpins: list[str] = []
+        self._unpins: list[tuple[str | None, str]] = []
+        self.on_ssd_refusal = lambda: None
+        self.ended_epochs = set()
+        self.ended_runs = set()
+        self.suspect_sessions = set()
         self._frozen = threading.Event()
         self._stop = threading.Event()
         self._beat = threading.Event()  # wakes the heartbeat loop
@@ -171,6 +175,17 @@ class ServerConn:
             self._set_down(True, e)
             raise StorageUnavailableError(f"WORKER_OPEN: {e}") from e
         self._set_down(False)
+        if response.status != Status.OK:
+            old = self.server_epoch
+            if old and response.server_epoch and old != response.server_epoch:
+                self.ended_epochs.add(old)
+                for callback in self.on_server_epoch:
+                    callback(old, response.server_epoch)
+            elif (
+                old and response.status == Status.EPOCH and response.server_epoch == old
+            ):
+                self.ended_runs.add((old, request.node_epoch))
+                self.on_ssd_refusal()
         if response.status == Status.EPOCH:
             # Refused for this node epoch: the stale-node callback may reopen
             # on the run the UDS is attached to
@@ -457,9 +472,7 @@ class ServerConn:
         except RpcUnknownError as e:
             raise StorageUnavailableError(f"read socket: {e}") from e
 
-    def lookup_and_pin(
-        self, keys: list[Key]
-    ) -> tuple[list[ItemOutcome], str, str | None] | None:
+    def lookup_and_pin(self, keys: list[Key], *, deadline=None, with_session=False):
         """One LOOKUP_AND_PIN: the outcomes, the server epoch whose pins they
         hold and the node run they were answered under; None when unknown or
         unavailable. One RPC at most: never resent, never waits for a reopen.
@@ -484,7 +497,14 @@ class ServerConn:
                     items=list(keys),
                 )
             )
-        return self._send_lookup(origin, request, node_epoch, background=False)
+        result = self._send_lookup(
+            origin, request, node_epoch, background=False, deadline=deadline
+        )
+        return (
+            (*result, request.session)
+            if with_session and result is not None
+            else result
+        )
 
     def _send_lookup(
         self,
@@ -492,6 +512,7 @@ class ServerConn:
         request: LookupAndPinRequest,
         node_epoch: str | None,
         background: bool,
+        deadline=None,
     ) -> tuple[list[ItemOutcome], str, str | None] | None:
         """Send a lookup; only a ``background`` resend reopens the session on
         EPOCH and sends it again."""
@@ -499,11 +520,17 @@ class ServerConn:
         for _ in range(2):
             if self._frozen.is_set():
                 return None
+            timeout = self._lookup_timeout_s
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.monotonic())
+                if timeout <= 0:
+                    origin.resolved(seq)
+                    return None
             try:
                 response: LookupAndPinResponse = self._rpc.call(
                     MessageType.LOOKUP_AND_PIN,
                     request,
-                    timeout_s=None if background else self._lookup_timeout_s,
+                    timeout_s=None if background else timeout,
                 )
             except RpcUnknownError as e:
                 logger.warning("LOOKUP_AND_PIN op %d: result unknown (%s)", seq, e)
@@ -512,6 +539,9 @@ class ServerConn:
                         self._unresolved[seq] = request
                 self._set_down(True, e)
                 return None
+            if response.status == Status.EPOCH:
+                self.suspect_sessions.add(request.session)
+                self.on_ssd_refusal()
             if response.status == Status.EPOCH and not background:
                 # Not run, so it holds no pins
                 origin.resolved(seq)
@@ -563,7 +593,8 @@ class ServerConn:
                 )
                 if response.status == Status.OK:
                     self.unpin(
-                        [o.pin_id for o in response.items if o.pin_id is not None]
+                        [o.pin_id for o in response.items if o.pin_id is not None],
+                        epoch=request.server_epoch,
                     )
                 return None
             return response.items, request.server_epoch, node_epoch
@@ -601,7 +632,7 @@ class ServerConn:
             ]
             self.late_hits += len(pins)
             if pins:
-                self.unpin(pins)
+                self.unpin(pins, epoch=answered[1])
 
     def unresolved_lookups(self) -> int:
         with self._lock:
@@ -640,6 +671,8 @@ class ServerConn:
             logger.warning("PROBE: %s", e)
             return None
         if response.status == Status.EPOCH:
+            self.suspect_sessions.add(session)
+            self.on_ssd_refusal()
             self._reopen_soon(session)
             return None
         if response.status != Status.OK or len(response.items) != len(keys):
@@ -649,20 +682,25 @@ class ServerConn:
 
     # ------------------------------------------------------------------ unpin
 
-    def unpin(self, pin_ids: list[str]) -> None:
+    def unpin(self, pin_ids: list[str], *, epoch=None) -> None:
         """Queue pins for UNPIN; the resolver thread sends them at once, so
         the caller never waits on MaruServer."""
         if pin_ids and not self._frozen.is_set():
             with self._lock:
-                self._unpins.extend(pin_ids)
+                epoch = self.server_epoch if epoch is None else epoch
+                if epoch != self.server_epoch or epoch in self.ended_epochs:
+                    return
+                self._unpins.extend((epoch, pin) for pin in pin_ids)
             self._wake.set()
 
     def _flush_unpins(self) -> bool:
         if self._frozen.is_set():
             return False
         with self._lock:
-            pins = list(self._unpins)
             session, epoch = self.session, self.server_epoch
+            if epoch in self.ended_epochs:
+                self._unpins.clear()
+            pins = [pin for source, pin in self._unpins if source == epoch]
         if not pins:
             return True
         if session is None or epoch is None:
@@ -701,7 +739,7 @@ class ServerConn:
                         "UNPIN refused for %d pins: %s", len(refused), refused[:4]
                     )
             with self._lock:
-                done = set(batch)
+                done = {(epoch, pin) for pin in batch}
                 self._unpins = [p for p in self._unpins if p not in done]
             for callback in self.on_unpinned:
                 callback()
@@ -714,4 +752,4 @@ class ServerConn:
     def unpin_pending(self, pin_ids: set[str]) -> set[str]:
         """Those of ``pin_ids`` still queued for UNPIN (not answered yet)."""
         with self._lock:
-            return pin_ids.intersection(self._unpins)
+            return pin_ids.intersection(pin for _, pin in self._unpins)

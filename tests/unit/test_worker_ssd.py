@@ -1,0 +1,1698 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise worker staging through an attached client and real Catalog RPCs."""
+
+import gc
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from dataclasses import replace
+from unittest.mock import Mock
+
+import pytest
+
+from maru_common.config import MaruConfig
+from maru_common.node_protocol import (
+    NodeMessageType,
+    SsdWriteResponse,
+    StageEnd,
+    StageItem,
+    StageRequest,
+    StageResponse,
+)
+from maru_common.protocol import LookupAndPinResponse, MessageType, WorkerOpenResponse
+from maru_common.storage_types import (
+    ItemOutcome,
+    ItemResult,
+    Key,
+    Status,
+    StorageUnavailableError,
+)
+from maru_handler.client.maru_client import CreditUnavailableError, MaruClient
+from maru_handler.handler import MaruHandler
+from maru_storage_service.config import parse_node_config
+from maru_storage_service.gpu import ssd_ops
+from maru_storage_service.page_table import PageState
+from tests.unit.ms_node_helpers import MetadataServer, start_node, wait_until
+from tests.unit.ssd_harness import PAGE
+from tests.unit.test_ms_ssd_components import pool_file as pool_file
+
+
+class Attached:
+    def __init__(self, config, node, handler):
+        self.config, self.node, self.handler = config, node, handler
+        self.client = handler._cpu
+        self.reader = self.client._ssd
+        self.conn = self.reader.conn
+        self.endpoint = node.manager.workers.endpoint(self.client.identity.incarnation)
+
+    def store(self, key="k", value=b"hello"):
+        wait_until(lambda: self.client.credits.unused_bytes >= PAGE)
+        handle = self.client.alloc(len(value))
+        handle.buf[: len(value)] = value
+        assert self.client.batch_store([key], [handle]) == [True]
+        return handle.location
+
+    def read(self, **kwargs):
+        return self.client.start_retrieve(["k"], **kwargs)
+
+    def break_connection(self):
+        self.endpoint.close()
+        wait_until(lambda: self.reader.closed)
+
+
+@pytest.fixture
+def attached(pool_file, request):
+    _, root, _, _ = pool_file
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = parse_node_config(
+            {
+                "node_id": "node",
+                "page_size": PAGE,
+                "socket": str(root / "sock"),
+                "state_dir": str(root),
+                "server": catalog.address,
+                "tiers": [
+                    {
+                        "store": "ssd",
+                        "size": 32 * PAGE,
+                        "path": str(root),
+                        "io_threads": 2,
+                        "staging_size": 4 * PAGE,
+                        "staging_max_bytes": 4 * PAGE,
+                        **getattr(request, "param", {}),
+                    }
+                ],
+            }
+        )
+        node = start_node(config)
+        stack.callback(node.stop)
+        handler = MaruHandler(
+            MaruConfig(
+                maru_node=config.socket,
+                engine_id="worker",
+                cache_namespace="ns",
+                chunk_size_bytes=PAGE,
+                auto_connect=False,
+            )
+        )
+        handler._cpu.reconnect_s = 0.05
+        handler.connect()
+        stack.callback(handler.close)
+        yield Attached(config, node, handler)
+
+
+def pause_call(monkeypatch, obj, name):
+    entered, resume = threading.Event(), threading.Event()
+    original = getattr(obj, name)
+
+    def paused(*args, **kwargs):
+        entered.set()
+        assert resume.wait(5)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(obj, name, paused)
+    return entered, resume
+
+
+@pytest.mark.parametrize(
+    "attached",
+    [
+        {
+            "size": 512 * PAGE,
+            "staging_size": 64 * PAGE,
+            "staging_max_bytes": 64 * PAGE,
+            "io_threads": 8,
+        }
+    ],
+    indirect=True,
+)
+def test_idle_bulk_store_and_load_split_at_attach_limit(attached, monkeypatch):
+    a = attached
+    assert a.reader.desc.max_frame_items == 32
+    keys = [f"bulk-{i}" for i in range(33)]
+    wait_until(lambda: a.client.credits.unused_bytes >= len(keys) * PAGE)
+    handles = [a.client.alloc(1) for _ in keys]
+    for i, handle in enumerate(handles):
+        handle.buf[0] = i
+    post = Mock(wraps=a.reader.transport.post)
+    monkeypatch.setattr(a.reader.transport, "post", post)
+    assert all(a.client.batch_store(keys, handles))
+    assert [len(c.args[0]) for c in post.call_args_list] == [32, 1]
+    for offthread in (False, True):
+        post.reset_mock()
+        deadline = time.monotonic() + 2
+        reads = a.client.batch_retrieve(keys, deadline=deadline, offthread=offthread)
+        try:
+            assert [bytes(r.view) for r in reads] == [bytes([i]) for i in range(33)]
+        finally:
+            a.client.release_retrieved(reads)
+        assert [(len(c.args[0]), c.args[1]) for c in post.call_args_list] == [
+            (32, deadline),
+            (1, deadline),
+        ]
+
+
+@pytest.mark.parametrize("ratio, reads, writes", [(0.9, 0, 1), (0.5, 2, 2)])
+def test_write_reserve_counts_writers(attached, ratio, reads, writes):
+    a = attached
+    a.client.config.rdma_load_reserve = ratio
+    keys = [f"read-{i}" for i in range(reads)]
+    for key in keys:
+        a.store(key)
+    leases = a.client.batch_retrieve(keys)
+    assert all(leases)
+    wait_until(lambda: a.client.credits.unused_bytes >= (writes + 1) * PAGE)
+    handles = [a.client.alloc(1) for _ in range(writes)]
+    try:
+        with pytest.raises(CreditUnavailableError, match="no SSD staging page"):
+            a.client.alloc(1)
+    finally:
+        for handle in handles:
+            a.client.free(handle)
+        a.client.release_retrieved(leases)
+    assert a.reader.capacity() == 4
+
+
+@pytest.mark.parametrize(
+    "attached", [{"instance_inflight_max_bytes": PAGE}], indirect=True
+)
+def test_split_frames_do_not_retry_busy_items(attached, monkeypatch):
+    a = attached
+    keys = ["k", "second"]
+    for key in keys:
+        a.store(key)
+    assert a.reader.desc.max_frame_items == 1
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    held = a.read(offthread=True, deadline=time.monotonic() + 4)
+    try:
+        assert entered.wait(2)
+        post = Mock(wraps=a.reader.transport.post)
+        monkeypatch.setattr(a.reader.transport, "post", post)
+        deadline = time.monotonic() + 3
+        assert a.client.batch_retrieve(keys, deadline=deadline) == [None, None]
+        assert [(len(c.args[0]), c.args[1]) for c in post.call_args_list] == [
+            (1, deadline)
+        ] * 2
+        assert a.node.pools.io_ref_count == 1 and not held.done()
+    finally:
+        resume.set()
+    (lease,) = held.result()
+    lease.release()
+
+
+@pytest.mark.parametrize("attached", [{"io_inflight_max_bytes": PAGE}], indirect=True)
+def test_split_store_owns_keys_and_handles_until_answer(attached, monkeypatch):
+    a = attached
+    assert a.reader.desc.max_frame_items == 1
+    wait_until(lambda: a.client.credits.unused_bytes >= 3 * PAGE)
+    handles = [a.client.alloc(1) for _ in range(3)]
+    busy = handles.pop()
+    keys = ["first", "second"]
+    for i, handle in enumerate(handles):
+        handle.buf[0] = i
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    pending = a.client.store_async(keys, handles)
+    try:
+        assert entered.wait(2)
+        keys.clear()
+        handles.clear()
+        assert a.client.store_async(["busy"], [busy]).result(1) == [False]
+    finally:
+        resume.set()
+    assert pending.result(2) == [True, True]
+    leases = a.client.batch_retrieve(["first", "second", "busy"])
+    try:
+        assert [bytes(r.view) if r else None for r in leases] == [
+            b"\x00",
+            b"\x01",
+            None,
+        ]
+    finally:
+        a.client.release_retrieved(leases)
+
+
+@pytest.mark.parametrize(
+    "attached", [{"instance_inflight_max_bytes": PAGE}], indirect=True
+)
+def test_close_returns_unsent_write_page_and_credit(attached, monkeypatch):
+    a = attached
+    wait_until(lambda: a.client.credits.unused_bytes >= 2 * PAGE)
+    handles = [a.client.alloc(1), a.client.alloc(1)]
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    draining, finish_close = pause_call(monkeypatch, a.conn, "request")
+    request = Mock(wraps=a.conn.request)
+    monkeypatch.setattr(a.conn, "request", request)
+    pending = a.client.store_async(["first", "unsent"], handles)
+    with ThreadPoolExecutor(1) as executor:
+        try:
+            assert entered.wait(2)
+            closed = executor.submit(a.client.close)
+            assert draining.wait(3) and a.client._sender_ended
+            code, returned, _ = request.call_args.args
+            assert code == NodeMessageType.CREDIT_RETURN
+            assert returned.credits.count(handles[1].location) == 1
+            assert handles[0].location not in returned.credits
+            assert a.reader._writing == {handles[0].ssd_page}
+            resume.set()
+            assert pending.result(2) == [True, False]
+        finally:
+            resume.set()
+            finish_close.set()
+        closed.result(3)
+    assert not a.reader._writing and a.reader.unmapped.wait(2)
+
+
+@pytest.mark.parametrize(
+    "attached", [{"instance_inflight_max_bytes": PAGE}], indirect=True
+)
+def test_cuda_stop_keeps_unsent_write_page_and_credit(attached, monkeypatch):
+    a = attached
+    wait_until(lambda: a.client.credits.unused_bytes >= 2 * PAGE)
+    handles = [a.client.alloc(1), a.client.alloc(1)]
+    put = Mock(wraps=a.client.credits.put)
+    monkeypatch.setattr(a.client.credits, "put", put)
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    pending = a.client.store_async(["first", "unsent"], handles)
+    try:
+        assert entered.wait(2)
+        a.client.stop()
+        a.client.close()
+        assert pending.result(2) == [False, False]
+        assert a.reader._writing == {h.ssd_page for h in handles}
+        assert handles[1] in a.client._handles
+        assert all(
+            handles[1].location not in call.args[0] for call in put.call_args_list
+        )
+    finally:
+        resume.set()
+
+
+@pytest.mark.parametrize(
+    "attached",
+    [{"instance_inflight_max_bytes": PAGE, "io_inflight_max_bytes": PAGE}],
+    indirect=True,
+)
+@pytest.mark.parametrize("write", [False, True])
+def test_next_frame_admitted_while_reply_callback_returns(attached, monkeypatch, write):
+    a = attached
+    keys = ["first", "second"]
+    if write:
+        wait_until(lambda: a.client.credits.unused_bytes >= 2 * PAGE)
+        handles = [a.client.alloc(1), a.client.alloc(1)]
+    else:
+        for key in keys:
+            a.store(key, key.encode())
+    ops = a.node.local.ssd.ops
+    submit = ops.submit
+    statuses = []
+    second = threading.Event()
+
+    def admitted(*args, **kwargs):
+        status = submit(*args, **kwargs)
+        statuses.append(status)
+        if len(statuses) == 2:
+            second.set()
+        return status
+
+    monkeypatch.setattr(ops, "submit", admitted)
+    post = a.endpoint.post_response
+    first_posted, resume = threading.Event(), threading.Event()
+
+    def answer(header, reply):
+        first = (
+            isinstance(reply, SsdWriteResponse if write else StageResponse)
+            and not first_posted.is_set()
+        )
+        post(header, reply)
+        if first:
+            first_posted.set()
+            assert resume.wait(5)
+
+    monkeypatch.setattr(a.endpoint, "post_response", answer)
+    pending = (
+        a.client.store_async(keys, handles)
+        if write
+        else a.client.start_retrieve(
+            keys, deadline=time.monotonic() + 3, offthread=True
+        )
+    )
+    try:
+        assert first_posted.wait(2) and second.wait(2)
+        assert statuses == ["OK", "OK"]
+    finally:
+        resume.set()
+    if write:
+        assert pending.result(3) == [True, True]
+    else:
+        reads = pending.result()
+        try:
+            assert [bytes(r.view) if r else None for r in reads] == [
+                k.encode() for k in keys
+            ]
+        finally:
+            a.client.release_retrieved(reads)
+
+
+@pytest.mark.parametrize(
+    "attached", [{"instance_inflight_max_bytes": PAGE}], indirect=True
+)
+def test_cancel_between_ssd_read_frames(attached, monkeypatch):
+    a = attached
+    keys = ["one", "two", "three"]
+    for key in keys:
+        a.store(key)
+    assert a.reader.desc.max_frame_items == 1
+    post = Mock(wraps=a.reader.transport.post)
+    monkeypatch.setattr(a.reader.transport, "post", post)
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    pending = a.client.start_retrieve(
+        keys, deadline=time.monotonic() + 3, offthread=True
+    )
+    callbacks_done = threading.Event()
+    try:
+        assert entered.wait(2) and a.reader.capacity() == 1
+        first = pending._chunks[0].remote[0].flight
+        first.pending.answer.add_done_callback(lambda _: callbacks_done.set())
+        pending.cancel()
+        assert a.reader.capacity() == 3 and first.slot not in a.reader._free
+        assert a.node.pools.io_ref_count == 1
+    finally:
+        resume.set()
+    assert callbacks_done.wait(2)
+    wait_until(lambda: first not in a.reader._flights)
+    assert post.call_count == 1
+    assert sorted(a.reader._free) == list(range(4))
+
+
+@pytest.mark.parametrize("cause", ["send_lock", "zero"])
+def test_sync_unsent_releases_page_without_progress(attached, monkeypatch, cause):
+    from maru_handler.client import storage_conn
+
+    a = attached
+    a.store()
+    monkeypatch.setattr(a.reader, "progress", lambda: False)
+    with ExitStack() as stack:
+        if cause == "send_lock":
+            stack.enter_context(a.conn._send_lock)
+        else:
+            monkeypatch.setattr(storage_conn, "send_frame_nowait", lambda *args: 0)
+        pending = a.read(deadline=time.monotonic() + 2)
+        assert pending._chunks[0].remote[0].ready.is_set()
+        assert a.reader.capacity() == 4
+        assert pending.result() == [None]
+    assert not a.conn.closed
+
+
+@pytest.mark.parametrize("unknown", [False, True])
+def test_write_return_preserves_ref_while_gate_busy(attached, unknown):
+    a = attached
+    wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+    handle = a.client.alloc(1)
+    page = handle.ssd_page
+    with ThreadPoolExecutor(1) as executor:
+        with a.reader.gate:
+            if unknown:
+
+                def release():
+                    with a.client._lock:
+                        a.client._finish_handle(handle, "unknown")
+            else:
+
+                def release():
+                    a.client.free(handle)
+
+            executor.submit(release).result(1)
+            assert page in a.reader._writing and page.view is not None
+            assert page.slot not in a.reader._free
+    wait_until(lambda: page not in a.reader._writing)
+    assert page.view is None
+    assert (page.slot in a.reader._free) == (not unknown)
+
+
+def test_late_read_holds_page_until_physical_end(attached, monkeypatch):
+    a = attached
+    a.store()
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    pending = a.read(deadline=time.monotonic() + 0.15, offthread=True)
+    try:
+        assert entered.wait(2)
+        assert pending.result() == [None]
+        assert a.reader.capacity() == 3
+        assert a.node.pools.io_ref_count == 1
+    finally:
+        resume.set()
+    wait_until(lambda: a.reader.capacity() == 4)
+    assert not a.reader._joining
+
+
+def test_read_error_ends_page_and_preserves_source(attached, monkeypatch):
+    a = attached
+    a.store()
+    monkeypatch.setattr(ssd_ops, "transfer", Mock(side_effect=OSError("read failed")))
+    assert a.read().result() == [None]
+    assert a.reader.capacity() == 4
+    assert a.node.pools.bytes_in(PageState.READY) == PAGE
+
+
+@pytest.mark.parametrize(
+    "change", ["op", "origin", "run", "seq", "count", "contradiction", "unknown_header"]
+)
+def test_invalid_answer_retires_only_original(attached, monkeypatch, change):
+    a = attached
+    a.store()
+    post = a.endpoint.post_response
+
+    def corrupt(header, reply):
+        if isinstance(reply, StageResponse):
+            if change == "contradiction":
+                reply.status = Status.BUSY
+            elif change == "count":
+                reply.items.clear()
+            elif change == "unknown_header":
+                header = replace(header, sequence=header.sequence + 10000)
+            else:
+                fields = {
+                    "op": {"staging_id": "other"},
+                    "run": {"run": "old"},
+                    "origin": {"origin": "foreign"},
+                    "seq": {"seq": reply.op.seq + 1},
+                }
+                reply.op = replace(reply.op, **fields[change])
+        post(header, reply)
+
+    monkeypatch.setattr(a.endpoint, "post_response", corrupt)
+    assert a.read().result() == [None]
+    assert a.conn.closed
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
+    (lease,) = a.read().result()
+    assert bytes(lease.view) == b"hello"
+    lease.release()
+
+
+@pytest.mark.parametrize("kind", ["lookup", "probe", "run", "epoch", "closed"])
+def test_observed_refusal_prevents_unconfirmed_hit(attached, monkeypatch, kind):
+    a = attached
+    a.store()
+    server = a.client.server_conn
+    request = a.read(deadline=time.monotonic() + 2)
+    wait_until(request.done)
+    original_epoch = server.server_epoch
+    if kind == "closed":
+        a.conn._disconnect()
+    else:
+        epoch = server.server_epoch if kind != "epoch" else "new-catalog"
+        reply = (
+            LookupAndPinResponse(status=Status.EPOCH)
+            if kind in ("lookup", "probe")
+            else WorkerOpenResponse(status=Status.EPOCH, server_epoch=epoch)
+        )
+        with monkeypatch.context() as m:
+            m.setattr(server._rpc, "call", lambda *args, **kwargs: reply)
+            if kind == "lookup":
+                assert server.lookup_and_pin([Key("ns", "z")]) is None
+            elif kind == "probe":
+                assert server.probe([Key("ns", "z")]) is None
+            else:
+                with pytest.raises(StorageUnavailableError):
+                    server.open()
+    if kind == "epoch":
+        assert original_epoch in a.client._ended_epochs
+    assert request.result() == [None]
+
+
+def test_join_only_within_lookup_session(attached, monkeypatch):
+    a = attached
+    a.store()
+    server = a.client.server_conn
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+
+    def read():
+        return a.read(deadline=time.monotonic() + 2, offthread=True)
+
+    try:
+        first = read()
+        assert entered.wait(2)
+        joined = read()
+        server.open()
+        second = read()
+        assert len(a.reader._flights) == 2
+        server.suspect_sessions.add(server.session)
+        resume.set()
+        for pending in (first, joined):
+            (lease,) = pending.result()
+            assert bytes(lease.view) == b"hello"
+            lease.release()
+        assert second.result() == [None]
+        assert not a.reader._joining
+    finally:
+        resume.set()
+
+
+@pytest.mark.parametrize("gate", ["reserve", "post", "finish"])
+def test_sync_gate_never_waits(attached, monkeypatch, gate):
+    a = attached
+    a.store()
+    reader = a.reader
+
+    def busy(fn):
+        def call(*args, **kwargs):
+            with reader.gate:
+                return fn(*args, **kwargs)
+
+        return call
+
+    name = {"reserve": "start", "post": "post_reads", "finish": "finish"}[gate]
+    monkeypatch.setattr(reader, name, busy(getattr(reader, name)))
+    start = time.monotonic()
+    assert a.read(deadline=start + 2).result() == [None]
+    assert time.monotonic() - start < 0.2
+
+
+@pytest.mark.parametrize("short", [0, 5])
+def test_sync_unsent_or_partial_frame(attached, monkeypatch, short):
+    a = attached
+    a.store()
+    from maru_handler.client import storage_conn
+
+    def send(sock, data):
+        if short:
+            sock.sendall(data[:short])
+        return short
+
+    monkeypatch.setattr(storage_conn, "send_frame_nowait", send)
+    assert a.read(deadline=time.monotonic() + 1).result() == [None]
+    assert a.conn.closed == bool(short)
+    if not short:
+        assert a.reader.capacity() == 4
+
+
+def test_sync_does_not_join_or_wait_behind_sender(attached, monkeypatch):
+    a = attached
+    a.store()
+    entered, resume = pause_call(monkeypatch, a.reader.transport, "_send")
+    first = a.read(deadline=time.monotonic() + 2, offthread=True)
+    try:
+        assert entered.wait(2)
+        assert a.read(deadline=time.monotonic() + 2).result() == [None]
+        assert not first.done()
+    finally:
+        resume.set()
+    (lease,) = first.result()
+    lease.release()
+
+
+def test_expired_at_send_skips_stage(attached, monkeypatch):
+    a = attached
+    a.store()
+    send = Mock(wraps=a.reader.conn._serializer.encode)
+    monkeypatch.setattr(a.conn._serializer, "encode", send)
+    with a.conn._send_lock:
+        assert a.read(deadline=time.monotonic() + 0.05, offthread=True).result() == [
+            None
+        ]
+    wait_until(lambda: a.reader.capacity() == 4)
+    assert not any(c.args[0] == NodeMessageType.STAGE for c in send.call_args_list)
+
+
+@pytest.mark.parametrize("consumer", ["lease", "handle", "slice", "cycle"])
+def test_external_export_holds_mapping_and_budget(attached, consumer):
+    import torch
+
+    a = attached
+    a.store()
+    if consumer == "handle":
+        handle = a.client.alloc(5)
+        handle.buf[:5] = b"hello"
+        view = handle.buf
+        tensor = torch.frombuffer(view, dtype=torch.uint8)
+        a.client.free(handle)
+    else:
+        (lease,) = a.read().result()
+        view = lease.view
+        tensor = torch.frombuffer(
+            view[1:] if consumer == "slice" else view, dtype=torch.uint8
+        )
+        lease.release()
+    del view
+    a.break_connection()
+    # Re-ATTACH reports the old export and cannot obtain a second share.
+    wait_until(lambda: a.client._report_seq > 1)
+    assert not a.reader.unmapped.is_set()
+    assert a.node.staging_ledger.used == 4 * PAGE
+    assert tensor[0].item() == ord("e" if consumer == "slice" else "h")
+    if consumer == "cycle":
+        cycle = [tensor]
+        cycle.append(cycle)
+        del cycle
+    del tensor
+    gc.collect()
+    assert a.reader.unmapped.wait(2)
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
+    assert a.reader.desc.staging_id != a.client._ssd.desc.staging_id
+
+
+def test_handle_cannot_publish_on_new_mapping(attached):
+    a = attached
+    wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+    h = a.client.alloc(3)
+    h.buf[:3] = b"old"
+    a.break_connection()
+    with pytest.raises(StorageUnavailableError, match="active copies"):
+        a.client._attach_request()
+    assert a.client.batch_store(["old"], [h]) == [False]
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
+    assert a.client.batch_exists(["old"]) == [False]
+    assert a.node.staging_ledger.used == 4 * PAGE
+
+
+def test_closer_runs_once_and_does_not_block_new_reads(attached, monkeypatch):
+    a = attached
+    a.store()
+    reader = a.reader
+    # A spare share allows a new mapping while the old closer is paused.
+    a.node.local.ssd.config = replace(
+        a.config.top, options={**a.config.top.options, "staging_max_bytes": 8 * PAGE}
+    )
+    entered, resume = pause_call(monkeypatch, reader.staging, "unmap")
+    threads = []
+    unmap = reader.staging.unmap
+
+    def close(addr):
+        threads.append(threading.current_thread().name)
+        unmap(addr)
+
+    monkeypatch.setattr(reader.staging, "unmap", close)
+    try:
+        a.break_connection()
+        assert entered.wait(2)
+        assert not reader.staging.address
+        reader.retire()
+        wait_until(lambda: a.client.storage_connected and a.client._ssd is not reader)
+        (lease,) = a.read().result()
+        assert bytes(lease.view) == b"hello"
+        lease.release()
+    finally:
+        resume.set()
+    assert reader.unmapped.wait(2)
+    assert threads == ["ssd-closer"]
+
+
+def test_full_slot_padding_and_write_answer_ownership(attached, monkeypatch):
+    a = attached
+    wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+    h = a.client.alloc(3)
+    h.buf[:] = b"x" * PAGE
+    h.buf[:3] = b"abc"
+    entered, resume = pause_call(monkeypatch, a.node.store, "commit_written")
+    try:
+        future = a.client.store_async(["pad"], [h])
+        assert entered.wait(2)
+        assert not future.done() and a.reader.capacity() == 3
+        align = a.reader.desc.offset_align
+        assert bytes(h.buf[: align + 1]) == b"abc" + bytes(align - 3) + b"x"
+        assert a.node.pools.bytes_in(PageState.PENDING) == PAGE
+        assert a.client.batch_exists(["pad"]) == [False]
+    finally:
+        resume.set()
+    assert future.result(2) == [True]
+    assert a.reader.capacity() == 4
+
+
+def test_credit_consumption_is_once(attached, monkeypatch):
+    a = attached
+    a.client.credits.take_all()
+    take = Mock(return_value=None)
+    monkeypatch.setattr(a.client.credits, "take", take)
+    with pytest.raises(CreditUnavailableError):
+        a.client.alloc(1, wait_s=5)
+    take.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "run",
+        "origin",
+        "staging",
+        "seq",
+        "offset",
+        "duplicate",
+        "budget",
+        "decode",
+        "items",
+    ],
+)
+def test_protocol_error_closes_without_answer(attached, bad):
+    a = attached
+    loc = a.store()
+    from maru_common.node_protocol import SsdOp
+
+    op = SsdOp(
+        a.reader.run,
+        a.reader.origin,
+        a.reader.desc.staging_id,
+        a.reader.transport.seq + 1,
+    )
+    if bad in ("run", "origin", "staging", "seq"):
+        op = replace(
+            op,
+            **{{"staging": "staging_id"}.get(bad, bad): 0 if bad == "seq" else "wrong"},
+        )
+    item = StageItem(Key("ns", "k"), loc, "pin", 1 if bad == "offset" else 0)
+    items = [] if bad == "items" else [item, item] if bad == "duplicate" else [item]
+    request = StageRequest(op, items, 0 if bad == "budget" else 10)
+    if bad == "decode":
+        request = {"op": {}}
+    with pytest.raises(StorageUnavailableError):
+        a.conn.request(NodeMessageType.STAGE, request, 1)
+    assert a.conn.closed
+
+
+def test_cancel_only_unissued_batch(attached, monkeypatch):
+    a = attached
+    a.store()
+    entered, resume = pause_call(monkeypatch, a.reader.transport, "_send")
+    try:
+        first = a.read(deadline=time.monotonic() + 3, offthread=True)
+        assert entered.wait(2)
+        # A new token makes the second lookup reserve a separate page.
+        a.client.server_conn.open()
+        second = a.read(deadline=time.monotonic() + 3, offthread=True)
+        assert a.reader.capacity() == 2 and len(a.reader.transport.reads) == 1
+        second.cancel()
+        assert not a.reader.transport.reads and a.reader.capacity() == 3
+    finally:
+        resume.set()
+    (lease,) = first.result()
+    lease.release()
+
+
+@pytest.mark.parametrize("unknown", [True, False])
+def test_commit_fence_and_no_unknown_answer(attached, monkeypatch, unknown):
+    from maru_storage_service.ports import ReplyError
+
+    a = attached
+    store = a.node.store
+    commit = store.metadata.commit
+    sent, resume = threading.Event(), threading.Event()
+
+    def interrupted(items):
+        reply = commit(items)
+        sent.set()
+        assert resume.wait(5)
+        if unknown:
+            raise ReplyError("lost COMMIT answer")
+        return reply
+
+    monkeypatch.setattr(store.metadata, "commit", interrupted)
+    monkeypatch.setattr(store, "_on_end", lambda reason: None)
+    post = Mock(wraps=a.endpoint.post_response)
+    monkeypatch.setattr(a.endpoint, "post_response", post)
+    wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+    handle = a.client.alloc(3)
+    handle.buf[:3] = b"new"
+    try:
+        result = a.client.store_async(["new"], [handle])
+        assert sent.wait(2)
+        assert not result.done()
+        assert a.node.pools.bytes_in(PageState.PENDING) == PAGE
+        if not unknown:
+            with store._cv:
+                store._stopping = True
+    finally:
+        resume.set()
+    assert result.result(2) == [False]
+    assert not any(
+        call.args[0].msg_type == NodeMessageType.SSD_WRITE
+        for call in post.call_args_list
+    )
+    assert a.node.pools.bytes_in(PageState.PENDING) == PAGE
+    assert a.conn.closed
+
+
+@pytest.mark.parametrize("after_publish", [False, True])
+def test_admission_exception_sends_no_answer(attached, monkeypatch, after_publish):
+    a = attached
+    a.store()
+    executor = a.node.tier("ssd").executor
+    submit = executor.submit_batch
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+
+    def broken(*args, **kwargs):
+        if after_publish:
+            assert submit(*args, **kwargs)
+        raise RuntimeError("admission failed")
+
+    monkeypatch.setattr(executor, "submit_batch", broken)
+    post = Mock(wraps=a.endpoint.post_response)
+    monkeypatch.setattr(a.endpoint, "post_response", post)
+    try:
+        assert a.read().result() == [None]
+        wait_until(lambda: a.conn.closed)
+        assert not any(
+            c.args[0].msg_type == NodeMessageType.STAGE for c in post.call_args_list
+        )
+        if after_publish:
+            assert entered.wait(2)
+            assert a.node.pools.io_ref_count == 1
+    finally:
+        resume.set()
+    wait_until(lambda: a.node.pools.io_ref_count == 0)
+
+
+@pytest.mark.parametrize("where", ["reserve", "answer", "consumer"])
+def test_read_reattach_keeps_origin(attached, monkeypatch, where):
+    a = attached
+    a.store()
+    if where == "reserve":
+        post = a.reader.post_reads
+
+        def retire_then_post(batch):
+            a.reader.retire()
+            post(batch)
+
+        monkeypatch.setattr(a.reader, "post_reads", retire_then_post)
+    pending = a.read(deadline=time.monotonic() + 2)
+    wait_until(pending.done)
+    if where == "consumer":
+        (old,) = pending.result()
+    a.break_connection()
+    if where == "consumer":
+        assert not a.reader.unmapped.is_set() and a.reader.staging.address
+        assert bytes(old.view) == b"hello"
+        old.release()
+    else:
+        assert pending.result() == [None]
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
+    assert a.client._ssd.desc.staging_id != a.reader.desc.staging_id
+
+
+def test_two_runs_skip_undrained_file(attached, monkeypatch):
+    from maru_storage_service.service import StorageService
+
+    a = attached
+    initial = a.node
+    a.store()
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    initial._owns_ownership = False
+    try:
+        pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+        assert entered.wait(2)
+        info = initial.tier("ssd").file.info
+        initial.stop()
+        assert pending.result() == [None]
+        for index in range(3):
+            if index == 2:
+                resume.set()
+                wait_until(lambda: initial.ssd_file._drain.drained)
+            run = StorageService(a.config)
+            run._ownership = initial._ownership
+            run._owns_ownership = False
+            run.ssd_file = initial.ssd_file
+            run.staging_ledger = initial.staging_ledger
+            try:
+                run.start()
+                file = run.tier("ssd").file
+                if index < 2:
+                    assert file is None and not run.pool_registrations
+                    assert run.ssd_file._file.info == info
+                else:
+                    assert file.info.pool_generation == info.pool_generation + 1
+            finally:
+                run.stop()
+    finally:
+        resume.set()
+        initial.ssd_file.close()
+        initial.staging_ledger.close()
+        initial._ownership.close()
+
+
+@pytest.mark.parametrize(
+    "change", ["generation", "allocation", "length", "key", "namespace"]
+)
+def test_location_and_range_match(attached, change):
+    from maru_common.node_protocol import SsdOp
+
+    a = attached
+    credit = a.store()
+    loc = replace(credit, length=5)
+    bad_loc = replace(
+        loc,
+        **{
+            "generation": {"generation": loc.generation + 1},
+            "allocation": {"allocation_id": "stale"},
+            "length": {"length": 4},
+        }.get(change, {}),
+    )
+    bad_key = Key(
+        "foreign" if change == "namespace" else "ns",
+        "wrong" if change == "key" else "k",
+    )
+    op = SsdOp(
+        a.reader.run,
+        a.reader.origin,
+        a.reader.desc.staging_id,
+        a.reader.transport.seq + 1,
+    )
+    reply = a.conn.request(
+        NodeMessageType.STAGE,
+        StageRequest(
+            op,
+            [
+                StageItem(Key("ns", "k"), loc, "pin", 0),
+                StageItem(bad_key, bad_loc, "pin", PAGE),
+            ],
+            1000,
+        ),
+    )
+    assert (
+        reply.status == Status.REJECTED
+        and [i.end for i in reply.items] == [StageEnd.CANCELLED] * 2
+    )
+    assert a.node.pools.io_ref_count == 0
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_refusal_and_done_orders(attached, monkeypatch, before):
+    a = attached
+    a.store()
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+    try:
+        assert entered.wait(2)
+        if not before:
+            resume.set()
+            wait_until(pending.done)
+        server = a.client.server_conn
+        with monkeypatch.context() as m:
+            m.setattr(
+                server._rpc,
+                "call",
+                lambda *args, **kw: LookupAndPinResponse(status=Status.EPOCH),
+            )
+            assert server.lookup_and_pin([Key("ns", "expired")]) is None
+        resume.set()
+        assert pending.result() == [None]
+        server.open()
+        (fresh,) = a.read().result()
+        assert bytes(fresh.view) == b"hello"
+        fresh.release()
+    finally:
+        resume.set()
+
+
+def test_answered_after_deadline_never_returns_lease(attached):
+    a = attached
+    a.store()
+    limit = time.monotonic() + 0.12
+    p = a.read(deadline=limit, offthread=True)
+    wait_until(p.done)
+    time.sleep(max(0, limit - time.monotonic()))
+    assert p.result() == [None]
+    assert not any(f.consumers for f in a.reader._flights)
+
+
+def test_lookup_refusal_returns_while_reader_gate_is_held(attached, monkeypatch):
+    a = attached
+    a.store()
+    result = a.read(deadline=time.monotonic() + 3, offthread=True)
+    wait_until(result.done)
+    server = a.client.server_conn
+    call = server._rpc.call
+
+    def reject_lookup(code, *args, **kw):
+        if code == MessageType.LOOKUP_AND_PIN:
+            return LookupAndPinResponse(status=Status.EPOCH)
+        return call(code, *args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(server._rpc, "call", reject_lookup)
+        with ThreadPoolExecutor(1) as executor, a.reader.gate:
+            refused = executor.submit(server.lookup_and_pin, [Key("ns", "other")])
+            assert refused.result(0.5) is None
+    assert result.result() == [None]
+
+
+def test_async_sender_contention_skips_read(attached):
+    a = attached
+    a.store()
+    with ThreadPoolExecutor(1) as executor, a.reader.transport.cv:
+        pending = executor.submit(
+            a.read, deadline=time.monotonic() + 3, offthread=True
+        ).result(0.5)
+        assert pending.result() == [None]
+    assert not a.reader.transport.reads and a.reader.capacity() == 4
+
+
+def test_session_refusal_during_hit_confirmation(attached, monkeypatch):
+    from maru_handler.client.staging_reader import StagingReader
+
+    a = attached
+    a.store()
+    pending = a.read(deadline=time.monotonic() + 3, offthread=True)
+    wait_until(pending.done)
+    entered, resume = pause_call(monkeypatch, StagingReader, "_confirm_read")
+    server = a.client.server_conn
+    with ThreadPoolExecutor(1) as executor:
+        decided = executor.submit(pending.result)
+        try:
+            assert entered.wait(1)
+            server.suspect_sessions.add(server.session)
+            a.reader.invalidate_reads()
+        finally:
+            resume.set()
+        assert decided.result(1) == [None]
+    assert not any(f.consumers for f in a.reader._flights)
+
+
+def test_sender_orders_op_at_send_and_gives_waiting_write_a_turn(attached, monkeypatch):
+    from types import SimpleNamespace
+
+    from maru_handler.client import storage_conn, worker_ssd
+
+    a = attached
+    source = a.reader.transport
+    deadline = time.monotonic() + 3
+    observed = []
+    send = storage_conn.send_frame
+    stage, write = NodeMessageType.STAGE, NodeMessageType.SSD_WRITE
+
+    def capture(sock, frame):
+        header, request = a.conn._serializer.decode_request(frame)
+        if header.msg_type not in (stage, write):
+            return send(sock, frame)
+        assert a.conn._send_lock.locked()
+        observed.append(
+            (header.msg_type, request.op.seq, getattr(request, "budget_ms", None))
+        )
+
+    monkeypatch.setattr(storage_conn, "send_frame", capture)
+    monkeypatch.setattr(
+        worker_ssd, "time", SimpleNamespace(monotonic=lambda: deadline - 0.0002)
+    )
+    with a.conn._send_lock:
+        with source.cv:
+            for _ in range(10):
+                source.post([], deadline)
+            source.post([])
+        wait_until(lambda: source.sending)
+        assert source.seq == 0
+    wait_until(lambda: len(observed) == 11)
+    assert [code for code, _, _ in observed] == [stage] * 8 + [write, stage, stage]
+    assert [seq for _, seq, _ in observed] == list(range(1, 12))
+    assert all(ms == 1 for code, _, ms in observed if code == stage)
+
+
+def test_probe_and_worker_capability_at_full_ledger(attached):
+    from maru_common.storage_types import SessionRole
+    from maru_handler.client.storage_conn import AttachRefusedError, StorageConn
+
+    a = attached
+    req = replace(
+        a.client._attach_request(), incarnation="probe", role=SessionRole.PROBE
+    )
+    for role in (SessionRole.PROBE, SessionRole.WORKER):
+        conn = StorageConn(
+            a.config.socket, on_notify=lambda *args: None, on_lost=lambda *args: None
+        )
+        try:
+            if role == SessionRole.PROBE:
+                info, fds = conn.connect(req, 1)
+                assert not fds and info.ssd is None and info.budgets is None
+                assert info.transfer_defaults.async_load
+            else:
+                with pytest.raises(AttachRefusedError, match="ssd_stage_v1"):
+                    conn.connect(replace(req, role=role, capabilities=[]), 1)
+        finally:
+            conn.close()
+
+
+def test_refusal_of_an_old_run_spares_live_read(attached, monkeypatch):
+    a = attached
+    a.store()
+    server = a.client.server_conn
+    pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+    with monkeypatch.context() as m:
+        m.setattr(server, "node_epoch", "retired")
+        m.setattr(server, "_on_attached_run", lambda *args: True)
+        m.setattr(server, "on_stale_node", [])
+        m.setattr(
+            server._rpc,
+            "call",
+            lambda *args, **kw: WorkerOpenResponse(
+                status=Status.EPOCH, server_epoch=server.server_epoch
+            ),
+        )
+        with pytest.raises(StorageUnavailableError):
+            server.open()
+    a.client._server_epoch_changed("older-catalog", server.server_epoch)
+    a.client._server_epoch_changed("older-catalog", server.server_epoch)
+    (lease,) = pending.result()
+    assert bytes(lease.view) == b"hello"
+    lease.release()
+
+
+def test_old_unpin_never_goes_to_new_epoch(attached, monkeypatch):
+    server = attached.client.server_conn
+    server._stop.set()
+    server._wake.set()
+    server._beat.set()
+    server._resolver.join(2)
+    old = server.server_epoch
+    server.unpin(["old-pin"], epoch=old)
+    with monkeypatch.context() as m:
+        m.setattr(server, "server_epoch", "new")
+        rpc = Mock()
+        m.setattr(server._rpc, "call", rpc)
+        server.unpin(["late"], epoch=old)
+        server._flush_unpins()
+        rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("failure", ["start", "bad_hit"])
+def test_lookup_cleanup_keeps_pin_epoch(attached, monkeypatch, failure):
+    a = attached
+    a.store()
+    server = a.client.server_conn
+    server._stop.set()
+    server._wake.set()
+    server._beat.set()
+    server._resolver.join(2)
+    lookup_epoch = server.server_epoch
+    rpc = Mock(wraps=server._rpc.call)
+    monkeypatch.setattr(server._rpc, "call", rpc)
+
+    if failure == "start":
+
+        def fail(outcome, *args, **kwargs):
+            assert outcome.pin_id
+            monkeypatch.setattr(server, "server_epoch", "new")
+            raise RuntimeError("start failed")
+
+        monkeypatch.setattr(a.reader, "start", fail)
+        with pytest.raises(RuntimeError, match="start failed"):
+            a.read()
+    else:
+        monkeypatch.setattr(server, "server_epoch", "new")
+        assert (
+            a.client._take_outcome(
+                server, "k", ItemOutcome(ItemResult.HIT, pin_id="old-pin"), lookup_epoch
+            )
+            is None
+        )
+    assert server._flush_unpins()
+    assert all(c.args[0] != MessageType.UNPIN for c in rpc.call_args_list)
+
+
+@pytest.mark.parametrize("failure", ["register", "closed"])
+@pytest.mark.parametrize("exported", [True, False])
+def test_uninstalled_mapping_keeps_original_error(attached, failure, exported):
+    a = attached
+    desc = replace(a.reader.desc, staging_id="uninstalled")
+    response = replace(a.client.attach_info, ssd=desc)
+    mapping = Mock(nbytes=desc.size, count=desc.size // PAGE)
+    if exported:
+        view = a.reader.staging.view(0)
+        mapping.take_address.side_effect = a.reader.staging.take_address
+    else:
+        mapping.take_address.return_value = 4096
+    mapping.unmap.side_effect = RuntimeError("unregister failed")
+    conn = Mock(ssd_mapping=mapping, closed=False)
+    if failure == "register":
+        mapping.cuda_register.side_effect = ValueError("registration failed")
+        error, message = ValueError, "registration failed"
+    else:
+        mapping.cuda_register.side_effect = lambda: setattr(conn, "closed", True)
+        error, message = StorageUnavailableError, "closed during attach"
+    with pytest.raises(error, match=message):
+        a.client._take_attach(conn, response, [], first=False)
+    conn.close.assert_called_once()
+    mapping.take_address.assert_called_once()
+    if exported:
+        mapping.unmap.assert_not_called()
+        assert len(view) == PAGE
+    else:
+        mapping.unmap.assert_called_once_with(4096)
+    assert a.client._uninstalled_ssd[desc.staging_id] is mapping
+    assert any(
+        m.staging_id == desc.staging_id and m.size == desc.size
+        for m in a.client._attach_request().ssd_mapped
+    )
+
+
+def test_retired_writer_blocks_address_check(attached, monkeypatch):
+    from maru_handler.client.worker_ssd import UNMAP_RECHECK_S
+
+    a = attached
+    wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+    handle = a.client.alloc(1)
+    checked = threading.Event()
+    wait = a.reader._wake.wait
+    rechecks = []
+
+    def observe(timeout):
+        if timeout == UNMAP_RECHECK_S:
+            rechecks.append(timeout)
+            if len(rechecks) >= 2:
+                checked.set()
+        return wait(timeout)
+
+    take = Mock(wraps=a.reader.staging.take_address)
+    monkeypatch.setattr(a.reader.staging, "take_address", take)
+    monkeypatch.setattr(a.reader._wake, "wait", observe)
+    a.break_connection()
+    try:
+        assert checked.wait(2)
+        take.assert_not_called()
+    finally:
+        a.client.free(handle)
+
+
+def test_stage_dispatch_requires_current_worker_endpoint(attached):
+    from maru_common.node_protocol import SsdOp
+
+    a = attached
+    ops = a.node.local.ssd.ops
+    stale = Mock(staging=a.endpoint.staging, worker=a.endpoint.worker)
+    loc = replace(a.store(), length=5)
+    op = SsdOp(a.reader.run, a.reader.origin, a.reader.desc.staging_id, 2)
+    with pytest.raises(ssd_ops.InvalidBatchError, match="no attached SSD worker"):
+        ops.dispatch(
+            a.node.manager,
+            stale,
+            None,
+            StageRequest(op, [StageItem(Key("ns", "k"), loc, "pin", 0)], 1000),
+            write=False,
+            timeout=1,
+        )
+    stale.post_response.assert_not_called()
+
+
+def test_worker_refuses_foreign_pool_before_post(attached, monkeypatch):
+    a = attached
+    loc = a.store()
+    server = a.client.server_conn
+    bad = ItemOutcome(
+        ItemResult.HIT, location=replace(loc, pool_id="foreign"), pin_id="foreign-pin"
+    )
+    monkeypatch.setattr(
+        server,
+        "lookup_and_pin",
+        Mock(return_value=([bad], server.server_epoch, a.reader.run, server.session)),
+    )
+    monkeypatch.setattr(server, "unpin", Mock())
+    post = Mock(wraps=a.reader.transport.post)
+    monkeypatch.setattr(a.reader.transport, "post", post)
+    assert a.read().result() == [None]
+    post.assert_not_called()
+
+
+def test_send_rechecks_deadline_after_encoding(attached, monkeypatch):
+    from maru_common.node_protocol import SsdOp
+    from maru_handler.client import storage_conn
+
+    a = attached
+    clock = Mock()
+    clock.monotonic.return_value = 0
+    monkeypatch.setattr(storage_conn, "time", clock)
+    encode = a.conn._serializer.encode
+
+    def expire(*args):
+        clock.monotonic.return_value = 2
+        return encode(*args)
+
+    monkeypatch.setattr(a.conn._serializer, "encode", expire)
+    send = Mock(return_value=0)
+    monkeypatch.setattr(storage_conn, "send_frame_nowait", send)
+
+    def request():
+        assert clock.monotonic() < 1
+        return StageRequest(
+            SsdOp(a.reader.run, a.reader.origin, a.reader.desc.staging_id, 1), [], 1000
+        )
+
+    assert (
+        a.conn.submit_ssd(NodeMessageType.STAGE, request, nowait=True, deadline=1)
+        is None
+    )
+    send.assert_not_called()
+
+
+def test_queued_and_submitted_page_stays_with_old_connection(attached, monkeypatch):
+    a = attached
+    a.store()
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+    try:
+        assert entered.wait(2)
+        flights = list(a.reader._flights)
+        assert len(flights) == 1
+        slot = flights[0].slot
+        a.break_connection()
+        assert pending.result() == [None]
+        assert slot not in a.reader._free
+        assert a.client._unknown_ssd_read.is_set()
+        assert flights[0].waiters[0].outcome.pin_id
+    finally:
+        resume.set()
+
+
+def test_control_outbox_is_bounded(attached, monkeypatch):
+    from maru_storage_service.gpu import local_server
+
+    a = attached
+    monkeypatch.setattr(local_server, "OUTBOX_MAX_FRAMES", 2)
+    with a.endpoint._outbox_cv:
+        a.endpoint._sending = True
+        a.endpoint._post(b"held")
+        assert not a.endpoint.closed
+        a.endpoint._post(b"full")
+        assert a.endpoint.closed and not a.endpoint._outbox
+
+
+def test_only_progress_decides_close_with_export(attached, monkeypatch):
+    a = attached
+    a.store()
+    (read,) = a.read().result()
+    view = read.view
+    read.release()
+    before = a.reader.staging.address
+    close = Mock(wraps=a.reader.staging.unmap)
+    monkeypatch.setattr(a.reader.staging, "unmap", close)
+    a.client.close()
+    assert not a.reader.unmapped.is_set() and a.reader.staging.address == before
+    close.assert_not_called()
+    del view
+    assert a.reader.unmapped.wait(2)
+    close.assert_called_once_with(before)
+
+
+def test_retirement_is_serialized_with_read_reservations(attached):
+    reader = attached.reader
+    started = threading.Event()
+
+    def retire():
+        started.set()
+        reader.retire()
+
+    t = threading.Thread(target=retire)
+    with reader.gate:
+        t.start()
+        assert started.wait(2)
+        t.join(0.03)
+        assert not reader.closed and t.is_alive()
+    t.join(2)
+    assert reader.closed
+
+
+@pytest.mark.parametrize("bad", ["overlap", "range", "duplicate_credit"])
+def test_wire_write_checks_format_before_credit(attached, monkeypatch, bad):
+    from maru_common.node_protocol import SsdOp, SsdWriteItem, SsdWriteRequest
+
+    a = attached
+    a.store()
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    p = a.read(deadline=time.monotonic() + 2, offthread=True)
+    try:
+        assert entered.wait(2)
+        flight = next(iter(a.reader._flights))
+        offset = flight.slot * PAGE
+        credit, run = a.client.credits.take()
+        op = SsdOp(
+            run, a.reader.origin, a.reader.desc.staging_id, a.reader.transport.seq + 1
+        )
+        key = Key("ns", "write")
+        if bad == "duplicate_credit":
+            items = [
+                SsdWriteItem(key, credit, ((flight.slot + i) % 4) * PAGE, 1)
+                for i in (1, 2)
+            ]
+        else:
+            items = [
+                SsdWriteItem(key, replace(credit, allocation_id="wrong"), offset, 1)
+            ]
+            if bad == "range":
+                items.append(
+                    SsdWriteItem(
+                        key, replace(credit, offset=credit.offset + PAGE), 4 * PAGE, 1
+                    )
+                )
+        with pytest.raises(StorageUnavailableError):
+            a.conn.request(NodeMessageType.SSD_WRITE, SsdWriteRequest(op, items), 1)
+        assert a.conn.closed and a.node.pools.io_ref_count == 1
+        assert a.node.pools.bytes_in(PageState.TRANSFER) == 0
+        assert p.result() == [None]
+    finally:
+        resume.set()
+
+
+def test_only_stage_fd_and_fresh_memfd_each_attach(attached):
+    a = attached
+    old = a.reader
+    info = old.desc
+
+    def inode(reader):
+        prefix = f"{reader.staging.address:x}-"
+        with open("/proc/self/maps") as maps:
+            return next(line.split()[4] for line in maps if line.startswith(prefix))
+
+    old_inode = inode(old)
+    assert a.conn.attach_response.pools == [] and info.memfd == 0
+    with open("/proc/self/maps") as maps:
+        assert any(info.staging_id in line for line in maps)
+    a.break_connection()
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not old)
+    assert a.client._ssd.desc.staging_id != info.staging_id
+    assert inode(a.client._ssd) != old_inode
+
+
+def test_detach_of_old_endpoint_cannot_retire_replacement(attached):
+    a = attached
+    rec = a.endpoint.worker
+    a.break_connection()
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
+    live = a.node.manager.workers.endpoint(a.client.identity.incarnation)
+    assert live.staging and not live.staging.retired
+    a.node.manager.workers.connection_lost(rec, a.endpoint)
+    assert not live.staging.retired and rec.conn is live
+
+
+def test_progress_takes_address_once_with_independent_baseline(attached):
+    a = attached
+    from maru_handler.storage.staging import _BASE_REFS
+
+    # An ATTACH local can outlive registration of the mapping.
+    reference = a.reader.staging.backing
+    assert a.reader.staging.references() == _BASE_REFS + 1
+    with a.reader.gate:
+        assert a.reader.staging.take_address() is None
+    del reference
+    a.break_connection()
+    assert a.reader.unmapped.wait(2)
+    with pytest.raises(ValueError, match="retired"):
+        a.reader.staging.view(0)
+
+
+def test_admission_validates_and_acquires_under_pool_lock(attached, monkeypatch):
+    a = attached
+    a.store()
+    lock = a.node.pools.io_lock
+    stage = a.endpoint.staging
+
+    class Pages(set):
+        def __and__(self, other):
+            assert lock._is_owned()
+            return super().__and__(other)
+
+    stage.pages = Pages(stage.pages)
+    check = a.node.pools.check_ssd_slot
+    acquire = a.node.pools.acquire_io
+
+    def locked(fn):
+        def call(*args):
+            assert lock._is_owned()
+            return fn(*args)
+
+        return call
+
+    monkeypatch.setattr(a.node.pools, "check_ssd_slot", locked(check))
+    monkeypatch.setattr(a.node.pools, "acquire_io", locked(acquire))
+    (lease,) = a.read().result()
+    assert bytes(lease.view) == b"hello"
+    lease.release()
+
+
+def test_worker_page_and_service_mapping_remain_while_io_runs(attached, monkeypatch):
+    a = attached
+    a.store()
+    service_stage = a.endpoint.staging
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    p = a.read(deadline=time.monotonic() + 2, offthread=True)
+    try:
+        assert entered.wait(2)
+        a.break_connection()
+        wait_until(lambda: service_stage.retired)
+        assert not service_stage._releasing and not service_stage.mapping.closed
+        assert not service_stage.fd >= 0 and service_stage.jobs == 1
+        assert p.result() == [None]
+    finally:
+        resume.set()
+    wait_until(lambda: service_stage.mapping.closed)
+
+
+def test_stale_handle_never_addresses_replacement(attached, monkeypatch):
+    a = attached
+    wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+    handle = a.client.alloc(3)
+    handle.buf[:3] = b"old"
+    # Exercise a sender that sees a replaced connection after D2H.
+    with monkeypatch.context() as m:
+        replacement = Mock(wraps=a.reader)
+        replacement.closed = False
+        replacement.conn = a.conn
+        replacement.desc = replace(a.reader.desc, staging_id="replacement")
+        replacement.store = Mock(return_value=None)
+        m.setattr(a.client, "_ssd", replacement)
+        assert a.client.batch_store(["wrong"], [handle]) == [False]
+        replacement.store.assert_not_called()
+
+
+def test_service_release_alone_keeps_mapped_worker_charge(attached, monkeypatch):
+    a = attached
+    a.store()
+    (lease,) = a.read().result()
+    retained = lease.view
+    lease.release()
+    entered, resume = pause_call(monkeypatch, a.client, "_attach_request")
+    try:
+        a.break_connection()
+        assert entered.wait(2)
+        wait_until(lambda: a.endpoint.staging.mapping.closed)
+        assert a.node.staging_ledger.used == 4 * PAGE
+        assert a.reader.staging.address and bytes(retained) == b"hello"
+    finally:
+        resume.set()
+    del retained
+    assert a.reader.unmapped.wait(2)
+
+
+def test_unknown_stage_never_replayed_on_reattach(attached, monkeypatch):
+    a = attached
+    a.store()
+    recorded = []
+    ops = a.node.tier("ssd").ops
+    actual = ops.dispatch
+
+    def record(store, conn, header, req, **kw):
+        if not kw["write"]:
+            recorded.append(req.op)
+        return actual(store, conn, header, req, **kw)
+
+    monkeypatch.setattr(ops, "dispatch", record)
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    try:
+        pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+        assert entered.wait(2)
+        a.break_connection()
+        assert pending.result() == [None]
+    finally:
+        resume.set()
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
+    a.client._resend_unresolved()
+    (lease,) = a.read(deadline=time.monotonic() + 2).result()
+    assert bytes(lease.view) == b"hello"
+    lease.release()
+    assert [op.staging_id for op in recorded] == [
+        a.reader.desc.staging_id,
+        a.client._ssd.desc.staging_id,
+    ]
+
+
+def test_old_unmap_does_not_invalidate_new_flight(attached, monkeypatch):
+    a = attached
+    a.store()
+    a.node.local.ssd.config = replace(
+        a.config.top, options={**a.config.top.options, "staging_max_bytes": 8 * PAGE}
+    )
+    entered, resume = pause_call(monkeypatch, a.reader.staging, "unmap")
+    try:
+        a.break_connection()
+        assert entered.wait(2)
+        wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
+        pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+        wait_until(pending.done)
+        resume.set()
+        assert a.reader.unmapped.wait(2)
+        (lease,) = pending.result()
+        assert bytes(lease.view) == b"hello"
+        lease.release()
+    finally:
+        resume.set()
+
+
+def test_consumer_keeps_original_address_until_release(attached, monkeypatch):
+    a = attached
+    a.store()
+    (read,) = a.read().result()
+    entered, resume = pause_call(monkeypatch, a.reader.staging, "unmap")
+    try:
+        a.break_connection()
+        assert not entered.wait(0.1)
+        assert a.reader.staging.address and bytes(read.view) == b"hello"
+        read.release()
+        assert entered.wait(2)
+    finally:
+        resume.set()
+    assert a.reader.unmapped.wait(2)
+
+
+def test_slow_read_batch_emits_one_answer(attached, monkeypatch):
+    a = attached
+    slow = a.store("a", b"first")
+    a.store("b", b"second")
+    file = a.node.tier("ssd").file
+    entered, resume, fast = threading.Event(), threading.Event(), threading.Event()
+    transfer = ssd_ops.transfer
+
+    def mixed(fd, offset, *args, **kw):
+        if offset == file.header_size + slow.offset:
+            entered.set()
+            assert resume.wait(5)
+        transfer(fd, offset, *args, **kw)
+        if offset != file.header_size + slow.offset:
+            fast.set()
+
+    monkeypatch.setattr(ssd_ops, "transfer", mixed)
+    try:
+        p = a.client.start_retrieve(
+            ["a", "b"], deadline=time.monotonic() + 2, offthread=True
+        )
+        assert entered.wait(2) and fast.wait(2)
+        assert not p.done() and a.reader.capacity() == 2
+    finally:
+        resume.set()
+    leases = p.result()
+    assert [bytes(r.view) for r in leases] == [b"first", b"second"]
+    a.client.release_retrieved(leases)
+
+
+def test_flight_uses_mapping_captured_at_lookup(attached):
+    a = attached
+    a.store()
+    a.node.local.ssd.config = replace(
+        a.config.top, options={**a.config.top.options, "staging_max_bytes": 8 * PAGE}
+    )
+    pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+    wait_until(pending.done)
+    other = MaruClient(replace(a.client.config, engine_id="other"))
+    try:
+        other.connect()
+        assert other._ssd.staging.address != a.reader.staging.address
+        (read,) = pending.result()
+        assert bytes(read.view) == b"hello"
+        read.release()
+    finally:
+        other.close()
