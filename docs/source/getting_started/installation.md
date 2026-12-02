@@ -69,7 +69,7 @@ Run `./install.sh` to install the Python package and the Resource Manager. Use `
 | Memory | `dram` | `./install.sh --no-rm` |
 | Memory | `local_cxl` | `./install.sh` |
 
-On each GPU node, install vLLM 0.16 or later for deferred loading before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>`. For a `remote` store, install the {ref}`NIXL stack <nixl-stack>` on both GPU and memory nodes. The GPU node can use the remote pool without a CXL device.
+On each GPU node, install vLLM 0.16 or later for async loads before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>`. For a `remote` store, install the {ref}`NIXL stack <nixl-stack>` on both GPU and memory nodes. The GPU node can use the remote pool without a CXL device.
 
 **Locked memory for RDMA.** With a `remote` store, the memory StorageService registers its pool and each vLLM worker registers its staging buffer with the NIC. Give the accounts running the memory StorageService and vLLM a sufficient memlock limit; with the common 8 MiB default, registration fails with `Out of memory`. For example, a `<user> - memlock unlimited` entry in `/etc/security/limits.d/maru.conf` sets both limits for login sessions. For systemd services, set `LimitMEMLOCK=infinity` in the `[Service]` section.
 
