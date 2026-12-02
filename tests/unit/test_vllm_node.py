@@ -64,6 +64,8 @@ from tests.unit.ms_node_helpers import (
     start_node,
     wait_until,
 )
+from tests.unit.ssd_harness import PAGE as SSD_PAGE
+from tests.unit.test_ms_ssd_components import pool_file as pool_file
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
@@ -95,6 +97,7 @@ from tests.unit.test_vllm_tp import (
     load_into,
     rank_kv,
 )
+from tests.unit.test_worker_ssd import attached as attached
 from tests.unit.vllm_connector_helpers import (
     FailingSyncStream,
     cuda_error,
@@ -2392,6 +2395,7 @@ def async_loader(
 
     worker._load_packed = copy
     handler = worker._handler
+    handler.ssd_max_frame_items = 32
     handler.start_retrieve.side_effect = retrieve
     handler.release_retrieved.side_effect = lambda infos: log.append(
         f"release {[reads.index(info) for info in infos if info is not None]}"
@@ -4712,3 +4716,268 @@ def test_aborting_a_queued_loader_prevents_late_store_skip_state(monkeypatch):
     assert not worker._loaded_request_keys
     worker._async_load_executor = None
     worker.shutdown()
+
+
+@pytest.mark.parametrize("window,slots", [(1, None), (0, 2), (0, 1)])
+def test_ssd_loader_misses_without_waiting_for_gpu(monkeypatch, window, slots):
+    worker, stream, log, reads = async_loader(monkeypatch, slots=slots, window=window)
+    worker._handler.ssd_load_timeout = 2.0
+    worker._handler.get_chunk_size.return_value = 4096
+    worker._ssd_min_read_rate = 1 << 30
+    run_async_load(worker, "r1")
+    run_async_load(worker, "r2")
+    assert not any(entry.startswith("wait e") for entry in log)
+    assert reads and len(stream.events) == len(reads)
+    assert worker.take_failed_load_blocks()
+    for call in worker._handler.start_retrieve.call_args_list:
+        assert call.kwargs["offthread"] and call.kwargs["deadline"] > 0
+    for event in stream.events:
+        event.ended = True
+    worker.get_finished_loading()
+    assert released(worker) == reads
+
+
+def test_ssd_mixed_batch_never_issues_copy(monkeypatch):
+    worker, stream, log, reads = async_loader(monkeypatch, pipeline=3)
+    worker._handler.ssd_load_timeout = 3
+    worker._handler.get_chunk_size.return_value = 4096
+    worker._ssd_min_read_rate = 4096
+
+    def partial(keys, **kwargs):
+        assert kwargs["offthread"]
+        assert kwargs["deadline"] == 12.05
+        future = Future()
+        result = [lease("first"), None, lease("last")]
+        reads.extend([result[0], result[-1]])
+        future.set_result(result)
+        return future
+
+    worker._handler.start_retrieve.side_effect = partial
+    meta = async_meta("mix", chunks=3)
+    meta._ssd_load_started = 10.0
+    worker._handler.ssd_load_timeout = 10
+    worker._ssd_min_read_rate = 6144
+    worker._async_load_job(meta, [("layer", torch.zeros(1), 0)], torch.device("cpu"))
+    assert not stream.events and not any(entry.startswith("copy") for entry in log)
+    assert (
+        worker.take_failed_load_blocks() and [r for r in released(worker) if r] == reads
+    )
+
+
+@pytest.mark.parametrize("prior_copy", [False, True])
+def test_ssd_read_window_recomputes_from_first_missed_batch(monkeypatch, prior_copy):
+    worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=2)
+    worker._handler.ssd_load_timeout = 2.0
+    worker._handler.get_chunk_size.return_value = 4096
+    worker._ssd_min_read_rate = 1 << 30
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys, **kwargs):
+        fetch = start(keys, **kwargs)
+        if len(fetches) == 1 + int(prior_copy):
+            fetch.reads[-1] = None
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=6 if prior_copy else 4)
+    run(worker, meta)
+    assert len(fetches) == 2 + int(prior_copy)
+    assert log[-1] == f"cancel {fetches[-1].name}"
+    assert len(stream.events) == int(prior_copy)
+    if prior_copy:
+        assert not worker.take_failed_load_blocks()
+        assert not worker.get_finished_loading()
+        stream.events[0].ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_load_blocks() == set(
+        range(4, 12) if prior_copy else range(8)
+    )
+
+
+@pytest.mark.parametrize(
+    "attached",
+    [
+        {
+            "size": 128 * SSD_PAGE,
+            "staging_size": 32 * SSD_PAGE,
+            "staging_max_bytes": 32 * SSD_PAGE,
+            "io_threads": 1,
+        }
+    ],
+    indirect=True,
+)
+def test_ssd_async_connector_load_hits_all_stored_keys(attached, monkeypatch):
+    a = attached
+    worker, stream, _, _ = async_loader(monkeypatch, pipeline=None)
+    worker._handler = a.handler
+    worker._ssd_min_read_rate = 1024 * 1024
+    assert worker._load_read_depth == 2 and worker._handler.ssd_max_frame_items == 4
+    meta = async_meta("warm", chunks=16)
+    keys = worker._slice_chunk_keys(meta)
+    values = [bytes([i]) * SSD_PAGE for i in range(16)]
+    for key, value in zip(keys, values, strict=True):
+        a.store(key, value)
+    assert a.client.batch_exists(keys) == [True] * 16
+
+    copied = []
+
+    def copy(layers, entries, attn, stream, wait):
+        assert not wait
+        copied.extend(bytes(info.view) for info in entries[0][3])
+        return set()
+
+    worker._load_packed = copy
+    worker._num_layers = 1
+    worker._kv_caches = {LAYER_NAMES[0]: SimpleNamespace(device=torch.device("cuda"))}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    post = Mock(wraps=a.reader.transport.post)
+    monkeypatch.setattr(a.reader.transport, "post", post)
+    with ThreadPoolExecutor(1) as worker._async_load_executor:
+        worker.start_load_kv(
+            forward_of(sentinel_kv()), MaruConnectorMetadata(requests=[meta])
+        )
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"warm"}
+    assert not worker.take_failed_load_blocks()
+    assert copied == values and worker._loaded_request_keys["warm"][1] == set(keys)
+    assert [len(c.args[0]) for c in post.call_args_list] == [4] * 4
+
+
+@pytest.mark.parametrize("depth", [2, 5])
+def test_ssd_capacity_loss_recomputes_from_unanswered_batch(monkeypatch, depth):
+    worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=depth)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2
+    handler.ssd_max_frame_items = 4
+    handler.get_chunk_size.return_value = 4096
+    handler.retrieve_capacity.side_effect = lambda n: 0 if len(fetches) == 2 else n
+    (meta,) = submit(worker, "r1", chunks=6)
+    run(worker, meta)
+    assert len(fetches) == 2 and "cancel f1" in log
+    (copy,) = stream.events
+    assert not copy.ended
+    assert not worker.get_finished_loading() and not worker.take_failed_load_blocks()
+    copy.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_load_blocks() == set(range(4, 12))
+
+
+def test_ssd_sync_capacity_loss_recomputes_only_the_uncopied_range(monkeypatch):
+    worker, _, log, _ = async_loader(monkeypatch)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2
+    handler.get_chunk_size.return_value = 4096
+    handler.retrieve_capacity.side_effect = [2, 0]
+    handler.release_retrieved.side_effect = None
+    handler.batch_retrieve.side_effect = lambda keys, **kwargs: [lease(k) for k in keys]
+    meta = dataclasses.replace(
+        async_meta("r1", chunks=6),
+        async_load=False,
+        load_start_token=CHUNK,
+        load_end_token=5 * CHUNK,
+    )
+    worker.start_load_kv(
+        forward_of(sentinel_kv()), MaruConnectorMetadata(requests=[meta])
+    )
+    assert log.count("copy r1") == 1
+    assert handler.batch_retrieve.call_count == 1
+    assert worker.take_failed_load_blocks() == set(range(6, 10))
+
+
+def test_ssd_write_behind_skips_gather_after_alloc_refusal(monkeypatch):
+    worker, kernel, _, published = wait_worker(monkeypatch)
+    worker._handler.ssd_load_timeout = 2.0
+    gather = MagicMock()
+    kernel[0].multi_layer_kv_transfer = gather
+    worker._store_packed_slabs_write_behind(kernel, behind_meta("r1", tokens=8))
+    drain_behind(worker)
+    worker._handler.alloc.assert_called_once()
+    assert not worker._handler.alloc.call_args.kwargs
+    gather.assert_not_called()
+    assert not published and worker._credit_wait_bytes == 0
+    assert worker.get_finished_saving({"r1"}) == {"r1"}
+    worker.shutdown()
+
+
+@pytest.mark.parametrize("offthread", [False, True])
+def test_ssd_layerwise_lookup_uses_load_deadline(offthread):
+    worker = pinning_worker()
+    worker._use_layerwise = True
+    worker._handler.ssd_load_timeout = 30
+    worker._handler.get_chunk_size.return_value = 1024
+    worker._ssd_min_read_rate = 2048
+    worker._handler.batch_retrieve.side_effect = lambda keys, **kw: [None] * len(keys)
+    meta = external_meta(offthread, layerwise_load=True)
+    dst = sentinel_kv()
+    if offthread:
+        meta._ssd_load_started = time.monotonic()
+        layers = [
+            (name, layer, i)
+            for i, (name, layer) in enumerate(zip(LAYER_NAMES, dst, strict=True))
+        ]
+        worker._async_load_job(meta, layers, torch.device("cpu"))
+    else:
+        worker.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
+    call = worker._handler.batch_retrieve.call_args
+    assert call.kwargs == {
+        "deadline": meta._ssd_load_started + (0.05 + len(call.args[0]) / 2),
+        "offthread": offthread,
+    }
+
+
+@pytest.mark.parametrize(
+    "offthread,missing", [(False, False), (False, True), (True, True), (True, False)]
+)
+def test_ssd_group_deadline_and_copy_boundaries(monkeypatch, offthread, missing):
+    worker = pinning_worker()
+    handler = worker._handler
+    handler.ssd_load_timeout = 5
+    worker._ssd_min_read_rate = 1024
+    meta = dataclasses.replace(
+        group_meta(async_load=offthread),
+        group_block_ids=[[1, 2, 3], [4, 5, 6]],
+        load_start_token=BLOCK,
+        load_end_token=2 * BLOCK,
+    )
+    meta._ssd_load_started = 100.0
+    group = SimpleNamespace(object_bytes=lambda tokens: 512)
+    cache = SimpleNamespace(group=group)
+    monkeypatch.setattr(
+        worker, "_group_load_plan", lambda _: (1, [(cache, 0, None)] * 2, ["a", "b"])
+    )
+    monkeypatch.setattr(worker, "_slice_chunk_keys", lambda _: ["a"])
+    place = MagicMock()
+    monkeypatch.setattr(worker, "_place_group_objects", place)
+    handler.retrieve_capacity.return_value = 1
+    handler.batch_retrieve.side_effect = lambda keys, **kw: [
+        None if missing and keys == ["b"] else lease(keys[0])
+    ]
+    stream = LoaderStream([])
+    stream.synchronize = Mock(wraps=stream.synchronize)
+    if offthread:
+        worker._inflight_async_load_req_ids.add(meta.req_id)
+    result = worker._load_group_leased(
+        meta, torch.device("cpu"), stream, offthread=offthread
+    )
+    assert result == (None if missing else (1, 2))
+    assert place.call_count == (1 if missing else 2)
+    assert stream.synchronize.call_count == (0 if offthread else place.call_count)
+    assert handler.batch_retrieve.call_count == 2
+    for call in handler.batch_retrieve.call_args_list:
+        assert call.kwargs == {"offthread": offthread, "deadline": 101.05}
+    if offthread:
+        assert len(stream.events) == place.call_count
+        assert not worker.get_finished_loading()
+        assert not worker.take_failed_recv_req_ids({meta.req_id})
+        for event in stream.events:
+            event.ended = True
+        assert worker.get_finished_loading() == {meta.req_id}
+        assert worker.take_failed_recv_req_ids({meta.req_id}) == (
+            {meta.req_id} if missing else set()
+        )
+    else:
+        assert not stream.events
+    assert worker.take_failed_load_blocks() == (
+        {2, 5} if missing and not offthread else set()
+    )

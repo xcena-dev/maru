@@ -1563,6 +1563,7 @@ class MaruReqMeta:
     # first entry). Empty for a single-group model.
     group_block_ids: tuple[list[int], ...] = ()
     trace_attempt: int = 0
+    _ssd_load_started: float | None = field(default=None, repr=False, compare=False)
     # Hash once per step and chunk length. Reuse keys across layers by slice
     # and whether the single-group CXL length suffix is present.
     _chunk_keys_memo: dict[tuple[int, str, bool], list[str]] = field(
@@ -4149,7 +4150,9 @@ class MaruWorkerConnector:
         # (_settle_copying_async_loads).
         self._copying_async_loads: dict[
             str,
-            tuple[MaruReqMeta, deque[tuple[Any, list[Any], Any]], list[str], int],
+            tuple[
+                MaruReqMeta, deque[tuple[Any, list[Any], Any]], list[str] | None, int
+            ],
         ] = {}
         # maru_node loads whose last READ is in flight, oldest first (loader
         # thread only), and the loader jobs queued or running
@@ -4201,6 +4204,11 @@ class MaruWorkerConnector:
         self._load_copy_ahead = int(extra_config.get("maru_load_copy_ahead", 2))
         if self._load_copy_ahead < 0:
             raise ValueError("maru_load_copy_ahead must be 0 or more")
+        self._ssd_min_read_rate = float(
+            extra_config.get("maru_ssd_min_read_rate", 1 << 30)
+        )
+        if not 0 < self._ssd_min_read_rate < float("inf"):
+            raise ValueError("maru_ssd_min_read_rate must be finite and positive")
         self._load_read_depth = int(extra_config.get("maru_load_read_depth", 2))
         if self._load_read_depth < 1:
             raise ValueError("maru_load_read_depth must be 1 or more")
@@ -4759,6 +4767,10 @@ class MaruWorkerConnector:
             self._abort_step_loads(metadata)
             return
 
+        if self._ssd_load():
+            for req in metadata.requests:
+                if not req.is_store:
+                    req._ssd_load_started = time.monotonic()
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is not None:
             self._last_attn_metadata = attn_metadata
@@ -4857,7 +4869,9 @@ class MaruWorkerConnector:
             keys = _load_keys(chunk_keys, num_chunks, layers, self._use_layerwise)
             try:
                 _t0 = time.monotonic()
-                infos = self._batch_retrieve_all(keys)
+                infos = self._batch_retrieve_all(
+                    keys, **self._ssd_read_options(req_meta, len(keys), False)
+                )
                 if self._timing:
                     _emit_timing(
                         f"retrieve batch {len(keys)} keys = "
@@ -5162,8 +5176,12 @@ class MaruWorkerConnector:
                 self._async_load_stream = torch.cuda.Stream(device=device, priority=-1)
                 self._async_load_stream_device = device
             stream = self._async_load_stream
-            if self._load_admission_window > 0:
-                self._wait_for_load_admission(req_meta.req_id)
+            if (
+                self._load_admission_window > 0
+                and self._wait_for_load_admission(req_meta.req_id) is None
+            ):
+                self._handle_unavailable_kv(req_meta)
+                return
             if self._kept_if_stopped(objects):
                 return
             stream.wait_event(queued)
@@ -5330,35 +5348,83 @@ class MaruWorkerConnector:
         handler = self._handler
         assert handler is not None
 
+        options = {}
+        if self._ssd_load():
+            nbytes = sum(
+                cache.group.object_bytes(self._kv_chunk_tokens)
+                if layer is None
+                else (
+                    cache.spans[layer][1]
+                    * cache.group.stored_blocks(self._kv_chunk_tokens)
+                    if cache.spans
+                    else cache.group.object_bytes(self._kv_chunk_tokens)
+                    // len(cache.group.layer_names)
+                )
+                for cache, _, layer in plan
+            )
+            options = self._ssd_read_options(req_meta, len(keys), offthread, nbytes)
         leave_copying = offthread and self._node_mode
+        pending = deque()
+
+        def publish_copies(chunk_keys):
+            with self._async_load_lock:
+                self._copying_async_loads[req_meta.req_id] = (
+                    req_meta,
+                    pending,
+                    chunk_keys,
+                    batches,
+                )
+            self._settle_copying_async_loads()
+
+        def fail(error):
+            if pending:
+                publish_copies(None)
+            else:
+                self._fail_load(req_meta, error)
+
         start = 0
         batches = 0
         while start < len(keys):
-            if self._stopped is not None:
+            if self._kept_if_stopped(pending):
                 return None
-            if leave_copying:
+            if pending:
+                try:
+                    while pending and pending[0][0].query():
+                        self._release_reads(pending.popleft()[1])
+                except Exception as error:
+                    if not self._stop_if_unconfirmed(
+                        error, pending, req_id=req_meta.req_id
+                    ):
+                        fail(error)
+                    return None
+            if leave_copying and not options:
                 wanted = min(
                     self._leased_batch_size(handler, len(keys) - start, False),
                     len(keys) - start,
                 )
                 if not self._free_async_load_slots(handler, max(1, wanted)):
                     return None
+            if options and leave_copying:
+                self._settle_copying_async_loads()
+                if self._stopped is not None:
+                    self._kept_if_stopped(pending)
+                    return None
             n = min(
                 self._leased_batch_size(handler, len(keys) - start, offthread),
                 len(keys) - start,
             )
             if n <= 0:
-                self._fail_load(req_meta, RuntimeError("no staging slot free"))
+                fail(RuntimeError("no staging slot free"))
                 return None
             batch = slice(start, start + n)
             batches += 1
             infos: list[Any] = []
             refs: list[Any] = []
             event: Any = None
+            placing = False
             try:
-                infos = list(self._batch_retrieve_all(keys[batch]))
-                if self._stopped is not None:
-                    self._release(infos, handler)  # kept
+                infos = list(self._batch_retrieve_all(keys[batch], **options))
+                if self._kept_if_stopped(pending, infos):
                     return None
                 missing = n - sum(info is not None for info in infos)
                 if len(infos) != n or missing:
@@ -5366,6 +5432,7 @@ class MaruWorkerConnector:
                         raise self._load_miss(infos, "objects")
                     raise RuntimeError(f"{missing} of {n} objects missing")
                 placed = list(zip(plan[batch], infos, strict=True))
+                placing = True
                 self._place_group_objects(
                     req_meta,
                     (
@@ -5377,32 +5444,29 @@ class MaruWorkerConnector:
                     refs=refs,
                 )
                 if stream is not None:
-                    if leave_copying and start + n == len(keys):
+                    if leave_copying and (options or start + n == len(keys)):
                         event = stream.record_event()
                     else:
                         stream.synchronize()
             except Exception as e:
-                if self._stop_if_unconfirmed(e, infos, refs, req_id=req_meta.req_id):
+                if self._stop_if_unconfirmed(
+                    e, infos, refs, pending, req_id=req_meta.req_id
+                ):
                     return None
-                if self._drain_load_stream(stream, infos, refs, req_id=req_meta.req_id):
+                if (options and not placing) or self._drain_load_stream(
+                    stream, infos, refs, req_id=req_meta.req_id
+                ):
                     self._release(infos, handler)
-                self._fail_load(req_meta, e)
+                fail(e)
                 return None
             if event is not None:
-                ct = self._kv_chunk_tokens
-                with self._async_load_lock:
-                    self._copying_async_loads[req_meta.req_id] = (
-                        req_meta,
-                        deque([(event, [infos, refs], req_meta)]),
-                        self._slice_chunk_keys(req_meta)[
-                            req_meta.load_start_token // ct : hit
-                        ],
-                        batches,
-                    )
-                self._settle_copying_async_loads()
-                break
-            self._release(infos, handler)
+                pending.append((event, [infos, refs], req_meta))
+            else:
+                self._release(infos, handler)
             start += n
+        if pending:
+            first = req_meta.load_start_token // self._kv_chunk_tokens
+            publish_copies(self._slice_chunk_keys(req_meta)[first:hit])
         return hit, len(keys)
 
     def _place_group_objects(
@@ -5720,6 +5784,9 @@ class MaruWorkerConnector:
                     self._async_load_stream_device = device
                 if self._node_mode and self._load_admission_window > 0:
                     wait_ms = self._wait_for_load_admission(req_meta.req_id)
+                    if wait_ms is None:
+                        self._handle_unavailable_kv(req_meta)
+                        return
                     if self._timing:
                         self._trace_worker_req(
                             "admit", req_meta.req_id, wait_ms=f"{wait_ms:.3f}"
@@ -5731,10 +5798,11 @@ class MaruWorkerConnector:
                     req_meta,
                     self._last_attn_metadata,
                     stream=self._async_load_stream,
+                    offthread=True,
                 )
                 return
-            # Loads left with a READ in flight go first
-            self._finish_node_reads()
+            if not self._ssd_load():
+                self._finish_node_reads()
             chunk_keys = self._slice_chunk_keys(req_meta)
             num_chunks = min(req_meta.num_matched_chunks, len(chunk_keys))
             if handler is None or num_chunks == 0:
@@ -5777,7 +5845,9 @@ class MaruWorkerConnector:
             keys = _load_keys(chunk_keys, num_chunks, layers, self._use_layerwise)
 
             _t0 = time.monotonic()
-            infos = self._batch_retrieve_all(keys)
+            infos = self._batch_retrieve_all(
+                keys, **self._ssd_read_options(req_meta, len(keys), True)
+            )
             refs.append(infos)
             if self._timing:
                 rpc_ms = (time.monotonic() - _t0) * 1000
@@ -5937,6 +6007,10 @@ class MaruWorkerConnector:
 
             if self._load_admission_window > 0:
                 wait_ms = self._wait_for_load_admission(req_meta.req_id)
+                if wait_ms is None:
+                    self._release_reads(infos)
+                    self._handle_unavailable_kv(req_meta)
+                    return
                 if self._timing:
                     self._trace_worker_req(
                         "admit",
@@ -6083,7 +6157,7 @@ class MaruWorkerConnector:
             self._inflight_async_load_req_ids.discard(req_id)
             self._abandoned_req_ids.discard(req_id)
 
-    def _wait_for_load_admission(self, req_id: str) -> float:
+    def _wait_for_load_admission(self, req_id: str) -> float | None:
         """Block until fewer than the admission window of loads are in flight.
 
         Runs on the loader thread just before a request's GPU enqueue. Counts
@@ -6125,6 +6199,8 @@ class MaruWorkerConnector:
             fetching = len(self._node_reads)
             if len(pending) + copying + fetching < self._load_admission_window:
                 break
+            if self._ssd_load():
+                return None
             waited = True
             if fetching and not copying:
                 self._finish_node_read(self._node_reads.popleft())
@@ -6717,6 +6793,8 @@ class MaruWorkerConnector:
         req_meta: MaruReqMeta,
         attn_metadata: Any,
         stream: Any = None,
+        *,
+        offthread: bool = False,
     ) -> None:
         """Load a maru_node request's externally
         allocated token range.
@@ -6753,6 +6831,7 @@ class MaruWorkerConnector:
             slot_mapping,
             attn_metadata,
             stream,
+            offthread=offthread,
         )
 
     def _load_leased(
@@ -6763,6 +6842,8 @@ class MaruWorkerConnector:
         slot_mapping: torch.Tensor,
         attn_metadata: Any,
         stream: Any = None,
+        *,
+        offthread: bool = False,
     ) -> None:
         """Load the external range in batches. The engine thread copies each
         batch synchronously. The node loader overlaps READs across batches
@@ -6783,6 +6864,7 @@ class MaruWorkerConnector:
         start, end = self._node_load_range(req_meta)
         first = start // ct
         pipelined = stream is not None
+        options = self._ssd_read_options(req_meta, len(chunk_keys), offthread)
         if pipelined and not self._free_async_load_slots(
             handler, min(len(chunk_keys), _LOAD_PIPELINE_CHUNKS)
         ):
@@ -6809,6 +6891,11 @@ class MaruWorkerConnector:
             req_meta, layers, chunk_keys, slot_mapping, attn_metadata, stream, handler
         )
         fetches = pipelined and self._node_mode
+        ssd_depth = None
+        if fetches and options:
+            ssd_depth = min(
+                self._load_read_depth, max(1, handler.ssd_max_frame_items // step)
+            )
         b = 0
         try:
             while b < len(chunk_keys):
@@ -6817,7 +6904,11 @@ class MaruWorkerConnector:
                 n = min(step, len(chunk_keys) - b)
                 if load.window:
                     capacity = handler.retrieve_capacity(n)
-                    if capacity is not None and capacity < n:
+                    if (
+                        capacity is not None
+                        and capacity < n
+                        and (not options or load.window[0][1].done())
+                    ):
                         if not self._take_leased_read(load, *load.window.popleft()):
                             return
                 if pipelined and not self._free_async_load_slots(handler, n):
@@ -6833,7 +6924,7 @@ class MaruWorkerConnector:
                         return
                 if b > 0:
                     capacity = handler.retrieve_capacity(n)
-                    if capacity == 0 and pipelined:
+                    if capacity == 0 and pipelined and not options:
                         capacity = self._leased_batch_size(handler, n, True)
                     elif capacity == 0:
                         self._fail_leased(
@@ -6861,9 +6952,9 @@ class MaruWorkerConnector:
                 load.batches += 1
                 try:
                     if fetches:
-                        started = handler.start_retrieve(batch.keys)
+                        started = handler.start_retrieve(batch.keys, **options)
                     else:
-                        infos = self._batch_retrieve_all(batch.keys)
+                        infos = self._batch_retrieve_all(batch.keys, **options)
                 except Exception as e:
                     logger.error(
                         "Maru batch_retrieve failed for req %s: %s", req_meta.req_id, e
@@ -6873,7 +6964,9 @@ class MaruWorkerConnector:
                     return
                 if fetches:
                     load.window.append((batch, started))
-                    if not self._advance_read_window(load, last=b == len(chunk_keys)):
+                    if not self._advance_read_window(
+                        load, b == len(chunk_keys), ssd_depth
+                    ):
                         return
                 elif not self._issue_leased_batch(load, batch, infos):
                     return
@@ -6892,8 +6985,12 @@ class MaruWorkerConnector:
         finally:
             self._cancel_read_window(load)
 
-    def _advance_read_window(self, load: _LeasedLoad, last: bool) -> bool:
+    def _advance_read_window(
+        self, load: _LeasedLoad, last: bool, ssd_depth: int | None
+    ) -> bool:
         """Make room for the next post, taking older loads' answers first."""
+        if ssd_depth is not None:
+            return self._drain_read_window(load, 0 if last else ssd_depth - 1)
         keep = self._load_read_depth - 1
         if last:
             with self._loader_jobs_lock:
@@ -6983,6 +7080,8 @@ class MaruWorkerConnector:
     def _leased_room(self, load: _LeasedLoad, n: int) -> MaruReqMeta | None:
         """Wait for the oldest batches until ``n`` slots are free or none of
         the load's batches is left; same return as ``_settle_leased``."""
+        if self._ssd_load():
+            return None
         while load.pending:
             capacity = load.handler.retrieve_capacity(n)
             if capacity is None or capacity >= n:
@@ -6998,8 +7097,22 @@ class MaruWorkerConnector:
     ) -> None:
         """Fail a leased load from ``rest`` once its batches ended, or from
         the first batch not confirmed ended."""
+        if self._ssd_load() and load.window:
+            first = load.window[0][0].rest
+            if first.load_start_token < rest.load_start_token:
+                rest = first
         self._cancel_read_window(load)
         if self._stopped is not None:
+            return
+        if self._ssd_load() and load.stream is not None and load.pending:
+            with self._async_load_lock:
+                self._copying_async_loads[rest.req_id] = (
+                    rest,
+                    deque(load.pending),
+                    None,
+                    load.batches,
+                )
+            load.pending.clear()
             return
         unconfirmed = self._settle_leased(load, True)
         if unconfirmed is not None:
@@ -7154,6 +7267,9 @@ class MaruWorkerConnector:
         fewer than ``n`` slots are free, wait for the oldest of them; with
         none copying, take the oldest READ in flight (loader thread). False
         once the worker stopped."""
+        if self._ssd_load():
+            self._settle_copying_async_loads()
+            return self._stopped is None
         if not (self._copying_async_loads or self._node_reads):
             return self._stopped is None
         self._settle_copying_async_loads()
@@ -7267,7 +7383,10 @@ class MaruWorkerConnector:
                     finished.append(self._copying_async_loads.pop(req_id))
         self._release_reads(released)
         for req_meta, _, chunk_keys, batches in finished:
-            self._leased_load_done(req_meta, chunk_keys, batches)
+            if chunk_keys is None:
+                self._handle_unavailable_kv(req_meta)
+            else:
+                self._leased_load_done(req_meta, chunk_keys, batches)
         if failed is not None:
             self._copying_async_load_failed(*failed)
             return False
@@ -8753,7 +8872,27 @@ class MaruWorkerConnector:
         missing = sum(info is None for info in infos)
         return _LoadMissError(missing, len(infos), what, reasons)
 
-    def _batch_retrieve_all(self, keys: list[str], batch_size: int = 1024) -> list:
+    def _ssd_load(self):
+        return isinstance(
+            getattr(self._handler, "ssd_load_timeout", None), (int, float)
+        )
+
+    def _ssd_read_options(self, req, count, offthread, nbytes=None):
+        if not self._ssd_load():
+            return {}
+        if nbytes is None:
+            nbytes = count * self._handler.get_chunk_size()
+        start = req._ssd_load_started
+        if start is None:
+            start = req._ssd_load_started = time.monotonic()
+        limit = min(
+            self._handler.ssd_load_timeout, 0.05 + nbytes / self._ssd_min_read_rate
+        )
+        return {"deadline": start + limit, "offthread": offthread}
+
+    def _batch_retrieve_all(
+        self, keys: list[str], batch_size: int = 1024, **options
+    ) -> list:
         """``batch_retrieve`` over ``keys`` in payload-bounded chunks (ordered).
 
         A single request can produce num_layers x num_chunks keys (thousands),
@@ -8764,10 +8903,10 @@ class MaruWorkerConnector:
         assert handler is not None
         # maru_node batches by itself and gives back every pin if one fails
         if self._node_mode or (len(keys) <= batch_size):
-            return list(handler.batch_retrieve(keys))
+            return list(handler.batch_retrieve(keys, **options))
         out: list[Any] = []
         for i in range(0, len(keys), batch_size):
-            out.extend(handler.batch_retrieve(keys[i : i + batch_size]))
+            out.extend(handler.batch_retrieve(keys[i : i + batch_size], **options))
         return out
 
     def save_kv_layer(
@@ -10258,7 +10397,11 @@ class MaruWorkerConnector:
                     chunk_slots_dev = chunk_slots.to(dev, non_blocking=True)
                     slot_refs.append(chunk_slots_dev)
                     # Room to wait for credit, if none is at hand
-                    reserved = self._node_mode and self._reserve_credit_wait(slab_bytes)
+                    reserved = (
+                        self._node_mode
+                        and not self._ssd_load()
+                        and self._reserve_credit_wait(slab_bytes)
+                    )
                     try:
                         handle = handler.alloc(
                             slab_bytes,
