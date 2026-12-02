@@ -91,6 +91,7 @@ class SsdExecutor:
         self._reads: collections.deque[collections.deque[Job]] = collections.deque()
         self._writes: collections.deque[collections.deque[Job]] = collections.deque()
         self._running_reads = self._running_writes = self._read_streak = self._live = 0
+        self._finishing = 0
         self._closed = False
         self._started = False
 
@@ -116,7 +117,7 @@ class SsdExecutor:
     @property
     def drained(self) -> bool:
         with self._cv:
-            return self._closed and self._live == 0
+            return self._closed and self._live == 0 and self._finishing == 0
 
     def has_room(self, count: int) -> bool:
         with self._cv:
@@ -200,13 +201,17 @@ class SsdExecutor:
             self._finish(job, result, write)
 
     def _finish(self, job: Job, result: Result, write: bool | None) -> None:
+        with self._cv:
+            self._live -= 1
+            self._finishing += 1
+            self._running_reads -= write is False
+            self._running_writes -= write is True
+            self._cv.notify_all()
         try:
             job.finish(result)
         except Exception:
             logger.exception("SSD completion failed")
         finally:
             with self._cv:
-                self._live -= 1
-                self._running_reads -= write is False
-                self._running_writes -= write is True
+                self._finishing -= 1
                 self._cv.notify_all()

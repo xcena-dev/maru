@@ -9,7 +9,21 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 
-from maru_common.storage_types import MAX_BATCH, Key, Location
+from maru_common.node_protocol import (
+    SsdWriteResponse,
+    StageAnswer,
+    StageEnd,
+    StageResponse,
+)
+from maru_common.protocol import CommitItem
+from maru_common.storage_types import (
+    MAX_BATCH,
+    ItemOutcome,
+    ItemResult,
+    Key,
+    Location,
+    Status,
+)
 
 from ..drivers.ssd import SsdDrain, SsdRunFile
 from ..drivers.ssd_alignment import round_up
@@ -33,7 +47,7 @@ class Extent:
 
 
 class Batch:
-    """The caller releases the charge after posting or discarding the final reply."""
+    """The caller releases the charge when the final outcome is known."""
 
     def __init__(self, items: tuple[Extent, ...], release: Callable[[], None]):
         self.items = items
@@ -42,6 +56,7 @@ class Batch:
         self.remaining = len(items)
         self.release = release
         self.published = False
+        self.abandoned = False
 
     def publishing(self) -> None:
         self.published = True
@@ -71,6 +86,8 @@ class SsdOps:
         write: bool,
         deadline: float | None,
         done: Callable[[Batch], None],
+        op=None,
+        run=None,
     ) -> str:
         """Accepted batches complete off the reader. Exceptions require closing the connection."""
         items = tuple(items)
@@ -114,6 +131,15 @@ class SsdOps:
         with self.pools.io_lock:
             if staging.pools is not self.pools or staging.retired:
                 raise InvalidBatchError("stale SSD staging")
+            if op is not None:
+                if (
+                    op.run != run
+                    or op.origin != holder
+                    or op.staging_id != staging.id
+                    or op.seq <= staging.last_op
+                ):
+                    raise InvalidBatchError("invalid SSD operation")
+                staging.last_op = op.seq
             if staging.pages & offsets:
                 raise InvalidBatchError("overlapping SSD staging page")
             if self._closed:
@@ -163,10 +189,102 @@ class SsdOps:
                     staging.pages.difference_update(offsets)
                     release()
                 else:
+                    batch.abandoned = True
                     self.unpublished_refs += acquired
                     logger.exception("SSD batch publication uncertain, retaining refs")
                 raise
         return "OK"
+
+    def dispatch(self, store, conn, header, request, *, write, timeout):
+        staging = conn.staging
+        rec = conn.worker
+        if not staging or not rec or rec.exited or rec.detached or rec.conn is not conn:
+            raise InvalidBatchError("no attached SSD worker")
+        deadline = None
+        if not write:
+            if request.budget_ms < 1:
+                raise InvalidBatchError("invalid SSD read budget")
+            deadline = time.monotonic() + min(request.budget_ms / 1000, timeout)
+        op = request.op
+        items = [
+            Extent(i.key, i.credit, i.offset, i.logical_bytes)
+            if write
+            else Extent(i.key, i.location, i.offset, i.location.length)
+            for i in request.items
+        ]
+
+        def complete(batch):
+            def committed(outcomes):
+                try:
+                    batch.release()
+                    if outcomes is None:
+                        conn.close()
+                    else:
+                        conn.post_response(
+                            header, SsdWriteResponse(Status.OK, op, items=outcomes)
+                        )
+                except Exception:
+                    conn.close()
+                    raise
+
+            try:
+                if write:
+                    pages = {}
+                    outcomes = []
+                    for index, (item, result) in enumerate(
+                        zip(items, batch.results, strict=True)
+                    ):
+                        if result != Result.DONE:
+                            outcomes.append(ItemOutcome(ItemResult.REJECTED))
+                            continue
+                        outcomes.append(None)
+                        loc = replace(item.location, length=item.logical_bytes)
+                        pages[index] = (
+                            batch.refs[index],
+                            CommitItem(item.key, loc, item.logical_bytes),
+                        )
+                    store.commit_written(
+                        outcomes, pages, committed, report_unknown=True
+                    )
+                else:
+                    ends = [StageAnswer(StageEnd(r.value)) for r in batch.results]
+                    batch.release()
+                    conn.post_response(header, StageResponse(Status.OK, op, items=ends))
+            except Exception:
+                conn.close()
+                batch.release()
+                raise
+
+        status = self.submit(
+            staging,
+            rec.ident.instance,
+            rec.ident.namespace,
+            items,
+            write=write,
+            deadline=deadline,
+            done=complete,
+            op=op,
+            run=store.node_epoch,
+        )
+        if status != "OK":
+            reason = {
+                "BUSY": "busy",
+                "REJECTED": "bad_location",
+                "CANCELLED": "drained",
+            }[status]
+            status = Status.BUSY if status == "BUSY" else Status.REJECTED
+            response = (
+                SsdWriteResponse(
+                    status, op, items=[ItemOutcome(ItemResult.REJECTED) for _ in items]
+                )
+                if write
+                else StageResponse(
+                    status,
+                    op,
+                    items=[StageAnswer(StageEnd.CANCELLED, reason) for _ in items],
+                )
+            )
+            conn.post_response(header, response)
 
     def _io(
         self, staging: Staging, item: Extent, write: bool, deadline: float | None
@@ -200,4 +318,7 @@ class SsdOps:
                 staging.pages.difference_update(i.staging_offset for i in batch.items)
         staging.release_if_idle()
         if last:
-            done(batch)
+            if batch.abandoned:
+                batch.release()
+            else:
+                done(batch)

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING
 from maru_common.storage_types import (
     HINT_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_STAGE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     CloseMode,
     PoolDescriptor,
@@ -32,12 +34,15 @@ class GpuNode:
 
     name = "gpu"
 
-    def __init__(self, remote=False):
+    def __init__(self, remote=False, ssd=False):
         self.remote = remote
+        self.ssd = ssd
         self.orphans = None
         self.local: LocalServer | None = None
 
     def capabilities(self) -> list[str]:
+        if self.ssd:
+            return [SSD_CAPABILITY]
         return [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY] if self.remote else []
 
     def make_store(
@@ -87,6 +92,13 @@ class GpuNode:
         """Workers attach from now: they map the L1 pools."""
         assert self.local is not None and run.store is not None
         self.local.manager = run.store
+        if self.ssd:
+            tier = run.tier("ssd")
+            self.local.capabilities = frozenset([SSD_STAGE_CAPABILITY])
+            self.local.ssd = tier
+            self.local.staging_ledger = run.staging_ledger
+            run.store.staging_ledger = run.staging_ledger
+            run.store.ssd_drain_pending = tier.file is None
         from .orphans import OrphanWatch
 
         self.orphans = OrphanWatch(run.store, run.server.host_boot_id)

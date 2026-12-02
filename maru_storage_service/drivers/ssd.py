@@ -3,6 +3,7 @@
 """Node-owned pool.data and the last run that opened it."""
 
 import fcntl
+import logging
 import os
 import stat
 import struct
@@ -14,8 +15,11 @@ from pathlib import Path
 
 from maru_common.storage_types import PoolInfo, PoolKind
 
+from ..config_fields import NodeConfigError, TierSpec, _bool, _number, _str, parse_size
 from ..ownership import NodeOwnership
 from ..pool_manager import PoolManager
+from ..tiers import Level, Tier
+from .dram import default_huge_page_size
 from .ssd_alignment import DioAlignment, aligned_buffer, direct_alignment, round_up
 from .ssd_fs import birth_time, check_filesystem
 from .ssd_io import SsdExecutor, transfer
@@ -224,3 +228,116 @@ def _open_at(
         finally:
             os.close(fd)
         raise
+
+
+class SsdTier(Tier):
+    name = "ssd"
+    level = Level.L2
+
+    def __init__(self, config, env):
+        self.config = config
+        self.env = env
+        opts = config.options
+        self.file = None
+        self.ops = None
+        self.executor = SsdExecutor(
+            opts["io_threads"], opts["io_inflight_max_bytes"] // env.page_size
+        )
+
+    def open_run(self, owner, pools):
+        from ..gpu.ssd_ops import SsdOps
+
+        opts = self.config.options
+        drain = SsdDrain(pools, self.executor)
+        self.file = owner.start_run(
+            opts["path"], self.env.node_id, self.config.size, self.env.page_size, drain
+        )
+        if self.file:
+            self.ops = SsdOps(self.file, drain, opts["instance_inflight_max_bytes"])
+            self.executor.start()
+        else:
+            logging.getLogger(__name__).error("ssd_drain_pending: serving without SSD")
+
+    def pool_infos(self):
+        return [self.file.info] if self.file else []
+
+    def stop(self):
+        if self.ops:
+            self.ops.stop()
+        else:
+            self.executor.stop()
+
+    def describe(self, adopted):
+        return self.config.options["path"]
+
+
+def _parse(raw, ctx):
+    page = ctx.page_size
+    path = _str(raw, "path", ctx.what)
+    if not os.path.isabs(path) or ctx.size < 2 * page:
+        raise NodeConfigError("SSD requires an absolute path and at least two pages")
+    size = parse_size(
+        raw.get("staging_size", max(round_up(1 << 30, page), 64 * page)), "staging_size"
+    )
+    total = parse_size(raw.get("staging_max_bytes", 8 * size), "staging_max_bytes")
+    threads = raw.get("io_threads", 8)
+    if type(threads) is not int or threads < 1:
+        raise NodeConfigError("io_threads must be a positive integer")
+    instance = parse_size(
+        raw.get("instance_inflight_max_bytes", total), "instance_inflight_max_bytes"
+    )
+    io = parse_size(
+        raw.get("io_inflight_max_bytes", 4 * threads * page), "io_inflight_max_bytes"
+    )
+    timeout = _number(raw, "timeout_s", ctx.what, 30)
+    huge = _bool(raw, "hugepage", ctx.what, False)
+    if huge:
+        alignment = default_huge_page_size()
+        if not alignment or size % alignment:
+            raise NodeConfigError("staging_size must contain whole huge pages")
+    if (
+        size % page
+        or size < 2 * page
+        or total < size
+        or min(instance, io) < page
+        or timeout <= 0
+    ):
+        raise NodeConfigError("invalid SSD staging size, timeout or I/O budget")
+    return {
+        "size": ctx.size // page * page,
+        "hugepage": huge,
+        "options": {
+            "path": path,
+            "staging_size": size,
+            "staging_max_bytes": total,
+            "io_threads": threads,
+            "instance_inflight_max_bytes": instance,
+            "io_inflight_max_bytes": io,
+            "timeout_s": timeout,
+        },
+    }
+
+
+SPEC = TierSpec(
+    store="ssd",
+    level=Level.L2,
+    local=True,
+    kind=PoolKind.SSD,
+    gpu_only=True,
+    keys=frozenset(
+        {
+            "store",
+            "path",
+            "size",
+            "staging_size",
+            "staging_max_bytes",
+            "hugepage",
+            "io_threads",
+            "instance_inflight_max_bytes",
+            "io_inflight_max_bytes",
+            "timeout_s",
+        }
+    ),
+    parse=_parse,
+    make=SsdTier,
+)

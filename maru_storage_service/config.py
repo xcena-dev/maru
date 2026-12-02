@@ -155,7 +155,7 @@ class NodeConfig:
 
     def transfer_defaults(self) -> TransferDefaults:
         """Workers copy directly to and from the store."""
-        return TransferDefaults(async_load=False, async_store=False)
+        return TransferDefaults(async_load=self.top.store == "ssd", async_store=False)
 
 
 def _parse_tier(
@@ -237,9 +237,14 @@ def _parse_budgets(
     credit_tiers = [top]
     sized = [t for t in credit_tiers if t.size is not None]
     refill_target = max(CREDIT_MAX_PAGES * page_size, CREDIT_MAX_MIN_BYTES)
+    default_total = share(top, CREDIT_TOTAL_FRACTION)
+    if top.store == "remote":
+        default_total = refill_target
+    elif top.store == "ssd":
+        default_total = min(refill_target, max(page_size, default_total))
     credit_total = size_or(
         "credit_total_max_bytes",
-        refill_target if top.store == "remote" else share(top, CREDIT_TOTAL_FRACTION),
+        default_total,
         no_size,
     )
     # A worker may hold up to the node total: it asks for each step's stores
@@ -430,7 +435,7 @@ def parse_node_config(raw: Any, source: str = "", *, role: str = "gpu") -> NodeC
         raise NodeConfigError("config.tiers: required, a list")
     if len(raw_tiers) != 1:
         raise NodeConfigError(
-            f"tiers: a node serves one store (dram, local_cxl or remote), got {len(raw_tiers)}"
+            f"tiers: a node serves one store (dram, local_cxl, remote or ssd), got {len(raw_tiers)}"
         )
     tiers = (_parse_tier(raw_tiers[0], 0, page_size, last=True, role=role),)
     spec = TIERS[tiers[0].store]

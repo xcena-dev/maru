@@ -473,7 +473,7 @@ def test_node_open_refuses_ssd_pool(env):
         node.dram(), pool_id="ssd:a:/pool.data", kind=PoolKind.SSD, path="/pool.data"
     )
     response = node.open(pools=[node.dram(), ssd])
-    assert response.status == Status.REJECTED and "service I/O" in response.error
+    assert response.status == Status.REJECTED and "ssd_v1" in response.error
     assert service.catalog.pool(node.dram_id) is None
 
 

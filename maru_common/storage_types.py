@@ -42,6 +42,8 @@ HINT_CAPABILITY = "hint_v1"
 # RDMA; it is a memory node
 REMOTE_CAPABILITY = "remote_v1"
 MEMORY_CAPABILITY = "memory_v1"
+SSD_CAPABILITY = "ssd_v1"
+SSD_STAGE_CAPABILITY = "ssd_stage_v1"
 WORKER_RDMA_CAPABILITY = "worker_rdma_v1"
 # Items in one multi-storage request
 MAX_BATCH = MAX_STORAGE_BATCH

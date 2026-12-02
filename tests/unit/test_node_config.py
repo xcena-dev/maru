@@ -261,7 +261,7 @@ def test_a_node_serves_one_store(role, count):
         parse_node_config(raw, role=role)
     assert (
         str(err.value)
-        == f"tiers: a node serves one store (dram, local_cxl or remote), got {count}"
+        == f"tiers: a node serves one store (dram, local_cxl, remote or ssd), got {count}"
     )
 
 
@@ -278,8 +278,13 @@ def test_cpu_points_to_dram():
     rejects(with_tier(GPU_NODE, 0, store="cpu"), '"dram"')
 
 
-def test_ssd_is_not_a_store():
-    rejects(with_tier(GPU_NODE, 0, store="ssd"), "store: one of")
+def test_ssd_staging_defaults():
+    raw = with_tier(GPU_NODE, 0, store="ssd", path="/ssd")
+    config = parse_node_config(raw)
+    opts = config.top.options
+    assert opts["staging_max_bytes"] == 8 * opts["staging_size"]
+    assert opts["io_inflight_max_bytes"] == 4 * opts["io_threads"] * config.page_size
+    assert config.transfer_defaults().async_load
 
 
 @pytest.mark.parametrize("raw", [GPU_NODE, LOCAL_CXL_NODE])
@@ -459,9 +464,9 @@ def test_budget_order_and_capacity():
 
 
 def test_served_stores_are_explicit_per_role():
-    assert list(TIERS) == ["dram", "local_cxl", "remote"]
+    assert list(TIERS) == ["dram", "local_cxl", "remote", "ssd"]
     assert SERVED_TIERS == {
-        "gpu": (["dram"], ["local_cxl"], ["remote"]),
+        "gpu": (["dram"], ["local_cxl"], ["remote"], ["ssd"]),
         "memory": (["dram"], ["local_cxl"]),
     }
     c = parse_node_config(GPU_NODE)
@@ -652,3 +657,33 @@ def test_remote_write_hints_round_trip():
     assert config.top.options["write_hints"] is True
     assert config.top.options["write_wait_ms"] == 10000
     assert parse_node_config(config_to_dict(config)) == config
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("staging_size", 1),
+        ("staging_size", 33554433),
+        ("staging_max_bytes", 1),
+        ("io_threads", 0),
+        ("timeout_s", 0),
+        ("path", "relative"),
+    ],
+)
+def test_ssd_rejects_invalid_geometry(key, value):
+    raw = with_tier(GPU_NODE, 0, store="ssd", path="/ssd")
+    raw["tiers"][0][key] = value
+    with pytest.raises(NodeConfigError):
+        parse_node_config(raw)
+
+
+def test_ssd_hugepage_requires_whole_huge_pages(monkeypatch):
+    from maru_storage_service.drivers import ssd
+
+    monkeypatch.setattr(ssd, "default_huge_page_size", lambda: 2 << 20)
+    raw = with_tier(
+        GPU_NODE, 0, store="ssd", path="/ssd", hugepage=True, staging_size=3 * 4096
+    )
+    raw["page_size"] = 4096
+    with pytest.raises(NodeConfigError, match="huge pages"):
+        parse_node_config(raw)

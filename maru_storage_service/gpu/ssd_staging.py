@@ -8,6 +8,7 @@ import mmap
 import os
 import threading
 import uuid
+from collections import Counter
 from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
@@ -34,6 +35,7 @@ class Owner:
     incarnation: str
     pid: int
     start: int
+    identity: object = None
 
 
 @dataclass
@@ -44,6 +46,7 @@ class Entry:
     service: bool
     worker: bool
     staging: "Staging | None" = None
+    prior: bool = False
 
 
 def available_memory() -> int:
@@ -87,6 +90,7 @@ class Staging:
         self.fd, self.mapping = fd, mapping
         self.pages: set[int] = set()
         self.jobs = 0
+        self.last_op = 0
         self.retired = False
         self._releasing = False
 
@@ -117,6 +121,7 @@ class StagingLedger:
         self._lock = threading.Lock()
         self._reports = threading.Lock()
         self._allocate = threading.Lock()
+        self._busy = Counter()
         self._entries: dict[str, Entry] = {}
         self._owners: dict[str, tuple[Owner, int]] = {}
         self._watcher: PeerWatcher | None = None
@@ -125,6 +130,28 @@ class StagingLedger:
     def used(self) -> int:
         with self._lock:
             return sum(entry.size for entry in self._entries.values())
+
+    def refused(self, reason):
+        with self._lock:
+            self._busy[reason] += 1
+
+    def stats(self):
+        with self._lock:
+            entries = self._entries.values()
+            live = sum(
+                e.size
+                for e in entries
+                if e.service and (not e.staging or not e.staging.retired)
+            )
+            prior = sum(e.size for e in entries if e.prior)
+            return {
+                "ssd_staging_live_bytes": live,
+                "ssd_staging_retired_bytes": sum(e.size for e in entries)
+                - live
+                - prior,
+                "ssd_staging_prior_process_bytes": prior,
+                "ssd_attach_busy": dict(self._busy),
+            }
 
     def released(self, ident: str) -> None:
         with self._lock:
@@ -185,7 +212,7 @@ class StagingLedger:
                             del self._entries[ident]
                 for ident, size in mapped.items():
                     self._entries.setdefault(
-                        ident, Entry(owner, seq - 1, size, False, True)
+                        ident, Entry(owner, seq - 1, size, False, True, prior=True)
                     )
                 return old
 
@@ -219,6 +246,8 @@ class StagingLedger:
             if self._owners.get(owner.incarnation) != (owner, seq):
                 raise ValueError("stale SSD ATTACH")
             if sum(e.size for e in self._entries.values()) + size > limit:
+                if mapped:
+                    raise StagingBusyError("SSD staging byte limit (retired_export)")
                 raise StagingBusyError("SSD staging byte limit")
             self._entries[ident] = Entry(owner, seq, size, True, True)
         try:
@@ -234,6 +263,22 @@ class StagingLedger:
             with self._lock:
                 self._entries.pop(ident, None)
             raise
+
+    def install(self, staging, attach):
+        with self._reports:
+            if self._owners.get(staging.owner.incarnation) != (
+                staging.owner,
+                staging.seq,
+            ):
+                return None, "stale SSD ATTACH"
+            return attach()
+
+    def undelivered(self, staging):
+        with self._lock:
+            entry = self._entries.get(staging.id)
+            if entry:
+                entry.worker = False
+        staging.retire()
 
     def _create(self, pools, owner, ident, seq, size, alignment, hugepage) -> Staging:
         try:

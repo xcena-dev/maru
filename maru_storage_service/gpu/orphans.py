@@ -26,7 +26,9 @@ class OrphanWatch:
         with self.lock:
             self.pending = {o.incarnation: o for o in orphans}
             for key, orphan in self.pending.copy().items():
-                if (
+                if not self.pid_ns or not orphan.pid_ns:
+                    self.unwatchable.add(key)
+                elif (
                     self.boot
                     and orphan.host_boot_id
                     and orphan.host_boot_id != self.boot

@@ -322,3 +322,13 @@ def test_reattached_local_worker_keeps_pins_through_copy_and_drain(
         assert exits == [(child.incarnation, "eng")]
         assert service.pins.count(key, location) == 0
         assert second.server.retire([item]).items[0].result == ItemResult.RETIRED
+
+
+@pytest.mark.parametrize("local,peer", [(0, 1), (1, 0), (0, 0)])
+def test_unknown_pid_namespace_keeps_orphan(local, peer):
+    boot, pid, start, _ = process_identity()
+    reported = []
+    watch = OrphanWatch(SimpleNamespace(_queue_exit=reported.append), boot)
+    watch.pid_ns = local
+    watch.start([OrphanWorker("unknown", pid, start, "earlier-boot", peer)])
+    assert "unknown" in watch.pending and not reported

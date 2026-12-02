@@ -54,6 +54,7 @@ from maru_common.storage_types import (
     MAX_BATCH,
     NODE_OPEN_PROTOCOL,
     POOL_KINDS,
+    SSD_CAPABILITY,
     ItemOutcome,
     ItemResult,
     Key,
@@ -603,7 +604,9 @@ class MsService:
             rejected = self._too_many(req.items, CommitResponse, "items")
             if rejected:
                 return rejected
-            if any(POOL_KINDS[item.location.kind].service_io for item in req.items):
+            if SSD_CAPABILITY not in session.capabilities and any(
+                POOL_KINDS[item.location.kind].service_io for item in req.items
+            ):
                 return CommitResponse(
                     status=Status.REJECTED, error="service I/O pools are not served"
                 )
@@ -645,7 +648,9 @@ class MsService:
             rejected = self._too_many(req.items, RetireResponse, "items")
             if rejected:
                 return rejected
-            if any(POOL_KINDS[item.location.kind].service_io for item in req.items):
+            if SSD_CAPABILITY not in session.capabilities and any(
+                POOL_KINDS[item.location.kind].service_io for item in req.items
+            ):
                 return RetireResponse(
                     status=Status.REJECTED, error="service I/O pools are not served"
                 )

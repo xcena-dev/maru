@@ -27,6 +27,7 @@ from maru_common.node_protocol import (
     Notify,
     Peers,
     ReadJoinResponse,
+    SsdStaging,
     TransferDefaults,
     peer_credentials,
     process_start_time,
@@ -39,7 +40,9 @@ from maru_common.protocol import MessageHeader
 from maru_common.serializer import DecodedRequest, MessageDecodeError, Serializer
 from maru_common.storage_types import (
     HINT_CAPABILITY,
+    MAX_BATCH,
     MS_PROTOCOL,
+    SSD_STAGE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     PoolDescriptor,
     SessionRole,
@@ -47,11 +50,14 @@ from maru_common.storage_types import (
 )
 
 from ..ownership import FileLock, LocalServerError, NodeOwnership
+from .ssd_staging import Owner, StagingBusyError
 from .worker_registry import AttachIdentity, WorkerRecord
 from .workers import WorkerOps
 
 logger = logging.getLogger("maru_storage_service.local_server")
 
+OUTBOX_MAX_FRAMES = 4096
+_SSD_REQUESTS = {NodeMessageType.STAGE, NodeMessageType.SSD_WRITE}
 _LISTEN_BACKLOG = 128
 _DISABLED = {
     NodeMessageType.LOCAL_PIN: "local pins are not supported",
@@ -66,6 +72,7 @@ class Connection:
         self.server = server
         self.sock = sock
         self.send_lock = threading.Lock()
+        self.staging = None
         self.worker: WorkerRecord | None = None
         self.peer_pid, self.peer_uid, _ = peer_credentials(sock)
         self._closed = threading.Event()
@@ -105,6 +112,9 @@ class Connection:
             return False
 
     def respond(self, header: MessageHeader, response, fds=()) -> bool:
+        if self.server.ssd and header.msg_type != NodeMessageType.ATTACH:
+            self.post_response(header, response)
+            return not self.closed
         return self.send(self.server.serializer.encode_response(header, response), fds)
 
     def post_response(self, header: MessageHeader, response) -> None:
@@ -127,6 +137,13 @@ class Connection:
         takes it at once; the writer sends the rest, in order."""
         with self._outbox_cv:
             if self.closed:
+                return
+            if (
+                self.server.ssd
+                and len(self._outbox) + int(self._sending or self._rest is not None)
+                >= OUTBOX_MAX_FRAMES
+            ):
+                self.close()
                 return
             if self._outbox or self._sending or self._rest is not None:
                 self._outbox.append(frame)
@@ -235,6 +252,8 @@ class Connection:
                     if e.header is None:
                         logger.warning("undecodable message from pid %d", self.peer_pid)
                         break
+                    if e.header.msg_type in _SSD_REQUESTS:
+                        break
                     self.respond(
                         e.header, {"status": Status.REJECTED.value, "error": str(e)}
                     )
@@ -243,6 +262,8 @@ class Connection:
                     self.server.dispatch(self, decoded)
                 except Exception as e:
                     logger.exception("request 0x%02X failed", decoded.header.msg_type)
+                    if decoded.header.msg_type in _SSD_REQUESTS:
+                        break
                     self.respond(
                         decoded.header,
                         {
@@ -277,6 +298,8 @@ class LocalServer:
         ownership: NodeOwnership | None = None,
     ):
         self.path = path
+        self.ssd = None
+        self.staging_ledger = None
         # ATTACH capabilities this endpoint serves
         self.capabilities = capabilities
         self.socket_group = socket_group
@@ -392,6 +415,8 @@ class LocalServer:
             self._conns.discard(conn)
         if conn.worker is not None and self.manager is not None:
             self.manager.workers.connection_lost(conn.worker, conn)
+        elif conn.staging is not None:
+            conn.staging.retire()
 
     def _accept_loop(self) -> None:
         listener = self._sock
@@ -441,6 +466,19 @@ class LocalServer:
             conn.respond(
                 header, response_cls(status=Status.DISABLED, error=_DISABLED[code])
             )
+            return
+        if code in _SSD_REQUESTS:
+            if self.ssd is None or self.ssd.ops is None:
+                conn.close()
+            else:
+                self.ssd.ops.dispatch(
+                    self._manager(),
+                    conn,
+                    header,
+                    decoded.request,
+                    write=code == NodeMessageType.SSD_WRITE,
+                    timeout=self.ssd.config.options["timeout_s"],
+                )
             return
         rec = conn.worker
         if rec is None or rec.detached or rec.exited:
@@ -560,7 +598,44 @@ class LocalServer:
         if WORKER_RDMA_CAPABILITY in self.capabilities:
             if not probe and WORKER_RDMA_CAPABILITY not in req.capabilities:
                 return reject("remote requires worker_rdma_v1")
-        if probe:
+        staging = None
+        if self.ssd and not probe and SSD_STAGE_CAPABILITY not in req.capabilities:
+            return reject("ssd requires ssd_stage_v1")
+        if self.ssd and self.ssd.file and not probe:
+            opts = self.ssd.config.options
+            mapped = {m.staging_id: m.size for m in req.ssd_mapped}
+            if len(mapped) != len(req.ssd_mapped):
+                return reject("duplicate SSD mapping")
+            try:
+                staging = self.staging_ledger.attach(
+                    manager.pools,
+                    Owner(req.incarnation, node_pid, pid_start, ident),
+                    conn.peer_pid,
+                    req.ssd_report_seq,
+                    mapped,
+                    size=opts["staging_size"],
+                    limit=opts["staging_max_bytes"],
+                    alignment=self.ssd.file.alignment.memory,
+                    hugepage=self.ssd.config.hugepage,
+                )
+            except StagingBusyError as exc:
+                self.staging_ledger.refused(str(exc))
+                conn.respond(header, AttachResponse(status=Status.BUSY, error=str(exc)))
+                return
+            conn.staging = staging
+            try:
+                rec, why = self.staging_ledger.install(
+                    staging, lambda: manager.workers.attach(conn, ident)
+                )
+                if rec is None:
+                    self.staging_ledger.undelivered(staging)
+                    staging.sent()
+                    return reject(why)
+            except BaseException:
+                self.staging_ledger.undelivered(staging)
+                staging.sent()
+                raise
+        elif probe:
             rec, why = manager.workers.attach_probe(conn, ident)
         else:
             rec, why = manager.workers.attach(conn, ident)
@@ -587,8 +662,30 @@ class LocalServer:
             staging=manager.remote.staging if hasattr(manager, "remote") else None,
         )
         fds = [] if probe else [fd for _, fd in self.pools if fd is not None]
-        if not conn.respond(header, response, fds):
-            return
+        try:
+            if staging:
+                file = self.ssd.file
+                response.ssd = SsdStaging(
+                    staging.id,
+                    len(fds),
+                    staging.size,
+                    file.alignment.offset,
+                    file.info.pool_id,
+                    file.info.pool_generation,
+                    opts["timeout_s"],
+                    min(
+                        MAX_BATCH,
+                        staging.size // self.page_size,
+                        opts["instance_inflight_max_bytes"] // self.page_size,
+                        opts["io_inflight_max_bytes"] // self.page_size,
+                    ),
+                )
+                fds.append(staging.fd)
+            if not conn.respond(header, response, fds):
+                return
+        finally:
+            if staging:
+                staging.sent()
         logger.info(
             "%s %s attached: engine %s dp %d tp %d pid %d%s",
             req.role.value,

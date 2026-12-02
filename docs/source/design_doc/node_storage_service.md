@@ -1,6 +1,6 @@
 # Node StorageService
 
-The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backend node`). MaruServer keeps the Catalog of the node backend: published keys, their locations and pins. The GPU StorageService (`maru-storage --role gpu`) serves one `dram`, `local_cxl` or `remote` store. The memory StorageService (`maru-storage --role memory`) owns one `dram` or `local_cxl` pool. The directly mapped `cxl` backend runs MaruServer (`maru-server --backend cxl`) with a separate key registry.
+The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backend node`). MaruServer keeps the Catalog of the node backend: published keys, their locations and pins. The GPU StorageService (`maru-storage --role gpu`) serves one `dram`, `local_cxl`, `remote` or `ssd` store. The memory StorageService (`maru-storage --role memory`) owns one `dram` or `local_cxl` pool. The directly mapped `cxl` backend runs MaruServer (`maru-server --backend cxl`) with a separate key registry.
 
 ## Processes and data paths
 
@@ -93,6 +93,7 @@ In remote worker staging, writes can hold up to the slot count minus the read re
 | Store | Owner | Under capacity pressure |
 |---|---|---|
 | GPU `dram` | GPU node | Skip new stores; keep existing keys |
+| GPU `ssd` | Local GPU node through sealed staging | Skip new stores when full |
 | GPU `local_cxl` | GPU node | Skip new stores; keep existing keys |
 | GPU `remote` | Memory node | Shared memory-node LRU |
 | Memory-node `dram` or `local_cxl` | Memory node | Shared memory-node LRU |
@@ -268,3 +269,15 @@ Memory-node DRAM configuration:
 ```
 
 Use matching page sizes for the stores and workers. Run the same software release on MaruServer, services and workers. The memory-node endpoint checks the wire version and required capabilities. Use a shared key on GPU services and memory nodes; MaruServer does not need that key. Remote processes default to `UCX_TLS=rc,dc,cuda_copy` and `UCX_RCACHE_ENABLE=n`; explicit settings must preserve checked RC/DC transports and disable registration caching. See {doc}`../getting_started/installation` and {ref}`deployment key setup <quickstart-deployment-key>`.
+
+## Local SSD store
+
+The GPU service registers a local SSD pool with `ssd_v1`. Each worker negotiates `ssd_stage_v1` and receives a new size-sealed staging memfd on each attachment. The service owns the only file descriptor for `pool.data`. It issues aligned direct reads and writes between the file and staging. A write becomes visible after the Catalog commits it. A read holds its staging page through the final service answer and any GPU copy.
+
+Configure one GPU tier, for example `{"store":"ssd","path":"/mnt/nvme/maru","size":"1TiB","staging_size":"2GiB"}`. Use a directory on a supported local ext4 or XFS filesystem backed by a single PCIe NVMe device. The service creates and preallocates `pool.data` and locks it for its lifetime. Keep this file in place while serving. To reinitialize, stop the service and retire its Catalog entries before replacing the file. A restart on the same boot and Catalog can adopt the same file at the next generation. An outstanding write holds its slot and prevents a new run from opening that file until I/O drains.
+
+Allow node and cgroup memory for `staging_max_bytes`, including retired mappings. The default admits eight worker staging buffers. Each buffer must contain at least two whole pages. With `hugepage` enabled it must also contain whole default huge pages. A worker whose attachment exceeds the budget computes misses while it reconnects in the background.
+
+Async loading is the SSD service default. One load has a deadline of 50 ms plus its bytes divided by `maru_ssd_min_read_rate` (default 1 GiB/s), capped at `timeout_s`. A synchronous load can block the engine until this deadline for a read it issued immediately. Busy resources or an expired deadline produce a miss. Late I/O retains its page until the final response or connection retirement.
+
+ATTACH reports the maximum pages per SSD frame. An async chunk load reduces its read depth to the number of batches that fit within that limit. For a batch larger than the limit, the worker issues each frame once, after the preceding frame's answer. All read frames share the load deadline. A busy service can refuse a frame immediately.

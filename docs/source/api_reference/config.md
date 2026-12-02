@@ -28,10 +28,11 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | Configuration | Required | Main optional settings |
 |---|---|---|
 | Common | `node_id`, `server`, `page_size`, exactly one `tiers` entry | `state_dir` (`/run/maru`), `budgets` |
-| GPU service | Store `dram`, `local_cxl` or `remote` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
+| GPU service | Store `dram`, `local_cxl`, `remote` or `ssd` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
 | Memory service | Store `dram` or `local_cxl` | `remote_server`, `region_extension` |
 | `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
 | `local_cxl` | `size` to serve | `region_size` (`max(1GiB, ceil(size / 1024))`, rounded up to a multiple of `page_size`), `rm` (`127.0.0.1:9850`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
+| `ssd` | Absolute directory `path`, capacity `size` (two or more pages) | `staging_size` (larger of 1 GiB and 64 pages, rounded up to whole pages), `staging_max_bytes` (8 staging buffers), `hugepage` (false), `io_threads` (8), `instance_inflight_max_bytes` (staging cap), `io_inflight_max_bytes` (4 pages per I/O thread), `timeout_s` (30) |
 | `remote` | One `url`, `key_file` | `rdma_device` (empty), `timeout_s` (`30`), `staging_size`, `staging_max_bytes`, `quarantine_max`, `write_hints` (`false`), `write_wait_ms` (`50`) |
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
@@ -81,6 +82,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | Page size and mapping | `maru_chunk_size`, `maru_pin_pools`, `maru_eager_map` |
 | Server, identity and backend | `maru_server_url`, `maru_node_id`, `maru_instance_id`, `maru_storage_backend` |
 | Remote credentials and write hints | `maru_remote_cxl_agent_key_file`, `maru_write_hints`, `maru_write_wait_ms` |
+| SSD load deadline | `maru_ssd_min_read_rate` (bytes per second, default 1 GiB/s) |
 | Remote staging and RDMA | `maru_rdma_device`, `maru_rdma_staging_size`, `maru_rdma_timeout_s` |
 
 Configure remote staging size, RDMA device and timeout on the GPU StorageService. ATTACH supplies the effective values to the worker.

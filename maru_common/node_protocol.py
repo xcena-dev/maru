@@ -17,7 +17,7 @@ import struct
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from enum import IntEnum, unique
+from enum import IntEnum, StrEnum, unique
 
 from .protocol import HEADER_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, MessageHeader
 from .remote_protocol import TransferEnd
@@ -58,6 +58,8 @@ class NodeMessageType(IntEnum):
     # 0x18, 0x19, 0x1A: reserved; never reuse
     HINT = 0x1B
     READ_JOIN = 0x1C
+    STAGE = 0x1D
+    SSD_WRITE = 0x1E
     LOCAL_PIN = 0x20
     LOCAL_UNPIN = 0x21
     # 0x28: retired (DRAIN_ACK); never reuse it
@@ -114,6 +116,89 @@ class WriteDoneItem:
 # =============================================================================
 
 
+@dataclass(frozen=True)
+class SsdOp:
+    run: str
+    origin: str
+    staging_id: str
+    seq: int
+
+
+@dataclass
+class StageItem:
+    key: Key
+    location: Location
+    pin_id: str
+    offset: int
+
+
+@dataclass
+class StageRequest:
+    op: SsdOp
+    items: list[StageItem]
+    budget_ms: int
+
+
+class StageEnd(StrEnum):
+    DONE = "DONE"
+    ERR = "ERR"
+    CANCELLED = "CANCELLED"
+
+
+@dataclass
+class StageAnswer:
+    end: StageEnd
+    reason: str = ""
+
+
+@dataclass
+class StageResponse:
+    status: Status
+    op: SsdOp | None = None
+    error: str | None = None
+    items: list[StageAnswer] = field(default_factory=list)
+
+
+@dataclass
+class SsdWriteItem:
+    key: Key
+    credit: Location
+    offset: int
+    logical_bytes: int
+
+
+@dataclass
+class SsdWriteRequest:
+    op: SsdOp
+    items: list[SsdWriteItem]
+
+
+@dataclass
+class SsdWriteResponse:
+    status: Status
+    op: SsdOp | None = None
+    error: str | None = None
+    items: list[ItemOutcome] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class SsdStaging:
+    staging_id: str
+    memfd: int
+    size: int
+    offset_align: int
+    pool_id: str
+    pool_generation: int
+    timeout_s: float = 30.0
+    max_frame_items: int = 1
+
+
+@dataclass(frozen=True)
+class SsdMapped:
+    staging_id: str
+    size: int
+
+
 @dataclass
 class AttachRequest:
     """ATTACH (0x01).
@@ -142,6 +227,8 @@ class AttachRequest:
     step_objects: int = 0
     instance: str = ""
     staging_id: str = ""
+    ssd_mapped: list[SsdMapped] = field(default_factory=list)
+    ssd_report_seq: int = 0
 
     def __post_init__(self):
         if (
@@ -181,6 +268,7 @@ class AttachResponse:
     capabilities: list[str] = field(default_factory=list)
     peers: list[ReadPeer] = field(default_factory=list)
     staging: WorkerStaging | None = None
+    ssd: SsdStaging | None = None
 
 
 @dataclass
@@ -370,6 +458,8 @@ class NotifyAck:
 
 
 NODE_MESSAGE_CLASSES = {
+    NodeMessageType.STAGE: (StageRequest, StageResponse),
+    NodeMessageType.SSD_WRITE: (SsdWriteRequest, SsdWriteResponse),
     NodeMessageType.READ_JOIN: (ReadJoinRequest, ReadJoinResponse),
     NodeMessageType.PEERS: (Peers, PeersAck),
     NodeMessageType.ATTACH: (AttachRequest, AttachResponse),
