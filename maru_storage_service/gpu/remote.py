@@ -4,6 +4,7 @@
 import errno
 import logging
 import os
+import socket
 import threading
 import time
 from collections import Counter
@@ -275,7 +276,12 @@ class RemoteWorkerOps(WorkerOps):
             unavailable = isinstance(
                 exc, (TimeoutError, PeerClosedError, MemoryNodeBusyError)
             )
-            if not (unavailable or exc.errno in _RETRY_OPEN_ERRNOS):
+            retry_errno = (
+                exc.errno == socket.EAI_AGAIN
+                if isinstance(exc, socket.gaierror)
+                else exc.errno in _RETRY_OPEN_ERRNOS
+            )
+            if not (unavailable or retry_errno):
                 raise
             self.end_run(f"memory node unavailable: {exc}")
             raise ServerStopped(self.ended) from exc

@@ -51,7 +51,7 @@ from maru_remote.auth import write_key
 from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import RemoteServerConfig, parse_node_config
 from maru_storage_service.pool_manager import PageState
-from maru_storage_service.service import StorageService
+from maru_storage_service.service import Node, StorageService
 from tests.unit.ms_node_helpers import (
     PAGE,
     FakeRm,
@@ -332,6 +332,23 @@ def test_sigterm_stops_gpu_process_waiting_for_memory(pair, tmp_path):
         wait_for("starting a new run in 4.0 s")
         gpu.terminate()
         assert gpu.wait(timeout=2) == 0
+
+
+def test_gpu_retries_temporary_dns_failure_and_stops_on_unknown_host(pair):
+    pair.gpu.stop()
+    config = config_to_dict(pair.config)
+    _, port = config["tiers"][0]["url"].rsplit(":", 1)
+    config["tiers"][0]["url"] = f"memory.test:{port}"
+    node = Node(parse_node_config(config), pause_s=0)
+    failures = [
+        socket.gaierror(socket.EAI_AGAIN, "temporary lookup failure"),
+        socket.gaierror(socket.EAI_NONAME, "unknown host"),
+    ]
+    with patch.object(socket, "getaddrinfo", side_effect=failures) as lookup:
+        with pytest.raises(socket.gaierror) as failure:
+            node.run()
+    assert failure.value.errno == socket.EAI_NONAME
+    assert [call.args[0] for call in lookup.call_args_list] == ["memory.test"] * 2
 
 
 def test_a_page_size_refusal_reaches_the_start_error(pair, capsys):
