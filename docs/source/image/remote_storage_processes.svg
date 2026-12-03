@@ -1,0 +1,77 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="424" height="463" viewBox="0 0 424 463" role="img" aria-labelledby="title desc">
+  <title id="title">Maru in a remote KV deployment</title>
+  <desc id="desc">Each GPU server runs vLLM workers and a GPU StorageService. One dashed boundary encloses both GPU StorageServices, the Memory StorageService, MaruServer and the managed memory pool. Dotted arrows show the TCP control connections to the shared memory server.</desc>
+  <style>
+    svg { color: #242424; }
+    .background { fill: white; }
+    text { font: 12px sans-serif; fill: currentColor; text-anchor: middle; }
+    .heading { font-weight: 600; }
+    .host, .node, .edge, .boundary { fill: none; stroke: currentColor; }
+    .host { stroke: #888; }
+    .boundary { stroke-width: 1.8; stroke-dasharray: 7 4; }
+    .edge { marker-end: url(#arrow); }
+    .tcp { stroke-width: 1.4; stroke-dasharray: 1 4; stroke-linecap: round; }
+    .legend { text-anchor: start; }
+    @media (prefers-color-scheme: dark) {
+      svg { color: #eee; }
+      .background { fill: #181818; }
+      .host { stroke: #aaa; }
+    }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 8 4 0 8Z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <rect class="background" width="424" height="463"/>
+
+  <!-- Physical hosts and their service processes. -->
+  <g>
+    <rect class="host" x="14" y="7" width="188" height="149" rx="4"/>
+    <text class="heading" x="108" y="27">GPU server A</text>
+    <rect class="node" x="31" y="36" width="154" height="40" rx="3"/>
+    <text x="108" y="53">vLLM engine<tspan x="108" dy="15">Inference workers</tspan></text>
+    <path class="edge" d="M108 76v36"/>
+    <rect class="node" x="31" y="113" width="154" height="30" rx="3"/>
+    <text x="108" y="132">GPU StorageService</text>
+  </g>
+  <g>
+    <rect class="host" x="222" y="7" width="188" height="149" rx="4"/>
+    <text class="heading" x="316" y="27">GPU server B</text>
+    <rect class="node" x="239" y="36" width="154" height="40" rx="3"/>
+    <text x="316" y="53">vLLM engine<tspan x="316" dy="15">Inference workers</tspan></text>
+    <path class="edge" d="M316 76v36"/>
+    <rect class="node" x="239" y="113" width="154" height="30" rx="3"/>
+    <text x="316" y="132">GPU StorageService</text>
+  </g>
+
+  <g>
+    <rect class="host" x="25" y="210" width="374" height="161" rx="4"/>
+    <text class="heading" x="212" y="230">Shared memory server</text>
+    <rect class="node" x="135" y="245" width="154" height="32" rx="3"/>
+    <text x="212" y="265">Memory StorageService</text>
+    <path class="edge tcp" d="M108 143v63l38 38"/>
+    <path class="edge tcp" d="M316 143v63l-38 38"/>
+
+    <path class="edge" d="M174 277v10h-65v29"/>
+    <path class="edge" d="M250 277v10h65v29"/>
+    <text x="75" y="306">manages</text>
+    <text x="244" y="306">publishes KV locations</text>
+
+    <path class="node" d="M46 323a63 6 0 0 1 126 0v31a63 6 0 0 1-126 0z M46 323a63 6 0 0 0 126 0"/>
+    <text x="109" y="341">DRAM or CXL pool<tspan x="109" dy="14">KV data</tspan></text>
+    <rect class="node" x="244" y="317" width="142" height="43" rx="3"/>
+    <text x="315" y="335">MaruServer<tspan x="315" dy="15">Catalog of KV locations</tspan></text>
+  </g>
+
+  <!-- The Maru boundary crosses the two GPU host boundaries. -->
+  <rect class="boundary" x="4" y="95" width="416" height="288" rx="7"/>
+
+  <g>
+    <text class="heading legend" x="14" y="405">Legend</text>
+    <rect class="boundary" x="15" y="415" width="32" height="13" rx="2"/>
+    <text class="legend" x="58" y="426">Maru service processes and managed memory pool</text>
+    <path class="edge tcp" d="M15 446h32"/>
+    <text class="legend" x="58" y="450">TCP control connection between StorageServices</text>
+  </g>
+</svg>
