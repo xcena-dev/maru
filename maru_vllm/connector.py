@@ -27,7 +27,7 @@ import logging
 import re
 import threading
 import time
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
@@ -5753,8 +5753,6 @@ class MaruWorkerConnector:
                 handler.promote_read(req_meta.req_id)
             except Exception:
                 logger.debug("Maru: read promote not queued", exc_info=True)
-            total_tokens = num_chunks * self._kv_chunk_tokens
-            slot_mapping = self._build_slot_mapping(req_meta.block_ids, total_tokens)
             if self._node_mode:
                 plan = self._node_load_plan(req_meta, chunk_keys[:num_chunks])
                 if plan is None:
@@ -5762,7 +5760,10 @@ class MaruWorkerConnector:
                     return
                 chunk_keys, slot_mapping = plan
                 num_chunks = len(chunk_keys)
-                total_tokens = num_chunks * self._kv_chunk_tokens
+            else:
+                slot_mapping = self._build_slot_mapping(
+                    req_meta.block_ids, num_chunks * self._kv_chunk_tokens
+                )
             # Layerwise keys come back layer-major in this job's own layer
             # order — consumers index the retained dict by true layer index,
             # never by list position.
@@ -5903,11 +5904,12 @@ class MaruWorkerConnector:
                     with self._async_load_lock:
                         self._async_load_done.add(req_meta.req_id)
                     return
+                lo, hi = self._rows(req_meta, 0, slot_mapping.numel())
                 logger.info(
                     "Maru: async retrieve ready for layerwise-overlap load "
                     "%d chunks (%d tokens) for req %s (%s)",
                     num_chunks,
-                    total_tokens,
+                    hi - lo,
                     req_meta.req_id,
                     "copies queued off-thread"
                     if events is not None
@@ -5957,7 +5959,9 @@ class MaruWorkerConnector:
                     )
                     if self._timing:
                         nbytes += slab_host.numel() * slab_host.element_size()
-                    if kernel is not None:
+                    # The kernel needs a slot per slab token: a short last
+                    # chunk (vLLM keeps the final block) goes per layer.
+                    if kernel is not None and chunk_slots.numel() == ct:
                         # Stage the slab through the copy engine (async DMA —
                         # the CXL mapping is cudaHostRegister'ed by the
                         # mapper), then scatter the device-resident slab with
@@ -5994,6 +5998,7 @@ class MaruWorkerConnector:
                             chunk_slots,
                             attn,
                             non_blocking=True,
+                            allow_copy_ahead=kernel is None,
                             trace=copy_timing,
                             refs=refs,
                         )
@@ -6021,7 +6026,7 @@ class MaruWorkerConnector:
                 "(%d tokens) for req %s (packed, off-thread)",
                 num_layers,
                 num_chunks,
-                total_tokens,
+                slot_mapping.numel(),
                 req_meta.req_id,
             )
         except Exception as e:
@@ -6043,13 +6048,21 @@ class MaruWorkerConnector:
         if isinstance(error, _QueuedCopyError):
             self._handle_unavailable_kv(req_meta, error)
             return
-        # Copies may already be queued referencing the CXL views, on the
-        # async-load stream or a layerwise one; drain them before reporting so
-        # that no kernel reads freed memory.
+        # Copies may still read the CXL views: on the async-load or a layerwise
+        # stream, or on a copy-ahead stream whose consumer never got to wait
+        # for it. Drain them all before reporting so no copy reads freed
+        # memory.
+        consumers = [self._async_load_stream, *self._layerwise_streams]
+        with self._copy_ahead_lock:
+            copy_streams = [
+                ahead.stream
+                for (_, handle, _), ahead in self._copy_ahead.items()
+                if any(s is not None and s.cuda_stream == handle for s in consumers)
+            ]
         drained = [
             queue is None
             or self._drain_load_stream(queue, refs, req_id=req_meta.req_id)
-            for queue in [self._async_load_stream, *self._layerwise_streams]
+            for queue in [*consumers, *copy_streams]
         ]
         if all(drained):
             # Releasing twice does nothing, so reads held elsewhere are fine
@@ -8009,11 +8022,12 @@ class MaruWorkerConnector:
         ``VLLMPagedMemGPUConnectorV2.to_gpu`` uses. This avoids both v1's
         per-(layer, chunk) copies and the reverted GPU-staging OOM. A slab
         whose region failed CUDA registration is first copied to the device,
-        one chunk at a time, and then placed by the same kernel. Non-Flash
-        layouts, CPU, or an unbuilt ``maru_kv_ops`` fall back to copying one
-        slab at a time and injecting its per-layer slices; a pinned slab is
-        copied ahead on a side stream, overlapping the previous chunk's
-        injects (see ``_CopyAhead``).
+        one chunk at a time, and then placed by the same kernel. If the kernel
+        is available, a partial chunk is copied on the load stream and placed
+        per layer. Without a kernel, the load copies each slab to the device
+        and injects its per-layer slices. A pinned slab can be copied ahead on
+        a side stream, overlapping the previous chunk's injects (see
+        ``_CopyAhead``).
 
         Async (between-step) requests are marked finished immediately (the
         transfer completes on the current stream before this returns), so
@@ -8086,15 +8100,13 @@ class MaruWorkerConnector:
             # Its pointer table: uploaded on the caller's stream, read on the
             # load stream
             refs.append(kernel)
-        staged_chunks: dict[str, int] = {}
-        ahead_chunks: dict[str, int] = {}
+        loaded: list[tuple[str, int, Counter[str]]] = []
         copied_ahead: set[_CopyAhead] = set()
-        taken = 0
         with stream_ctx:
             for req_meta, num_chunks, slot_mapping, slab_infos in prepared_requests:
                 if self._stopped is not None:
                     break
-                taken += 1
+                chunks: Counter[str] = Counter()
                 try:
                     if use_stream:
                         slot_mapping = self._pin_slot_mapping_for_async_h2d(
@@ -8118,17 +8130,15 @@ class MaruWorkerConnector:
                         slab_host = torch.frombuffer(slab_view, dtype=dtype).view(
                             self._kv_planes, num_layers, ct, -1
                         )
-                        whole_chunk = True
                         if ranged:
                             lo = max(start - chunk_index * ct, 0)
                             hi = min(end - chunk_index * ct, ct)
-                            whole_chunk = lo == 0 and hi == ct
                             chunk_slots = chunk_slots[lo:hi]
                             slab_host = slab_host[:, :, lo:hi]
-                        # The kernel reads a contiguous [2, L, tokens, h] slab;
-                        # part of a chunk is a strided slice, so it takes the
-                        # per-layer path.
-                        if kernel is not None and whole_chunk:
+                        # The kernel needs a slot per slab token: a ranged
+                        # slice or a short last chunk goes per layer.
+                        chunk_tokens = chunk_slots.numel()
+                        if kernel is not None and chunk_tokens == ct:
                             ops, ptrs, pbs, block_size, head_size, fmt = kernel
                             # Registration can fail independently for each
                             # region; kernel availability alone does not make
@@ -8143,9 +8153,7 @@ class MaruWorkerConnector:
                             dma = stream is not None and self._node_mode
                             if dma or not slab_host.is_pinned():
                                 slab_src = slab_host.to(dev, non_blocking=True)
-                                staged_chunks[req_meta.req_id] = (
-                                    staged_chunks.get(req_meta.req_id, 0) + 1
-                                )
+                                chunks["staged"] += 1
                             refs.append(slab_src)
                             ops.multi_layer_kv_transfer(
                                 slab_src,
@@ -8159,6 +8167,7 @@ class MaruWorkerConnector:
                                 head_size=head_size,
                             )
                             refs.pop()
+                            chunks["kernel"] += 1
                         else:
                             # Fallback: per-layer slice -> inject (same slab).
                             if self._inject_slab_layers(
@@ -8169,18 +8178,20 @@ class MaruWorkerConnector:
                                 chunk_slots,
                                 attn,
                                 non_blocking=use_stream,
+                                allow_copy_ahead=kernel is None,
                                 copied_ahead=copied_ahead,
                                 refs=refs,
                             ):
-                                ahead_chunks[req_meta.req_id] = (
-                                    ahead_chunks.get(req_meta.req_id, 0) + 1
-                                )
+                                chunks["copied_ahead"] += 1
+                            chunks["per_layer"] += 1
+                        chunks["tokens"] += chunk_tokens
                 except Exception as e:
                     if self._stop_if_unconfirmed(e, refs, req_id=req_meta.req_id):
                         raise _UnconfirmedCopyError(self._stopped) from e
                     failures.append((req_meta, e))
                     failed.add(req_meta.req_id)
                     continue
+                loaded.append((req_meta.req_id, num_chunks, chunks))
                 if req_meta.async_load:
                     ready.append(req_meta.req_id)
         try:
@@ -8208,29 +8219,32 @@ class MaruWorkerConnector:
             with self._async_load_lock:
                 self._async_load_done.update(ready)
 
-        for req_meta, num_chunks, _, _ in prepared_requests[:taken]:
-            staged = staged_chunks.get(req_meta.req_id, 0)
-            if kernel is None:
-                mode = "fallback"
-                if ahead_chunks.get(req_meta.req_id):
-                    mode += ", copied ahead"
-            elif staged:
-                mode = f"kernel, {staged} unpinned chunks staged"
-            else:
+        for req_id, num_chunks, chunks in loaded:
+            if chunks["kernel"] and chunks["per_layer"]:
+                mode = f"kernel, {chunks['per_layer']} per layer"
+            elif chunks["kernel"]:
                 mode = "kernel"
+            elif chunks["per_layer"]:
+                mode = "fallback"
+            else:
+                mode = "0 chunks placed"
+            if chunks["staged"]:
+                mode += f", {chunks['staged']} chunks staged"
+            if chunks["copied_ahead"]:
+                mode += ", copied ahead"
             if not wait:
                 mode += ", queued"
             (logger.info if wait else logger.debug)(
                 "Maru: packed-loaded %d layers x %d chunks (%d tokens) for req %s (%s)",
                 num_layers,
                 num_chunks,
-                num_chunks * ct,
-                req_meta.req_id,
+                chunks["tokens"],
+                req_id,
                 mode,
             )
             if self._timing:
                 _emit_timing(
-                    f"packed-load {mode} {num_layers}L x {num_chunks}c (req {req_meta.req_id})"
+                    f"packed-load {mode} {num_layers}L x {num_chunks}c (req {req_id})"
                 )
         return failed
 
@@ -8246,12 +8260,14 @@ class MaruWorkerConnector:
         copied_ahead: set[_CopyAhead] | None = None,
         trace: _CopyTiming | None = None,
         refs: list[Any] | None = None,
+        *,
+        allow_copy_ahead: bool = True,
     ) -> bool:
         """Copy one chunk slab to the device and inject it layer by layer.
 
-        The placement of a load without a kernel. A slab that can be is
-        copied ahead on a side stream (see ``_CopyAhead``); the others are
-        copied in line on the current stream.
+        Loads without a placement kernel can overlap copies on a side stream
+        (see ``_CopyAhead``). A partial chunk in a kernel load is copied in
+        line on the load stream.
 
         Args:
             slab_host: The chunk's ``[2, num_layers, tokens, hidden]`` slab,
@@ -8268,11 +8284,16 @@ class MaruWorkerConnector:
                 releases the slab, even if an inject fails.
             refs: The load's refs: holds the device slab while its injects
                 are queued, so that a failure keeps it.
+            allow_copy_ahead: Whether this load can use the copy-ahead ring.
 
         Returns:
             Whether the slab was copied ahead.
         """
-        ahead = self._copy_ahead_for(device, slab_host, load_stream)
+        ahead = (
+            self._copy_ahead_for(device, slab_host, load_stream)
+            if allow_copy_ahead
+            else None
+        )
         if trace is not None:
             trace.begin(
                 self._trace_poller,
