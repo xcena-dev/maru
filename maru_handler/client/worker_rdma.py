@@ -719,7 +719,13 @@ class WorkerRdma:
                 self._pin_waiters.append(request)
                 self._wake.set()
             else:
-                request.unpin([request.outcome.pin_id])
+                try:
+                    request.unpin([request.outcome.pin_id])
+                except BaseException:
+                    # The caller never received this lease to release it.
+                    if result is not None:
+                        result.release()
+                    raise
         return None if self.stopped.is_set() else result
 
     def release(self, read):

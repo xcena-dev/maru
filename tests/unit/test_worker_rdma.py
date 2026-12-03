@@ -6,12 +6,14 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import Mock
 
 import pytest
 
 from maru_common.config import MaruConfig
 from maru_common.remote_protocol import TransferEnd
 from maru_common.storage_types import (
+    HINT_CAPABILITY,
     ItemOutcome,
     ItemResult,
     Location,
@@ -1395,10 +1397,48 @@ def test_client_cancel_keeps_the_slot_until_the_late_done(env, client):
     assert env.reader.capacity() == 4
 
 
+@pytest.mark.parametrize("failure", ["result", "unpin"])
+def test_client_result_error_releases_collected_reads_and_finishes_the_rest(
+    env, client, monkeypatch, failure
+):
+    monkeypatch.setattr("maru_handler.client.maru_client.MAX_BATCH", 3)
+    pending = client.start_retrieve(["a", "b", "c", "d"])
+    first, failed, same_chunk, next_chunk = [
+        r for chunk in pending._chunks for r in chunk.remote.values()
+    ]
+    env.reader.progress()
+
+    def fail_unpin(pins):
+        env.unpins.extend(pins)
+        raise RuntimeError("unpin failed")
+
+    if failure == "unpin":
+        monkeypatch.setattr(failed, "unpin", fail_unpin)
+    else:
+        monkeypatch.setattr(
+            failed, "result", Mock(side_effect=RuntimeError("result failed"))
+        )
+
+    with pytest.raises(RuntimeError, match=f"{failure} failed"):
+        pending.result()
+
+    assert first.decided and not first.reason and failed.decided
+    for request in (same_chunk, next_chunk):
+        assert request.decided and request.reason == "cancelled"
+    assert env.unpins == [
+        r.outcome.pin_id for r in (first, failed, same_chunk, next_chunk)
+    ]
+    assert env.reader.capacity() == env.reader.slot_count
+
+
 def test_client_cancel_finishes_all_requests_and_raises_the_first_error(
     env, client, monkeypatch
 ):
     monkeypatch.setattr("maru_handler.client.maru_client.MAX_BATCH", 2)
+    client.config.read_hints = True
+    client.attach_info.capabilities.append(HINT_CAPABILITY)
+    hints = Mock()
+    monkeypatch.setattr(client, "_hints", hints)
     pending = client.start_retrieve(["a", "b", "c"])
     first, second, third = [r for c in pending._chunks for r in c.remote.values()]
     env.reader.progress()
@@ -1415,9 +1455,40 @@ def test_client_cancel_finishes_all_requests_and_raises_the_first_error(
     with pytest.raises(RuntimeError, match="cancel failed"):
         pending.cancel()
 
+    hints.hint.assert_called_once_with(pending.hint_id, ["a", "b", "c"])
+    hints.end.assert_called_once_with(pending.hint_id)
     assert all(r.decided for r in (first, second, third))
     assert second.reason == third.reason == "cancelled"
     assert env.unpins == [r.outcome.pin_id for r in (first, second, third)]
+    assert env.reader.capacity() == env.reader.slot_count
+
+
+def test_client_ends_read_hint_when_start_and_cleanup_fail(env, client, monkeypatch):
+    monkeypatch.setattr("maru_handler.client.maru_client.MAX_BATCH", 1)
+    client.config.read_hints = True
+    client.attach_info.capabilities.append(HINT_CAPABILITY)
+    hints = Mock()
+    monkeypatch.setattr(client, "_hints", hints)
+
+    def lookup(keys):
+        if keys[0].key == "a":
+            return [env.outcome(pin="a")], "server", client.node_epoch
+        env.reader.progress()
+        raise RuntimeError("lookup failed")
+
+    def fail_unpin(pins):
+        env.unpins.extend(pins)
+        raise ValueError("unpin failed")
+
+    client._server.lookup_and_pin = lookup
+    client._server.unpin = fail_unpin
+    with pytest.raises(RuntimeError, match="lookup failed"):
+        client.start_retrieve(["a", "b"])
+
+    hint_id, keys = hints.hint.call_args.args
+    assert hint_id and keys == ["a", "b"]
+    hints.end.assert_called_once_with(hint_id)
+    assert env.unpins == ["a"]
     assert env.reader.capacity() == env.reader.slot_count
 
 

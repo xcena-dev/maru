@@ -251,9 +251,11 @@ class PendingRetrieve:
 
     def cancel(self):
         chunks, self._chunks = self._chunks, []
-        self._client._drop_chunks(chunks)
-        if self.hint_id:
-            self._client.end_read_hint(self.hint_id)
+        try:
+            self._client._drop_chunks(chunks)
+        finally:
+            if self.hint_id:
+                self._client.end_read_hint(self.hint_id)
 
 
 class _Throttle:
@@ -1716,18 +1718,19 @@ class MaruClient:
             pending.misses["unavailable"] += len(keys)
             return pending
         self._ensure()
-        if self.read_hints_enabled and self.role == SessionRole.WORKER:
-            pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
-            self.hint_read(pending.hint_id, keys)
         try:
+            if self.read_hints_enabled and self.role == SessionRole.WORKER:
+                pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
+                self.hint_read(pending.hint_id, keys)
             for i in range(0, len(keys), MAX_BATCH):
                 pending._chunks.append(
                     self._start_chunk(keys[i : i + MAX_BATCH], generation)
                 )
         except BaseException:
-            self._drop_chunks(pending._chunks)
-            if pending.hint_id:
-                self.end_read_hint(pending.hint_id)
+            try:
+                pending.cancel()
+            except Exception:
+                logger.exception("Failed to clean up a partially started retrieve")
             raise
         return pending
 
@@ -1789,17 +1792,19 @@ class MaruClient:
         self._retrieve_local.misses = misses = pending.misses
         chunks, pending._chunks = pending._chunks, []
         out = []
-        for n, chunk in enumerate(chunks):
-            try:
+        try:
+            for chunk in chunks:
                 for index, request in chunk.remote.items():
                     chunk.out[index] = request.result()
                     if chunk.out[index] is None:
                         self._note_miss(f"reader:{request.reason or 'stopped'}")
                 out.extend(chunk.out)
-            except BaseException:
-                self.release_retrieved(out + chunk.out)
-                self._drop_chunks(chunks[n + 1 :])
-                raise
+        except BaseException:
+            try:
+                self._drop_chunks(chunks)
+            except Exception:
+                logger.exception("Failed to clean up after collecting read results")
+            raise
         unknown = sum(read is None for read in out) - sum(misses.values())
         if unknown > 0:
             misses["unknown"] += unknown
@@ -1809,6 +1814,9 @@ class MaruClient:
         errors = []
         for chunk in chunks:
             for index, request in chunk.remote.items():
+                if request.decided:
+                    # A collected lease in chunk.out still needs to be released.
+                    continue
                 try:
                     request.cancel()
                 except Exception as e:
