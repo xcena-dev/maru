@@ -118,6 +118,7 @@ class RemoteControl:
             load_key(self.options["key_file"]),
             request,
             self.options["timeout_s"],
+            interrupted=run._interrupted,
         )
         self.connection = conn
         if hello.status != Status.OK:

@@ -242,10 +242,12 @@ def store(pair, value=b"a" * PAGE):
 
 
 @contextmanager
-def gpu_process(pair, tmp_path):
+def gpu_process(pair, tmp_path, *, remote_options=None):
     pair.gpu.stop()
     config = tmp_path / "gpu.json"
-    config.write_text(json.dumps(config_to_dict(pair.config)))
+    data = config_to_dict(pair.config)
+    data["tiers"][0].update(remote_options or {})
+    config.write_text(json.dumps(data))
     log = tmp_path / "gpu.log"
     cmd = [
         sys.executable,
@@ -332,6 +334,19 @@ def test_sigterm_stops_gpu_process_waiting_for_memory(pair, tmp_path):
         wait_for("starting a new run in 4.0 s")
         gpu.terminate()
         assert gpu.wait(timeout=2) == 0
+
+
+def test_sigterm_interrupts_gpu_waiting_for_memory_authentication(pair, tmp_path):
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(10)
+        options = {"url": f"127.0.0.1:{listener.getsockname()[1]}", "timeout_s": 30}
+        with gpu_process(pair, tmp_path, remote_options=options) as (gpu, _):
+            # The TCP connection is established. Hold the first key challenge.
+            with listener.accept()[0] as peer:
+                peer.settimeout(2)
+                gpu.terminate()
+                assert gpu.wait(timeout=2) == 0
+                assert peer.recv(1) == b""
 
 
 def test_gpu_retries_temporary_dns_failure_and_stops_on_unknown_host(pair):

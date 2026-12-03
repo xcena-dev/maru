@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import dataclasses
+import errno
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,7 @@ from maru_remote.auth import NONCE_BYTES, prove
 from maru_remote.framing import recv_frame as recv_proof
 from maru_remote.framing import send_frame as send_proof
 from maru_storage_service import remote_client
+from maru_storage_service.ports import ServerStopped
 from maru_storage_service.remote_client import RemoteConnection
 from tests.unit.test_remote_server import (
     KEY,
@@ -79,6 +81,69 @@ def authenticate(sock):
     assert frame is not None
     header, _ = ser.decode_request(frame[0])
     return ser, header
+
+
+def test_stop_while_tcp_connect_is_pending(monkeypatch):
+    interrupted = threading.Event()
+    waiting = threading.Event()
+
+    # Keep the connect pending regardless of the host's routes.
+    def pending_connect(sock, endpoint):
+        return errno.EINPROGRESS
+
+    def no_write_readiness(selector, timeout):
+        waiting.set()
+        interrupted.wait(timeout)
+        return []
+
+    monkeypatch.setattr(socket.socket, "connect_ex", pending_connect)
+    monkeypatch.setattr(
+        remote_client.selectors.DefaultSelector, "select", no_write_readiness
+    )
+    with ThreadPoolExecutor(1) as pool:
+        opening = pool.submit(
+            RemoteConnection.open,
+            ("127.0.0.1", 1),
+            KEY,
+            hello(),
+            30,
+            interrupted=interrupted,
+        )
+        try:
+            assert waiting.wait(WAIT)
+        finally:
+            interrupted.set()
+        with pytest.raises(ServerStopped):
+            opening.result(timeout=2)
+
+
+def test_stop_while_resolving_memory_hostname(monkeypatch):
+    interrupted = threading.Event()
+    resolving = threading.Event()
+    release = threading.Event()
+
+    def lookup(*args, **kwargs):
+        resolving.set()
+        release.wait(WAIT)
+        return []
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    with ThreadPoolExecutor(1) as pool:
+        opening = pool.submit(
+            RemoteConnection.open,
+            ("memory.test", 1),
+            KEY,
+            hello(),
+            30,
+            interrupted=interrupted,
+        )
+        try:
+            assert resolving.wait(WAIT)
+            interrupted.set()
+            with pytest.raises(ServerStopped):
+                opening.result(timeout=2)
+        finally:
+            release.set()
 
 
 def test_client_verifies_the_agent_before_sending_hello():
