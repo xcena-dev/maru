@@ -471,6 +471,80 @@ def test_writer_setup_exception_fences_and_answers(memory, monkeypatch, caplog):
     assert memory.node.pools.bytes_in(PageState.FREE) == 16 * PAGE
 
 
+@pytest.mark.parametrize("constructor", ["NixlExporter", "ConnectProgress"])
+def test_writer_construction_failure_closes_private_transport(
+    memory, monkeypatch, constructor
+):
+    make = memory.parts._make_transport
+    closed = []
+
+    def record(name):
+        transport = make(name)
+        close = transport.close
+
+        def close_once():
+            close()
+            closed.append(name)
+
+        transport.close = close_once
+        return transport
+
+    def fail(_):
+        raise ValueError("could not construct writer")
+
+    monkeypatch.setattr(memory.parts, "_make_transport", record)
+    monkeypatch.setattr(f"maru_storage_service.memory_node.{constructor}", fail)
+    assert memory.reserve().status == Status.REJECTED
+    assert len(closed) == 1 and not memory.parts._pending
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_stalled_private_writer_cannot_hold_shutdown_past_its_deadline(
+    memory, monkeypatch, stop
+):
+    parts = memory.parts
+    other = dataclasses.replace(DOMAIN, instance="published")
+    assert memory.reserve(domain=other).credits
+    entered, resume = threading.Event(), threading.Event()
+    make = parts._make_transport
+
+    def stall(name):
+        entered.set()
+        assert resume.wait(5)
+        return make(name)
+
+    monkeypatch.setattr(parts, "_make_transport", stall)
+    req = ReserveRequest(memory.op(), 1, domain=DOMAIN, writer_setup_timeout_s=0.3)
+    answers = []
+    memory.ops.reserve(A, req, answers.append)
+    try:
+        assert entered.wait(2)
+        with pytest.raises(TimeoutError):
+            if stop:
+                memory.node.role.stop_workers()
+            else:
+                parts.revoke()
+        assert not parts._writers and not parts.exporter.exports()
+        assert all(not mapping.closed for mapping in parts._maps.values())
+    finally:
+        resume.set()
+    wait_until(lambda: answers)
+    assert not answers[0].credits and not parts._pending
+
+
+def test_write_wait_exception_returns_valid_grant_once(memory, caplog):
+    def fail(_):
+        raise OSError("extension unavailable")
+
+    replies = []
+    req = ReserveRequest(memory.op(), 1, domain=DOMAIN, wait_ms=1)
+    memory.ops.reserve(A, req, replies.append, write_wait=fail)
+    wait_until(lambda: replies)
+    assert len(replies) == 1 and len(replies[0].credits) == 1
+    assert state(memory, replies[0].credits[0]) == PageState.CREDITED
+    assert "extension unavailable" in caplog.text
+
+
 def test_writer_setup_logs_a_reply_error_once(memory, caplog):
     replies = []
 
@@ -542,7 +616,9 @@ def test_domain_ending_during_setup_never_grants_credit(memory, monkeypatch, end
                 wait_until(lambda: parts._closed)
                 assert not revoking.done()
             elif end == "fence":
-                assert fence(memory).result == FenceResult.FAILURE
+                fencing = executor.submit(fence, memory)
+                wait_until(lambda: DOMAIN in parts._closed_domains)
+                assert not fencing.done()
             else:
                 getattr(memory.ops, f"peer_{end}")(A)
             assert DOMAIN not in parts._writers
@@ -550,6 +626,8 @@ def test_domain_ending_during_setup_never_grants_credit(memory, monkeypatch, end
         finally:
             resume.set()
         reply = first.result(5)
+        if end == "fence":
+            assert fencing.result(5).result == FenceResult.SUCCESS
         if end == "revoke":
             revoking.result(5)
         if end == "stop":
@@ -595,15 +673,25 @@ def test_private_revocation_keeps_pages_held_while_another_gpu_pings(
         try:
             assert registered.wait(5)
             (page,) = memory.ops._domains[DOMAIN].credits.values()
-            assert fence(memory).result == FenceResult.FAILURE
+            replies = []
+
+            def request_fence():
+                memory.ops.fence_domain(
+                    A, FenceDomainRequest(memory.op(), DOMAIN), replies.append
+                )
+
+            request_fence()
+            assert not replies
             resume.set()
             assert revoking.wait(5)
             assert (
                 other.call(RemoteMessageType.PING, PingRequest(), 0.5).status
                 == Status.OK
             )
-            assert state(memory, page) == PageState.QUARANTINED
-            assert fence(memory).result == FenceResult.FAILURE
+            assert state(memory, page) == PageState.CREDITED
+            assert not memory.ops.quarantined[DOMAIN.node_id]
+            request_fence()
+            assert not replies
         finally:
             resume.set()
             finish.set()
@@ -613,6 +701,8 @@ def test_private_revocation_keeps_pages_held_while_another_gpu_pings(
         and not reply.credits
         and reply.write_agent is None
     )
+    expected = FenceResult.FAILURE if cleanup_fails else FenceResult.SUCCESS
+    assert [answer.result for answer in replies] == [expected, expected]
     if cleanup_fails:
         assert not reply.domain_fenced
         assert fence(memory).result == FenceResult.FAILURE

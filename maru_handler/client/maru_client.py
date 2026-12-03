@@ -62,6 +62,7 @@ from maru_common.storage_types import (
 )
 
 from ..storage.cpu import CpuReadLease
+from ..storage.lease import RELEASED_VIEW
 from .credit_cache import CreditCache
 from .pin_table import PinTable
 from .pool_maps import (
@@ -83,10 +84,6 @@ from .storage_conn import (
 from .worker_rdma import WorkerRdma
 
 logger = logging.getLogger(__name__)
-
-# Drop our reference on return. A tensor may still own the original view.
-_RELEASED_VIEW = memoryview(b"")
-_RELEASED_VIEW.release()
 
 REFILL_IDLE_S = 0.2
 REFILL_EMPTY_S = 0.05
@@ -901,7 +898,7 @@ class MaruClient:
             self.attach_info = None
             for handle in self._handles:
                 if handle not in kept:
-                    handle.buf = _RELEASED_VIEW
+                    handle.buf = RELEASED_VIEW
             self._handles.clear()
             self._cv.notify_all()
         if storage is not None:
@@ -1105,7 +1102,7 @@ class MaruClient:
         handle.state = state
         if handle.remote is not None:
             self._rdma.release_write(handle.remote)
-        handle.buf = _RELEASED_VIEW
+        handle.buf = RELEASED_VIEW
         self._handles.discard(handle)
         self._cv.notify_all()
 
@@ -1922,7 +1919,7 @@ class MaruClient:
         for info in infos:
             if isinstance(info, PinnedRead) and not info._released:
                 info._released = True
-                info.view = _RELEASED_VIEW
+                info.view = RELEASED_VIEW
                 reads.append(info)
             elif info is not None and not isinstance(info, PinnedRead):
                 info.release()
@@ -2160,8 +2157,12 @@ class MaruClient:
             }
         for m in old:
             pool_id = m.info.pool_id
-            if pool_id not in busy and self.pools.remove(pool_id, expected=m):
-                logger.info("unmapped %s of an ended StorageService run", pool_id)
+            if pool_id not in busy and self.pools.remove(
+                pool_id, expected=m, defer=True
+            ):
+                logger.info(
+                    "retired mapping %s of an ended StorageService run", pool_id
+                )
 
     # ----------------------------------------------------------------- notify
 
@@ -2222,40 +2223,46 @@ class MaruClient:
         if pool_id is None or generation is None:
             logger.warning("NOTIFY pool_remove without pool_id or generation; ignored")
             return
+        if storage is None:
+            return
+
+        def cancelled():
+            return (
+                self._closing.is_set()
+                or self._stopped.is_set()
+                or self.node_epoch != epoch
+                or self._storage is not storage
+                or storage.closed
+            )
+
         with self._lock:
-            if self.node_epoch != epoch or self._storage is not storage:
-                return  # a new run or connection owns the pool_id now
-            # Its credit at hand goes back first: no new write starts in it
+            if cancelled():
+                return
+            # Its credit at hand goes back first: no new write starts in it.
             credits = self.credits.remove_pool(pool_id)
         if credits and not self._stopped.is_set():
             self._return_credits(credits)
-        with self._lock:
+        with self._cv:
             self._cv.wait_for(
                 lambda: (
-                    self._closing.is_set()
-                    or not any(h.location.pool_id == pool_id for h in self._handles)
-                    and not any(r.location.pool_id == pool_id for r in self._reads)
+                    cancelled()
+                    or (
+                        not any(h.location.pool_id == pool_id for h in self._handles)
+                        and not any(r.location.pool_id == pool_id for r in self._reads)
+                    )
                 )
             )
-        with self._lock:
-            # A new run or connection owns the pool_id now: not this notice's
-            if (
-                self._closing.is_set()
-                or self.node_epoch != epoch
-                or self._storage is not storage
-            ):
+            if cancelled():
                 return
             credits = self.credits.remove_pool(pool_id)
+            if mapped is not None:
+                self.pools.remove(pool_id, expected=mapped, defer=True)
         if credits and not self._stopped.is_set():
             self._return_credits(credits)
         if (
-            mapped is not None and not self.pools.remove(pool_id, expected=mapped)
-        ) or not self.pools.wait_closed(pool_id, CLOSE_TIMEOUT_S):
-            logger.warning(
-                "pool %s is still in use by the caller; not unmapped", pool_id
-            )
-            return
-        if storage is not None and not storage.closed:
+            self.pools.wait_closed(pool_id, CLOSE_TIMEOUT_S, cancelled=cancelled)
+            and not cancelled()
+        ):
             storage.submit(
                 NodeMessageType.UNMAP_ACK,
                 UnmapAckRequest(pool_id=pool_id, pool_generation=generation),

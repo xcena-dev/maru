@@ -324,14 +324,44 @@ def test_no_ack_while_a_detached_mapping_is_still_closing(attached, monkeypatch)
         conn = AttachConn()
         client._take_attach(conn, attach_response("e1", pools=False), [], first=False)
         args = (notice(), client.node_epoch, client._storage, None)
-        client._pool_remove(*args)
-        assert not conn.sent  # the detached mapping is not closed yet
+        worker = threading.Thread(target=client._pool_remove, args=args)
+        worker.start()
+        worker.join(0.3)
+        assert worker.is_alive() and not conn.sent
         resume.set()
-        assert client.pools.flush(5)
-        client._pool_remove(*args)
+        worker.join(5)
+        assert not worker.is_alive()
         assert conn.sent == [NodeMessageType.UNMAP_ACK]
     finally:
         resume.set()
+
+
+def test_pool_remove_waits_for_view_then_acks_once(attached):
+    client = attached
+    conn = client._storage
+    pool = client.pools.get(CXL.pool_id)
+    view = client.pools.view(Location(CXL.pool_id, "a", 1, 0, M, PoolKind.CXL))
+    worker = threading.Thread(
+        target=client._pool_remove, args=(notice(), client.node_epoch, conn, pool)
+    )
+    worker.start()
+    try:
+        worker.join(0.1)
+        assert worker.is_alive() and not conn.sent and not pool.mapping.closed
+        assert client.pools.get(CXL.pool_id) is None
+    finally:
+        del view
+        worker.join(5)
+    assert pool.mapping.closed and conn.sent == [NodeMessageType.UNMAP_ACK]
+
+
+def test_pool_close_defers_a_live_view(attached):
+    pool = attached.pools.get(CXL.pool_id)
+    view = attached.pools.view(Location(CXL.pool_id, "a", 1, 0, M, PoolKind.CXL))
+    attached.pools.close()
+    assert not pool.mapping.closed
+    del view
+    assert attached.pools.wait_closed(CXL.pool_id, 5) and pool.mapping.closed
 
 
 def test_a_late_callback_of_an_ended_connection_is_ignored(client, monkeypatch):

@@ -504,9 +504,9 @@ def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
     w.ext.release.clear()
     c = w.client()
     wait_until(lambda: c.credits.unused_bytes == 4 * PAGE)
-    assert w.ext.waited and reserves[0] == (HintAction.WRITE_WAIT, 7, 4)
+    assert w.ext.waited and reserves[0] == (HintAction.WRITE_WAIT, 8, 4)
     w.ext.release.set()
-    remote._wait_retry_at = 0
+    assert remote._wait_retry_at == 0
     keys = ["k0", "k1", "k2", "k3"]
     put(c, keys)
     wait_until(
@@ -580,6 +580,7 @@ def test_first_write_wait_longer_than_ttl_returns_usable_credits(world, monkeypa
     w.ext.release.clear()
     writer = w.client()
     assert writer.credits.unused_bytes == 4 * PAGE and not w.ext.waited
+    assert [a for a, _, _ in actions(w)] == ["write_hint"]
     put(writer, ["first"])
     assert read(writer, ["first"]) == [b"\x01" * PAGE]
 
@@ -627,6 +628,7 @@ def test_busy_write_wait_still_grants_new_and_existing_writers(
         put(writer, ["next"])
         assert read(writer, ["next"]) == [b"\x01" * PAGE]
         assert not held and len(w.ext.waited) == 1
+        assert sum(a == "write_hint" for a, _, _ in actions(w)) >= 2
         assert not remote.connection.closed and w.gpu.ended is None
     finally:
         w.ext.release.set()
@@ -779,8 +781,11 @@ def test_hints_reuse_the_key_the_control_path_read_at_start(world, monkeypatch):
 def test_a_memory_node_whose_wait_timed_out_is_not_asked_again_for_a_while(world):
     w = world(write_hints=True, write_wait_ms=1)
     w.ext.release.clear()
-    w.client()
+    writer = w.client()
     remote = w.gpu.store.remote
+    assert remote._wait_retry_at == 0
+    put(writer, ["a", "b", "c", "d"])
+    wait_until(lambda: remote._wait_retry_at > 0)
     assert remote._wait_retry_at > time.monotonic()
     assert remote.reserve_hint() == HintAction.WRITE_HINT
 

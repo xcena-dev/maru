@@ -223,7 +223,12 @@ class MemoryNode:
         if self.parts is not None:
             self.parts.server.stop()
         if self.ops is not None:
-            self.ops.stop()
+            try:
+                self.ops.stop()
+            except TimeoutError:
+                if self.parts is not None:
+                    self.parts.revoke()
+                raise
 
     def close_exports(self) -> None:
         if self._fence_failed is not None:

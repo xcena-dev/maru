@@ -145,6 +145,35 @@ def test_initial_open_retries_with_the_same_observed_epochs(fake, nodes):
     assert node.server.epoch_seq == 1
 
 
+@pytest.mark.parametrize("claimed", [False, True])
+def test_server_restart_during_initial_open(fake, nodes, monkeypatch, claimed):
+    from maru_storage_service.ports import NodeOpenError
+    from maru_storage_service.server_client import ServerClient
+
+    observe = ServerClient.observe_run
+    observations = []
+
+    def across_restart(client):
+        hello = observe(client)
+        observations.append(hello.server_epoch)
+        if len(observations) == 1:
+            fake.restart()
+        elif claimed:
+            hello = dataclasses.replace(hello, node_epoch="a-newer-run")
+        return hello
+
+    monkeypatch.setattr(ServerClient, "observe_run", across_restart)
+    if claimed:
+        with pytest.raises(NodeOpenError, match="refused NODE_OPEN"):
+            nodes()
+        assert not fake.nodes
+    else:
+        node = nodes()
+        assert node.server.server_epoch == fake.server_epoch
+        assert fake.nodes[node.config.node_id].node_epoch == node.node_epoch
+    assert len(observations) == 2 and observations[0] != observations[1]
+
+
 def test_old_server_is_refused_before_node_open(fake, nodes):
     from maru_storage_service.ports import NodeOpenError
 
