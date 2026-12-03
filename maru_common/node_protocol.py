@@ -395,6 +395,10 @@ class FrameError(ConnectionError):
     """The stream broke or carried a non-message; close the connection."""
 
 
+class PeerClosedError(FrameError):
+    """The peer closed the stream before the expected message arrived."""
+
+
 def _check_frame(frame: bytes) -> None:
     if len(frame) < HEADER_SIZE:
         raise ValueError(f"frame shorter than a header: {len(frame)}")
@@ -458,7 +462,7 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     while n:
         chunk = sock.recv(n)
         if not chunk:
-            raise FrameError("connection closed in the middle of a message")
+            raise PeerClosedError("connection closed in the middle of a message")
         chunks.append(chunk)
         n -= len(chunk)
     return b"".join(chunks)

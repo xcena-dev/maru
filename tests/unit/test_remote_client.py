@@ -12,7 +12,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from maru_common.node_protocol import recv_frame, send_frame
+from maru_common.node_protocol import PeerClosedError, recv_frame, send_frame
 from maru_common.remote_protocol import (
     REMOTE_MESSAGE_CLASSES,
     AgentMetadata,
@@ -93,6 +93,22 @@ def test_client_verifies_the_agent_before_sending_hello():
 
     with scripted_server(script) as address:
         with pytest.raises(ConnectionError, match="proof"):
+            RemoteConnection.open(address, KEY, hello(), WAIT)
+
+
+@pytest.mark.parametrize("stage", ["challenge", "proof", "hello", "partial_hello"])
+def test_open_reports_peer_closure_during_handshake(stage):
+    def disconnect(sock):
+        if stage == "proof":
+            send_proof(sock, {"nonce": b"s" * NONCE_BYTES})
+            assert recv_proof(sock) is not None
+        elif stage in ("hello", "partial_hello"):
+            ser, header = authenticate(sock)
+            if stage == "partial_hello":
+                sock.sendall(ser.encode_response(header, {"status": Status.OK})[:-1])
+
+    with scripted_server(disconnect) as address:
+        with pytest.raises(PeerClosedError):
             RemoteConnection.open(address, KEY, hello(), WAIT)
 
 

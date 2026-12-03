@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """One GPU run's memory-node control stream and worker credit ledger."""
 
+import errno
 import logging
 import os
 import threading
@@ -15,6 +16,7 @@ from maru_common.node_protocol import (
     CreditResponse,
     CreditReturnResponse,
     HintResponse,
+    PeerClosedError,
     Peers,
     ReadJoinResponse,
     WorkerStaging,
@@ -27,6 +29,7 @@ from maru_common.remote_protocol import (
     CancelRequest,
     FenceDomainRequest,
     FenceResult,
+    HelloRefusal,
     HelloRequest,
     PingRequest,
     RemoteHintRequest,
@@ -58,6 +61,21 @@ from .remote_workers import RemoteWorkers
 from .workers import WorkerOps
 
 logger = logging.getLogger(__name__)
+
+
+_RETRY_OPEN_ERRNOS = {
+    errno.ECONNABORTED,
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.EPIPE,
+    errno.EHOSTUNREACH,
+    errno.ENETDOWN,
+    errno.ENETUNREACH,
+}
+
+
+class MemoryNodeBusyError(ConnectionError):
+    """The memory node cannot accept this run's HELLO yet."""
 
 
 class RemoteControl:
@@ -106,9 +124,13 @@ class RemoteControl:
             why = hello.refusal or hello.error or "no reason given"
             if hello.refusal == "page_size":
                 why += f" (this node's page_size is {run.config.page_size})"
-            raise ConnectionError(
-                f"memory node refused HELLO ({hello.status.value}): {why}"
-            )
+            reason = f"memory node refused HELLO ({hello.status.value}): {why}"
+            if hello.status == Status.BUSY and hello.refusal in (
+                HelloRefusal.NOT_READY,
+                HelloRefusal.SERVER_EPOCH,
+            ):
+                raise MemoryNodeBusyError(reason)
+            raise ConnectionError(reason)
         if (
             hello.server_epoch != run.server.server_epoch
             or not hello.node_id
@@ -237,7 +259,16 @@ class RemoteWorkerOps(WorkerOps):
         )
 
     def start_heartbeat(self):
-        self.remote.open()
+        try:
+            self.remote.open()
+        except OSError as exc:
+            unavailable = isinstance(
+                exc, (TimeoutError, PeerClosedError, MemoryNodeBusyError)
+            )
+            if not (unavailable or exc.errno in _RETRY_OPEN_ERRNOS):
+                raise
+            self.end_run(f"memory node unavailable: {exc}")
+            raise ServerStopped(self.ended) from exc
         for attempt in range(2):
             try:
                 response = self.remote.run.server.heartbeat(self.pools.usage())

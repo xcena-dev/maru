@@ -47,6 +47,7 @@ from maru_common.storage_types import (
 from maru_handler.client import AttachRefusedError
 from maru_handler.client.maru_client import MaruClient
 from maru_remote.auth import write_key
+from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import RemoteServerConfig, parse_node_config
 from maru_storage_service.pool_manager import PageState
 from maru_storage_service.service import StorageService
@@ -227,6 +228,99 @@ def store(pair, value=b"a" * PAGE):
     return writer
 
 
+@contextmanager
+def gpu_process(pair, tmp_path):
+    pair.gpu.stop()
+    config = tmp_path / "gpu.json"
+    config.write_text(json.dumps(config_to_dict(pair.config)))
+    log = tmp_path / "gpu.log"
+    cmd = [
+        sys.executable,
+        "-m",
+        "maru_storage_service",
+        "--role",
+        "gpu",
+        "--config",
+        config,
+    ]
+    with log.open("w") as output, subprocess.Popen(cmd, stderr=output) as gpu:
+
+        def wait_for(message, count=1):
+            def logged():
+                contents = log.read_text()
+                assert gpu.poll() is None, contents
+                return contents.count(message) >= count
+
+            wait_until(logged, what=message)
+
+        try:
+            yield gpu, wait_for
+        finally:
+            if gpu.poll() is None:
+                gpu.kill()
+
+
+@pytest.fixture
+def replacement_memory(pair):
+    memory = StorageService(
+        pair.memory.config, make_transport=pair.memory.make_transport
+    )
+    pair.nodes.append(memory)
+    return memory
+
+
+def check_remote_round_trip(pair, writer):
+    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
+    handle = writer.alloc(PAGE)
+    handle.buf[:] = b"b" * PAGE
+    assert writer.batch_store(["after"], [handle]) == [True]
+    reader = pair.client("reader", load_only=True)
+    [hit] = reader.batch_retrieve(["after"])
+    assert hit is not None and bytes(hit.view) == b"b" * PAGE
+    reader.release_retrieved([hit])
+
+
+def test_gpu_process_waits_until_memory_is_ready(
+    pair, tmp_path, replacement_memory, monkeypatch
+):
+    pair.memory.stop()
+    with gpu_process(pair, tmp_path) as (_, wait_for):
+        wait_for("starting a new run in 1.0 s")
+        serve = replacement_memory.role.serve
+
+        def delay_ready(run):
+            # The listener can already authenticate and answer HELLO.
+            wait_for("not_ready")
+            serve(run)
+
+        monkeypatch.setattr(replacement_memory.role, "serve", delay_ready)
+        replacement_memory.start()
+        wait_for("serving gpu node gpu")
+        check_remote_round_trip(pair, pair.client())
+
+
+def test_gpu_process_recovers_after_memory_restart(pair, tmp_path, replacement_memory):
+    with gpu_process(pair, tmp_path) as (_, wait_for):
+        wait_for("serving gpu node gpu")
+        writer = store(pair)
+        old_epoch = writer.node_epoch
+        pair.memory.stop()
+        # Lose the live connection and fail two subsequent opens.
+        wait_for("starting a new run in 4.0 s")
+        replacement_memory.start()
+        wait_for("serving gpu node gpu", count=2)
+        wait_until(lambda: writer.node_epoch and writer.node_epoch != old_epoch)
+        check_remote_round_trip(pair, writer)
+
+
+def test_sigterm_stops_gpu_process_waiting_for_memory(pair, tmp_path):
+    pair.memory.stop()
+    with gpu_process(pair, tmp_path) as (gpu, wait_for):
+        wait_for("starting a new run in 4.0 s")
+        gpu.terminate()
+        assert gpu.wait(timeout=2) == 0
+
+
 def test_a_page_size_refusal_reaches_the_start_error(pair, capsys):
     from maru_storage_service.cli import EXIT_START, serve
 
@@ -254,6 +348,25 @@ def test_a_page_size_refusal_reaches_the_start_error(pair, capsys):
     assert serve(other) == EXIT_START
     err = capsys.readouterr().err
     assert "refused HELLO" in err and f"page_size is {2 * PAGE}" in err
+
+
+@pytest.mark.parametrize(
+    "mismatch, reason", [("key", "key proof failed"), ("version", "version")]
+)
+def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, reason):
+    from maru_storage_service.gpu import remote
+
+    pair.gpu.stop()
+    if mismatch == "key":
+        monkeypatch.setattr(remote, "load_key", lambda path: b"wrong key")
+    else:
+        monkeypatch.setattr(
+            remote, "REMOTE_WIRE_VERSION", remote.REMOTE_WIRE_VERSION + 1
+        )
+    service = StorageService(pair.config)
+    with pytest.raises(ConnectionError, match=reason):
+        service.start()
+    assert service.wait_finished(5) and not service.new_run
 
 
 def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(pair):

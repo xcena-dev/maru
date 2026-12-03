@@ -13,7 +13,12 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-from maru_common.node_protocol import recv_frame, send_frame, send_frame_until
+from maru_common.node_protocol import (
+    PeerClosedError,
+    recv_frame,
+    send_frame,
+    send_frame_until,
+)
 from maru_common.protocol import MessageHeader
 from maru_common.remote_protocol import (
     REMOTE_MESSAGE_CLASSES,
@@ -66,7 +71,9 @@ class RemoteConnection:
         try:
             set_keepalive(sock)
             challenge = recv_proof(sock)
-            nonce = None if challenge is None else challenge.get("nonce")
+            if challenge is None:
+                raise PeerClosedError("connection closed before key challenge")
+            nonce = challenge.get("nonce")
             if not isinstance(nonce, bytes) or len(nonce) != NONCE_BYTES:
                 raise ConnectionError("missing remote key challenge")
             mine = secrets.token_bytes(NONCE_BYTES)
@@ -76,10 +83,11 @@ class RemoteConnection:
                 {"op": "auth", "nonce": mine, "proof": prove(key, "handler", nonce)},
             )
             reply = recv_proof(sock)
-            proof = None if reply is None else reply.get("proof")
+            if reply is None:
+                raise PeerClosedError("connection closed before key proof")
+            proof = reply.get("proof")
             if (
-                reply is None
-                or not reply.get("ok")
+                not reply.get("ok")
                 or not isinstance(proof, bytes)
                 or not hmac.compare_digest(proof, prove(key, "agent", mine))
             ):
@@ -90,7 +98,7 @@ class RemoteConnection:
             send_frame(sock, frame)
             got = recv_frame(sock)
             if got is None:
-                raise ConnectionError("connection closed before HELLO")
+                raise PeerClosedError("connection closed before HELLO")
             header, response = serializer.decode_response(got[0])
             if (
                 header.sequence != MessageHeader.unpack(frame).sequence
