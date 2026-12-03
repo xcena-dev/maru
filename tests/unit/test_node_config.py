@@ -206,6 +206,7 @@ class TestTierConfigCopies:
     "raw,role,store,kind",
     [
         (GPU_NODE, "gpu", "dram", PoolKind.DRAM),
+        (edit(MEMORY_NODE, tiers=GPU_NODE["tiers"]), "memory", "dram", PoolKind.DRAM),
         (LOCAL_CXL_NODE, "gpu", "local_cxl", PoolKind.CXL),
         (MEMORY_NODE, "memory", "local_cxl", PoolKind.CXL),
     ],
@@ -220,8 +221,33 @@ def test_single_store_examples(raw, role, store, kind):
         assert c.top.rm == DEFAULT_RM and c.top.region_size == G
         assert c.top.visibility is Visibility.COHERENT
     else:
-        assert c.top.hugepage is True
+        assert c.top.hugepage is False
+        assert (
+            parse_node_config(with_tier(raw, 0, hugepage=True), role=role).top.hugepage
+            is True
+        )
     assert c.transfer_defaults().async_load is False
+
+
+def test_dram_starts_without_reserved_huge_pages(monkeypatch):
+    from maru_storage_service.drivers import dram
+
+    raw = edit(GPU_NODE, page_size="4KiB", tiers=[{"store": "dram", "size": "1MiB"}])
+    monkeypatch.setattr(dram, "default_huge_page_size", lambda: None)
+    config = parse_node_config(raw)
+    driver = dram.DramDriver()
+    pool = driver.create(
+        config.top, node_id="n", node_epoch="e", page_size=config.page_size
+    )
+    try:
+        assert pool.worker_fd() is not None and not pool.hugepage
+    finally:
+        pool.close()
+    explicit = parse_node_config(with_tier(raw, 0, hugepage=True))
+    with pytest.raises(dram.DramPoolError, match="huge pages"):
+        driver.create(
+            explicit.top, node_id="n", node_epoch="e", page_size=explicit.page_size
+        )
 
 
 @pytest.mark.parametrize("role", ["gpu", "memory"])

@@ -76,7 +76,11 @@ Unavailable keys, stale locations and failed READs produce a MISS and recomputat
 
 Synchronous loads use the same direct reader on the engine thread. A synchronous load with no free staging slot misses at once. After its READ is posted, the engine step waits for that READ until it completes or reaches its deadline.
 
-Async loads run on the loader thread while vLLM keeps the request waiting. Before each batch, an async load that is short of staging slots waits for slots that older loads on the same thread hold. It waits for the oldest READ in flight, up to that READ's deadline, or for the GPU copies of the oldest async-load batch. It then reads as many chunks as there are free slots. With no free slot, it misses and vLLM recomputes the request.
+Async loads run on the loader thread while vLLM keeps the request waiting. For chunk loads, `maru_load_read_depth` limits the number of READ batches in flight across requests on that thread. The loader consumes each request's results in batch order. When staging is short, it waits for an earlier READ to finish or reach its deadline, or for an earlier batch's GPU copies to free slots. It then reads as many chunks as fit. With no free slot, the load misses and vLLM recomputes the request.
+
+If a batch fails, the loader cancels that load's later READs and vLLM recomputes from the first unconfirmed batch. Cancelling a posted READ removes it from the window. Its pin and staging slot stay held until the worker confirms a successful transfer.
+
+For loads with multiple KV cache groups, the loader retrieves each batch and submits its copies before starting the next READ. It reports the load after its last copy event completes.
 
 (node-capacity-lifetimes)=
 
@@ -146,7 +150,7 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 | Store key | Default | Rule |
 |---|---|---|
 | `dram.size` | Required | At least one page; capacity uses whole pages |
-| `dram.hugepage` | `true` | Huge pages must be available; `false` uses ordinary pages |
+| `dram.hugepage` | `false` | Uses ordinary memfd pages by default. Set to `true` with huge pages reserved for the pool. |
 | `local_cxl.size` | Required to serve | Store size limit, at least `region_size`. The service requests regions up to this size. Whole regions can take usable capacity above it. |
 | `local_cxl.region_size` | `max(1GiB, ceil(size / 1024))`, rounded up to a multiple of `page_size` | At least one page and a multiple of `page_size` |
 | `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address |
@@ -188,6 +192,8 @@ Set `staging_max_bytes` for the number of simultaneous workers, including TP and
 | `commit_pending_max_bytes` | Node total | Node total |
 
 With 32 MiB pages, one remote writer can keep 16 pages at hand. This covers a 4,096-token document when each 256-token chunk occupies one page. When unused credit drops below eight pages, the background refill requests the gap to 16 in one batched RESERVE, subject to available credit and the protocol batch limit. A worker can also request credit before a step's forward pass. The default engine-thread credit wait is zero. A store skips a chunk if the refill has yet to arrive and the worker has used its last credit.
+
+Each stored chunk takes one whole page, also under tensor parallelism where a rank's share of the chunk is smaller. Size `credit_max_bytes` for one rank's page demand in a store step plus the pages it still holds until earlier writes settle, and `credit_total_max_bytes` for all ranks that store at the same time.
 
 The memory node grants pages from its own shared credit budget and free pool space above the transfer reserve. Granted pages occupy pool capacity even while idle in a worker's credit cache. For simultaneous writers, size the GPU node's total for their combined demand and the memory node's credit budget for the GPU nodes it serves. Larger grants can leave more unconfirmed pages in quarantine after a failed fence. The memory node checks its per-peer and global quarantine thresholds before granting new reservations.
 
