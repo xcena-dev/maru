@@ -66,15 +66,20 @@ from tests.unit.ms_node_helpers import (
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
+    DSV41_BLOCK,
     QWEN_BLOCKS,
     TINY_BLOCK,
     _check_loaded,
+    _dsv41_blocks,
+    _dsv41_shared,
     _engine_layout,
     _load_meta,
     _shared,
     _state,
     _store_meta,
     _token_rows,
+    dsv41_config,
+    dsv41_kv_caches,
     gpt_oss_config,
     tiny_config,
     tiny_kv_caches,
@@ -560,6 +565,70 @@ def test_several_kv_cache_groups_are_taken(monkeypatch):
     connector = MaruKVConnector(config, KVConnectorRole.SCHEDULER, gpt_oss_config())
     assert connector._scheduler._multi_group
     assert connector._scheduler._async_loading
+
+
+@pytest.mark.parametrize(
+    "swap_layers", [False, True], ids=["same-layout", "different-layout"]
+)
+def test_tp1_node_looks_up_packed_kv_in_its_storage_layout(fake, node, swap_layers):
+    from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
+
+    config = model_vllm_config(
+        block_size=DSV41_BLOCK,
+        extra=node_extra(
+            node.config.socket,
+            maru_kv_chunk_tokens=DSV41_BLOCK,
+            maru_async_load=True,
+            maru_async_store=False,
+        ),
+    )
+    layers = dsv41_kv_caches(_dsv41_shared())
+    writer_cache = KVCacheConfig(
+        num_blocks=next(iter(layers.values())).shape[0],
+        kv_cache_groups=dsv41_config().kv_cache_groups,
+        kv_cache_tensors=[
+            KVCacheTensor(
+                size=t.untyped_storage().nbytes(),
+                layers=[name],
+                offset=t.storage_offset(),
+                layer_stride=t[0].numel(),
+                block_stride=t.stride(0),
+            )
+            for name, t in layers.items()
+        ],
+        kv_cache_layout="BLHNC",
+    )
+    reader_cache = generate_scheduler_kv_cache_config([writer_cache])
+    # A second engine can allocate a different number of the same blocks.
+    reader_cache.num_blocks *= 2
+    for tensor in reader_cache.kv_cache_tensors:
+        tensor.size *= 2
+    if swap_layers:
+        # Two equally wide, non-first layers trade byte positions in the packed
+        # block. The representative spec and total page size still match.
+        second, third = reader_cache.kv_cache_tensors[1:3]
+        second.offset, third.offset = third.offset, second.offset
+
+    writer = MaruKVConnector(config, KVConnectorRole.WORKER, writer_cache)
+    reader = MaruKVConnector(config, KVConnectorRole.SCHEDULER, reader_cache)
+    tokens = list(range(3 * DSV41_BLOCK))
+    try:
+        writer.register_kv_caches(layers)
+        wait_credit(writer._worker)
+        writer.bind_connector_metadata(
+            _store_meta(tokens, _dsv41_blocks([1, 2, 3]), 0, len(tokens))
+        )
+        writer.wait_for_save()
+        drain(writer._worker)
+        assert fake.keys()
+        assert writer.get_handshake_metadata() is None
+        request = SimpleNamespace(request_id="read", prompt_token_ids=tokens + [99])
+        matched, _ = reader.get_num_new_matched_tokens(request, 0)
+        assert matched == (0 if swap_layers else len(tokens))
+    finally:
+        writer.shutdown()
+        reader.shutdown()
 
 
 @pytest.mark.parametrize("layerwise", [False, True])

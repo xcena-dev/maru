@@ -896,6 +896,7 @@ def _namespace_digest(
     config: Any,
     kv_groups: Sequence[KVGroup],
     storage: str | None,
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> str:
     """The namespace engines share KV under: the caller's namespace bound to
     the engine geometry, the storage it goes to (a backend, or maru_node),
@@ -936,6 +937,23 @@ def _namespace_digest(
     if tp_size > 1:
         identity["tensor_parallel_size"] = tp_size
     if len(kv_groups) > 1:
+        layout = getattr(kv_cache_config, "kv_cache_layout", None) or ""
+        if tp_size == 1 and kv_cache_config is not None and layout.startswith("B"):
+            # vLLM unwraps each group to its first spec for the scheduler, but
+            # copies the tensor placements intact. For block-outermost layouts
+            # their offsets and strides describe the packed bytes independently
+            # of the number of GPU blocks the engine allocated.
+            from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+            kv_groups = describe_kv_groups(
+                generate_scheduler_kv_cache_config([kv_cache_config]),
+                getattr(config.cache_config, "mamba_cache_mode", None),
+            )
+            identity["packed_layout"] = layout
+            identity["packed_tensors"] = sorted(
+                (t.layers, t.offset, t.layer_stride, t.block_stride)
+                for t in kv_cache_config.kv_cache_tensors
+            )
         identity["kv_groups"] = [asdict(group) for group in kv_groups]
     digest = hashlib.sha256(
         json.dumps(identity, sort_keys=True, default=str).encode()
@@ -949,7 +967,10 @@ def _namespace_digest(
 
 
 def _node_engine_config(
-    extra: dict[str, Any], config: Any, kv_groups: Sequence[KVGroup] = ()
+    extra: dict[str, Any],
+    config: Any,
+    kv_groups: Sequence[KVGroup] = (),
+    kv_cache_config: KVCacheConfig | None = None,
 ) -> dict[str, Any]:
     """Check a maru_node engine and bind its namespace to the engine geometry.
 
@@ -980,7 +1001,7 @@ def _node_engine_config(
             "maru_node requires calculate_kv_scales=False for FP8 KV caches: "
             "runtime scales can differ between engines"
         )
-    digest = _namespace_digest(extra, config, kv_groups, "maru_node")
+    digest = _namespace_digest(extra, config, kv_groups, "maru_node", kv_cache_config)
     return {
         **extra,
         "maru_cache_namespace": digest,
@@ -1984,7 +2005,9 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         node = _is_node(extra)
         _validate_storage_config(extra)
         if node:
-            extra = _node_engine_config(extra, vllm_config, self._kv_groups)
+            extra = _node_engine_config(
+                extra, vllm_config, self._kv_groups, kv_cache_config
+            )
         else:
             _validate_cxl_parallelism(getattr(vllm_config, "parallel_config", None))
         tp_size, total_kv_heads = _tp_geometry(vllm_config)
