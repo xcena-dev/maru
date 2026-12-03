@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from collections import Counter, deque
@@ -37,8 +38,11 @@ class ReadRequest:
         return self.ready.is_set() or time.monotonic() >= self.deadline
 
     def result(self) -> RemoteRead | None:
-        if not self.owner.stopped.is_set():
-            self.ready.wait(max(0, self.deadline - time.monotonic()))
+        while not self.owner.stopped.is_set() and not self.ready.is_set():
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self.ready.wait(None if math.isinf(remaining) else remaining)
         return self.owner.finish(self)
 
     def cancel(self) -> None:
@@ -167,6 +171,9 @@ class StagingReader:
                 request.ready.set()
         self._wake.set()
 
+    def _reservation_deadline(self):
+        return time.monotonic() + self.config.rdma_timeout_s
+
     def start(
         self,
         outcome,
@@ -185,9 +192,7 @@ class StagingReader:
             outcome,
             generation,
             unpin,
-            deadline
-            if deadline is not None
-            else time.monotonic() + self.config.rdma_timeout_s,
+            deadline if deadline is not None else self._reservation_deadline(),
         )
         request.offthread = offthread
         if not self._acquire_gate(request.deadline):
@@ -211,6 +216,8 @@ class StagingReader:
                 and flight.state == "reading"
                 and not self._ended(flight)
             ):
+                if request.deadline == math.inf:
+                    request.deadline = flight.waiters[0].deadline
                 request.flight = flight
                 flight.waiters.append(request)
                 return request

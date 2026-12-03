@@ -1952,23 +1952,14 @@ class MaruClient:
         reader = self._ssd or self._rdma
         return reader.capacity() if reader is not None else None
 
-    def batch_retrieve(self, keys, route_key=None, *, deadline=None, offthread=False):
-        return self.start_retrieve(
-            keys, route_key, deadline=deadline, offthread=offthread
-        ).result()
+    def batch_retrieve(self, keys, route_key=None, *, offthread=False):
+        return self.start_retrieve(keys, route_key, offthread=offthread).result()
 
-    def start_retrieve(self, keys, route_key=None, *, deadline=None, offthread=False):
+    def start_retrieve(self, keys, route_key=None, *, offthread=False):
         self._check_process()
         pending = PendingRetrieve(self)
         self._retrieve_local.misses = pending.misses
         ssd = self._ssd
-        if ssd:
-            now = time.monotonic()
-            if deadline is None:
-                deadline = (
-                    now + 0.05 + len(keys) * self.config.chunk_size_bytes / (1 << 30)
-                )
-            deadline = min(deadline, now + ssd.desc.timeout_s)
         rdma = ssd or self._rdma
         server = self._server
         generation = None
@@ -1998,7 +1989,6 @@ class MaruClient:
                         keys[i : i + MAX_BATCH],
                         generation,
                         ssd,
-                        deadline,
                         offthread,
                         ssd_flights,
                     )
@@ -2013,14 +2003,14 @@ class MaruClient:
             raise
         return pending
 
-    def _start_chunk(self, keys, generation, ssd, deadline, offthread, ssd_flights):
+    def _start_chunk(self, keys, generation, ssd, offthread, ssd_flights):
         server = self._server
         if not keys or server is None or not self.storage_connected:
             self._count("retrieve_unavailable", len(keys))
             return _ChunkRead([None] * len(keys))
         query = [Key(self.identity.namespace, k) for k in keys]
         answered = (
-            server.lookup_and_pin(query, deadline=deadline, with_session=True)
+            server.lookup_and_pin(query, with_session=True)
             if ssd
             else server.lookup_and_pin(query)
         )
@@ -2046,7 +2036,6 @@ class MaruClient:
                         lambda pins: server.unpin(pins, epoch=epoch),
                         key=Key(self.identity.namespace, key),
                         batch=ssd_flights,
-                        deadline=deadline,
                         session=session,
                         offthread=offthread,
                         current=lambda: (

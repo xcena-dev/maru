@@ -1563,7 +1563,6 @@ class MaruReqMeta:
     # first entry). Empty for a single-group model.
     group_block_ids: tuple[list[int], ...] = ()
     trace_attempt: int = 0
-    _ssd_load_started: float | None = field(default=None, repr=False, compare=False)
     # Hash once per step and chunk length. Reuse keys across layers by slice
     # and whether the single-group CXL length suffix is present.
     _chunk_keys_memo: dict[tuple[int, str, bool], list[str]] = field(
@@ -4204,11 +4203,6 @@ class MaruWorkerConnector:
         self._load_copy_ahead = int(extra_config.get("maru_load_copy_ahead", 2))
         if self._load_copy_ahead < 0:
             raise ValueError("maru_load_copy_ahead must be 0 or more")
-        self._ssd_min_read_rate = float(
-            extra_config.get("maru_ssd_min_read_rate", 1 << 30)
-        )
-        if not 0 < self._ssd_min_read_rate < float("inf"):
-            raise ValueError("maru_ssd_min_read_rate must be finite and positive")
         self._load_read_depth = int(extra_config.get("maru_load_read_depth", 2))
         if self._load_read_depth < 1:
             raise ValueError("maru_load_read_depth must be 1 or more")
@@ -4767,10 +4761,6 @@ class MaruWorkerConnector:
             self._abort_step_loads(metadata)
             return
 
-        if self._ssd_load():
-            for req in metadata.requests:
-                if not req.is_store:
-                    req._ssd_load_started = time.monotonic()
         attn_metadata = forward_context.attn_metadata
         if attn_metadata is not None:
             self._last_attn_metadata = attn_metadata
@@ -4869,9 +4859,7 @@ class MaruWorkerConnector:
             keys = _load_keys(chunk_keys, num_chunks, layers, self._use_layerwise)
             try:
                 _t0 = time.monotonic()
-                infos = self._batch_retrieve_all(
-                    keys, **self._ssd_read_options(req_meta, len(keys), False)
-                )
+                infos = self._batch_retrieve_all(keys, **self._ssd_read_options(False))
                 if self._timing:
                     _emit_timing(
                         f"retrieve batch {len(keys)} keys = "
@@ -5336,21 +5324,7 @@ class MaruWorkerConnector:
         handler = self._handler
         assert handler is not None
 
-        options = {}
-        if self._ssd_load():
-            nbytes = sum(
-                cache.group.object_bytes(self._kv_chunk_tokens)
-                if layer is None
-                else (
-                    cache.spans[layer][1]
-                    * cache.group.stored_blocks(self._kv_chunk_tokens)
-                    if cache.spans
-                    else cache.group.object_bytes(self._kv_chunk_tokens)
-                    // len(cache.group.layer_names)
-                )
-                for cache, _, layer in plan
-            )
-            options = self._ssd_read_options(req_meta, len(keys), offthread, nbytes)
+        options = self._ssd_read_options(offthread)
         leave_copying = offthread and self._node_mode
         pending = deque()
 
@@ -5839,9 +5813,7 @@ class MaruWorkerConnector:
             keys = _load_keys(chunk_keys, num_chunks, layers, self._use_layerwise)
 
             _t0 = time.monotonic()
-            infos = self._batch_retrieve_all(
-                keys, **self._ssd_read_options(req_meta, len(keys), True)
-            )
+            infos = self._batch_retrieve_all(keys, **self._ssd_read_options(True))
             refs.append(infos)
             if self._timing:
                 rpc_ms = (time.monotonic() - _t0) * 1000
@@ -6858,7 +6830,7 @@ class MaruWorkerConnector:
         start, end = self._node_load_range(req_meta)
         first = start // ct
         pipelined = stream is not None
-        options = self._ssd_read_options(req_meta, len(chunk_keys), offthread)
+        options = self._ssd_read_options(offthread)
         if pipelined and not self._free_async_load_slots(
             handler, min(len(chunk_keys), _LOAD_PIPELINE_CHUNKS)
         ):
@@ -8871,18 +8843,8 @@ class MaruWorkerConnector:
             getattr(self._handler, "ssd_load_timeout", None), (int, float)
         )
 
-    def _ssd_read_options(self, req, count, offthread, nbytes=None):
-        if not self._ssd_load():
-            return {}
-        if nbytes is None:
-            nbytes = count * self._handler.get_chunk_size()
-        start = req._ssd_load_started
-        if start is None:
-            start = req._ssd_load_started = time.monotonic()
-        limit = min(
-            self._handler.ssd_load_timeout, 0.05 + nbytes / self._ssd_min_read_rate
-        )
-        return {"deadline": start + limit, "offthread": offthread}
+    def _ssd_read_options(self, offthread):
+        return {"offthread": offthread} if self._ssd_load() else {}
 
     def _batch_retrieve_all(
         self, keys: list[str], batch_size: int = 1024, **options

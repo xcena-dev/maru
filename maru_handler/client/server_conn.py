@@ -472,7 +472,7 @@ class ServerConn:
         except RpcUnknownError as e:
             raise StorageUnavailableError(f"read socket: {e}") from e
 
-    def lookup_and_pin(self, keys: list[Key], *, deadline=None, with_session=False):
+    def lookup_and_pin(self, keys: list[Key], *, with_session=False):
         """One LOOKUP_AND_PIN: the outcomes, the server epoch whose pins they
         hold and the node run they were answered under; None when unknown or
         unavailable. One RPC at most: never resent, never waits for a reopen.
@@ -497,9 +497,7 @@ class ServerConn:
                     items=list(keys),
                 )
             )
-        result = self._send_lookup(
-            origin, request, node_epoch, background=False, deadline=deadline
-        )
+        result = self._send_lookup(origin, request, node_epoch, background=False)
         return (
             (*result, request.session)
             if with_session and result is not None
@@ -512,7 +510,6 @@ class ServerConn:
         request: LookupAndPinRequest,
         node_epoch: str | None,
         background: bool,
-        deadline=None,
     ) -> tuple[list[ItemOutcome], str, str | None] | None:
         """Send a lookup; only a ``background`` resend reopens the session on
         EPOCH and sends it again."""
@@ -520,17 +517,11 @@ class ServerConn:
         for _ in range(2):
             if self._frozen.is_set():
                 return None
-            timeout = self._lookup_timeout_s
-            if deadline is not None:
-                timeout = min(timeout, deadline - time.monotonic())
-                if timeout <= 0:
-                    origin.resolved(seq)
-                    return None
             try:
                 response: LookupAndPinResponse = self._rpc.call(
                     MessageType.LOOKUP_AND_PIN,
                     request,
-                    timeout_s=None if background else timeout,
+                    timeout_s=None if background else self._lookup_timeout_s,
                 )
             except RpcUnknownError as e:
                 logger.warning("LOOKUP_AND_PIN op %d: result unknown (%s)", seq, e)

@@ -55,18 +55,20 @@ class SsdStageSource:
         self.seq = 0
         self.thread = threading.Thread(target=self._run, name="ssd-sender", daemon=True)
 
-    def post(self, items, deadline=None, *, nowait=False):
-        read = deadline is not None
+    def post(self, items, *, read=False, nowait=False):
         future = Future()
-        task = (items, deadline, future)
         if not self.cv.acquire(blocking=not read):
             return None
         try:
             if self.reader.closed or self.reader.conn.closed:
                 return None
+            if nowait and (self.sending or self.reads or self.writes):
+                return None
+            future.deadline = (
+                time.monotonic() + self.reader.desc.timeout_s if read else None
+            )
+            task = (items, future.deadline, future)
             if nowait:
-                if self.sending or self.reads or self.writes:
-                    return None
                 self.sending = True
             else:
                 (self.reads if read else self.writes).append(task)
@@ -190,11 +192,15 @@ class WorkerSsd(StagingReader):
         self.transport.thread.start()
         self._thread.start()
 
+    def _reservation_deadline(self):
+        # A reserved page has no STAGE yet.
+        return math.inf
+
     def _acquire_gate(self, deadline=None):
         return self.gate.acquire(False)
 
     def _finish_gate(self, request):
-        if request.offthread:
+        if request.offthread and math.isfinite(request.deadline):
             return self.gate.acquire(
                 timeout=max(0, request.deadline - time.monotonic())
             )
@@ -252,27 +258,41 @@ class WorkerSsd(StagingReader):
             post(batch)
             return
         frames = batched(batch, limit)
-        first = batch[0].waiters[0]
-        deadline, offthread = first.deadline, first.offthread
+        offthread = batch[0].waiters[0].offthread
+        posted = 0
 
         def post_frames(_=None):
+            nonlocal posted
             for frame in frames:
+                posted += len(frame)
                 post(frame)
                 if frame[-1] is batch[-1]:
                     return
                 # Only the preceding frame of this lookup can delay the next.
-                sent = next((f.pending.answer for f in frame if f.pending), None)
-                if sent is None or sent.done() or self.conn.closed:
+                flight = next((f for f in frame if f.pending), None)
+                if flight is None or self.conn.closed:
                     continue
+                sent = flight.pending.answer
+                if sent.done():
+                    continue
+                deadline = sent.deadline
                 if offthread:
+                    # Unsent frames can wait only for this outstanding answer.
+                    for later in batch[posted:]:
+                        for request in later.waiters:
+                            request.deadline = deadline
                     sent.add_done_callback(post_frames)
                     return
-                wait([sent], timeout=max(0, deadline - time.monotonic()))
+                if not wait([sent], timeout=max(0, deadline - time.monotonic())).done:
+                    for later in batch[posted:]:
+                        for request in later.waiters:
+                            request.reason = "timeout"
+                            request.ready.set()
+                    return
 
         post_frames()
 
     def _submit_reads(self, flights):
-        ends = {f: ReadEnd() for f in flights}
         items = [
             StageItem(
                 f.key,
@@ -282,9 +302,9 @@ class WorkerSsd(StagingReader):
             )
             for f in flights
         ]
-        deadline = min(r.deadline for f in flights for r in f.waiters)
+        ends = {f: ReadEnd() for f in flights}
         future = self.transport.post(
-            items, deadline, nowait=not flights[0].waiters[0].offthread
+            items, read=True, nowait=not flights[0].waiters[0].offthread
         )
         if future is None:
             for flight in flights:
@@ -316,7 +336,9 @@ class WorkerSsd(StagingReader):
             if all(r.reason or r.decided for f in flights for r in f.waiters):
                 self.transport.cancel_unsent(future)
 
-        for end in ends.values():
+        for flight, end in ends.items():
+            for request in flight.waiters:
+                request.deadline = future.deadline
             end.answer = future
             end.cancel_unsent = cancel_unsent
         future.add_done_callback(answer)

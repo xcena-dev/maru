@@ -278,6 +278,6 @@ Configure one GPU tier, for example `{"store":"ssd","path":"/mnt/nvme/maru","siz
 
 Allow node and cgroup memory for `staging_max_bytes`, including retired mappings. The default admits eight worker staging buffers. Each buffer must contain at least two whole pages. With `hugepage` enabled it must also contain whole default huge pages. A worker whose attachment exceeds the budget computes misses while it reconnects in the background.
 
-Async loading is the SSD service default. One load has a deadline of 50 ms plus its bytes divided by `maru_ssd_min_read_rate` (default 1 GiB/s), capped at `timeout_s`. A synchronous load can block the engine until this deadline for a read it issued immediately. Busy resources or an expired deadline produce a miss. Late I/O retains its page until the final response or connection retirement.
+Async loading is the SSD service default. A STAGE misses when it reaches the SSD tier's `timeout_s` (30 s by default), measured from enqueue. A synchronous load can block the engine until this deadline for a read it issued immediately. Busy resources or an expired deadline produce a miss. Late I/O retains its page until the final response or connection retirement.
 
 ATTACH reports the maximum pages per SSD frame. An async chunk load reduces its read depth to the number of batches that fit within that limit. For a batch larger than the limit, the worker issues each frame once, after the preceding frame's answer. All read frames share the load deadline. A busy service can refuse a frame immediately.

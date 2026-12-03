@@ -143,16 +143,20 @@ def test_idle_bulk_store_and_load_split_at_attach_limit(attached, monkeypatch):
     assert [len(c.args[0]) for c in post.call_args_list] == [32, 1]
     for offthread in (False, True):
         post.reset_mock()
-        deadline = time.monotonic() + 2
-        reads = a.client.batch_retrieve(keys, deadline=deadline, offthread=offthread)
+        before = time.monotonic()
+        pending = a.client.start_retrieve(keys, offthread=offthread)
+        requests = list(pending._chunks[0].remote.values())
+        reads = pending.result()
         try:
             assert [bytes(r.view) for r in reads] == [bytes([i]) for i in range(33)]
         finally:
             a.client.release_retrieved(reads)
-        assert [(len(c.args[0]), c.args[1]) for c in post.call_args_list] == [
-            (32, deadline),
-            (1, deadline),
-        ]
+        first, second = post.call_args_list
+        assert [len(first.args[0]), len(second.args[0])] == [32, 1]
+        d1, d2 = requests[0].deadline, requests[-1].deadline
+        assert before + a.reader.desc.timeout_s <= d1 < d2
+        assert all(r.deadline == d1 for r in requests[:-1])
+        assert d2 <= time.monotonic() + a.reader.desc.timeout_s
 
 
 @pytest.mark.parametrize("ratio, reads, writes", [(0.9, 0, 1), (0.5, 2, 2)])
@@ -186,16 +190,13 @@ def test_split_frames_do_not_retry_busy_items(attached, monkeypatch):
         a.store(key)
     assert a.reader.desc.max_frame_items == 1
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    held = a.read(offthread=True, deadline=time.monotonic() + 4)
+    held = a.read(offthread=True)
     try:
         assert entered.wait(2)
         post = Mock(wraps=a.reader.transport.post)
         monkeypatch.setattr(a.reader.transport, "post", post)
-        deadline = time.monotonic() + 3
-        assert a.client.batch_retrieve(keys, deadline=deadline) == [None, None]
-        assert [(len(c.args[0]), c.args[1]) for c in post.call_args_list] == [
-            (1, deadline)
-        ] * 2
+        assert a.client.batch_retrieve(keys) == [None, None]
+        assert [len(c.args[0]) for c in post.call_args_list] == [1, 1]
         assert a.node.pools.io_ref_count == 1 and not held.done()
     finally:
         resume.set()
@@ -335,9 +336,7 @@ def test_next_frame_admitted_while_reply_callback_returns(attached, monkeypatch,
     pending = (
         a.client.store_async(keys, handles)
         if write
-        else a.client.start_retrieve(
-            keys, deadline=time.monotonic() + 3, offthread=True
-        )
+        else a.client.start_retrieve(keys, offthread=True)
     )
     try:
         assert first_posted.wait(2) and second.wait(2)
@@ -368,9 +367,7 @@ def test_cancel_between_ssd_read_frames(attached, monkeypatch):
     post = Mock(wraps=a.reader.transport.post)
     monkeypatch.setattr(a.reader.transport, "post", post)
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    pending = a.client.start_retrieve(
-        keys, deadline=time.monotonic() + 3, offthread=True
-    )
+    pending = a.client.start_retrieve(keys, offthread=True)
     callbacks_done = threading.Event()
     try:
         assert entered.wait(2) and a.reader.capacity() == 1
@@ -399,7 +396,7 @@ def test_sync_unsent_releases_page_without_progress(attached, monkeypatch, cause
             stack.enter_context(a.conn._send_lock)
         else:
             monkeypatch.setattr(storage_conn, "send_frame_nowait", lambda *args: 0)
-        pending = a.read(deadline=time.monotonic() + 2)
+        pending = a.read()
         assert pending._chunks[0].remote[0].ready.is_set()
         assert a.reader.capacity() == 4
         assert pending.result() == [None]
@@ -432,14 +429,19 @@ def test_write_return_preserves_ref_while_gate_busy(attached, unknown):
     assert (page.slot in a.reader._free) == (not unknown)
 
 
-def test_late_read_holds_page_until_physical_end(attached, monkeypatch):
+@pytest.mark.parametrize("attached", [{"timeout_s": 0.15}], indirect=True)
+@pytest.mark.parametrize("offthread", [False, True])
+def test_late_read_holds_page_until_physical_end(attached, monkeypatch, offthread):
     a = attached
     a.store()
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    pending = a.read(deadline=time.monotonic() + 0.15, offthread=True)
+    begin = time.monotonic()
+    pending = a.read(offthread=offthread)
     try:
         assert entered.wait(2)
         assert pending.result() == [None]
+        assert a.reader.desc.timeout_s <= time.monotonic() - begin < 1
+        assert pending.misses == {"reader:timeout": 1}
         assert a.reader.capacity() == 3
         assert a.node.pools.io_ref_count == 1
     finally:
@@ -497,7 +499,7 @@ def test_observed_refusal_prevents_unconfirmed_hit(attached, monkeypatch, kind):
     a = attached
     a.store()
     server = a.client.server_conn
-    request = a.read(deadline=time.monotonic() + 2)
+    request = a.read()
     wait_until(request.done)
     original_epoch = server.server_epoch
     if kind == "closed":
@@ -530,12 +532,15 @@ def test_join_only_within_lookup_session(attached, monkeypatch):
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
 
     def read():
-        return a.read(deadline=time.monotonic() + 2, offthread=True)
+        return a.read(offthread=True)
 
     try:
         first = read()
         assert entered.wait(2)
         joined = read()
+        assert (
+            joined._chunks[0].remote[0].deadline == first._chunks[0].remote[0].deadline
+        )
         server.open()
         second = read()
         assert len(a.reader._flights) == 2
@@ -567,7 +572,7 @@ def test_sync_gate_never_waits(attached, monkeypatch, gate):
     name = {"reserve": "start", "post": "post_reads", "finish": "finish"}[gate]
     monkeypatch.setattr(reader, name, busy(getattr(reader, name)))
     start = time.monotonic()
-    assert a.read(deadline=start + 2).result() == [None]
+    assert a.read().result() == [None]
     assert time.monotonic() - start < 0.2
 
 
@@ -583,7 +588,7 @@ def test_sync_unsent_or_partial_frame(attached, monkeypatch, short):
         return short
 
     monkeypatch.setattr(storage_conn, "send_frame_nowait", send)
-    assert a.read(deadline=time.monotonic() + 1).result() == [None]
+    assert a.read().result() == [None]
     assert a.conn.closed == bool(short)
     if not short:
         assert a.reader.capacity() == 4
@@ -593,10 +598,10 @@ def test_sync_does_not_join_or_wait_behind_sender(attached, monkeypatch):
     a = attached
     a.store()
     entered, resume = pause_call(monkeypatch, a.reader.transport, "_send")
-    first = a.read(deadline=time.monotonic() + 2, offthread=True)
+    first = a.read(offthread=True)
     try:
         assert entered.wait(2)
-        assert a.read(deadline=time.monotonic() + 2).result() == [None]
+        assert a.read().result() == [None]
         assert not first.done()
     finally:
         resume.set()
@@ -604,15 +609,107 @@ def test_sync_does_not_join_or_wait_behind_sender(attached, monkeypatch):
     lease.release()
 
 
+@pytest.mark.parametrize("attached", [{"timeout_s": 0.15}], indirect=True)
+def test_stage_budget_starts_after_loader_and_lookup(attached, monkeypatch):
+    a = attached
+    a.store()
+    a.store("prior")
+    server = a.client.server_conn
+    monkeypatch.setattr(server, "_lookup_timeout_s", 1)
+    rpc = server._rpc.call
+    budgets = []
+
+    def lookup(code, request, **kwargs):
+        if code == MessageType.LOOKUP_AND_PIN and request.items == [Key("ns", "k")]:
+            budgets.append(kwargs["timeout_s"])
+            time.sleep(a.reader.desc.timeout_s * 1.2)
+        return rpc(code, request, **kwargs)
+
+    monkeypatch.setattr(server._rpc, "call", lookup)
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    with ThreadPoolExecutor(1) as loader:
+        try:
+            prior = loader.submit(a.handler.batch_retrieve, ["prior"], offthread=True)
+            assert entered.wait(1)
+            queued = loader.submit(a.handler.batch_retrieve, ["k"], offthread=True)
+            assert prior.result(1) == [None]
+        finally:
+            resume.set()
+        (lease,) = queued.result(1)
+    assert budgets == [server._lookup_timeout_s]
+    assert bytes(lease.view) == b"hello"
+    lease.release()
+
+
+def test_sync_waits_only_for_its_own_stage(attached, monkeypatch):
+    a = attached
+    a.store()
+    post = a.endpoint.post_response
+    replies = []
+    first, second = threading.Event(), threading.Event()
+
+    def hold_stage(header, reply):
+        if isinstance(reply, StageResponse):
+            replies.append((header, reply))
+            (first if len(replies) == 1 else second).set()
+        else:
+            post(header, reply)
+
+    monkeypatch.setattr(a.endpoint, "post_response", hold_stage)
+    other = a.read(offthread=True)
+    assert first.wait(1)
+    with ThreadPoolExecutor(1) as loader:
+        own = loader.submit(a.handler.batch_retrieve, ["k"], offthread=False)
+        try:
+            assert second.wait(1)
+            assert not own.done()
+            post(*replies[1])
+            (lease,) = own.result(1)
+            assert bytes(lease.view) == b"hello"
+            lease.release()
+            assert not other.done()
+        finally:
+            post(*replies[0])
+    (lease,) = other.result()
+    lease.release()
+
+
+@pytest.mark.parametrize(
+    "attached",
+    [{"instance_inflight_max_bytes": PAGE, "timeout_s": 0.15}],
+    indirect=True,
+)
+@pytest.mark.parametrize("offthread", [False, True])
+def test_split_unanswered_stage_expires_unsent_frames(attached, monkeypatch, offthread):
+    a = attached
+    keys = ["one", "two", "three"]
+    for key in keys:
+        a.store(key)
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    post = Mock(wraps=a.reader.transport.post)
+    monkeypatch.setattr(a.reader.transport, "post", post)
+    try:
+        pending = a.client.start_retrieve(keys, offthread=offthread)
+        assert entered.wait(1)
+        wait_until(pending._chunks[0].remote[0].done)
+        assert pending.done()
+        assert pending.result() == [None] * len(keys)
+        assert pending.misses == {"reader:timeout": len(keys)}
+        assert a.reader.capacity() == 3
+    finally:
+        resume.set()
+    wait_until(lambda: a.reader.capacity() == 4)
+    assert post.call_count == 1
+
+
+@pytest.mark.parametrize("attached", [{"timeout_s": 0.05}], indirect=True)
 def test_expired_at_send_skips_stage(attached, monkeypatch):
     a = attached
     a.store()
     send = Mock(wraps=a.reader.conn._serializer.encode)
     monkeypatch.setattr(a.conn._serializer, "encode", send)
     with a.conn._send_lock:
-        assert a.read(deadline=time.monotonic() + 0.05, offthread=True).result() == [
-            None
-        ]
+        assert a.read(offthread=True).result() == [None]
     wait_until(lambda: a.reader.capacity() == 4)
     assert not any(c.args[0] == NodeMessageType.STAGE for c in send.call_args_list)
 
@@ -776,11 +873,11 @@ def test_cancel_only_unissued_batch(attached, monkeypatch):
     a.store()
     entered, resume = pause_call(monkeypatch, a.reader.transport, "_send")
     try:
-        first = a.read(deadline=time.monotonic() + 3, offthread=True)
+        first = a.read(offthread=True)
         assert entered.wait(2)
         # A new token makes the second lookup reserve a separate page.
         a.client.server_conn.open()
-        second = a.read(deadline=time.monotonic() + 3, offthread=True)
+        second = a.read(offthread=True)
         assert a.reader.capacity() == 2 and len(a.reader.transport.reads) == 1
         second.cancel()
         assert not a.reader.transport.reads and a.reader.capacity() == 3
@@ -875,7 +972,7 @@ def test_read_reattach_keeps_origin(attached, monkeypatch, where):
             post(batch)
 
         monkeypatch.setattr(a.reader, "post_reads", retire_then_post)
-    pending = a.read(deadline=time.monotonic() + 2)
+    pending = a.read()
     wait_until(pending.done)
     if where == "consumer":
         (old,) = pending.result()
@@ -899,7 +996,7 @@ def test_two_runs_skip_undrained_file(attached, monkeypatch):
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
     initial._owns_ownership = False
     try:
-        pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+        pending = a.read(offthread=True)
         assert entered.wait(2)
         info = initial.tier("ssd").file.info
         initial.stop()
@@ -980,7 +1077,7 @@ def test_refusal_and_done_orders(attached, monkeypatch, before):
     a = attached
     a.store()
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+    pending = a.read(offthread=True)
     try:
         assert entered.wait(2)
         if not before:
@@ -1004,11 +1101,12 @@ def test_refusal_and_done_orders(attached, monkeypatch, before):
         resume.set()
 
 
+@pytest.mark.parametrize("attached", [{"timeout_s": 0.12}], indirect=True)
 def test_answered_after_deadline_never_returns_lease(attached):
     a = attached
     a.store()
-    limit = time.monotonic() + 0.12
-    p = a.read(deadline=limit, offthread=True)
+    p = a.read(offthread=True)
+    limit = p._chunks[0].remote[0].deadline
     wait_until(p.done)
     time.sleep(max(0, limit - time.monotonic()))
     assert p.result() == [None]
@@ -1018,7 +1116,7 @@ def test_answered_after_deadline_never_returns_lease(attached):
 def test_lookup_refusal_returns_while_reader_gate_is_held(attached, monkeypatch):
     a = attached
     a.store()
-    result = a.read(deadline=time.monotonic() + 3, offthread=True)
+    result = a.read(offthread=True)
     wait_until(result.done)
     server = a.client.server_conn
     call = server._rpc.call
@@ -1040,9 +1138,7 @@ def test_async_sender_contention_skips_read(attached):
     a = attached
     a.store()
     with ThreadPoolExecutor(1) as executor, a.reader.transport.cv:
-        pending = executor.submit(
-            a.read, deadline=time.monotonic() + 3, offthread=True
-        ).result(0.5)
+        pending = executor.submit(a.read, offthread=True).result(0.5)
         assert pending.result() == [None]
     assert not a.reader.transport.reads and a.reader.capacity() == 4
 
@@ -1052,7 +1148,7 @@ def test_session_refusal_during_hit_confirmation(attached, monkeypatch):
 
     a = attached
     a.store()
-    pending = a.read(deadline=time.monotonic() + 3, offthread=True)
+    pending = a.read(offthread=True)
     wait_until(pending.done)
     entered, resume = pause_call(monkeypatch, StagingReader, "_confirm_read")
     server = a.client.server_conn
@@ -1075,7 +1171,7 @@ def test_sender_orders_op_at_send_and_gives_waiting_write_a_turn(attached, monke
 
     a = attached
     source = a.reader.transport
-    deadline = time.monotonic() + 3
+    now = time.monotonic()
     observed = []
     send = storage_conn.send_frame
     stage, write = NodeMessageType.STAGE, NodeMessageType.SSD_WRITE
@@ -1090,14 +1186,13 @@ def test_sender_orders_op_at_send_and_gives_waiting_write_a_turn(attached, monke
         )
 
     monkeypatch.setattr(storage_conn, "send_frame", capture)
-    monkeypatch.setattr(
-        worker_ssd, "time", SimpleNamespace(monotonic=lambda: deadline - 0.0002)
-    )
+    monkeypatch.setattr(worker_ssd, "time", SimpleNamespace(monotonic=lambda: now))
     with a.conn._send_lock:
         with source.cv:
             for _ in range(10):
-                source.post([], deadline)
+                source.post([], read=True)
             source.post([])
+            now += a.reader.desc.timeout_s - 0.0002
         wait_until(lambda: source.sending)
         assert source.seq == 0
     wait_until(lambda: len(observed) == 11)
@@ -1134,7 +1229,7 @@ def test_refusal_of_an_old_run_spares_live_read(attached, monkeypatch):
     a = attached
     a.store()
     server = a.client.server_conn
-    pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+    pending = a.read(offthread=True)
     with monkeypatch.context() as m:
         m.setattr(server, "node_epoch", "retired")
         m.setattr(server, "_on_attached_run", lambda *args: True)
@@ -1345,7 +1440,7 @@ def test_queued_and_submitted_page_stays_with_old_connection(attached, monkeypat
     a = attached
     a.store()
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+    pending = a.read(offthread=True)
     try:
         assert entered.wait(2)
         flights = list(a.reader._flights)
@@ -1415,7 +1510,7 @@ def test_wire_write_checks_format_before_credit(attached, monkeypatch, bad):
     a = attached
     a.store()
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    p = a.read(deadline=time.monotonic() + 2, offthread=True)
+    p = a.read(offthread=True)
     try:
         assert entered.wait(2)
         flight = next(iter(a.reader._flights))
@@ -1530,7 +1625,7 @@ def test_worker_page_and_service_mapping_remain_while_io_runs(attached, monkeypa
     a.store()
     service_stage = a.endpoint.staging
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    p = a.read(deadline=time.monotonic() + 2, offthread=True)
+    p = a.read(offthread=True)
     try:
         assert entered.wait(2)
         a.break_connection()
@@ -1594,7 +1689,7 @@ def test_unknown_stage_never_replayed_on_reattach(attached, monkeypatch):
     monkeypatch.setattr(ops, "dispatch", record)
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
     try:
-        pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+        pending = a.read(offthread=True)
         assert entered.wait(2)
         a.break_connection()
         assert pending.result() == [None]
@@ -1602,7 +1697,7 @@ def test_unknown_stage_never_replayed_on_reattach(attached, monkeypatch):
         resume.set()
     wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
     a.client._resend_unresolved()
-    (lease,) = a.read(deadline=time.monotonic() + 2).result()
+    (lease,) = a.read().result()
     assert bytes(lease.view) == b"hello"
     lease.release()
     assert [op.staging_id for op in recorded] == [
@@ -1622,7 +1717,7 @@ def test_old_unmap_does_not_invalidate_new_flight(attached, monkeypatch):
         a.break_connection()
         assert entered.wait(2)
         wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
-        pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+        pending = a.read(offthread=True)
         wait_until(pending.done)
         resume.set()
         assert a.reader.unmapped.wait(2)
@@ -1667,9 +1762,7 @@ def test_slow_read_batch_emits_one_answer(attached, monkeypatch):
 
     monkeypatch.setattr(ssd_ops, "transfer", mixed)
     try:
-        p = a.client.start_retrieve(
-            ["a", "b"], deadline=time.monotonic() + 2, offthread=True
-        )
+        p = a.client.start_retrieve(["a", "b"], offthread=True)
         assert entered.wait(2) and fast.wait(2)
         assert not p.done() and a.reader.capacity() == 2
     finally:
@@ -1685,7 +1778,7 @@ def test_flight_uses_mapping_captured_at_lookup(attached):
     a.node.local.ssd.config = replace(
         a.config.top, options={**a.config.top.options, "staging_max_bytes": 8 * PAGE}
     )
-    pending = a.read(deadline=time.monotonic() + 2, offthread=True)
+    pending = a.read(offthread=True)
     wait_until(pending.done)
     other = MaruClient(replace(a.client.config, engine_id="other"))
     try:

@@ -1044,7 +1044,6 @@ class MaruHandler:
         keys: list[str],
         route_key: str | None = None,
         *,
-        deadline=None,
         offthread=False,
     ) -> list[MemoryInfo | ReadLease | None]:
         """Retrieve mapped views or node read buffers in batch.
@@ -1072,7 +1071,7 @@ class MaruHandler:
         if self._cpu is not None:
             if self.ssd_load_timeout is not None:
                 return self._cpu.batch_retrieve(
-                    keys, route_key=route_key, deadline=deadline, offthread=offthread
+                    keys, route_key=route_key, offthread=offthread
                 )
             return self._cpu.batch_retrieve(keys, route_key=route_key)
         self._ensure_connected()
@@ -1769,7 +1768,6 @@ class MaruHandler:
         keys: list[str],
         route_key: str | None = None,
         *,
-        deadline=None,
         offthread=False,
     ):
         """Start a node retrieve; result() hands over its read ownership."""
@@ -1778,9 +1776,7 @@ class MaruHandler:
         start = getattr(self._cpu, "start_retrieve", None)
         if start is not None:
             if self.ssd_load_timeout is not None:
-                return start(
-                    keys, route_key=route_key, deadline=deadline, offthread=offthread
-                )
+                return start(keys, route_key=route_key, offthread=offthread)
             return start(keys, route_key=route_key)
         retrieved: Future = Future()
         retrieved.set_result(self.batch_retrieve(keys, route_key=route_key))

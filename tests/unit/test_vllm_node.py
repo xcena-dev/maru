@@ -4723,14 +4723,13 @@ def test_ssd_loader_misses_without_waiting_for_gpu(monkeypatch, window, slots):
     worker, stream, log, reads = async_loader(monkeypatch, slots=slots, window=window)
     worker._handler.ssd_load_timeout = 2.0
     worker._handler.get_chunk_size.return_value = 4096
-    worker._ssd_min_read_rate = 1 << 30
     run_async_load(worker, "r1")
     run_async_load(worker, "r2")
     assert not any(entry.startswith("wait e") for entry in log)
     assert reads and len(stream.events) == len(reads)
     assert worker.take_failed_load_blocks()
     for call in worker._handler.start_retrieve.call_args_list:
-        assert call.kwargs["offthread"] and call.kwargs["deadline"] > 0
+        assert call.kwargs == {"offthread": True}
     for event in stream.events:
         event.ended = True
     worker.get_finished_loading()
@@ -4741,11 +4740,9 @@ def test_ssd_mixed_batch_never_issues_copy(monkeypatch):
     worker, stream, log, reads = async_loader(monkeypatch, pipeline=3)
     worker._handler.ssd_load_timeout = 3
     worker._handler.get_chunk_size.return_value = 4096
-    worker._ssd_min_read_rate = 4096
 
     def partial(keys, **kwargs):
-        assert kwargs["offthread"]
-        assert kwargs["deadline"] == 12.05
+        assert kwargs == {"offthread": True}
         future = Future()
         result = [lease("first"), None, lease("last")]
         reads.extend([result[0], result[-1]])
@@ -4754,9 +4751,6 @@ def test_ssd_mixed_batch_never_issues_copy(monkeypatch):
 
     worker._handler.start_retrieve.side_effect = partial
     meta = async_meta("mix", chunks=3)
-    meta._ssd_load_started = 10.0
-    worker._handler.ssd_load_timeout = 10
-    worker._ssd_min_read_rate = 6144
     worker._async_load_job(meta, [("layer", torch.zeros(1), 0)], torch.device("cpu"))
     assert not stream.events and not any(entry.startswith("copy") for entry in log)
     assert (
@@ -4769,7 +4763,6 @@ def test_ssd_read_window_recomputes_from_first_missed_batch(monkeypatch, prior_c
     worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=2)
     worker._handler.ssd_load_timeout = 2.0
     worker._handler.get_chunk_size.return_value = 4096
-    worker._ssd_min_read_rate = 1 << 30
     start = worker._handler.start_retrieve.side_effect
 
     def retrieve(keys, **kwargs):
@@ -4810,7 +4803,6 @@ def test_ssd_async_connector_load_hits_all_stored_keys(attached, monkeypatch):
     a = attached
     worker, stream, _, _ = async_loader(monkeypatch, pipeline=None)
     worker._handler = a.handler
-    worker._ssd_min_read_rate = 1024 * 1024
     assert worker._handler.ssd_staging_pages == 32
     assert worker._load_read_depth == 2 and worker._handler.ssd_max_frame_items == 4
     meta = async_meta("warm", chunks=16)
@@ -4902,17 +4894,15 @@ def test_ssd_write_behind_skips_gather_after_alloc_refusal(monkeypatch):
 
 
 @pytest.mark.parametrize("offthread", [False, True])
-def test_ssd_layerwise_lookup_uses_load_deadline(offthread):
+def test_ssd_layerwise_lookup_passes_offthread(offthread):
     worker = pinning_worker()
     worker._use_layerwise = True
     worker._handler.ssd_load_timeout = 30
     worker._handler.get_chunk_size.return_value = 1024
-    worker._ssd_min_read_rate = 2048
     worker._handler.batch_retrieve.side_effect = lambda keys, **kw: [None] * len(keys)
     meta = external_meta(offthread, layerwise_load=True)
     dst = sentinel_kv()
     if offthread:
-        meta._ssd_load_started = time.monotonic()
         layers = [
             (name, layer, i)
             for i, (name, layer) in enumerate(zip(LAYER_NAMES, dst, strict=True))
@@ -4921,28 +4911,23 @@ def test_ssd_layerwise_lookup_uses_load_deadline(offthread):
     else:
         worker.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
     call = worker._handler.batch_retrieve.call_args
-    assert call.kwargs == {
-        "deadline": meta._ssd_load_started + (0.05 + len(call.args[0]) / 2),
-        "offthread": offthread,
-    }
+    assert call.kwargs == {"offthread": offthread}
 
 
 @pytest.mark.parametrize(
     "offthread,missing", [(False, False), (False, True), (True, True), (True, False)]
 )
-def test_ssd_group_deadline_and_copy_boundaries(monkeypatch, offthread, missing):
+def test_ssd_group_offthread_and_copy_boundaries(monkeypatch, offthread, missing):
     worker = pinning_worker()
     handler = worker._handler
     handler.ssd_load_timeout = 5
     handler.ssd_staging_pages = 2
-    worker._ssd_min_read_rate = 1024
     meta = dataclasses.replace(
         group_meta(async_load=offthread),
         group_block_ids=[[1, 2, 3], [4, 5, 6]],
         load_start_token=BLOCK,
         load_end_token=2 * BLOCK,
     )
-    meta._ssd_load_started = 100.0
     group = SimpleNamespace(object_bytes=lambda tokens: 512)
     cache = SimpleNamespace(group=group)
     monkeypatch.setattr(
@@ -4967,7 +4952,7 @@ def test_ssd_group_deadline_and_copy_boundaries(monkeypatch, offthread, missing)
     assert stream.synchronize.call_count == (0 if offthread else place.call_count)
     assert handler.batch_retrieve.call_count == 2
     for call in handler.batch_retrieve.call_args_list:
-        assert call.kwargs == {"offthread": offthread, "deadline": 101.05}
+        assert call.kwargs == {"offthread": offthread}
     if offthread:
         assert len(stream.events) == place.call_count
         assert not worker.get_finished_loading()

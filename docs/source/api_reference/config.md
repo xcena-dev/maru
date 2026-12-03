@@ -82,8 +82,9 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | Page size and mapping | `maru_chunk_size`, `maru_pin_pools`, `maru_eager_map` |
 | Server, identity and backend | `maru_server_url`, `maru_node_id`, `maru_instance_id`, `maru_storage_backend` |
 | Remote credentials and write hints | `maru_remote_cxl_agent_key_file`, `maru_write_hints`, `maru_write_wait_ms` |
-| SSD load deadline | `maru_ssd_min_read_rate` (bytes per second, default 1 GiB/s) |
 | Remote staging and RDMA | `maru_rdma_device`, `maru_rdma_staging_size`, `maru_rdma_timeout_s` |
+
+An SSD read batch misses if it does not complete within the GPU node SSD tier's `timeout_s` (30 s by default).
 
 Configure remote staging size, RDMA device and timeout on the GPU StorageService. ATTACH supplies the effective values to the worker.
 
