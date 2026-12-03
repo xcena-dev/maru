@@ -41,6 +41,7 @@ from tests.unit.vllm_connector_helpers import (
     make_flash_attn_metadata,
     make_scheduler,
     make_worker,
+    node_extra,
     tp_model_config,
 )
 
@@ -328,6 +329,12 @@ def test_chunk_keys_follow_the_callers_slice():
     ]:
         worker = make_worker(BLOCK, CHUNK, kv_shard=shard)
         assert worker._slice_chunk_keys(meta) == [f"{k}{suffix}_c{CHUNK}" for k in base]
+
+    # Use the same request and head slice that the CXL worker already cached.
+    node = make_worker(BLOCK, CHUNK, node_extra(), kv_shard=tp_kv_shard(1, 2, 4))
+    keys = node._slice_chunk_keys(meta)
+    assert keys == [f"{key}_h2-4" for key in base]
+    assert node._slice_chunk_keys(meta) is keys
 
 
 def test_worker_refuses_a_head_count_its_key_does_not_name(monkeypatch):

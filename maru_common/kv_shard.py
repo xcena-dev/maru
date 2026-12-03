@@ -87,11 +87,10 @@ class KVShard:
 
         ``_h<start>-<end>`` names a range of KV heads, and
         ``_tp<parts>_r<part>`` a rank's part at that TP size. The suffix
-        names only the slice: for one name to mean one set of bytes, the
-        rest of the key must name the chunk's tokens, including the chunk
-        length where engines can differ in it (vLLM's CXL object keys add
-        ``_c<chunk tokens>``). Cached, since store paths
-        read it per layer.
+        names only the slice. In vLLM, single-group CXL keys and all
+        multi-group keys append ``_c<chunk_tokens>`` after the slice.
+        Single-group node keys rely on the node namespace for the chunk
+        length. Store paths read this suffix per layer, so it is cached.
         """
         suffix = ""
         if self.splits_heads:

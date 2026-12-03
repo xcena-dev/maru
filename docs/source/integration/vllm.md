@@ -131,7 +131,7 @@ Prompt: [tok0..tok255 | tok256..tok511 | tok512..tok767 | tok768..tok900]
          chunk 0        chunk 1          chunk 2          (incomplete, not stored)
 ```
 
-The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_c<chunk_tokens>`. Layerwise storage appends `_L<layer>` to that key.
+The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_c<chunk_tokens>` with DSpark off and `kv_<hash>_dspark_<digest>_c<chunk_tokens>` with DSpark on. Layerwise storage appends `_L<layer>` to that key.
 
 ### Partial Prefix Reuse
 
@@ -397,9 +397,12 @@ keys and the node namespace unchanged. When either checkpoint revision or the
 draft quantization settings differ, use distinct `maru_cache_namespace` values
 on the node backend or separate CXL pools.
 
-**Upgrading an existing deployment.** An older DSpark reader looks up the
-same key that a new engine writes with DSpark off. An older DSpark writer
-can also leave draft KV under that key. To share a cache across ON/OFF restarts:
+**Upgrading an existing deployment.** On the node backend, DSpark engines that
+predate layout-specific keys can read or write the same keys as an upgraded
+engine with DSpark off. The same risk applies to multi-group models on `cxl`.
+For a single group on `cxl`, the upgraded engine appends `_c<chunk_tokens>`
+and misses the old keys. To share a cache across DSpark ON/OFF restarts, take
+both steps below.
 
 1. Upgrade every participating DSpark reader and writer to a version that
    uses layout-specific keys.
@@ -481,7 +484,7 @@ Controls how many tokens per chunk when storing KV cache:
 - **Default 256**: Good balance for most use cases
 - **Auto-aligned**: Automatically adjusted to a multiple of vLLM `block_size`
 
-Single-group `cxl` keys include the chunk length and do not match objects stored under keys without it. To upgrade engines that share a MaruServer, stop all of them, restart MaruServer or move them to a new pool, then start the upgraded engines.
+Single-group `cxl` keys include the chunk length. Upgraded engines miss objects stored under older keys. If MaruServer keeps running, those objects still occupy CXL pages, and new stores can fail when the pool fills. Stop all engines that share the MaruServer, restart it or switch to a fresh pool, then start the upgraded engines.
 
 ### maru_pool_size
 
@@ -502,7 +505,7 @@ Example (Llama 7B, fp16):
 
 The `cxl` and node backends support tensor parallelism for the KV cache structures listed in {ref}`Supported Models <vllm-model-support>`. vLLM starts one connector per TP worker, and each worker stores and loads only the KV it holds. Every rank hashes a prompt to the same chunk keys, so a key must also name the slice: if all ranks registered their heads under one key, MaruServer would keep the first and every other rank would load heads that are not its own.
 
-For a single KV cache group, the `cxl` backend appends the effective chunk length after the slice name. The node backend's namespace includes the configured chunk length and the block size, so its single-group keys omit `_c<chunk_tokens>`.
+For a single KV cache group, the `cxl` backend appends the effective chunk length after the slice name. The node backend's namespace includes the configured chunk length and the block size, so its single-group keys omit `_c<chunk_tokens>`. With DSpark enabled, insert `_dspark_<digest>` immediately after `kv_<hash>` in each example below.
 
 | A worker holds | `cxl` object key | Example |
 |---|---|---|
