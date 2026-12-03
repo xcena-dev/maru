@@ -22,7 +22,7 @@ The structure table describes the native connector; node store restrictions are 
 | Chunked local + full attention | Llama 4 | ❌ | ❌ |
 ```
 
-🟢 means that Maru stores and loads the KV cache of such models, and ❌ that the connector refuses them at startup. Each model family in a 🟢 row has been run with its own weights while Maru stored and loaded its KV cache (Qwen3.8-Flash-Next at TP=4; see {ref}`vllm-qwen38-flash-next`). Models with several KV cache groups also need the settings in {ref}`vllm-hybrid-models`; DeepSeek-V4.1-Flash has notes of its own in {ref}`vllm-deepseek-v41`.
+🟢 means that Maru stores and loads the KV cache of such models, and ❌ that the connector refuses them at startup. Each model family in a 🟢 row has been run with its own weights while Maru stored and loaded its KV cache (Qwen3.8-Flash-Next at TP=2 and TP=4; see {ref}`vllm-qwen38-flash-next`). Models with several KV cache groups also need the settings in {ref}`vllm-hybrid-models`; DeepSeek-V4.1-Flash has notes of its own in {ref}`vllm-deepseek-v41`.
 
 Pipeline parallelism and decode or prefill context parallelism are refused at startup. See {ref}`vllm-tensor-parallelism` for how each rank stores its part of the KV cache.
 
