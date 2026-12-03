@@ -10,6 +10,7 @@ its reader has run, and that loads through it restore every layer, sync and
 async.
 """
 
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -58,7 +59,7 @@ class TestWhichSlabs:
         off = make_worker(4, 8, {"maru_load_copy_ahead": 0})
         assert off._copy_ahead_for(cuda, slab, None) is None
 
-    def test_a_failed_inject_still_waits_for_its_copy(self, monkeypatch):
+    def test_a_failed_inject_still_waits_for_its_copy(self, monkeypatch, caplog):
         """Without a load stream nothing else waits for the side stream, and
         the caller releases the host slabs once the load returns, those of
         a request whose inject raised (a layout refusal) too."""
@@ -101,6 +102,7 @@ class TestWhichSlabs:
         info = MemoryInfo(
             view=memoryview(slab.numpy()).cast("B"), region_id=0, page_index=0
         )
+        caplog.set_level(logging.INFO, logger="maru_vllm.connector")
         failed = worker._load_packed(
             layers,
             [(request, 1, torch.arange(8), [info])],
@@ -108,6 +110,8 @@ class TestWhichSlabs:
         )
         events.append("return")
         assert failed == {"r1"}
+        assert "Maru load failed for req r1" in caplog.text
+        assert "packed-loaded" not in caplog.text
         assert events == ["stage", "inject", "done", "synchronize", "return"]
 
 

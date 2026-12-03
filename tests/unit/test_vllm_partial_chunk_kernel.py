@@ -82,9 +82,12 @@ def test_packed_load_uses_the_kernel_for_whole_chunks(
         torch.cuda.synchronize()  # Pages are initialized before the async-load stream runs.
     inject = Mock(wraps=worker._inject_slab_layers)
     worker._inject_slab_layers = inject
+    worker._copy_ahead_for = Mock(wraps=worker._copy_ahead_for)
 
     slabs = torch.arange(
-        2 * 2 * len(layers) * CHUNK * HEAD, dtype=torch.float32
+        2 * 2 * len(layers) * CHUNK * HEAD,
+        dtype=torch.float32,
+        pin_memory=device == "cuda",
     ).reshape(2, 2, len(layers), CHUNK, HEAD)
     infos = [SimpleNamespace(view=memoryview(slab.numpy())) for slab in slabs]
     meta = load_req_meta(
@@ -93,21 +96,26 @@ def test_packed_load_uses_the_kernel_for_whole_chunks(
         num_matched_chunks=2,
         async_load=path == "async",
     )
+    caplog.set_level(logging.INFO, logger="maru_vllm.connector")
+    tokens = len(meta.block_ids) * BLOCK
     if path == "async":
         worker._handler.batch_retrieve.return_value = infos
         worker._async_load_job(meta, layers, pages[0].device)
         assert not worker.take_failed_load_blocks()
         worker._async_load_events[meta.req_id].synchronize()
         assert worker.get_finished_loading() == {meta.req_id}
+        assert (
+            f"2 chunks ({tokens} tokens) for req r1 (packed, off-thread)" in caplog.text
+        )
     else:
         slots = worker._build_slot_mapping(meta.block_ids, 2 * CHUNK)
-        with caplog.at_level(logging.INFO, logger="maru_vllm.connector"):
-            assert worker._load_packed(layers, [(meta, 2, slots, infos)], None) == set()
-        if partial:
-            assert (
-                "2 chunks (16 tokens) for req r1 (kernel, 1 per layer)" in caplog.text
-            )
+        assert worker._load_packed(layers, [(meta, 2, slots, infos)], None) == set()
+        mode = "kernel, 1 per layer" if partial else "kernel"
+        if device == "cpu":  # The pageable kernel inputs are staged.
+            mode += f", {kernel.call_count} chunks staged"
+        assert f"2 chunks ({tokens} tokens) for req r1 ({mode})" in caplog.text
 
+    worker._copy_ahead_for.assert_not_called()
     assert [call.args[2].numel() for call in kernel.call_args_list] == (
         [CHUNK] if partial else [CHUNK, CHUNK]
     )

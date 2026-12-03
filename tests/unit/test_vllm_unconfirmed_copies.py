@@ -489,7 +489,7 @@ def test_async_load_drains_an_unlinked_copy_before_releasing_reads(
     consumer = MagicMock(cuda_stream=7)
     device = fake_cuda(monkeypatch, worker, consumer)
     worker._async_load_stream, worker._async_load_stream_device = consumer, device
-    worker._store_kernel_ctx = MagicMock()
+    worker._store_kernel_unusable = True
     reads = views("a")
     worker._handler.batch_retrieve.return_value = reads
     meta = load_meta(block_ids=[0], num_matched_chunks=1, async_load=True)
