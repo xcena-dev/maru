@@ -63,32 +63,58 @@ class SsdStageSource:
         try:
             if self.reader.closed or self.reader.conn.closed:
                 return None
-            idle = not (self.sending or self.reads or self.writes)
-            if nowait and not idle:
+            if nowait and (self.sending or self.reads or self.writes):
                 return None
             future.deadline = (
                 time.monotonic() + self.reader.desc.timeout_s if read else None
             )
             task = (items, future.deadline, future)
-            # An async read with nothing queued ahead goes out on this thread.
-            inline = read and not nowait and idle
-            if not (nowait or inline):
-                (self.reads if read else self.writes).append(task)
+            if nowait:
+                self.sending = True
+            elif read:
+                # Sent by send_queued() once the poster leaves the reader gate.
+                self.reads.append(task)
+                return future
+            else:
+                self.writes.append(task)
                 self.cv.notify()
                 return future
+        finally:
+            self.cv.release()
+        try:
+            return self._send(task, True)
+        finally:
+            with self.cv:
+                self.sending = False
+                self.cv.notify()
+
+    def send_queued(self):
+        """Send the next read on this thread unless a send is going on; else
+        wake the sender. Call it outside the reader gate after posting reads.
+
+        A busy send lock or socket, or a frame that could go out in part,
+        leaves the read at the head of the queue for the sender.
+        """
+        if not self.cv.acquire(False):
+            return  # the holder notifies the sender when it is done
+        try:
+            if self.sending or self.writes or not self.reads:
+                self.cv.notify()
+                return
+            task = self.reads.popleft()
             self.sending = True
         finally:
             self.cv.release()
         busy = False
         try:
-            if not inline:
-                return self._send(task, True)
             busy = self._submit(task, True, inline=True) is SSD_BUSY
-            return future
         finally:
             with self.cv:
                 self.sending = False
-                if busy:
+                if busy and self.reader.closed:
+                    # The sender may have drained the queue and stopped.
+                    task[2].set_result(None)
+                elif busy:
                     self.reads.appendleft(task)
                 self.cv.notify()
 
@@ -149,6 +175,7 @@ class SsdStageSource:
                     future.cancel()
                     break
         finally:
+            self.cv.notify()  # a send_queued() that found the lock busy relies on it
             self.cv.release()
 
     def _run(self):
@@ -267,13 +294,23 @@ class WorkerSsd(StagingReader):
         read.view = None
 
     def post_reads(self, batch):
+        if not batch:
+            return
         limit = self.desc.max_frame_items
-        post = super().post_reads
+        offthread = batch[0].waiters[0].offthread
+
+        def post(frame):
+            try:
+                super(WorkerSsd, self).post_reads(frame)
+            finally:
+                if offthread:
+                    # Outside the reader gate: skip the sender thread handoff.
+                    self.transport.send_queued()
+
         if len(batch) <= limit:
             post(batch)
             return
         frames = batched(batch, limit)
-        offthread = batch[0].waiters[0].offthread
         posted = 0
 
         def post_frames(_=None):

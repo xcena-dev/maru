@@ -1145,6 +1145,12 @@ def test_async_sender_contention_skips_read(attached):
     assert not a.reader.transport.reads and a.reader.capacity() == 4
 
 
+def storage_conn_whole_max():
+    from maru_handler.client import storage_conn
+
+    return storage_conn.WHOLE_SEND_MAX
+
+
 def stage_sends(monkeypatch, a, name, skip=0):
     """Record (thread, op seq) of the STAGE frames sent through ``name``;
     the first ``skip`` of them send nothing."""
@@ -1215,19 +1221,73 @@ def test_busy_inline_read_keeps_its_place(attached, monkeypatch):
         assert go.wait(5)
         return 0
 
-    def sender(task, nowait):
-        order.append(task[2])
-
     monkeypatch.setattr(storage_conn, "send_frame_nowait", full_socket)
-    monkeypatch.setattr(source, "_send", sender)
+    monkeypatch.setattr(source, "_send", lambda task, nowait: order.append(task[2]))
+    first = source.post([], read=True)
     with ThreadPoolExecutor(1) as executor:
-        first = executor.submit(source.post, [], read=True)
+        inline = executor.submit(source.send_queued)
         assert entered.wait(2)
         second = source.post([], read=True)
         go.set()
-        first = first.result(2)
+        inline.result(2)
     wait_until(lambda: len(order) == 2)
     assert order == [first, second]
+
+
+def test_inline_send_leaves_reader_gate_free(attached, monkeypatch):
+    a = attached
+    a.store("k1", b"first")
+    a.store("k2", b"second")
+    entered = threading.Event()
+    original = a.reader.transport._submit
+
+    def submit(task, nowait, inline=False):
+        if inline:
+            entered.set()
+        return original(task, nowait, inline=inline)
+
+    monkeypatch.setattr(a.reader.transport, "_submit", submit)
+    with ThreadPoolExecutor(1) as executor:
+        with a.conn._lock:  # the inline send waits here, outside the gate
+            first = executor.submit(a.client.start_retrieve, ["k1"], offthread=True)
+            assert entered.wait(2)
+            second = a.client.start_retrieve(["k2"], offthread=True)
+        first = first.result(2)
+    for pending, value in ((first, b"first"), (second, b"second")):
+        (lease,) = pending.result()
+        assert bytes(lease.view[: len(value)]) == value
+        lease.release()
+
+
+@pytest.mark.parametrize("attached", [{"timeout_s": 2}], indirect=True)
+def test_busy_inline_read_after_close_is_not_requeued(attached, monkeypatch):
+    from maru_handler.client import storage_conn
+
+    a = attached
+    source = a.reader.transport
+
+    def close_then_busy(sock, frame):
+        a.reader.retire()
+        wait_until(lambda: not source.thread.is_alive())
+        return 0
+
+    monkeypatch.setattr(storage_conn, "send_frame_nowait", close_then_busy)
+    future = source.post([], read=True)
+    source.send_queued()
+    assert future.done() and future.result() is None
+    assert not source.reads
+
+
+@pytest.mark.parametrize(
+    "sndbuf, limit", [(8192, 8192 // 2 - 64), (212992, storage_conn_whole_max())]
+)
+def test_inline_frame_must_fit_one_socket_buffer(sndbuf, limit):
+    from maru_handler.client import storage_conn
+
+    sock = Mock()
+    sock.getsockopt.return_value = sndbuf
+    assert storage_conn._sent_whole_or_not(sock, bytes(limit))
+    assert not storage_conn._sent_whole_or_not(sock, bytes(limit + 1))
 
 
 def test_session_refusal_during_hit_confirmation(attached, monkeypatch):
