@@ -51,7 +51,6 @@ from maru_vllm.connector import (
     _LoadMissError,
     _node_engine_config,
     _node_transfer_defaults,
-    _req_chunk_keys,
     _UnconfirmedCopyError,
     _validate_storage_config,
 )
@@ -356,6 +355,17 @@ def test_namespace_tracks_tp_size():
     assert tp1 == _node_engine_config(node_extra(), config)["maru_cache_namespace"]
     config.parallel_config.tensor_parallel_size = 2
     assert _node_engine_config(node_extra(), config)["maru_cache_namespace"] != tp1
+
+
+def test_node_namespace_tracks_chunk_length():
+    config = engine_config()
+    namespaces = {
+        _node_engine_config(node_extra(maru_kv_chunk_tokens=size), config)[
+            "maru_cache_namespace"
+        ]
+        for size in (64, 128)
+    }
+    assert len(namespaces) == 2
 
 
 def test_namespace_tracks_revision_and_kv_dtype():
@@ -1677,7 +1687,7 @@ def test_partial_load_failures_preserve_prefix(start, end, failure):
         load_start_token=start,
         load_end_token=end,
     )
-    keys = _req_chunk_keys(meta, 8, "")
+    keys = _chunk_keys(meta.token_ids, 8)
     slabs = [
         torch.arange(16, dtype=torch.float32).reshape(2, 1, 8, 1) + i * 100
         for i in range(2)
@@ -4498,7 +4508,7 @@ def loaded_store_worker(monkeypatch, *, tokens=24, start=0, end=16, missing=None
         load_start_token=start,
         load_end_token=end,
     )
-    keys = connector_module._req_chunk_keys(load, 8, "")
+    keys = _chunk_keys(load.token_ids, 8)
     worker._batch_retrieve_all = lambda requested, route_key=None: [
         None if keys.index(key) == missing else _view(_slab(keys.index(key)))
         for key in requested
@@ -4582,7 +4592,7 @@ def test_write_behind_still_coalesces_prefill_without_a_node_load(monkeypatch):
     worker._store_packed_slabs_write_behind(kernel, resumed_store(load, computed=8))
     worker.shutdown()
     assert len(allocs) == 3
-    assert stored(published) == connector_module._req_chunk_keys(load, 8, "")
+    assert stored(published) == _chunk_keys(load.token_ids, 8)
 
 
 def test_write_behind_starts_at_the_first_chunk_the_request_computed(monkeypatch):
@@ -4595,7 +4605,7 @@ def test_write_behind_starts_at_the_first_chunk_the_request_computed(monkeypatch
     worker.shutdown()
     # Chunk 1 holds token 12: the request computed part of it.
     assert len(allocs) == 2
-    assert stored(published) == connector_module._req_chunk_keys(load, 8, "")[1:]
+    assert stored(published) == _chunk_keys(load.token_ids, 8)[1:]
 
 
 def test_write_behind_skips_the_chunk_a_full_hit_holds_back(monkeypatch):

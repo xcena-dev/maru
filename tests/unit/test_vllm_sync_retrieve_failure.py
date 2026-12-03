@@ -14,6 +14,7 @@ from maru_vllm.connector import MaruConnectorMetadata, _chunk_keys
 from tests.unit.vllm_connector_helpers import (
     attach_capturing_handler,
     capture_float32,
+    cxl_object_keys,
     load_req_meta,
     make_flash_attn_metadata,
     make_worker,
@@ -80,5 +81,5 @@ def test_sync_retrieve_failure_is_reported_and_only_failed_stores_are_dropped(
     assert worker.take_failed_load_blocks() == set(range(16))
     assert worker._unsound_kv_req_ids == {"hit"}
     suffix = "_L0" if layerwise else ""
-    assert set(stored) == {key + suffix for key in _chunk_keys(cold_tokens, 8)}
+    assert set(stored) == {key + suffix for key in cxl_object_keys(cold_tokens, 8)}
     assert not any(key.startswith(tuple(_chunk_keys(hit_tokens, 8))) for key in stored)
