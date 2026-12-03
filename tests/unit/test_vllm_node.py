@@ -350,14 +350,15 @@ def test_a_failed_load_must_be_recomputed():
         _node_engine_config(config.kv_transfer_config.kv_connector_extra_config, config)
 
 
-def test_a_model_with_mamba_and_mla_groups_is_refused():
+def test_a_model_with_mamba_and_mla_groups_is_accepted():
     """Qwen3.8-Flash-Next keeps Mamba states beside an MLA group of its
-    indexed attention, which has run on the cxl backend only."""
+    indexed attention; its groups are part of the namespace."""
     groups = describe_kv_groups(flash_next_config("scheduler"))
     config = engine_config()
-    assert _node_engine_config(node_extra(), config)["maru_cache_namespace"]
-    with pytest.raises(ValueError, match="both Mamba-type and MLA"):
-        _node_engine_config(node_extra(), config, groups)
+    plain = _node_engine_config(node_extra(), config)["maru_cache_namespace"]
+    assert _node_engine_config(node_extra(), config, groups)[
+        "maru_cache_namespace"
+    ] not in ("", plain)
 
 
 def test_namespace_tracks_tp_size():

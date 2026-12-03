@@ -958,9 +958,8 @@ def _node_engine_config(
     ``maru_engine_id``; MaruServer tells ranks apart by their tp_rank.
 
     Raises:
-        ValueError: If vLLM would not recompute a failed load, for pipeline
-            or context parallelism, or for a model with both Mamba-type and
-            MLA groups.
+        ValueError: If vLLM would not recompute a failed load, or for
+            pipeline or context parallelism.
     """
     if (
         getattr(config.kv_transfer_config, "kv_load_failure_policy", None)
@@ -969,14 +968,6 @@ def _node_engine_config(
         raise ValueError(
             "maru_node requires kv_load_failure_policy='recompute': a load whose "
             "KV is unavailable or gone is computed again"
-        )
-    kinds = {g.kind for g in kv_groups}
-    if GROUP_MAMBA in kinds and GROUP_MLA in kinds:
-        # Qwen3.8-Flash-Next: its Mamba states and indexed attention have
-        # been stored and loaded on the cxl backend only.
-        raise ValueError(
-            "maru_node does not support a model with both Mamba-type and MLA "
-            "KV cache groups, such as Qwen3.8-Flash-Next; use the cxl backend"
         )
     # No key names a pipeline stage's layers or a context-parallel rank's tokens
     _validate_cxl_parallelism(getattr(config, "parallel_config", None))
