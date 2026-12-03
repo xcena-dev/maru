@@ -82,6 +82,20 @@ def lookup_all(env):
     return dict(zip(env.targets, reply.items, strict=True))
 
 
+def test_live_initial_open_replay_preserves_remote_hits(env):
+    before = lookup_all(env)
+    record = env.service.registry.nodes[env.gpu.node_id]
+    reply = env.wire.call(MessageType.NODE_OPEN, record.initial_open)
+    assert reply.status == Status.OK and reply.epoch_seq == env.gpu.epoch_seq
+    assert reply.pool_registrations == env.gpu.last_open.pool_registrations
+    assert reply.adopted == env.gpu.last_open.adopted
+    assert (
+        env.service.pins.get(before["remote_dram"].pin_id).location
+        == env.targets["remote_dram"]
+    )
+    assert lookup_all(env)["remote_dram"].location == env.targets["remote_dram"]
+
+
 def reopen(env, **kwargs):
     env.gpu.restart()
     return env.gpu.open(pools=[env.gpu.dram(), env.gpu.cxl()], pid_ns=101, **kwargs)
@@ -211,6 +225,10 @@ def test_orphan_watch_survives_a_new_run_dying_and_a_lost_exit(env, monkeypatch)
     assert orphans(env, **old_envelope).status == Status.EPOCH
     # Applying EXIT and losing its answer leaves the next listing correct.
     env.gpu.worker_exit(workers[0].ref())
+    record = env.service.registry.nodes["gpu"]
+    snapshot = record.session.orphans
+    assert env.wire.call(MessageType.NODE_OPEN, record.initial_open).status == Status.OK
+    assert record.session.orphans == snapshot
     assert env.gpu.worker_exit(workers[0].ref()).items[0].result == ItemResult.OK
     assert env.worker.incarnation not in {o.incarnation for o in reopen(env).orphans}
     assert len(env.service.registry.nodes["gpu"].session.orphans) == 4
@@ -350,7 +368,10 @@ def test_remote_lookups_select_only_the_connected_memory_node(env):
 
 def test_memory_role_is_required_for_direct_hit(env):
     env.memory.capabilities = []
-    env.memory.open(pools=[env.memory.dram(), env.memory.cxl(region_id=8)])
+    assert (
+        env.memory.open(pools=[env.memory.dram(), env.memory.cxl(region_id=8)]).status
+        == Status.OK
+    )
     assert env.worker.lookup(key("remote_dram")).items[0].result == ItemResult.MISS
 
 
@@ -509,6 +530,9 @@ def test_same_pool_registration_never_repeats_when_its_owner_changes(env):
 
 def test_capability_absence_is_a_remote_miss(env):
     env.gpu.capabilities = [REMOTE_CAPABILITY]
-    env.gpu.open(pools=[env.gpu.dram(), env.gpu.cxl()], pid_ns=101)
+    assert (
+        env.gpu.open(pools=[env.gpu.dram(), env.gpu.cxl()], pid_ns=101).status
+        == Status.OK
+    )
     env.gpu.heartbeat(memory_peer=(env.memory.node_id, env.memory.epoch))
     assert env.worker.lookup(key("remote_dram")).items[0].result == ItemResult.MISS

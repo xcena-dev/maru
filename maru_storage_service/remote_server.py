@@ -49,8 +49,10 @@ from maru_common.serializer import (
 from maru_common.storage_types import (
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
+    HintAction,
     ItemOutcome,
     ItemResult,
+    Location,
     OpRef,
     Status,
 )
@@ -74,6 +76,7 @@ logger = logging.getLogger(__name__)
 _JOIN_TIMEOUT_S = 2.0
 _ACCEPT_POLL_S = 0.05
 _MAX_PENDING_HINTS = 64
+_MAX_WRITE_WAIT_MS = 10_000
 
 
 class RemoteOps(Protocol):
@@ -84,6 +87,8 @@ class RemoteOps(Protocol):
         origin: str,
         request: ReserveRequest,
         done: Callable[[ReserveResponse], None],
+        *,
+        write_wait: Callable[[list[Location]], None] | None = None,
     ) -> None:
         """Credit pages to this peer run."""
         ...
@@ -670,20 +675,31 @@ class TcpRemoteServer(RemoteServer):
         if verdict == Verdict.REPLAY:
             return
         done = self._completion(origin, entry)
+        method = getattr(self.ops, RemoteMessageType(code).name.lower())
         if (
             code == RemoteMessageType.RESERVE
+            and req.hint in self.hint_actions
             and self.extension_reserve_hint is not None
         ):
-            finish = done
 
-            def done(response):
-                if response.credits:
-                    self.extension_reserve_hint(
-                        conn.extension_id, req, response.credits, conn.closed.is_set
-                    )
-                finish(response)
+            def hint(credits):
+                self.extension_reserve_hint(
+                    conn.extension_id, req, credits, conn.closed.is_set
+                )
 
-        method = getattr(self.ops, RemoteMessageType(code).name.lower())
+            if (
+                req.hint == HintAction.WRITE_WAIT
+                and 0 < req.wait_ms <= _MAX_WRITE_WAIT_MS
+            ):
+                method = partial(method, write_wait=hint)
+            elif req.hint == HintAction.WRITE_HINT:
+                finish = done
+
+                def done(response):
+                    if response.credits:
+                        hint(response.credits)
+                    finish(response)
+
         return method, (origin, req, done), response_cls, done
 
     def _completion(self, origin: str, entry: LedgerEntry) -> Callable[[Any], None]:

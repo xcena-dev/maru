@@ -178,8 +178,16 @@ class RemoteControl:
             request = self.origin.stamp(request)
         try:
             timeout = self.options["timeout_s"]
-            if code == Code.RESERVE and request.hint == HintAction.WRITE_WAIT:
-                timeout = max(timeout, request.wait_ms / 1000 + 3)
+            if code == Code.RESERVE:
+                wait = (
+                    request.wait_ms / 1000
+                    if request.hint == HintAction.WRITE_WAIT
+                    else 0
+                )
+                if request.writer_setup_timeout_s is not None:
+                    timeout = request.writer_setup_timeout_s + wait
+                elif request.hint == HintAction.WRITE_WAIT:
+                    timeout = max(timeout, wait + 3)
             deadline = time.monotonic() + timeout
             answer = self.connection.call(code, request, timeout)
         except (ConnectionError, TimeoutError):
@@ -250,10 +258,12 @@ class RemoteWorkerOps(WorkerOps):
             ),
         )
         self._hints = MemoryHints(lambda keys: [], self._hint_send)
+        self._agent_lock = threading.Lock()
         self._agents = {}
         # Location -> (worker incarnation, write domain); PENDING stays charged.
         self._credits = {}
         self._reserves = {}
+        self._ready_writers = set()
         self._control_tasks = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="maru-remote-control"
         )
@@ -331,7 +341,7 @@ class RemoteWorkerOps(WorkerOps):
                 conn.post_notify(notice)
 
     def read_join(self, rec, request):
-        with self.remote.lock:
+        with self._agent_lock:
             old = self._agents.get(rec.incarnation)
 
             def register():
@@ -359,6 +369,10 @@ class RemoteWorkerOps(WorkerOps):
                     Status.REJECTED, error="memory node unavailable"
                 )
 
+    def _has_agent(self, rec):
+        with self._agent_lock:
+            return rec.incarnation in self._agents
+
     def _acked(self, rec, op):
         for key in list(self._reserves):
             if key[0] == rec.incarnation and key[1] <= op.ack:
@@ -381,7 +395,7 @@ class RemoteWorkerOps(WorkerOps):
         try:
             with self.remote.lock:
                 self._acked(rec, req.op)
-                if rec.exited or rec.detached or rec.incarnation not in self._agents:
+                if rec.exited or rec.detached or not self._has_agent(rec):
                     answer = CreditResponse(Status.REJECTED, error="worker not ready")
                 else:
                     rec.worker_session = req.worker_session
@@ -411,15 +425,21 @@ class RemoteWorkerOps(WorkerOps):
             return CreditResponse(Status.REJECTED, error="worker has ended")
         # Keep the worker op paired with the RESERVE sequence before sending.
         hint = self.remote.reserve_hint()
+        options = self.remote.options
         request = self.remote.origin.stamp(
             ReserveRequest(
                 PLACEHOLDER_OP,
                 pages,
                 hint=hint,
-                wait_ms=self.remote.options["write_wait_ms"]
+                wait_ms=options["write_wait_ms"]
                 if hint == HintAction.WRITE_WAIT
                 else 0,
                 domain=domain,
+                writer_setup_timeout_s=max(
+                    options["timeout_s"], options["writer_setup_timeout_s"]
+                )
+                if domain not in self._ready_writers
+                else None,
             )
         )
         key = (rec.incarnation, seq)
@@ -444,6 +464,7 @@ class RemoteWorkerOps(WorkerOps):
             if got.write_agent is None or got.write_agent.domain != domain:
                 self.remote.connection.close()
                 raise ConnectionError("invalid write agent")
+            self._ready_writers.add(domain)
             self._credits.update((c, (rec.incarnation, domain)) for c in got.credits)
             if not self.workers.grant(rec, domain):
                 # Only unexposed pages of a still-open domain can be cancelled.
@@ -602,6 +623,7 @@ class RemoteWorkerOps(WorkerOps):
         self._forget_fenced(domain)
 
     def _forget_fenced(self, domain):
+        self._ready_writers.discard(domain)
         for credit, (_, held_domain) in list(self._credits.items()):
             if held_domain == domain:
                 del self._credits[credit]
@@ -617,9 +639,10 @@ class RemoteWorkerOps(WorkerOps):
             try:
                 for domain in domains:
                     self._fence(domain)
-                name = self._agents.pop(rec.incarnation, None)
-                if name is not None:
-                    self.remote.call(Code.AGENTS, AgentsRequest(remove=[name]))
+                with self._agent_lock:
+                    name = self._agents.pop(rec.incarnation, None)
+                    if name is not None:
+                        self.remote.call(Code.AGENTS, AgentsRequest(remove=[name]))
             except (ConnectionError, TimeoutError):
                 pass
             self._forget_released(rec)
@@ -634,7 +657,7 @@ class RemoteWorkerOps(WorkerOps):
     def _forget_released(self, rec):
         if (
             rec.staging_released
-            and rec.incarnation not in self._agents
+            and not self._has_agent(rec)
             and all(owner != rec.incarnation for owner, _ in self._credits.values())
             and all(owner != rec.incarnation for owner, _ in self._reserves)
         ):

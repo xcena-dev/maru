@@ -161,11 +161,8 @@ class NodeRpcServer:
         header = MessageHeader.unpack(raw_data[:HEADER_SIZE])
         response: Any
         if header.msg_type == MessageType.HANDSHAKE.value:
-            response = {
-                "success": True,
-                "server_epoch": self._server.server_epoch,
-                "capabilities": [],
-            }
+            _, hello = serializer.decode_request(raw_data)
+            response = self._server.ms_service.node_handshake(hello.node_id)
         elif 0x40 <= header.msg_type <= 0x5F:
             response = {
                 "error": f"message 0x{header.msg_type:02X} is not served by this release"

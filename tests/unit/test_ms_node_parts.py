@@ -5,15 +5,18 @@
 import fcntl
 import mmap
 import os
+import subprocess
+import sys
 import threading
 import time
+from textwrap import dedent
 
 import pytest
 
 from maru_common.ms_rpc import PLACEHOLDER_OP, MsRpcClient, OpOrigin, RpcUnknownError
 from maru_common.protocol import LookupAndPinRequest, MessageType, NodeOpenRequest
 from maru_common.serializer import op_digest
-from maru_common.storage_types import KeptCause, Key, OpRef
+from maru_common.storage_types import NODE_OPEN_PROTOCOL, KeptCause, Key, OpRef
 from maru_storage_service.drivers import dram
 from maru_storage_service.gpu.local_pin import LocalPins
 from maru_storage_service.op_ledger import OpLedger, Verdict
@@ -319,7 +322,7 @@ class TestMsRpcClient:
         client = MsRpcClient(url, timeout_s=0.2)
         t0 = time.monotonic()
         with pytest.raises(RpcUnknownError):
-            client.call(MessageType.NODE_OPEN, _open())
+            client.call(MessageType.NODE_OPEN, _open(fake.server_epoch))
         assert time.monotonic() - t0 < 1.0
         client.close()
 
@@ -327,30 +330,66 @@ class TestMsRpcClient:
         fake = FakeMaruServer()
         client = MsRpcClient(fake.url, timeout_s=0.3)
         try:
-            response = client.call(MessageType.NODE_OPEN, _open())
+            response = client.call(MessageType.NODE_OPEN, _open(fake.server_epoch))
             assert response.status.value == "OK" and response.node_session
             fake.drop_responses(MessageType.NODE_OPEN)
             with pytest.raises(RpcUnknownError):
-                client.call(MessageType.NODE_OPEN, _open())
+                client.call(MessageType.NODE_OPEN, _open(fake.server_epoch))
             # a late reply to a request given up is dropped, not mismatched
             fake.delay(MessageType.NODE_OPEN, 1.0)
             with pytest.raises(RpcUnknownError):
-                client.call(MessageType.NODE_OPEN, _open())
+                client.call(MessageType.NODE_OPEN, _open(fake.server_epoch))
             fake.delay(MessageType.NODE_OPEN, 0)
             time.sleep(1.2)
-            assert client.call(MessageType.NODE_OPEN, _open()).status.value == "OK"
+            assert (
+                client.call(
+                    MessageType.NODE_OPEN, _open(fake.server_epoch)
+                ).status.value
+                == "OK"
+            )
         finally:
             client.close()
             fake.close()
 
 
-def _open() -> NodeOpenRequest:
+def _open(epoch) -> NodeOpenRequest:
     return NodeOpenRequest(
-        node_id="n", node_epoch="e", host_boot_id="b", protocol="ms1"
+        node_id="n",
+        node_epoch="e",
+        host_boot_id="b",
+        protocol=NODE_OPEN_PROTOCOL,
+        renew=False,
+        expected_server_epoch=epoch,
+        expected_node_epoch="",
     )
 
 
 class TestPoolMaps:
+    def test_gc_collects_cyclic_pool_views(self):
+        script = dedent("""
+            import gc
+            import os
+
+            from maru_common.storage_types import Location, PoolDescriptor, PoolKind
+            from maru_handler.client.pool_maps import PoolMaps
+            from maru_storage_service.drivers.dram import create_dram_pool
+
+            pool = create_dram_pool("n", "e", 4096, 4096, hugepage=False)
+            maps = PoolMaps(pin_pools=False)
+            mapped = maps.add(PoolDescriptor(pool=pool.info(), memfd=0), os.dup(pool.fd), "e")
+            loc = Location(pool.pool_id, "a", 1, 0, 64, PoolKind.DRAM)
+            gc.set_threshold(50)
+            for _ in range(300):
+                cycle = [maps.view(loc)[:8]]
+                cycle.append(cycle)
+            maps.remove_all()
+            del cycle
+            gc.collect()
+            assert maps.wait_closed(pool.pool_id, 5) and mapped.mapping._closed
+            pool.close()
+            """)
+        subprocess.run([sys.executable, "-c", script], check=True, timeout=30)
+
     def test_maps_checks_and_page_locks_a_memfd(self):
         from maru_common.storage_types import Location, PoolDescriptor, PoolKind
         from maru_handler.client.pool_maps import LocationError, PoolMaps
@@ -370,7 +409,7 @@ class TestPoolMaps:
             other = mmap.mmap(pool.fd, pool.capacity)
             assert other[M : M + 3] == b"abc"
             other.close()
-            view.release()
+            del view
             for bad in (
                 Location("dram:other", "a", 1, 0, 10, PoolKind.DRAM),
                 Location(pool.pool_id, "a", 1, 4 * M, 10, PoolKind.DRAM),
@@ -400,7 +439,7 @@ class TestPoolMaps:
             loc = Location(pool.pool_id, "a", 1, 0, 8, PoolKind.DRAM)
             view = maps.view(loc)
             part = view[:4]  # a slice keeps the view's buffer alive
-            view.release()
+            del view
             assert maps.views(pool.pool_id) == 1
             assert not maps.remove(pool.pool_id)
             # nothing was touched: still mapped and registered
@@ -436,7 +475,7 @@ class TestPoolMaps:
             assert not first.mapping._closed
             assert first.mapping.cuda_registered == torch.cuda.is_available()
             view[:2] = b"ok"
-            view.release()  # the last view has it unmapped
+            del view  # the last view has it unmapped
             assert maps.flush(5)
             assert first.mapping._closed and not first.mapping.cuda_registered
             # no view held: the old mapping goes at once
@@ -504,7 +543,7 @@ class TestPoolMaps:
             maps.add(descriptor, os.dup(info.fd), "e1")
             view = maps.view(Location(info.pool_id, "a", 1, 0, 8, PoolKind.DRAM))
             maps.add(descriptor, os.dup(info.fd), "e2")  # retires the first
-            view.release()  # returns while the close waits
+            del view  # returns while the close waits
             assert maps.remove(info.pool_id)  # nor does a remove wait
             assert not closed and not maps.wait_closed(info.pool_id, 0.05)
             gate.set()
@@ -527,10 +566,10 @@ class TestPoolMaps:
             view = maps.view(Location(info.pool_id, "a", 1, 0, 8, PoolKind.DRAM))
             assert maps.remove_all() == [info.pool_id]
             mapped = next(iter(maps._detached))
-            assert mapped.retired and not closed
+            assert mapped in maps._closes and not closed
             maps.close(keep={info.pool_id})
-            assert mapped in pool_maps._KEPT_UNTIL_EXIT and not mapped.retired
-            view.release()
+            assert mapped in pool_maps._KEPT_UNTIL_EXIT and mapped not in maps._closes
+            del view
             assert maps.flush(1) and not closed
             assert maps.wait_closed(info.pool_id, 0.5)  # nothing is waiting
         finally:
@@ -551,8 +590,7 @@ class TestPoolMaps:
             descriptor = PoolDescriptor(pool=info.info(), memfd=0)
             # the closer is busy with the blocker, so the next close queues
             with maps._lock:
-                maps._detached.add(blocker)
-                maps._queue_close(blocker)
+                maps._detach(blocker)
             wait_until(lambda: maps._closing is blocker, what="the closer")
             maps.add(descriptor, os.dup(info.fd), "e")
             queued = maps.get(info.pool_id)
