@@ -4,9 +4,11 @@
 import dataclasses
 import itertools
 import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
+from maru_common.remote_protocol import RemoteMessageType, ReserveRequest
 from maru_common.storage_types import CloseMode, ItemResult, Status
 from maru_remote.transport import TransferState
 from maru_storage_service.ports import ServerStopped
@@ -17,6 +19,7 @@ from maru_storage_service.region_generation import (
 from maru_storage_service.service import Node, StorageService
 from tests.unit.ms_node_helpers import anon_region, wait_until
 from tests.unit.remote_transport_fakes import FakeTransport, mapped
+from tests.unit.test_ms_memory_role import DOMAIN
 from tests.unit.test_ms_region_extension import FakeExtension
 from tests.unit.test_ms_region_extension import extension_env as extension_env
 
@@ -64,6 +67,42 @@ def test_a_reset_deregisters_every_read_and_write_region(reset_env):
     reset(env)
     assert not read.agent.regs and all(not w.transport.agent.regs for w in writers)
     assert env.node.role.generation.boot.endswith(":g2")
+
+
+def test_generation_revoke_after_writer_check_rejects_the_first_grant(
+    reset_env, monkeypatch
+):
+    env = reset_env
+    conn, hello = env.connect()
+    assert hello.status == Status.OK
+    checked, resume = threading.Event(), threading.Event()
+    check = env.ops.check_memory
+
+    def pause_after_check():
+        current = check()
+        if threading.current_thread().name.startswith("maru-writer-setup"):
+            checked.set()
+            assert resume.wait(5)
+        return current
+
+    monkeypatch.setattr(env.ops, "check_memory", pause_after_check)
+    monkeypatch.setattr(env.node, "_end_run", lambda *args, **kwargs: None)
+    req = ReserveRequest(env.op(), 1, domain=DOMAIN)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(env.send, conn, RemoteMessageType.RESERVE, req)
+        try:
+            assert checked.wait(5)
+            writer = env.parts._writers[DOMAIN]
+            assert writer.transport.agent.regs
+            env.extension.generation = "g2"
+            assert not env.node.role.check_generation()
+            assert not env.parts._writers and not writer.transport.agent.regs
+        finally:
+            resume.set()
+        reply = first.result(5)
+    assert reply.status == Status.REJECTED and reply.domain_fenced
+    assert not reply.credits and reply.write_agent is None
+    assert not env.ops._reserves
 
 
 def test_a_reset_removes_old_catalog_keys_and_starts_fresh_regions(reset_env):

@@ -31,7 +31,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 EXTENSION_DRAIN_S = 30.0
 MAX_HINT_RANGES = 4096
-MAX_WRITE_WAIT_MS = 10_000
 
 
 class MemoryNode:
@@ -344,15 +343,6 @@ class MemoryNode:
 
     def reserve_hint(self, conn, request, credits, is_closed=lambda: False) -> None:
         if is_closed():
-            return
-        if request.hint not in self.hint_actions:
-            return
-        if request.hint not in ("write_hint", "write_wait"):
-            return
-        if (
-            request.hint == "write_wait"
-            and not 0 < request.wait_ms <= MAX_WRITE_WAIT_MS
-        ):
             return
         try:
             self.extension.hint(

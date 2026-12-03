@@ -452,14 +452,19 @@ def test_write_hints_ride_on_reserve_and_read_hints_have_their_own_message():
         pages=8,
         hint=HintAction.WRITE_WAIT,
         wait_ms=50,
+        writer_setup_timeout_s=15.0,
     )
     header, decoded = ser.decode_request(ser.encode(RemoteMessageType.RESERVE, reserve))
     assert decoded == reserve
     # an older sender: no hint, no wait
     payload = dataclasses.asdict(reserve)
-    del payload["hint"], payload["wait_ms"]
+    del payload["hint"], payload["wait_ms"], payload["writer_setup_timeout_s"]
     _, decoded = ser.decode_request(ser.encode(RemoteMessageType.RESERVE, payload))
-    assert (decoded.hint, decoded.wait_ms) == (None, 0)
+    assert (decoded.hint, decoded.wait_ms, decoded.writer_setup_timeout_s) == (
+        None,
+        0,
+        None,
+    )
     capped = ReserveResponse(status=Status.OK, room=0, limit=RoomLimit.QUARANTINE)
     _, back = ser.decode_response(ser.encode_response(header, capped))
     assert back == capped

@@ -84,6 +84,10 @@ from .worker_rdma import WorkerRdma
 
 logger = logging.getLogger(__name__)
 
+# Drop our reference on return. A tensor may still own the original view.
+_RELEASED_VIEW = memoryview(b"")
+_RELEASED_VIEW.release()
+
 REFILL_IDLE_S = 0.2
 REFILL_EMPTY_S = 0.05
 # A store waiting for its step's CREDIT looks again this often; a step's ask
@@ -174,22 +178,17 @@ def _miss_label(source: str, outcome: ItemOutcome) -> str:
     return f"{source}:{outcome.result.value.lower()}"
 
 
-def _release_view(view: memoryview) -> None:
-    """Release our view; if the caller still exports it, GC releases it later
-    (the pool stays mapped until then: the view count guards the unmap)."""
-    try:
-        view.release()
-    except BufferError:
-        logger.warning("a released buffer is still exported by the caller")
-
-
 class CreditUnavailableError(ValueError):
     """No credit at hand: this store is skipped."""
 
 
 @dataclass(eq=False)
 class CreditHandle:
-    """A credit page lent to the caller; ``buf`` is ``size`` bytes."""
+    """A credit page with ``size`` bytes in ``buf``.
+
+    Create tensors directly from ``buf``. Never call release() on it or
+    on a view from another buffer exporter backed by it.
+    """
 
     buf: memoryview
     location: Location
@@ -202,19 +201,20 @@ class CreditHandle:
 
 @dataclass(eq=False)
 class PinnedRead(CpuReadLease):
-    """A pinned read; release() after the last read or copy."""
+    """Release the lease after the last read or copy.
+
+    Create tensors directly from ``view``. Never call release() on the view
+    or on a view from another buffer exporter backed by it.
+    """
 
     key: str = ""
     pin_id: str = ""
     server_epoch: str = ""
     node_epoch: str | None = None
-    owner: object = None
+    owner: "MaruClient" = field(kw_only=True)
 
     def release(self):
-        if self.owner is None:
-            super().release()
-        else:
-            self.owner.release_retrieved([self])
+        self.owner.release_retrieved([self])
 
 
 @dataclass(eq=False)
@@ -251,9 +251,11 @@ class PendingRetrieve:
 
     def cancel(self):
         chunks, self._chunks = self._chunks, []
-        self._client._drop_chunks(chunks)
-        if self.hint_id:
-            self._client.end_read_hint(self.hint_id)
+        try:
+            self._client._drop_chunks(chunks)
+        finally:
+            if self.hint_id:
+                self._client.end_read_hint(self.hint_id)
 
 
 class _Throttle:
@@ -901,7 +903,7 @@ class MaruClient:
             self.attach_info = None
             for handle in self._handles:
                 if handle not in kept:
-                    _release_view(handle.buf)
+                    handle.buf = _RELEASED_VIEW
             self._handles.clear()
             self._cv.notify_all()
         if storage is not None:
@@ -1062,7 +1064,6 @@ class MaruClient:
         if off:
             if remote is not None:
                 self._rdma.release_write(remote)
-            _release_view(view)
             self._return_credits([credit])
             self._count("store_skipped_off")
             raise CreditUnavailableError("Maru is off")
@@ -1106,7 +1107,7 @@ class MaruClient:
         handle.state = state
         if handle.remote is not None:
             self._rdma.release_write(handle.remote)
-        _release_view(handle.buf)
+        handle.buf = _RELEASED_VIEW
         self._handles.discard(handle)
         self._cv.notify_all()
 
@@ -1717,18 +1718,19 @@ class MaruClient:
             pending.misses["unavailable"] += len(keys)
             return pending
         self._ensure()
-        if self.read_hints_enabled and self.role == SessionRole.WORKER:
-            pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
-            self.hint_read(pending.hint_id, keys)
         try:
+            if self.read_hints_enabled and self.role == SessionRole.WORKER:
+                pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
+                self.hint_read(pending.hint_id, keys)
             for i in range(0, len(keys), MAX_BATCH):
                 pending._chunks.append(
                     self._start_chunk(keys[i : i + MAX_BATCH], generation)
                 )
         except BaseException:
-            self._drop_chunks(pending._chunks)
-            if pending.hint_id:
-                self.end_read_hint(pending.hint_id)
+            try:
+                pending.cancel()
+            except Exception:
+                logger.exception("Failed to clean up a partially started retrieve")
             raise
         return pending
 
@@ -1790,28 +1792,47 @@ class MaruClient:
         self._retrieve_local.misses = misses = pending.misses
         chunks, pending._chunks = pending._chunks, []
         out = []
-        for n, chunk in enumerate(chunks):
-            try:
+        try:
+            for chunk in chunks:
                 for index, request in chunk.remote.items():
                     chunk.out[index] = request.result()
                     if chunk.out[index] is None:
                         self._note_miss(f"reader:{request.reason or 'stopped'}")
                 out.extend(chunk.out)
-            except BaseException:
-                self.release_retrieved(out + chunk.out)
-                self._drop_chunks(chunks[n + 1 :])
-                raise
+        except BaseException:
+            try:
+                self._drop_chunks(chunks)
+            except Exception:
+                logger.exception("Failed to clean up after collecting read results")
+            raise
         unknown = sum(read is None for read in out) - sum(misses.values())
         if unknown > 0:
             misses["unknown"] += unknown
         return [None] * len(out) if self._stopped.is_set() else out
 
     def _drop_chunks(self, chunks):
+        errors = []
         for chunk in chunks:
-            for request in chunk.remote.values():
-                request.cancel()
-                request.result()
-            self.release_retrieved(chunk.out)
+            for index, request in chunk.remote.items():
+                if request.decided:
+                    # A collected lease in chunk.out still needs to be released.
+                    continue
+                try:
+                    request.cancel()
+                except Exception as e:
+                    errors.append(e)
+                finally:
+                    try:
+                        # Finish and release every request even if one fails.
+                        chunk.out[index] = request.owner.finish(request)
+                    except Exception as e:
+                        errors.append(e)
+            try:
+                self.release_retrieved(chunk.out)
+            except Exception as e:
+                errors.append(e)
+        if errors:
+            raise errors[0]
 
     def last_retrieve_misses(self):
         return dict(getattr(self._retrieve_local, "misses", {}))
@@ -1909,7 +1930,6 @@ class MaruClient:
             # never read, and never unpinned (an ended epoch or the session's
             # end releases the pin)
             self.pins.release([outcome.pin_id], None)
-            _release_view(view)
             self._count(f"{prefix}_off" if off else f"{prefix}_unavailable")
             self._note_miss("off" if off else "unavailable")
             return None
@@ -1924,7 +1944,7 @@ class MaruClient:
         for info in infos:
             if isinstance(info, PinnedRead) and not info._released:
                 info._released = True
-                _release_view(info.view)
+                info.view = _RELEASED_VIEW
                 reads.append(info)
             elif info is not None and not isinstance(info, PinnedRead):
                 info.release()

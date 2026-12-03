@@ -21,6 +21,7 @@ from maru_common.protocol import (
     AdminDeleteResponse,
     CommitRequest,
     CommitResponse,
+    HandshakeResponse,
     LookupAndPinRequest,
     LookupAndPinResponse,
     NodeCloseRequest,
@@ -51,6 +52,7 @@ from maru_common.protocol import (
 from maru_common.serializer import op_digest
 from maru_common.storage_types import (
     MAX_BATCH,
+    NODE_OPEN_PROTOCOL,
     ItemOutcome,
     ItemResult,
     Key,
@@ -336,6 +338,16 @@ class MsService:
         )
 
     # ======================================================== node session
+
+    def node_handshake(self, node_id: str | None) -> HandshakeResponse:
+        with self.lock:
+            node = self.registry.nodes.get(node_id)
+            return HandshakeResponse(
+                success=True,
+                server_epoch=self.server_epoch,
+                node_epoch=node.node_epoch if node else None,
+                capabilities=[NODE_OPEN_PROTOCOL],
+            )
 
     def node_open(self, req: NodeOpenRequest, payload: dict) -> NodeOpenResponse:
         with self.lock:

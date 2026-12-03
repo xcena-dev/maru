@@ -31,6 +31,7 @@ from maru_common.protocol import (
 from maru_common.serializer import Serializer, op_digest
 from maru_common.storage_types import (
     MS_PROTOCOL,
+    NODE_OPEN_PROTOCOL,
     CloseMode,
     ExitCause,
     Key,
@@ -180,6 +181,7 @@ class FakeNode(_OpSender):
         self.epoch_seq = 0
         self.counter = 0
         self.last_open = None
+        self._observed = None
         # NODE_OPEN capabilities it asks for
         self.capabilities: list[str] = []
 
@@ -233,11 +235,17 @@ class FakeNode(_OpSender):
     # ---------------------------------------------------------- requests
 
     def open_request(self, pools=None, rm_domains=None, **kw) -> NodeOpenRequest:
+        if self._observed is None:
+            self._observed = self.wire.service.node_handshake(self.node_id)
+        observed = self._observed
         return NodeOpenRequest(
             node_id=self.node_id,
             node_epoch=self.epoch,
             host_boot_id=self.boot,
-            protocol=MS_PROTOCOL,
+            protocol=NODE_OPEN_PROTOCOL,
+            renew=bool(self.token),
+            expected_server_epoch=observed.server_epoch,
+            expected_node_epoch=self.epoch if self.token else observed.node_epoch or "",
             capabilities=list(self.capabilities),
             pools=[self.dram()] if pools is None else list(pools),
             rm_domains=[RmDomain("rm1", ("dev0",))]
@@ -261,6 +269,7 @@ class FakeNode(_OpSender):
         self.epoch = uuid.uuid4().hex
         self.origin = self.epoch
         self.seq = self.ack = 0
+        self._observed = None
         self.token = ""
         if boot is not None:
             self.boot = boot

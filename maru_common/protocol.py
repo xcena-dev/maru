@@ -569,6 +569,7 @@ class HandshakeRequest:
 
     client_version: int = PROTOCOL_VERSION
     instance_id: str | None = None
+    node_id: str | None = None
 
 
 @dataclass
@@ -581,6 +582,7 @@ class HandshakeResponse:
     error: str | None = None
     capabilities: list[str] = field(default_factory=list)
     server_epoch: str | None = None
+    node_epoch: str | None = None
 
 
 @dataclass
@@ -627,6 +629,9 @@ class NodeOpenRequest:
     node_epoch: str
     host_boot_id: str
     protocol: str
+    renew: bool
+    expected_server_epoch: str
+    expected_node_epoch: str  # empty for an unregistered node
     capabilities: list[str] = field(default_factory=list)
     pools: list[PoolInfo] = field(default_factory=list)
     rm_domains: list[RmDomain] = field(default_factory=list)
