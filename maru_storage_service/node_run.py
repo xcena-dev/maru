@@ -55,7 +55,7 @@ DRAM_LOG_S = 30.0
 
 SERVED_TIERS = {
     "gpu": (["dram"], ["local_cxl"], ["remote"]),
-    "memory": (["dram"], ["local_cxl"]),
+    "memory": (["dram"], ["local_cxl"], ["file"]),
 }
 
 

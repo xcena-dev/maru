@@ -16,7 +16,6 @@ from maru_common.storage_types import MEMORY_CAPABILITY, CloseMode, KeptCause
 
 from .. import region_extension
 from ..config import TierTraits
-from ..drivers.cxl import CxlTier
 from ..node_store import NodeStore
 from ..placement import PlacementPolicy
 from ..pool_manager import PageRef
@@ -119,7 +118,7 @@ class MemoryNode:
                                 "memory generation changed before mapping"
                             )
                         handle = None
-                        if self.extension is not None and isinstance(tier, CxlTier):
+                        if self.extension is not None and tier.extension_regions:
                             handle = pool.region.handle.to_dict()
                             try:
                                 self.extension.validate_access(handle, pool.region)

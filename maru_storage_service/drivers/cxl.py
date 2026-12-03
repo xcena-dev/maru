@@ -232,6 +232,7 @@ class CxlTier(L1Tier, Leased):
     own copies held by ``own_holder``, or with ``mapper``."""
 
     name = "local_cxl"
+    extension_regions = True
 
     def __init__(
         self,

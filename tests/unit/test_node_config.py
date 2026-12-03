@@ -459,10 +459,10 @@ def test_budget_order_and_capacity():
 
 
 def test_served_stores_are_explicit_per_role():
-    assert list(TIERS) == ["dram", "local_cxl", "remote"]
+    assert list(TIERS) == ["dram", "local_cxl", "file", "remote"]
     assert SERVED_TIERS == {
         "gpu": (["dram"], ["local_cxl"], ["remote"]),
-        "memory": (["dram"], ["local_cxl"]),
+        "memory": (["dram"], ["local_cxl"], ["file"]),
     }
     c = parse_node_config(GPU_NODE)
     with pytest.raises(NotServableError):

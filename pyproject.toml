@@ -53,6 +53,9 @@ maru-storage = "maru_storage_service.cli:main"
 install-maru-resource-manager = "maru_common.resource_manager_installer:main"
 marutop = "maru_tools.cli:main"
 
+[project.entry-points."maru.region_extensions"]
+hostssd = "maru_hostssd.extension:create_extension"
+
 [project.urls]
 Homepage = "https://xcena-dev.github.io/maru/"
 Repository = "https://github.com/xcena-dev/maru"

@@ -97,6 +97,9 @@ class L1Tier(Tier):
 
     level = Level.L1
     pools: Sequence[L1Pool]
+    # A region extension may serve its pools: each has ``region`` (with
+    # ``handle.to_dict()``) and ``claimed``
+    extension_regions = False
 
     def pool_infos(self) -> list[PoolInfo]:
         return [p.info() for p in self.pools]

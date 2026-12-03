@@ -59,6 +59,8 @@ _TOP_KEYS = {
 }
 GPU_KEYS = {"socket", "socket_group", "local_pin"}
 MEMORY_KEYS = {"remote_server", "region_extension"}
+# Stores whose pools a region extension may serve
+EXTENSION_STORES = ("local_cxl", "file")
 WORKER_BUDGET_KEYS = {
     "credit_max_bytes",
     "credit_refill_low",
@@ -438,6 +440,10 @@ def parse_node_config(raw: Any, source: str = "", *, role: str = "gpu") -> NodeC
         raise NodeConfigError(
             f"config.tiers: a memory node cannot have a {tiers[0].store} tier"
         )
+    if tiers[0].store == "file" and role != "memory":
+        raise NodeConfigError(
+            "config.tiers: the file tier is for maru-storage --role memory"
+        )
 
     budgets = _parse_budgets(raw.get("budgets"), page_size, tiers, role)
     remote_server = None
@@ -445,8 +451,10 @@ def parse_node_config(raw: Any, source: str = "", *, role: str = "gpu") -> NodeC
         remote_server = _parse_remote_server(raw["remote_server"], budgets)
     extension = None
     if raw.get("region_extension") is not None:
-        if tiers[0].store != "local_cxl":
-            raise NodeConfigError("config.region_extension: requires local_cxl")
+        if tiers[0].store not in EXTENSION_STORES:
+            raise NodeConfigError(
+                "config.region_extension: requires local_cxl or file"
+            )
         extension = _parse_region_extension(raw["region_extension"])
     return NodeConfig(
         node_id=node_id,
