@@ -186,7 +186,7 @@ class RemoteControl:
                     else 0
                 )
                 if request.writer_setup_timeout_s is not None:
-                    timeout = request.writer_setup_timeout_s + wait
+                    timeout += request.writer_setup_timeout_s + wait
                 elif request.hint == HintAction.WRITE_WAIT:
                     timeout = max(timeout, wait + 3)
             deadline = time.monotonic() + timeout
@@ -461,6 +461,7 @@ class RemoteWorkerOps(WorkerOps):
         finally:
             if (
                 hint == HintAction.WRITE_WAIT
+                and request.writer_setup_timeout_s is None
                 and time.monotonic() - started >= request.wait_ms / 1000
             ):
                 self.remote._wait_retry_at = time.monotonic() + 5.0

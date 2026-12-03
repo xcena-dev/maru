@@ -474,15 +474,17 @@ class PoolMaps:
             pools = list(self._pools.values())
         return bool(pools) and all(m.mapping.cuda_registered for m in pools)
 
-    def remove(self, pool_id: str, expected: MappedPool | None = None) -> bool:
-        """Unregister and unmap on the closer thread (wait_closed tells when);
-        False (nothing touched) while views are held. With ``expected``, only
-        that mapping: another one installed since is left."""
+    def remove(
+        self, pool_id: str, expected: MappedPool | None = None, *, defer: bool = False
+    ) -> bool:
+        """Queue the matching mapping for close. With live views, return False
+        unless ``defer`` allows it to close after the last reference drops.
+        """
         with self._lock:
             mapped = self._pools.get(pool_id)
             if mapped is None or (expected is not None and mapped is not expected):
                 return True
-            if mapped.views:
+            if not defer and mapped.views:
                 return False
             del self._pools[pool_id]
             self._detach(mapped)
@@ -497,34 +499,39 @@ class PoolMaps:
                 self._detach(mapped)
         return [m.info.pool_id for m in pools]
 
-    def wait_closed(self, pool_id: str, timeout: float) -> bool:
-        """Whether every mapping of ``pool_id`` taken out of use is closed
-        within ``timeout``; False at once if a close failed."""
+    def wait_closed(
+        self,
+        pool_id: str,
+        timeout: float,
+        *,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Wait for detached mappings to close. With a cancellation predicate,
+        recheck it every timeout seconds while the notice is still live."""
 
-        def open_ones() -> list[MappedPool]:
-            return [m for m in self._detached if m.info.pool_id == pool_id]
+        def finished():
+            return not any(m.info.pool_id == pool_id for m in self._detached) or any(
+                m.info.pool_id == pool_id for m in self._failed
+            )
 
         with self._cv:
-            self._cv.wait_for(
-                lambda: not open_ones() or any(m in self._failed for m in open_ones()),
-                timeout,
-            )
-            return not open_ones()
+            while not self._cv.wait_for(finished, timeout):
+                if cancelled is None or cancelled():
+                    return False
+            return not any(m.info.pool_id == pool_id for m in self._detached)
 
     def close(
         self, keep: set[str] | frozenset[str] = frozenset(), timeout: float = 10.0
     ) -> None:
         """Unmap every pool but ``keep``, which stay mapped and registered
         until the process ends, and wait up to ``timeout`` for the closes
-        queued; RuntimeError if views are still held."""
-        errors = []
+        queued. Live views keep their detached mapping until the last
+        reference drops."""
         with self._lock:
             for pool_id, mapped in self._pools.items():
                 if pool_id in keep and _TRACK_VIEWS:
                     _KEPT_UNTIL_EXIT.append(mapped)
                 else:
-                    if _TRACK_VIEWS and mapped.views:
-                        errors.append(pool_id)
                     self._detach(mapped)
             self._pools.clear()
             # Detached by a lost connection while a view is held, or queued
@@ -541,10 +548,6 @@ class PoolMaps:
                     _KEPT_UNTIL_EXIT.append(mapped)
             self._cv.notify_all()
         self.flush(timeout)
-        if errors:
-            raise RuntimeError(
-                f"Release the buffers of {errors} before closing the handler"
-            )
 
     def flush(self, timeout: float) -> bool:
         """Wait for closes of mappings whose views have been released."""
@@ -570,6 +573,7 @@ class PoolMaps:
         self._cv.notify_all()
 
     def _close_loop(self) -> None:
+        delay = 0.05
         while True:
             with self._cv:
                 if not self._closes:
@@ -577,8 +581,10 @@ class PoolMaps:
                     return
                 mapped = next((m for m in self._closes if not m.views), None)
                 if mapped is None:
-                    self._cv.wait(0.05)
+                    notified = self._cv.wait(delay)
+                    delay = 0.05 if notified else min(2.0, delay * 2)
                     continue
+                delay = 0.05
                 self._closes.remove(mapped)
                 self._closing = mapped
             closed = True

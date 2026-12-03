@@ -229,7 +229,8 @@ class ReserveRequest:
     ``hint``: ``write_hint`` or ``write_wait``, among the HELLO's
     hint_actions: the region extension hears the credited pages in write
     order. With ``write_wait`` the reply waits for its answer, at most
-    ``wait_ms``; the sender writes either way.
+    ``wait_ms``. If the wait thread is busy or credit would expire, the
+    extension receives write advice with a zero wait. The sender writes either way.
     """
 
     op: OpRef

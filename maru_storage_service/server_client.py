@@ -143,8 +143,21 @@ class ServerClient:
             rm_domains=list(rm_domains or []),
             pid_ns=process_identity()[3],
         )
-        self._open_request = request
-        response = self._startup_call(MessageType.NODE_OPEN, request)
+        while True:
+            self._open_request = request
+            response = self._startup_call(MessageType.NODE_OPEN, request)
+            if response.status != Status.EPOCH:
+                break
+            fresh = self.observe_run()
+            # A restarted server can accept this initial open only while the
+            # node is unclaimed. Never adopt a competing run's epoch on retry.
+            if fresh.server_epoch == request.expected_server_epoch or fresh.node_epoch:
+                break
+            request = dataclasses.replace(
+                request,
+                expected_server_epoch=fresh.server_epoch,
+                expected_node_epoch="",
+            )
         if response.status != Status.OK:
             raise NodeOpenError(
                 f"MaruServer refused NODE_OPEN: {response.status} {response.error}"

@@ -595,7 +595,7 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
         finally:
             reader.release_retrieved(reads)
     budgets = [t for code, t in calls if code == RemoteMessageType.RESERVE]
-    assert budgets[0] == 4 and set(budgets[1:]) == {ordinary}
+    assert budgets[0] == 4 + ordinary and set(budgets[1:]) == {ordinary}
     wait_until(lambda: (RemoteMessageType.PING, ordinary) in calls)
     assert pair.gpu.ended is None and other.ended is None
 
@@ -1306,6 +1306,30 @@ def test_late_peer_withdrawal_keeps_reattached_workers_reads(pair, monkeypatch):
         assert finished.wait(3)
     rdma.refresh_peers()
     read()
+
+
+@pytest.mark.parametrize("source", ["store", "free", "retrieve"])
+def test_staging_mapping_lifetime_follows_exported_tensor(pair, source):
+    import weakref
+
+    torch = pytest.importorskip("torch")
+    worker = pair.client()
+    mapping = weakref.ref(worker._rdma.staging._mapping)
+    handle = worker.alloc(PAGE)
+    if source != "retrieve":
+        tensor = torch.frombuffer(handle.buf, dtype=torch.uint8)
+    if source == "free":
+        worker.free(handle)
+    else:
+        assert worker.batch_store(["staged"], [handle]) == [True]
+    if source == "retrieve":
+        (lease,) = worker.batch_retrieve(["staged"])
+        tensor = torch.frombuffer(lease.view, dtype=torch.uint8)
+        worker.release_retrieved([lease])
+    worker.close()
+    assert mapping() is not None and not mapping().closed
+    del tensor
+    assert mapping() is None
 
 
 @pytest.mark.parametrize("pair", ["default_staging_budget"], indirect=True)
