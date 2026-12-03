@@ -252,6 +252,15 @@ def test_handshake_tells_the_runs_epoch(served):
     assert response.server_epoch == server.server_epoch
 
 
+def test_handshake_reports_an_invalid_node_id(served):
+    _, wire = served
+    header, response = wire.exchange(
+        raw_frame(MessageType.HANDSHAKE, {"node_id": 1}, seq=7)
+    )
+    assert header.sequence == 7 and not response.success
+    assert "HANDSHAKE" in response.error
+
+
 def test_storage_backend_requests_are_refused(served):
     _, wire = served
     wire.socket.send(wire.serializer.encode(0x30, {"action": "usage"}))

@@ -4,6 +4,10 @@
 
 from typing import Protocol, runtime_checkable
 
+# Drop a finished lease's reference without invalidating caller-owned views.
+RELEASED_VIEW = memoryview(b"")
+RELEASED_VIEW.release()
+
 
 @runtime_checkable
 class ReadLease(Protocol):

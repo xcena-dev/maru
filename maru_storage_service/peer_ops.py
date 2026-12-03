@@ -11,7 +11,7 @@ import math
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -61,12 +61,16 @@ class WriterLimitError(ValueError):
     """No writer slot is available to start registration."""
 
 
+class WriterClosedError(ValueError):
+    """The domain closed before the private writer could be published."""
+
+
 class WriteRegistrations(Protocol):
     def writer(
         self, domain: WriteDomain, deadline: float | None = None
     ) -> WriteAgent: ...
     def hold_writer(self, agent: WriteAgent) -> AbstractContextManager[None]: ...
-    def fence(self, domain: WriteDomain) -> None: ...
+    def fence(self, domain: WriteDomain) -> bool: ...
     def agents(self, origin: str, request: AgentsRequest) -> None: ...
     def forget_agents(self, origin: str) -> None: ...
 
@@ -75,6 +79,9 @@ class WriteRegistrations(Protocol):
 class _Domain:
     tag: str
     state: str = "open"
+    fence_waiters: list[Callable[[FenceDomainResponse], None]] = field(
+        default_factory=list
+    )
     credits: dict[tuple[str, int, int], Location] = field(default_factory=dict)
 
 
@@ -110,6 +117,7 @@ class PeerOps:
         self.quarantined: collections.Counter[str] = collections.Counter()
         self._tags = itertools.count()
         self._setup = ThreadPoolExecutor(thread_name_prefix="maru-writer-setup")
+        self._setup_jobs: dict[Future, float] = {}
         self._wait_pool = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="maru-write-wait"
         )
@@ -134,8 +142,16 @@ class PeerOps:
             for domain, entry in self._domains.items():
                 if entry.state == "preparing":
                     self._fence(domain, entry)
-        self._setup.shutdown(wait=True)
+            jobs = self._setup_jobs.copy()
+        self._setup.shutdown(wait=False)
         self._wait_pool.shutdown(wait=True)
+        while jobs:
+            timeout = max(0, min(jobs.values()) - time.monotonic())
+            finished, _ = wait(jobs, timeout=timeout, return_when=FIRST_COMPLETED)
+            if not finished:
+                raise TimeoutError("writer setup did not stop by its deadline")
+            for job in finished:
+                del jobs[job]
         if (
             self._sweeper is not None
             and self._sweeper is not threading.current_thread()
@@ -213,19 +229,37 @@ class PeerOps:
         )
 
     def _write_wait_reply(self, origin, request, write_wait, done, answer):
-        with self._lock:
-            entry = self._domains[request.domain]
-            wait = entry.state == "open" and self._wait_fits(origin, request.wait_ms)
-        if wait:
-            write_wait(answer.credits)
-        with self._lock:
-            if entry.state != "open":
-                answer = self._closed_reply(entry)
-            else:
-                answer.credits = [c for c in answer.credits if self._owns(entry, c)]
-                if not answer.credits:
-                    answer.write_agent = None
-        done(answer)
+        try:
+            with self._lock:
+                entry = self._domains[request.domain]
+                should_wait = entry.state == "open" and self._wait_fits(
+                    origin, request.wait_ms
+                )
+            if should_wait:
+                try:
+                    write_wait(answer.credits)
+                except Exception:
+                    logger.exception("write wait failed")
+            with self._lock:
+                if entry.state != "open":
+                    answer = self._closed_reply(entry)
+                else:
+                    answer.credits = [c for c in answer.credits if self._owns(entry, c)]
+                    if not answer.credits:
+                        answer.write_agent = None
+        except Exception:
+            logger.exception("validating write wait grant failed")
+            with self._lock:
+                entry = self._domains.get(request.domain)
+                answer = (
+                    self._registration_failed(request.domain, entry)
+                    if entry
+                    else ReserveResponse(Status.REJECTED, error="unknown write domain")
+                )
+        try:
+            done(answer)
+        except Exception:
+            logger.exception("completing write wait failed")
 
     @staticmethod
     def _closed_reply(entry: _Domain) -> ReserveResponse:
@@ -271,7 +305,7 @@ class PeerOps:
             entry.credits[_page_key(credit)] = credit
         if entry.state == "preparing":
             deadline = time.monotonic() + (budget or DEFAULT_WRITER_SETUP_TIMEOUT_S)
-            self._setup.submit(
+            job = self._setup.submit(
                 self._prepare,
                 origin,
                 request,
@@ -281,6 +315,10 @@ class PeerOps:
                 write_wait,
                 done,
             )
+            self._setup_jobs = {
+                f: d for f, d in self._setup_jobs.items() if not f.done()
+            }
+            self._setup_jobs[job] = deadline
             return None
         try:
             agent = self.registrations.writer(domain)
@@ -296,6 +334,8 @@ class PeerOps:
             except WriterLimitError:
                 agent = None
             current = self.check_memory()
+        except WriterClosedError:
+            agent, current = None, False
         except Exception:
             logger.exception("write registration failed")
             agent, current = None, False
@@ -312,6 +352,17 @@ class PeerOps:
                     self._last_received[origin] = self._clock()
                 if self._start_write_wait(origin, request, write_wait, done, answer):
                     return
+                fence_waiters, entry.fence_waiters = entry.fence_waiters, []
+                fence_result = (
+                    FenceResult.SUCCESS
+                    if entry.state == "fenced"
+                    else FenceResult.FAILURE
+                )
+            for notify in fence_waiters:
+                try:
+                    notify(FenceDomainResponse(Status.OK, result=fence_result))
+                except Exception:
+                    logger.exception("completing deferred write fence failed")
             done(answer)
         except Exception:
             logger.exception("completing writer setup failed")
@@ -468,26 +519,40 @@ class PeerOps:
             for key in [key for key in table if key[0] == origin and key[1] <= ack]:
                 del table[key]
 
-    def _fence(self, domain: WriteDomain, entry: _Domain) -> FenceResult:
+    def _fence(self, domain: WriteDomain, entry: _Domain) -> FenceResult | None:
         if entry.state == "fenced":
             return FenceResult.SUCCESS
-        entry.state = "fencing"
         origin = peer_origin(domain.node_id, domain.node_epoch)
-        # Keep only unconfirmed credits in Q2; PENDING is never reclaimed here.
-        for location in entry.credits.values():
-            if self.pools.quarantine_credit(origin, location, entry.tag) is not None:
-                self.quarantined[domain.node_id] += self.page_size
+        private = entry.state in ("preparing", "closing_private")
+        entry.state = "fencing"
+        if not private:
+            self._quarantine(domain, entry)
         try:
-            self.registrations.fence(domain)
+            if self.registrations.fence(domain) is False:
+                # The agent was never granted. Keep its reserved pages until
+                # _prepare finishes cleanup without charging the quarantine cap.
+                entry.state = "closing_private"
+                return None
         except Exception:
             logger.exception("write domain revocation failed")
+            if private:
+                self._quarantine(domain, entry)
             entry.state = "failed"
             return FenceResult.FAILURE
+        if private:
+            for credit in entry.credits.values():
+                self.pools.abort(origin, credit)
         freed = self.pools.release_quarantine(entry.tag)
         self.quarantined[domain.node_id] -= freed * self.page_size
         entry.credits.clear()
         entry.state = "fenced"
         return FenceResult.SUCCESS
+
+    def _quarantine(self, domain: WriteDomain, entry: _Domain) -> None:
+        origin = peer_origin(domain.node_id, domain.node_epoch)
+        for location in entry.credits.values():
+            if self.pools.quarantine_credit(origin, location, entry.tag) is not None:
+                self.quarantined[domain.node_id] += self.page_size
 
     def fence_domain(
         self,
@@ -506,6 +571,9 @@ class PeerOps:
                     domain, _Domain(f"write:{next(self._tags)}")
                 )
                 result = self._fence(domain, entry)
+                if result is None:
+                    entry.fence_waiters.append(done)
+                    return
                 answer = FenceDomainResponse(Status.OK, result=result)
         done(answer)
 

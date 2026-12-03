@@ -12,7 +12,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Protocol
 
@@ -681,24 +681,38 @@ class TcpRemoteServer(RemoteServer):
             and req.hint in self.hint_actions
             and self.extension_reserve_hint is not None
         ):
+            finish = done
+            advice = req
 
-            def hint(credits):
-                self.extension_reserve_hint(
-                    conn.extension_id, req, credits, conn.closed.is_set
+            def send_hint(credits, hint_req):
+                try:
+                    self.extension_reserve_hint(
+                        conn.extension_id, hint_req, credits, conn.closed.is_set
+                    )
+                except Exception:
+                    logger.exception("extension reserve hint failed")
+
+            if req.hint == HintAction.WRITE_WAIT:
+                if not 0 < req.wait_ms <= _MAX_WRITE_WAIT_MS:
+                    return method, (origin, req, done), response_cls, done
+                action = (
+                    HintAction.WRITE_HINT
+                    if HintAction.WRITE_HINT in self.hint_actions
+                    else HintAction.WRITE_WAIT
                 )
+                advice = replace(req, hint=action, wait_ms=0)
 
-            if (
-                req.hint == HintAction.WRITE_WAIT
-                and 0 < req.wait_ms <= _MAX_WRITE_WAIT_MS
-            ):
-                method = partial(method, write_wait=hint)
-            elif req.hint == HintAction.WRITE_HINT:
-                finish = done
+                def wait_for_hint(credits):
+                    nonlocal advice
+                    advice = None  # the extension sees these pages exactly once
+                    send_hint(credits, req)
 
-                def done(response):
-                    if response.credits:
-                        hint(response.credits)
-                    finish(response)
+                method = partial(method, write_wait=wait_for_hint)
+
+            def done(response):
+                if response.credits and advice is not None:
+                    send_hint(response.credits, advice)
+                finish(response)
 
         return method, (origin, req, done), response_cls, done
 
