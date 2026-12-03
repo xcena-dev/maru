@@ -173,6 +173,12 @@ table.maru-supported-models tbody td:nth-child(4) {
     text-align: center;
 }
 
+/* Tested models: center the tensor parallel sizes and the store marks */
+table.maru-tested-models thead th:nth-child(n+2),
+table.maru-tested-models tbody td:nth-child(n+2) {
+    text-align: center;
+}
+
 /* Keep generated index columns scrollable inside a narrow content area. */
 .genindextable {
     display: block;

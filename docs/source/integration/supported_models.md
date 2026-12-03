@@ -31,6 +31,33 @@ The directly mapped `cxl` backend and local `dram` or `local_cxl` on the node ba
 
 TP > 1 or multiple KV groups require async loads. Requests containing multimodal inputs, LoRA adapters, cache salts or prompt embeddings are computed without Maru caching. These requests can still run in the engine. See {ref}`vllm-hybrid-models` for group and MLA format restrictions and {ref}`vllm-node-support` for store restrictions.
 
+## Tested models
+
+Each model below has been run with its own weights on the `cxl` backend and on every node store, at the tensor parallel sizes listed. In a run, Maru stores the KV cache of a prompt, vLLM's own prefix cache is cleared, and the same prompt then loads its prefix from Maru alone.
+
+```{table}
+:class: maru-tested-models
+
+| Model | Tensor parallel size | `cxl` | Node `dram` | Node `local_cxl` | Node `remote` |
+|---|---|---|---|---|---|
+| Llama-3.1-8B-Instruct | 1, 2 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Qwen3-0.6B | 1, 2 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Qwen3-30B-A3B | 1, 2 | 🟢 | 🟢 | 🟢 | 🟢 |
+| gpt-oss-20b | 1, 2 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Qwen3.5-0.8B | 1, 2 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Qwen3.6-35B-A3B-FP8 | 1, 2 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Qwen3.8-27B-FP8 | 1, 2 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Qwen3-Next-80B-A3B-Instruct-FP8 | 1, 2 | 🟢 | 🟢 | 🟢 | 🟢 |
+| DeepSeek-V4.1-Flash | 4, with expert parallel | 🟢 | 🟢 | 🟢 | 🟢 |
+```
+
+The runs used vLLM 0.33.0. Node `remote` was run twice, with a memory node that keeps a `dram` store and with one that keeps a `local_cxl` store. The memory node ran on the GPU node's host and was reached through that host's RDMA NIC.
+
+Two settings were needed beyond those in {ref}`vllm-hybrid-models` and {ref}`vllm-deepseek-v41`:
+
+- Gated DeltaNet models (Qwen3.5, Qwen3.6, Qwen3.8, Qwen3-Next) ran with `--gdn-prefill-backend triton`. With FlashInfer's prefill kernel Maru stores no Mamba-type state, and later requests load nothing ([#139](https://github.com/xcena-dev/maru/issues/139)).
+- Node `remote` at TP=2 ran with the GPU node's `budgets.credit_total_max_bytes` raised from its 512 MiB default to 1 GiB. With the default, one rank received no store credit and skipped its stores, and gpt-oss and the Gated DeltaNet models loaded nothing. {doc}`../design_doc/node_storage_service` describes the budgets.
+
 ## Reporting results
 
 If you run a model that this page does not list, please [open an issue](https://github.com/xcena-dev/maru/issues) with the model, the versions of vLLM and Maru, the parallel settings and the result.
