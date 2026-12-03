@@ -4811,6 +4811,7 @@ def test_ssd_async_connector_load_hits_all_stored_keys(attached, monkeypatch):
     worker, stream, _, _ = async_loader(monkeypatch, pipeline=None)
     worker._handler = a.handler
     worker._ssd_min_read_rate = 1024 * 1024
+    assert worker._handler.ssd_staging_pages == 32
     assert worker._load_read_depth == 2 and worker._handler.ssd_max_frame_items == 4
     meta = async_meta("warm", chunks=16)
     keys = worker._slice_chunk_keys(meta)
@@ -4933,6 +4934,7 @@ def test_ssd_group_deadline_and_copy_boundaries(monkeypatch, offthread, missing)
     worker = pinning_worker()
     handler = worker._handler
     handler.ssd_load_timeout = 5
+    handler.ssd_staging_pages = 2
     worker._ssd_min_read_rate = 1024
     meta = dataclasses.replace(
         group_meta(async_load=offthread),
@@ -4981,3 +4983,85 @@ def test_ssd_group_deadline_and_copy_boundaries(monkeypatch, offthread, missing)
     assert worker.take_failed_load_blocks() == (
         {2, 5} if missing and not offthread else set()
     )
+
+
+def ssd_group_loader(monkeypatch):
+    worker, stream, log, reads = async_loader(monkeypatch, slots=64)
+    handler = worker._handler
+    handler.ssd_staging_pages = 64
+    handler.ssd_load_timeout = 30
+    cache = SimpleNamespace(group=SimpleNamespace(object_bytes=lambda tokens: 4096))
+    monkeypatch.setattr(worker, "_place_group_objects", Mock())
+
+    def load(req_id, count, *, progress):
+        meta = dataclasses.replace(group_meta(async_load=True), req_id=req_id)
+        keys = [f"{req_id}-{i}" for i in range(count)]
+        plan = [(cache, i, None) for i in range(count)]
+        monkeypatch.setattr(worker, "_group_load_plan", lambda _: (1, plan, keys))
+
+        def retrieve(batch, **options):
+            if progress and stream.events:
+                stream.events[-1].ended = True
+            infos = [lease(key) for key in batch]
+            reads.extend(infos)
+            return infos
+
+        handler.batch_retrieve.side_effect = retrieve
+        return worker._load_group_leased(meta, torch.device("cpu"), stream, True)
+
+    return worker, stream, log, reads, load
+
+
+@pytest.mark.parametrize("count", [65, 129])
+@pytest.mark.parametrize("progress", [False, True], ids=["stalled", "completed"])
+def test_ssd_group_batches_overlap_without_waiting(
+    monkeypatch, caplog, count, progress
+):
+    worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
+    result = load("r1", count, progress=progress)
+    batches = [len(c.args[0]) for c in worker._handler.batch_retrieve.call_args_list]
+    if progress:
+        assert result == (1, count)
+        assert batches == [32] * (count // 32) + [1]
+    else:
+        assert result is None
+        assert batches == [32, 32]
+        assert "no staging slot free" in caplog.text
+        assert not released(worker)
+    assert not worker.get_finished_loading()
+    assert not worker.take_failed_recv_req_ids({"r1"})
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_recv_req_ids({"r1"}) == (set() if progress else {"r1"})
+    assert released(worker) == reads
+    assert not any(entry.startswith("wait ") for entry in log)
+
+
+@pytest.mark.parametrize("count", [65, 129])
+def test_ssd_group_reclaims_previous_request_before_read(monkeypatch, count):
+    worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
+    assert load("r1", 64, progress=False) == (1, 64)
+    assert worker._handler.retrieve_capacity() == 0
+    for event in stream.events:
+        event.ended = True
+    assert load("r2", count, progress=True) == (1, count)
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1", "r2"}
+    assert not worker.take_failed_recv_req_ids({"r1", "r2"})
+    assert released(worker) == reads
+    assert not any(entry.startswith("wait ") for entry in log)
+
+
+@pytest.mark.parametrize("depth, batches", [(3, [21, 3]), (65, [1] * 24)])
+def test_ssd_group_batch_size_uses_read_depth(monkeypatch, depth, batches):
+    worker, stream, _, reads, load = ssd_group_loader(monkeypatch)
+    worker._load_read_depth = depth
+    assert load("r1", 24, progress=True) == (1, 24)
+    assert [
+        len(c.args[0]) for c in worker._handler.batch_retrieve.call_args_list
+    ] == batches
+    stream.events[-1].ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert released(worker) == reads

@@ -5320,22 +5320,10 @@ class MaruWorkerConnector:
     ) -> tuple[int, int] | None:
         """Load a node request's objects in leased batches.
 
-        A read lease holds its bytes until it
-        is released, so each batch is placed on ``stream``, its copies are
-        waited for, and its leases go back before the next batch is read. A
-        batch takes at most the slots ``retrieve_capacity`` reports; on the
-        loader thread (``offthread``) a load that finds none free waits
-        briefly for one, and its slabs are staged on the device first (see
-        ``_place_chunk``). All or nothing, as ``_retrieve_group_objects``: a
-        batch that cannot be read or placed fails the request, and vLLM
-        recomputes it over every block of the load. The leases of a batch
-        whose copies cannot be waited for are kept, as a copy may still read
-        them. On a maru_node loader thread the last batch is not waited for:
-        the load is left copying (``_copying_async_loads``), and its reads go
-        back and it is reported once its copies end
-        (``_settle_copying_async_loads``); a batch
-        short of slots first waits for the copying async loads' copies
-        (``_free_async_load_slots``).
+        Leases stay pinned until their copies finish. The SSD loader polls
+        completed copies and fails the whole request if no slot is free.
+        Other node loaders synchronize intermediate batches and leave the
+        last batch copying.
 
         Returns:
             ``(hit chunks, objects placed)``, or None after reporting the
@@ -5378,10 +5366,18 @@ class MaruWorkerConnector:
 
         def fail(error):
             if pending:
+                logger.warning(
+                    "Maru: group load for req %s failed with copies pending (%s)",
+                    req_meta.req_id,
+                    error,
+                )
                 publish_copies(None)
             else:
                 self._fail_load(req_meta, error)
 
+        batch_limit = len(keys)
+        if options and leave_copying:
+            batch_limit = max(1, handler.ssd_staging_pages // self._load_read_depth)
         start = 0
         batches = 0
         while start < len(keys):
@@ -5409,10 +5405,8 @@ class MaruWorkerConnector:
                 if self._stopped is not None:
                     self._kept_if_stopped(pending)
                     return None
-            n = min(
-                self._leased_batch_size(handler, len(keys) - start, offthread),
-                len(keys) - start,
-            )
+            wanted = min(batch_limit, len(keys) - start)
+            n = min(self._leased_batch_size(handler, wanted, offthread), wanted)
             if n <= 0:
                 fail(RuntimeError("no staging slot free"))
                 return None

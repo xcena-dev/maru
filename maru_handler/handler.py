@@ -1748,6 +1748,11 @@ class MaruHandler:
         return capacity(wanted) if capacity is not None else None
 
     @property
+    def ssd_staging_pages(self) -> int:
+        info = getattr(self._cpu, "attach_info", None)
+        return info.ssd.size // info.page_size if info and info.ssd else 0
+
+    @property
     def ssd_max_frame_items(self) -> int:
         info = getattr(self._cpu, "attach_info", None)
         return info.ssd.max_frame_items if info and info.ssd else 1
