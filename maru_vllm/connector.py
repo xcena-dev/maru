@@ -74,6 +74,7 @@ from maru_vllm.kv_groups import (
     describe_kv_groups,
     group_caches,
     hit_chunks,
+    single_group_object_key,
     window_chunks,
 )
 from maru_vllm.kv_layout import (
@@ -1562,45 +1563,18 @@ class MaruReqMeta:
     # first entry). Empty for a single-group model.
     group_block_ids: tuple[list[int], ...] = ()
     trace_attempt: int = 0
-    # Per-step memo of _chunk_keys(token_ids), by the slice suffix appended
-    # ("" for the bare keys). The same MaruReqMeta object is shared across a
-    # step's per-layer save_kv_layer calls (and the step's start_load_kv), so
-    # computing chunk keys once here avoids recomputing the O(n) hash
-    # num_layers times per store; a rank with several KV cache groups asks
-    # for each group's suffix in turn. Lives only as long as the step's
-    # metadata object. compare=False so it never affects equality/repr.
-    _chunk_keys_memo: dict[str, list[str]] = field(
+    # Hash once per step and chunk length. Reuse keys across layers by slice
+    # and whether the single-group CXL length suffix is present.
+    _chunk_keys_memo: dict[tuple[int, str, bool], list[str]] = field(
         default_factory=dict, compare=False, repr=False
     )
-
-
-def _req_chunk_keys(
-    req_meta: MaruReqMeta, chunk_tokens: int, shard_suffix: str
-) -> list[str]:
-    """One worker's chunk keys for a request, memoized on the step's req_meta.
-
-    Mirrors LMCache's per-session hash cache: the O(n) key hash is computed
-    once per request per step instead of once per layer on the store path.
-    ``shard_suffix`` names the slice the calling worker holds of the KV, or
-    of one KV cache group (``KVShard.suffix``, "" for all of it). It has no
-    default, so that a new store or load path cannot silently use the bare
-    key that every TP rank shares.
-    """
-    memo = req_meta._chunk_keys_memo
-    if shard_suffix in memo:
-        return memo[shard_suffix]
-    if "" not in memo:
-        memo[""] = _chunk_keys(req_meta.token_ids, chunk_tokens)
-    if shard_suffix:
-        memo[shard_suffix] = [key + shard_suffix for key in memo[""]]
-    return memo[shard_suffix]
 
 
 @dataclass(frozen=True)
 class _SlabTarget:
     """Layers whose KV for one chunk is stored as one KV_2LTD slab.
 
-    A single-group model stores every layer under the chunk key. With
+    A single-group model stores every layer under its slice's object key. With
     several KV cache groups each attention group is its own target, keyed
     ``<chunk key>_c<chunk tokens>_g<group id>`` and reading that group's
     block ids. Either way the chunk key names the slice this rank holds
@@ -2835,6 +2809,15 @@ class MaruSchedulerConnector:
         """
         return _chunk_done_key(base_key) if self._use_layerwise else base_key
 
+    def _single_group_slice_keys(self, chunk_key: str) -> list[str]:
+        """One object key for each distinct TP slice of the chunk."""
+        return [
+            single_group_object_key(
+                chunk_key, suffix, self._kv_chunk_tokens, node_mode=self._node_mode
+            )
+            for suffix in self._shard_suffixes
+        ]
+
     def shutdown(self) -> None:
         """Stop the read hints, then close the scheduler's MaruHandler.
 
@@ -3028,10 +3011,9 @@ class MaruSchedulerConnector:
     ) -> list[str]:
         """Keys of the objects the workers load for chunks ``first`` to ``hit``.
 
-        Each worker stores its own TP slice of a chunk, under the chunk key
-        and the slice's suffix; the layerwise format keeps one object per
-        layer, and several KV cache groups one object per group (see
-        ``_group_load_items``). Storage finds a hint's bytes by these keys.
+        Each worker stores its own TP slice. A layerwise hint names the
+        layer objects. With several KV cache groups, ``_group_load_items``
+        selects the objects needed to resume.
 
         Chunk by chunk, every object of a chunk before the next chunk's: the
         storage hints the leading keys it holds, so an arrival hint ends at
@@ -3049,17 +3031,16 @@ class MaruSchedulerConnector:
         if end <= first:
             return []
         if not self._multi_group:
+            chunks = (
+                self._single_group_slice_keys(keys[ci]) for ci in range(first, end)
+            )
             if not self._use_layerwise:
-                return [
-                    keys[ci] + suffix
-                    for ci in range(first, end)
-                    for suffix in self._shard_suffixes
-                ]
+                return [key for chunk in chunks for key in chunk]
             return [
-                _chunk_layer_key(keys[ci] + suffix, layer)
-                for ci in range(first, end)
+                _chunk_layer_key(key, layer)
+                for chunk in chunks
                 for layer in self._layer_indices
-                for suffix in self._shard_suffixes
+                for key in chunk
             ]
         groups = self._kv_groups
         if hit is None:
@@ -3129,14 +3110,12 @@ class MaruSchedulerConnector:
         if not keys:
             return 0
 
-        # A chunk counts once its "_DONE" marker is stored (written after all
-        # layers, so a partial layer store failure is no false positive) for
-        # every slice in _shard_suffixes. Known markers are tried first; the
-        # unknown ones go in one batch_exists. CPU mode knows none, and asks
-        # in the pool of the request's bare first chunk key, whichever rank
-        # stored the slice (_stored_keys).
+        # Every TP slice needs its packed object or layerwise completion marker.
         sentinels = [
-            [self._chunk_exists_key(key + suffix) for suffix in self._shard_suffixes]
+            [
+                self._chunk_exists_key(base)
+                for base in self._single_group_slice_keys(key)
+            ]
             for key in keys
         ]
 
@@ -8951,7 +8930,7 @@ class MaruWorkerConnector:
                     continue
                 entry = self._pending_layer_objects.get(base_key)
                 if entry is None:
-                    if self._store_pending(f"{base_key}_DONE"):
+                    if self._store_pending(_chunk_done_key(base_key)):
                         continue  # stored by an earlier step, or on its way
                     try:
                         marker = handler.alloc(1)
@@ -9007,7 +8986,7 @@ class MaruWorkerConnector:
         self, base_key: str, marker: Any, layers: dict[int, tuple[str, Any]]
     ) -> None:
         """Publish a chunk's layers, then its ``_DONE`` marker on its page."""
-        done_key = f"{base_key}_DONE"
+        done_key = _chunk_done_key(base_key)
         with self._store_lock:
             self._pending_store_keys.add(done_key)
 
@@ -9497,12 +9476,25 @@ class MaruWorkerConnector:
     def _slice_chunk_keys(
         self, req_meta: MaruReqMeta, group: KVGroup | None = None
     ) -> list[str]:
-        """The request's chunk keys, named for the slice this rank holds."""
-        return _req_chunk_keys(
-            req_meta,
-            self._kv_chunk_tokens,
-            self._layout_suffix + self._slice(group).suffix,
-        )
+        """Single-group object keys, or sliced hashes for a multi-group key."""
+        ct = self._kv_chunk_tokens
+        suffix = self._layout_suffix + self._slice(group).suffix
+        memo = req_meta._chunk_keys_memo
+        scope = (ct, suffix, not self._multi_group and not self._node_mode)
+        if scope in memo:
+            return memo[scope]
+        bare = (ct, "", False)
+        if bare not in memo:
+            memo[bare] = _chunk_keys(req_meta.token_ids, ct)
+        if scope != bare:
+            if self._multi_group:
+                memo[scope] = [key + suffix for key in memo[bare]]
+            else:
+                memo[scope] = [
+                    single_group_object_key(key, suffix, ct, node_mode=self._node_mode)
+                    for key in memo[bare]
+                ]
+        return memo[scope]
 
     def _group_kernel(self, cache: GroupCache) -> tuple | None:
         """Kernel ctx for an attention group's stores and loads.
