@@ -30,6 +30,7 @@ from .storage_types import (
 )
 
 REMOTE_WIRE_VERSION = 1
+DEFAULT_WRITER_SETUP_TIMEOUT_S = 30.0
 
 
 def peer_origin(node_id: str, node_epoch: str) -> str:
@@ -236,6 +237,7 @@ class ReserveRequest:
     hint: HintAction | None = None
     wait_ms: int = 0
     domain: WriteDomain | None = None
+    writer_setup_timeout_s: float | None = None
 
 
 @dataclass

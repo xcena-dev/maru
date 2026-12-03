@@ -9,7 +9,8 @@ import time
 
 import pytest
 
-from maru_common.storage_types import MAX_BATCH, CloseMode, PoolKind, Visibility
+from maru_common.protocol import MessageType
+from maru_common.storage_types import MAX_BATCH, CloseMode, PoolKind, Status, Visibility
 from maru_shm.types import (
     MaruHandle,
     NodeHostConflictError,
@@ -362,7 +363,7 @@ def test_renewals_come_several_times_per_half_lease():
 
 def test_a_lease_lost_during_the_start_stops_it(fake, sockdir):
     rm = FakeRm()
-    fake.pause()  # NODE_OPEN waits
+    fake.fail_requests(MessageType.NODE_OPEN, Status.BUSY, count=1000)
     config = node_config(fake.url, f"{sockdir}/node.sock", cxl_pages=4, region_pages=2)
     from maru_storage_service.ports import ServerStopped
     from maru_storage_service.service import StorageService
@@ -379,7 +380,6 @@ def test_a_lease_lost_during_the_start_stops_it(fake, sockdir):
     wait_until(lambda: "renew" in rm.calls, what="renewing")
     rm.epochs["gpu-test"] = "someone-else"
     starter.join(10)
-    fake.resume()
     assert not starter.is_alive()
     assert service.wait_finished(5.0) and service.ended
     assert service.manager is None or service.local is None or not service.local.started
@@ -512,7 +512,7 @@ def test_excess_claimed_regions_stop_startup_before_alloc(
     assert rm.calls == ["claim"]
     assert rm.released == rm.freed == rm.unholds == []
     assert "ss@old" in rm.holds[regions[1].handle.region_id]
-    assert fake.log == []
+    assert [code for code, _ in fake.log] == [MessageType.HANDSHAKE]
 
 
 def test_a_cxl_only_node_gives_credit_from_its_regions(fake, sockdir):
@@ -1210,7 +1210,7 @@ def test_each_run_holds_apart_and_the_old_runs_hold_goes_with_its_mapping(
     view = maps.view(Location(old.pool.pool_id, "a", 1, 0, PAGE, PoolKind.CXL))
     maps.add_dax(_cxl_descriptor(epoch="e2"), "e2")  # retires the old mapping
     assert holding_rm.calls == [("hold", 5, "w1@e1", "e1"), ("hold", 5, "w1@e2", "e2")]
-    view.release()  # the old mapping closes
+    del view  # the old mapping closes
     assert unheld(holding_rm, maps) == ("unhold", 5, "w1@e1")
     assert maps.remove(old.pool.pool_id)
     assert unheld(holding_rm, maps) == ("unhold", 5, "w1@e2")
@@ -1237,7 +1237,7 @@ def test_a_mapping_still_in_use_keeps_its_hold(holding_rm):
     view = maps.view(Location(descriptor.pool.pool_id, "a", 1, 0, PAGE, PoolKind.CXL))
     assert not maps.remove(descriptor.pool.pool_id)  # a view is held
     assert holding_rm.calls == [("hold", 5, "w1@e1", "e1")]
-    view.release()
+    del view
     assert maps.remove(descriptor.pool.pool_id)
     assert unheld(holding_rm, maps) == ("unhold", 5, "w1@e1")
 

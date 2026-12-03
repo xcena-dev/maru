@@ -239,20 +239,28 @@ class NodeRun:
             raise ServerStopped()
         self._ownership.claim()
         self.role.bind(self)
-        for t in config.tiers:
-            if not TIERS[t.store].leased:
-                self._open(self._make(t))
-        # Then the leased ones: only regions this run owns are announced
-        for t in config.tiers:
-            if TIERS[t.store].leased:
-                leased = self._make(t)
-                assert isinstance(leased, Leased)
-                leased.open()
-                leased.claim()
+        for t in sorted(config.tiers, key=lambda t: TIERS[t.store].leased):
+            self._make(t)
+        self.server = ServerClient(
+            config.server,
+            config.node_id,
+            self.node_epoch,
+            rpc_timeout_s=self.rpc_timeout_s,
+            host_boot_id=self.host_boot_id,
+        )
+        if self._interrupted.is_set():  # before interrupt() could stop it
+            raise ServerStopped()
+        observed = self.server.observe_run()
+        for tier in self._tiers.values():
+            if isinstance(tier, Leased):
+                tier.open()
+                tier.claim()
                 if self._interrupted.is_set():
                     raise ServerStopped()
-                leased.start_renewing()
+                tier.start_renewing()
                 self._check_stopped()
+            else:
+                self._open(tier)
         # In the order they started: the order pools are announced and logged
         tiers = self._tiers
         traits = config.traits()
@@ -265,15 +273,6 @@ class NodeRun:
                     self.pools.add_pool(
                         info, creditable=t.store in self._credit_tiers, tier=t.store
                     )
-        self.server = ServerClient(
-            config.server,
-            config.node_id,
-            self.node_epoch,
-            rpc_timeout_s=self.rpc_timeout_s,
-            host_boot_id=self.host_boot_id,
-        )
-        if self._interrupted.is_set():  # before interrupt() could stop it
-            raise ServerStopped()
         placement = PlacementPolicy(high, low, kept_backoff_s=self.kept_backoff_s)
         self.store = self.role.make_store(self, placement, traits)
         leases = [t for t in tiers.values() if isinstance(t, Leased)]
@@ -285,6 +284,7 @@ class NodeRun:
             [info for _, info in announced],
             rm_domains=rm_domains,
             capabilities=self.capabilities(),
+            observed=observed,
         )
         self._check_stopped()
         refused = set(self.capabilities()) - set(opened.capabilities)

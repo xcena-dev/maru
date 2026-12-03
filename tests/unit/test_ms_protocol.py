@@ -445,6 +445,17 @@ def test_heartbeat_memory_peer_is_optional_and_strict():
             ser.decode_request(ser.encode(code, dict(payload, memory_peer=invalid)))
 
 
+@pytest.mark.parametrize(
+    "missing", ["expected_server_epoch", "expected_node_epoch", "renew"]
+)
+def test_node_open_requires_its_conditions(missing):
+    ser = Serializer()
+    payload = dataclasses.asdict(sample(NodeOpenRequest))
+    del payload[missing]
+    with pytest.raises(MessageDecodeError):
+        ser.decode_request(ser.encode(MessageType.NODE_OPEN, payload))
+
+
 def test_node_open_orphan_response_decodes_strictly_and_defaults_for_legacy():
     ser = Serializer()
     header, _ = ser.decode_request(

@@ -3,6 +3,7 @@
 """StorageService local protocol: messages, framing and descriptor passing."""
 
 import dataclasses
+import errno
 import os
 import shutil
 import socket
@@ -340,8 +341,20 @@ def test_notify_uses_sequence_zero():
 # ---------------------------------------------------------------------------
 
 
-def _open_fds() -> int:
-    return len(os.listdir("/proc/self/fd"))
+def _copies_of(fds):
+    """Open descriptors for these live memfd inodes, including received copies."""
+    files = {(s.st_dev, s.st_ino) for s in map(os.fstat, fds)}
+    copies = set()
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            stat = os.fstat(int(name))
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+            continue
+        if (stat.st_dev, stat.st_ino) in files:
+            copies.add(int(name))
+    return copies
 
 
 def _memfds(n):
@@ -353,12 +366,11 @@ class TestDescriptorLimits:
         a, b = pair
         frame = Serializer(NODE_MESSAGE_CLASSES).encode(NodeMessageType.DETACH, {})
         fds = _memfds(3)
-        before = _open_fds()
         try:
             send_frame(a, frame, fds)
             with pytest.raises(FrameError, match="at most 0"):
                 recv_frame(b)  # a request brings no descriptors
-            assert _open_fds() == before
+            assert _copies_of(fds) == set(fds)
         finally:
             for fd in fds:
                 os.close(fd)
@@ -367,15 +379,34 @@ class TestDescriptorLimits:
         a, b = pair
         frame = Serializer(NODE_MESSAGE_CLASSES).encode(NodeMessageType.DETACH, {})
         fds = _memfds(MAX_NODE_FDS + 4)
-        before = _open_fds()
         try:
             socket.send_fds(a, [frame], fds)  # a raw peer, past send_frame's check
             with pytest.raises(FrameError):
                 recv_frame(b, max_fds=MAX_NODE_FDS)
-            assert _open_fds() == before
+            assert _copies_of(fds) == set(fds)
         finally:
             for fd in fds:
                 os.close(fd)
+
+    def test_only_copies_of_the_sent_memfd_count(self, pair):
+        a, b = pair
+        frame = Serializer(NODE_MESSAGE_CLASSES).encode(NodeMessageType.DETACH, {})
+        fd, other = _memfds(2)
+        try:
+            send_frame(a, frame, [fd])
+            _, copies = recv_frame(b, max_fds=1)
+            try:
+                os.close(other)
+                other = None
+                assert _copies_of([fd]) == {fd, *copies}
+            finally:
+                for copy in copies:
+                    os.close(copy)
+            assert _copies_of([fd]) == {fd}
+        finally:
+            os.close(fd)
+            if other is not None:
+                os.close(other)
 
     def test_max_fds_range(self, pair):
         _, b = pair
