@@ -23,6 +23,7 @@ from maru_common.node_protocol import (
 from maru_common.storage_types import PoolKind, StorageUnavailableError
 
 from .staging_reader import StagingReader
+from .storage_conn import SSD_BUSY
 
 logger = logging.getLogger(__name__)
 UNMAP_RECHECK_S = 0.01
@@ -62,31 +63,42 @@ class SsdStageSource:
         try:
             if self.reader.closed or self.reader.conn.closed:
                 return None
-            if nowait and (self.sending or self.reads or self.writes):
+            idle = not (self.sending or self.reads or self.writes)
+            if nowait and not idle:
                 return None
             future.deadline = (
                 time.monotonic() + self.reader.desc.timeout_s if read else None
             )
             task = (items, future.deadline, future)
-            if nowait:
-                self.sending = True
-            else:
+            # An async read with nothing queued ahead goes out on this thread.
+            inline = read and not nowait and idle
+            if not (nowait or inline):
                 (self.reads if read else self.writes).append(task)
                 self.cv.notify()
                 return future
+            self.sending = True
         finally:
             self.cv.release()
+        busy = False
         try:
-            return self._send(task, True)
+            if not inline:
+                return self._send(task, True)
+            busy = self._submit(task, True, inline=True) is SSD_BUSY
+            return future
         finally:
             with self.cv:
                 self.sending = False
+                if busy:
+                    self.reads.appendleft(task)
                 self.cv.notify()
 
     def _send(self, task, nowait):
-        items, deadline, future = task
-        if not future.set_running_or_notify_cancel():
+        if not task[2].set_running_or_notify_cancel():
             return
+        return self._submit(task, nowait)
+
+    def _submit(self, task, nowait, inline=False):
+        items, deadline, future = task
         reader = self.reader
         read = deadline is not None
 
@@ -114,7 +126,10 @@ class SsdStageSource:
                 request,
                 nowait=nowait,
                 deadline=deadline,
+                inline=inline,
             )
+            if sent is SSD_BUSY:
+                return sent
             if sent is None:
                 future.set_result(None)
                 return None

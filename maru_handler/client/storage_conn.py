@@ -66,6 +66,16 @@ def close_fds(fds: list[int]) -> None:
             pass
 
 
+SSD_BUSY = object()  # submit_ssd(inline=True) sent nothing
+# Linux AF_UNIX streams send up to this much as one buffer: all of it or none.
+WHOLE_SEND_MAX = 32 << 10
+
+
+def _sent_whole_or_not(sock: socket.socket, frame: bytes) -> bool:
+    sndbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+    return len(frame) <= min(WHOLE_SEND_MAX, sndbuf // 2 - 64)
+
+
 class StorageConn:
     """One connection to the StorageService; make a new one to reconnect."""
 
@@ -260,10 +270,15 @@ class StorageConn:
             failed.set_exception(StorageUnavailableError(reason))
         return future
 
-    def submit_ssd(self, code, make_request, *, nowait, deadline=None):
-        """Assign the operation sequence in send order. None means unsent."""
-        if not self._send_lock.acquire(blocking=not nowait):
-            return None
+    def submit_ssd(self, code, make_request, *, nowait, deadline=None, inline=False):
+        """Assign the operation sequence in send order. None means unsent.
+
+        ``inline`` sends like ``nowait`` but answers SSD_BUSY instead of None
+        when the send lock or the socket is busy, or the frame could go out in
+        part, so the caller can queue it.
+        """
+        if not self._send_lock.acquire(blocking=not (nowait or inline)):
+            return SSD_BUSY if inline else None
         pending = None
         try:
             request = make_request()
@@ -280,15 +295,17 @@ class StorageConn:
                     or (deadline is not None and time.monotonic() >= deadline)
                 ):
                     return None
-                self._pending[seq] = (int(code), future)
                 sock = self._sock
+                if inline and not _sent_whole_or_not(sock, frame):
+                    return SSD_BUSY
+                self._pending[seq] = (int(code), future)
             try:
-                if nowait:
+                if nowait or inline:
                     sent = send_frame_nowait(sock, frame)
                     if not sent:
                         with self._lock:
                             self._pending.pop(seq, None)
-                        return None
+                        return SSD_BUSY if inline else None
                     if sent != len(frame):
                         raise OSError("partial SSD frame")
                 else:

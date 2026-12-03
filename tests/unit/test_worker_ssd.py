@@ -598,7 +598,8 @@ def test_sync_does_not_join_or_wait_behind_sender(attached, monkeypatch):
     a = attached
     a.store()
     entered, resume = pause_call(monkeypatch, a.reader.transport, "_send")
-    first = a.read(offthread=True)
+    with a.conn._send_lock:  # the read goes to the sender
+        first = a.read(offthread=True)
     try:
         assert entered.wait(2)
         assert a.read().result() == [None]
@@ -873,7 +874,8 @@ def test_cancel_only_unissued_batch(attached, monkeypatch):
     a.store()
     entered, resume = pause_call(monkeypatch, a.reader.transport, "_send")
     try:
-        first = a.read(offthread=True)
+        with a.conn._send_lock:  # the read goes to the sender
+            first = a.read(offthread=True)
         assert entered.wait(2)
         # A new token makes the second lookup reserve a separate page.
         a.client.server_conn.open()
@@ -1141,6 +1143,91 @@ def test_async_sender_contention_skips_read(attached):
         pending = executor.submit(a.read, offthread=True).result(0.5)
         assert pending.result() == [None]
     assert not a.reader.transport.reads and a.reader.capacity() == 4
+
+
+def stage_sends(monkeypatch, a, name, skip=0):
+    """Record (thread, op seq) of the STAGE frames sent through ``name``;
+    the first ``skip`` of them send nothing."""
+    from maru_handler.client import storage_conn
+
+    original, sends = getattr(storage_conn, name), []
+
+    def send(sock, frame):
+        header, request = a.conn._serializer.decode_request(frame)
+        if header.msg_type != NodeMessageType.STAGE:
+            return original(sock, frame)
+        sends.append((threading.get_ident(), request.op.seq))
+        if len(sends) <= skip:
+            return 0
+        return original(sock, frame)
+
+    monkeypatch.setattr(storage_conn, name, send)
+    return sends
+
+
+def test_idle_async_read_goes_out_on_the_caller(attached, monkeypatch):
+    a = attached
+    a.store()
+    sends = stage_sends(monkeypatch, a, "send_frame_nowait")
+    seq = a.reader.transport.seq
+    (lease,) = a.read(offthread=True).result()
+    assert bytes(lease.view[:5]) == b"hello"
+    lease.release()
+    assert sends == [(threading.get_ident(), seq + 1)]
+
+
+@pytest.mark.parametrize("attached", [{"timeout_s": 2}], indirect=True)
+@pytest.mark.parametrize("busy", ["lock", "socket", "large"])
+def test_busy_async_read_goes_to_the_sender(attached, monkeypatch, busy):
+    from maru_handler.client import storage_conn
+
+    a = attached
+    a.store()
+    source = a.reader.transport
+    if busy == "large":
+        monkeypatch.setattr(storage_conn, "WHOLE_SEND_MAX", 1)
+    inline = stage_sends(monkeypatch, a, "send_frame_nowait", skip=1)
+    queued = stage_sends(monkeypatch, a, "send_frame")
+    seq = source.seq
+    with ExitStack() as held:
+        if busy == "lock":
+            held.enter_context(a.conn._send_lock)
+        pending = a.read(offthread=True)
+    (lease,) = pending.result()
+    assert bytes(lease.view[:5]) == b"hello"
+    lease.release()
+    # A busy lock sends nothing inline; a full socket or a frame that could
+    # go out in part gives up its sequence.
+    assert [s for _, s in inline] == ([seq + 1] if busy == "socket" else [])
+    assert queued == [(source.thread.ident, seq + (1 if busy == "lock" else 2))]
+
+
+def test_busy_inline_read_keeps_its_place(attached, monkeypatch):
+    from maru_handler.client import storage_conn
+
+    a = attached
+    source = a.reader.transport
+    entered, go = threading.Event(), threading.Event()
+    order = []
+
+    def full_socket(sock, frame):
+        entered.set()
+        assert go.wait(5)
+        return 0
+
+    def sender(task, nowait):
+        order.append(task[2])
+
+    monkeypatch.setattr(storage_conn, "send_frame_nowait", full_socket)
+    monkeypatch.setattr(source, "_send", sender)
+    with ThreadPoolExecutor(1) as executor:
+        first = executor.submit(source.post, [], read=True)
+        assert entered.wait(2)
+        second = source.post([], read=True)
+        go.set()
+        first = first.result(2)
+    wait_until(lambda: len(order) == 2)
+    assert order == [first, second]
 
 
 def test_session_refusal_during_hit_confirmation(attached, monkeypatch):
