@@ -192,9 +192,22 @@ def judge(
             "expected": expected,
             "detected": detected,
         }
-        ok = proof and detected == expected
+        if output is not None:
+            changed = sum(
+                1
+                for run in runs
+                if not all(
+                    compare(run.outputs[ref], run.outputs["R3"]).exact
+                    for ref in ("R1", "R2")
+                )
+            )
+            info["output_prompts"] = [changed, len(runs)]
+        # The expectation names the checks that must catch the corruption;
+        # catching it with more checks is not a failure.
+        missed = sorted(set(expected) - set(detected))
+        ok = proof and not missed
         reasons = list(proof_reasons)
-        if detected != expected:
+        if missed:
             reasons.append(f"{key}: detected {detected}, expected {expected}")
             if not kv_ok:
                 reasons += kv.get("reasons") or []

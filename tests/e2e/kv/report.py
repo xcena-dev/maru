@@ -93,6 +93,10 @@ def summary_row(
             f"{c['target']}:{c['mode']} detected {'+'.join(c['detected']) or 'nothing'} "
             f"(expected {'+'.join(c['expected']) or 'nothing'})"
         )
+        if "output_prompts" in c:
+            corrupt += (
+                f", output changed in {c['output_prompts'][0]}/{c['output_prompts'][1]}"
+            )
     hit = "-"
     if runs:
         hits = sorted({r.hits["R3"].maru for r in runs})

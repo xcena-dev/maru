@@ -188,6 +188,7 @@ def test_judge_corrupt_expectation_match():
         "mode": "zero",
         "expected": ["bytes", "output"],
         "detected": ["bytes", "output"],
+        "output_prompts": [1, 1],
     }
 
 
@@ -223,3 +224,15 @@ def test_judge_setup_error():
     v = judge(BI, None, None, None, "vllm exited before it was ready")
     assert v.status == "SETUP"
     assert v.reasons == ["vllm exited before it was ready"]
+
+
+def test_judge_corrupt_extra_detection_passes():
+    # the expectation lists the checks that must catch the corruption; the
+    # output check catching a corruption it may miss is not a failure
+    case = _corrupt_case({"kv:lsb": ("bytes",)})
+    r3 = _out(lps=(-0.1, -0.2, -0.4))
+    runs = [_run(r3=r3), _run(), _run()]
+    v = judge(case, runs, {"ok": True, "reasons": []}, ("kv", "lsb"), None)
+    assert v.status == "PASS"
+    assert v.corrupt["detected"] == ["bytes", "output"]
+    assert v.corrupt["output_prompts"] == [1, 3]

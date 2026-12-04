@@ -20,6 +20,9 @@ cases:
       # with the default a rank can be left without store credit
       "remote_*/tp2":
         gpu_storage: {budgets: {credit_total_max_bytes: 1GiB}}
-      # negative control of a batch-invariant model
+      # negative control of a batch-invariant model; one flipped low bit
+      # changed the output in only one of three prompts (measured 2026-12-04)
       "dram/tp1":
-        expect_corrupt_detected: {'kv:lsb': [bytes], 'kv:msb': [bytes], 'kv:zero': [bytes], 'kv:swap': [bytes]}
+        expect_corrupt_detected:
+          {'kv:lsb': [bytes], 'kv:msb': [bytes, output], 'kv:zero': [bytes, output],
+           'kv:swap': [bytes, output]}
