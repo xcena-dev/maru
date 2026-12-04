@@ -19,15 +19,21 @@ jobs:
     # A self-hosted runner reuses its workspace and its host between builds, so
     # the suite runs in a throwaway container instead of against host state.
     container:
-      image: ubuntu:22.04
+      # Ubuntu 24.04 is the documented minimum (README, installation guide)
+      # and what ubuntu-latest ran before the move to this runner.
+      image: ubuntu:24.04
       volumes:
         # Keep the uv download caches on the host: 97.60 reaches the internet
         # through the lab proxy, and re-fetching three interpreters plus the
-        # dependency set on every push is the bulk of the run time.
+        # dependency set on every push is the bulk of the run time. The host
+        # directories are shared by every runner in the pool; uv locks both.
         - /home/sw-devops/cache/maru/uv:/root/.cache/uv
         - /home/sw-devops/cache/maru/python:/root/.local/share/uv/python
     env:
       NEXUS_URL: http://192.168.97.60:8081
+      # The container's HOME is /github/home, so uv's default interpreter
+      # directory would miss the volume above. Point it at the mount.
+      UV_PYTHON_INSTALL_DIR: /root/.local/share/uv/python
       # The lab host has no dependable direct route to pypi.org; the Nexus
       # proxy in front of it is the same one the other 97.60 workflows use.
       UV_DEFAULT_INDEX: http://192.168.97.60:8081/repository/pypi-proxy/simple
@@ -38,8 +44,12 @@ jobs:
     steps:
       - name: Install base packages
         run: |
-          # Nexus apt proxy, matching xcena-dev/.github's claude-review.yml.
-          for suite in jammy jammy-updates jammy-security; do
+          # Nexus apt proxy only. The 24.04 image keeps its default archive in
+          # deb822 form under sources.list.d; left in place, apt-get update
+          # still reaches archive.ubuntu.com, which the lab network cannot rely
+          # on.
+          rm -f /etc/apt/sources.list.d/ubuntu.sources
+          for suite in noble noble-updates noble-security; do
             echo "deb ${NEXUS_URL}/repository/ubuntu-proxy/ $suite main restricted universe multiverse"
           done > /etc/apt/sources.list
           apt-get update -qq
@@ -66,6 +76,9 @@ jobs:
           # The host volumes above already persist the caches; the hosted cache
           # would ship them back to GitHub over the lab link on every run.
           enable-cache: false
+          # Without this, setup-uv exports UV_CACHE_DIR=$HOME/.cache/uv, and
+          # $HOME is /github/home: a per-runner temp directory, not the volume.
+          cache-local-path: /root/.cache/uv
 
       - name: Create the interpreter environment
         run: |
@@ -129,16 +142,18 @@ jobs:
     runs-on: [self-hosted, maru_action]
     timeout-minutes: 15
     container:
-      image: ubuntu:22.04
+      image: ubuntu:24.04
       volumes:
         - /home/sw-devops/cache/maru/uv:/root/.cache/uv
         - /home/sw-devops/cache/maru/python:/root/.local/share/uv/python
     env:
       NEXUS_URL: http://192.168.97.60:8081
+      UV_PYTHON_INSTALL_DIR: /root/.local/share/uv/python
     steps:
       - name: Install C++ test dependencies
         run: |
-          for suite in jammy jammy-updates jammy-security; do
+          rm -f /etc/apt/sources.list.d/ubuntu.sources
+          for suite in noble noble-updates noble-security; do
             echo "deb ${NEXUS_URL}/repository/ubuntu-proxy/ $suite main restricted universe multiverse"
           done > /etc/apt/sources.list
           apt-get update -qq
@@ -152,6 +167,7 @@ jobs:
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: false
+          cache-local-path: /root/.cache/uv
 
       - name: Create the test interpreter environment
         run: |
