@@ -3,12 +3,20 @@
 """Node and worker sessions, CXL pools, node restarts, give-up, access info
 and block requests, through MsService."""
 
+import threading
 import time
+from contextlib import ExitStack, closing
 from dataclasses import replace
 
 import pytest
 
-from maru_common.protocol import MessageType
+from maru_common.ms_rpc import MsRpcClient, RpcUnknownError
+from maru_common.protocol import (
+    CommitItem,
+    HandshakeRequest,
+    MessageType,
+    NodeHeartbeatRequest,
+)
 from maru_common.storage_types import (
     EPOCH_SEQ_MAX,
     MEMORY_CAPABILITY,
@@ -24,6 +32,8 @@ from maru_common.storage_types import (
     Status,
 )
 from maru_server.catalog import Entry, PoolState
+from maru_storage_service.server_client import ServerClient
+from tests.unit.ms_fake_server import FakeMaruServer
 from tests.unit.ms_fakes import (
     PAGE,
     POOL_PAGES,
@@ -86,7 +96,7 @@ class TestNodeOpen:
     @pytest.mark.parametrize(
         "change, needle",
         [
-            ({"protocol": "ms0"}, "protocol"),
+            ({"protocol": "ms1"}, "protocol"),
             ({"node_id": "bad id"}, "node_id"),
             ({"host_boot_id": ""}, "host_boot_id"),
         ],
@@ -116,29 +126,209 @@ class TestNodeOpen:
         k = key("k")
         loc = node.loc(node.cxl(), 1)
         node.commit((k, loc))
+        worker = FakeWorker(wire, node)
+        worker.open()
+        pin = worker.lookup(k).items[0].pin_id
+        registrations = node.last_open.pool_registrations
         old_token = node.token
         clock.advance(31)  # the session expired; the process is still there
         assert node.heartbeat().status == Status.EPOCH
         response = node.open(pools=[node.dram(), node.cxl()])
         assert response.status == Status.OK and response.epoch_seq == 1
         assert node.token != old_token
-        # its pin moved to the new session and its op records stayed
+        assert response.pool_registrations == registrations
+        assert service.pins.get(pin).location == loc
+        assert [e.location for e in service.catalog.locations(k)] == [loc]
         assert ("node", node.epoch) in service.ledger
         # the old token stays dead
         node.token, new = old_token, node.token
         assert node.heartbeat().status == Status.EPOCH
         node.token = new
 
-    def test_same_epoch_reopen_repeats_adoption(self, env):
+    def test_lost_renewal_reply_with_concurrent_heartbeat_and_commit(self, env):
+        clock, service, wire = env
+        node = FakeNode(wire, "n1")
+        client = ServerClient("tcp://127.0.0.1:1", node.node_id, node.epoch)
+        both_expired = threading.Barrier(2, timeout=5)
+        renewals, commits = [], []
+        expired = set()
+
+        def call(code, req):
+            if code == MessageType.HANDSHAKE:
+                assert isinstance(req, HandshakeRequest)
+                return service.node_handshake(req.node_id)
+            reply = wire.call(code, req)
+            if code == MessageType.COMMIT:
+                commits.append(req.op)
+                if len(commits) == 1:
+                    assert reply.items[0].result == "ADDED"
+                    clock.advance(31)
+                    raise RpcUnknownError("lost COMMIT reply")
+            if reply.status == Status.EPOCH and code not in expired:
+                expired.add(code)
+                both_expired.wait()
+            if code == MessageType.NODE_OPEN and req.renew:
+                renewals.append(req)
+                if len(renewals) == 1:
+                    assert reply.status == Status.OK
+                    raise RpcUnknownError("lost renewal reply")
+            return reply
+
+        try:
+            client._rpc.call = call
+            opened = client.open([node.dram()])
+            node.epoch_seq = opened.epoch_seq
+            loc = node.loc(node.dram(), 0)
+            k = key("k")
+            client.heartbeat_s = 0.01
+            client.start_heartbeat(lambda: [], lambda _: None, lambda _: None)
+            reply = client.commit([CommitItem(k, loc, loc.length)])
+            assert results(reply) == ["ADDED"]
+            assert len(commits) >= 3 and all(op == commits[0] for op in commits)
+            assert expired == {MessageType.COMMIT, MessageType.NODE_HEARTBEAT}
+            assert len(renewals) == 2 and renewals[0] == renewals[1]
+            assert (
+                renewals[0].expected_server_epoch,
+                renewals[0].expected_node_epoch,
+            ) == (opened.server_epoch, node.epoch)
+            assert client.epoch_seq == opened.epoch_seq and not client.epoch_lost
+            assert client.heartbeat([]).status == Status.OK
+            assert [e.location for e in service.catalog.locations(k)] == [loc]
+        finally:
+            client.close()
+
+    def test_first_open_replay_returns_same_epoch_pool_adopted_and_pins(self, env):
         _, service, wire = env
         node = FakeNode(wire, "n1")
-        node.open(pools=[node.dram(), node.cxl()])
+        node.open(pools=[node.cxl()])
+        k = key("adopted")
+        loc = node.loc(node.cxl(), 1)
+        node.commit((k, loc))
+        worker = FakeWorker(wire, node)
+        worker.open()
+        pin = worker.lookup(k).items[0].pin_id
         node.restart()
-        first = node.open(pools=[node.dram(), node.cxl()])
-        assert [p.pool_id for p in first.adopted] == [node.cxl().pool_id]
-        # the reply was lost and the same process opens again
-        again = node.open(pools=[node.dram(), node.cxl()])
-        assert again.adopted == first.adopted and again.epoch_seq == first.epoch_seq
+        request = node.open_request(pools=[node.dram(), node.cxl()])
+        first = wire.call(MessageType.NODE_OPEN, request)
+        assert first.adopted == [node.cxl()]
+        for changed in ({"expected_node_epoch": ""}, {"pools": []}, {"renew": True}):
+            refused = wire.call(MessageType.NODE_OPEN, replace(request, **changed))
+            assert refused.status == Status.REJECTED
+            assert service.registry.nodes["n1"].session.token == first.node_session
+        again = wire.call(MessageType.NODE_OPEN, request)
+        assert again.status == Status.OK and again.epoch_seq == first.epoch_seq == 2
+        assert again.adopted == first.adopted
+        assert again.pool_registrations == first.pool_registrations
+        assert service.pins.get(pin).location == loc
+
+    @pytest.mark.parametrize("fake", [False, True], ids=["catalog", "fake"])
+    def test_changed_replay_or_renewal_preserves_registration(self, env, fake):
+        _, service, wire = env
+        node = FakeNode(wire, "n1")
+        initial = node.open_request()
+        with ExitStack() as stack:
+            if fake:
+                server = stack.enter_context(closing(FakeMaruServer()))
+                wire = stack.enter_context(closing(MsRpcClient(server.url)))
+                initial = replace(initial, expected_server_epoch=server.server_epoch)
+            first = wire.call(MessageType.NODE_OPEN, initial)
+            assert first.status == Status.OK
+            renew = replace(initial, renew=True, expected_node_epoch=node.epoch)
+            for changed in (
+                replace(initial, expected_node_epoch=node.epoch),
+                replace(initial, pools=[]),
+                replace(initial, capabilities=[MEMORY_CAPABILITY]),
+                replace(renew, pools=[*initial.pools, node.cxl()]),
+                replace(renew, pools=[]),
+                replace(renew, pools=[node.dram(generation=2)]),
+                replace(renew, rm_domains=[]),
+            ):
+                assert (
+                    wire.call(MessageType.NODE_OPEN, changed).status == Status.REJECTED
+                )
+            heartbeat = NodeHeartbeatRequest(first.node_session, first.server_epoch)
+            assert wire.call(MessageType.NODE_HEARTBEAT, heartbeat).status == Status.OK
+            again = wire.call(MessageType.NODE_OPEN, initial)
+            assert replace(again, node_session=first.node_session) == first
+            renegotiated = wire.call(
+                MessageType.NODE_OPEN, replace(renew, capabilities=[MEMORY_CAPABILITY])
+            )
+            assert renegotiated.status == Status.OK and renegotiated.capabilities == [
+                MEMORY_CAPABILITY
+            ]
+            assert renegotiated.pool_registrations == first.pool_registrations
+            if not fake:
+                assert service.catalog.pool(node.cxl().pool_id) is None
+
+    def test_fake_node_renews_against_its_first_observation(self, env, monkeypatch):
+        _, _, wire = env
+        node = FakeNode(wire, "n1")
+        assert node.open().status == Status.OK
+        node.wire = Wire(make_service())
+        monkeypatch.setattr(
+            node.wire.service, "node_handshake", lambda _: pytest.fail("new handshake")
+        )
+        assert node.open().status == Status.EPOCH
+
+    @pytest.mark.parametrize(
+        "restart_server", [False, True], ids=["same-server", "X-to-Y"]
+    )
+    @pytest.mark.parametrize("message", ["unsent-first", "first-replay", "renew"])
+    def test_delayed_open_cannot_end_next_run(self, env, restart_server, message):
+        _, service, wire = env
+        old = FakeNode(wire, "n1")
+        request = old.open_request(pools=[old.cxl(), old.dram()])
+        if message != "unsent-first":
+            assert wire.call(MessageType.NODE_OPEN, request).status == Status.OK
+        if message == "renew":
+            request = replace(request, renew=True, expected_node_epoch=old.epoch)
+        if restart_server:
+            service = make_service()
+            wire = Wire(service)
+        new = FakeNode(wire, "n1")
+        opened = new.open(pools=[new.cxl(), new.dram()])
+        k = key("current")
+        loc = new.loc(new.cxl(), 0)
+        assert results(new.commit((k, loc))) == ["ADDED"]
+        worker = FakeWorker(wire, new)
+        worker.open()
+        pin = worker.lookup(k).items[0].pin_id
+        assert wire.call(MessageType.NODE_OPEN, request).status != Status.OK
+        assert new.heartbeat().status == Status.OK
+        assert service.registry.nodes["n1"].epoch_seq == opened.epoch_seq
+        assert {
+            p.pool_id: p.registration for p in service.catalog.pools_of("n1")
+        } == opened.pool_registrations
+        assert (
+            worker.lookup(k).items[0].location == service.pins.get(pin).location == loc
+        )
+
+    @pytest.mark.parametrize(
+        "state", ["absent", "no-session", "gone", "closed", "ended"]
+    )
+    def test_ended_run_refuses_renew_and_first_replay(self, env, state):
+        _, service, wire = env
+        node = FakeNode(wire, "n1")
+        first = node.open_request()
+        renew = replace(first, renew=True, expected_node_epoch=node.epoch)
+        if state == "absent":
+            assert wire.call(MessageType.NODE_OPEN, renew).status != Status.OK
+            assert not service.registry.nodes
+            return
+        node.open()
+        record = service.registry.nodes["n1"]
+        if state == "closed":
+            node.close(CloseMode.RESTART)
+        elif state == "gone":
+            node.close(CloseMode.LEAVE)
+        elif state == "no-session":
+            record.session = None
+        else:
+            record.session.ended = True
+        session = record.session
+        for request in (first, renew):
+            assert wire.call(MessageType.NODE_OPEN, request).status != Status.OK
+            assert record.session is session and record.epoch_seq == 1
 
     def test_ended_epoch_cannot_come_back(self, env):
         _, _, wire = env

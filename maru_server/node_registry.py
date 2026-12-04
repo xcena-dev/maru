@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from operator import itemgetter
 
 from maru_common.protocol import (
@@ -33,6 +33,7 @@ from maru_common.storage_types import (
     MAX_BATCH,
     MEMORY_CAPABILITY,
     MS_PROTOCOL,
+    NODE_OPEN_PROTOCOL,
     POOL_KINDS,
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
@@ -91,6 +92,19 @@ def node_origin(node_epoch: str) -> OriginKey:
 
 def worker_origin(incarnation: str) -> OriginKey:
     return ("worker", incarnation)
+
+
+def matches_initial_open(req: NodeOpenRequest, initial: NodeOpenRequest | None) -> bool:
+    if initial is None:
+        return False
+    if req.renew:
+        return req == replace(
+            initial,
+            renew=True,
+            expected_node_epoch=initial.node_epoch,
+            capabilities=req.capabilities,
+        )
+    return req == initial
 
 
 class OpenError(Exception):
@@ -152,6 +166,7 @@ class NodeRecord:
     retired_epochs: deque[str] = field(
         default_factory=lambda: deque(maxlen=RETIRED_EPOCHS_KEPT)
     )
+    initial_open: NodeOpenRequest | None = None
     gone: bool = False  # left or given up: no locations, no session
     adopted: list[str] = field(default_factory=list)
     listings: dict[str, _Listing] = field(default_factory=dict)  # by listing id
@@ -360,16 +375,21 @@ class NodeRegistry:
                 f"node_epoch {req.node_epoch} of {req.node_id} has ended; "
                 "a new StorageService process opens with a new node_epoch",
             )
-        if (
-            node is not None
-            and node.node_epoch == req.node_epoch
-            and node.session is not None
-        ):
+        if req.expected_server_epoch != self.server_epoch:
+            raise OpenError(Status.EPOCH, "server_epoch changed")
+        current = node.node_epoch if node else ""
+        if node is not None and req.node_epoch == current:
+            if node.gone or node.session is None:
+                raise OpenError(Status.REJECTED, "node run has ended")
+            if not matches_initial_open(req, node.initial_open):
+                raise OpenError(Status.REJECTED, "NODE_OPEN differs from registration")
             return self._reopen_same_epoch(node, req, now)
+        if req.renew or req.expected_node_epoch != current:
+            raise OpenError(Status.REJECTED, "node_epoch changed")
         return self._open_new_epoch(node, req, now)
 
     def _check_node_open(self, req: NodeOpenRequest) -> None:
-        if req.protocol != MS_PROTOCOL:
+        if req.protocol != NODE_OPEN_PROTOCOL:
             raise OpenError(Status.REJECTED, f"unknown protocol {req.protocol!r}")
         if not NODE_ID_RE.match(req.node_id):
             raise OpenError(Status.REJECTED, f"bad node_id {req.node_id!r}")
@@ -444,22 +464,14 @@ class NodeRegistry:
                 f"node_epoch {req.node_epoch} closed its session; a new process "
                 "opens with a new node_epoch",
             )
-        if old.host_boot_id != req.host_boot_id:
-            raise OpenError(Status.REJECTED, "host_boot_id changed within a run")
-        if old.pid_ns != req.pid_ns:
-            raise OpenError(Status.REJECTED, "pid_ns changed within a run")
-        to_register = []
         for info in req.pools:
             pool = self.catalog.pool(info.pool_id)
-            if pool is None:
-                to_register.append(info)
-            elif pool.state != PoolState.ACTIVE or pool.info != info:
+            if pool is None or pool.state != PoolState.ACTIVE or pool.info != info:
                 raise OpenError(
-                    Status.REJECTED,
-                    f"pool {info.pool_id} differs from the one this run registered",
+                    Status.REJECTED, f"pool {info.pool_id} registration changed"
                 )
-        for info in to_register:
-            self.catalog.register_pool(info, node.epoch_seq)
+        if not req.renew and old.valid(now):
+            return self._open_reply(node, old)
         session = self._new_session(node, req, now)
         self.pins.move_holder(old.token, session.token)
         old.ended = True
@@ -501,6 +513,7 @@ class NodeRegistry:
         for pool in adopt:
             self.catalog.renew_registration(pool)
         node.node_epoch = req.node_epoch
+        node.initial_open = req
         node.gone = False
         node.adopted = sorted(pool.pool_id for pool in adopt)
         adopted_ids = set(node.adopted)
@@ -581,9 +594,6 @@ class NodeRegistry:
         node.pid_ns = req.pid_ns
         node.session = session
         self._node_sessions[session.token] = session
-        return session
-
-    def _open_reply(self, node: NodeRecord, session: NodeSession) -> NodeOpenResponse:
         session.orphans = tuple(
             OrphanWorker(w.incarnation, w.pid, w.pid_start, w.host_boot_id, w.pid_ns)
             for w in self._node_workers(node.node_id)
@@ -596,6 +606,9 @@ class NodeRegistry:
             logger.error(
                 "node %s has %d unwatchable orphans", node.node_id, unwatchable
             )
+        return session
+
+    def _open_reply(self, node: NodeRecord, session: NodeSession) -> NodeOpenResponse:
         page = self.node_orphans(session, None)
         adopted = []
         for pool_id in node.adopted:
@@ -741,6 +754,7 @@ class NodeRegistry:
             node.dropping = tokens
         if node.dropping:
             self._dropping.append(node)
+        node.initial_open = None
         node.gone = True
         node.adopted = []
         self._free(node.blocks, BLOCK_FREES_PER_UNIT)

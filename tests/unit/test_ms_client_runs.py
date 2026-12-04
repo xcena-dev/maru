@@ -3,6 +3,7 @@
 """MaruClient across node runs: a credit of an ended run, and pools being
 installed by an attach."""
 
+import logging
 import threading
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -205,15 +206,71 @@ def notice():
 def test_only_old_cxl_read_views_keep_the_session_when_a_pool_id_is_reused(attached):
     pools = attached.pools
     location = Location(CXL.pool_id, "a", 1, 0, M, PoolKind.CXL)
-    with pools.view(location, node_epoch="e1"):
-        with pools.view(location, node_epoch="e1", read=True) as view:
-            consumer = view[:]
-        assert pools.has_old_cxl_reads("e2")
-        attached._take_attach(AttachConn(), attach_response("e2"), [], first=False)
-        with pools.view(location, node_epoch="e2", read=True):
-            with consumer:
-                assert pools.has_old_cxl_reads("e2")
-            assert not pools.has_old_cxl_reads("e2")
+    write = pools.view(location, node_epoch="e1")
+    consumer = pools.view(location, node_epoch="e1", read=True)[:]
+    assert pools.has_old_cxl_reads("e2")
+    attached._take_attach(AttachConn(), attach_response("e2"), [], first=False)
+    new_read = pools.view(location, node_epoch="e2", read=True)
+    assert pools.has_old_cxl_reads("e2")
+    del consumer
+    assert not pools.has_old_cxl_reads("e2")
+    del new_read, write
+
+
+def test_tensor_on_a_released_old_cxl_view_keeps_the_orphan_pin(attached):
+    torch = pytest.importorskip("torch")
+    pools = attached.pools
+    location = Location(CXL.pool_id, "a", 1, 0, 64, PoolKind.CXL)
+    with pools.view(location, node_epoch="e1", read=True) as view:
+        tensor = torch.frombuffer(view, dtype=torch.uint8)
+    del view
+    attached._take_attach(AttachConn(), attach_response("e2"), [], first=False)
+    assert pools.has_old_cxl_reads("e2")
+    del tensor
+    assert not pools.has_old_cxl_reads("e2")
+
+
+def test_tensor_from_connector_backing_keeps_the_old_cxl_mapping(attached):
+    torch = pytest.importorskip("torch")
+    pools = attached.pools
+    mapped = pools.get(CXL.pool_id)
+    location = Location(CXL.pool_id, "a", 1, 0, 64, PoolKind.CXL)
+    first = SimpleNamespace(view=pools.view(location, node_epoch="e1", read=True))
+    first.view[:4] = b"data"
+    region = memoryview(first.view.obj).cast("B")
+    tensor = torch.frombuffer(region[:4], dtype=torch.uint8)
+    del region, first
+    pools.remove_all()
+    assert mapped.read_views == 1 and pools.has_old_cxl_reads("e2")
+    assert not pools.wait_closed(CXL.pool_id, 0.1) and not mapped.mapping.closed
+    assert tensor.tolist() == list(b"data")
+    del tensor
+    assert pools.wait_closed(CXL.pool_id, 5) and mapped.mapping.closed
+    assert not pools.has_old_cxl_reads("e2")
+
+
+def test_unsupported_view_tracking_keeps_mappings_and_old_pins(monkeypatch, caplog):
+    from maru_handler.client import pool_maps
+
+    with monkeypatch.context() as patch:
+        patch.setattr(logging.getLogger("maru_handler"), "propagate", True)
+        patch.setattr(pool_maps.gc, "get_referents", lambda view: [])
+        supported = pool_maps._can_track_views()
+    assert not supported and "Keeping pool mappings until exit" in caplog.text
+    monkeypatch.setattr(pool_maps, "_TRACK_VIEWS", supported)
+    monkeypatch.setattr(pool_maps, "_KEPT_UNTIL_EXIT", [])
+    pools = PoolMaps(pin_pools=False)
+    first = pools._install(CXL, FakeMapping(), "e1")
+    assert pool_maps._KEPT_UNTIL_EXIT == [first]
+    loc = Location(CXL.pool_id, "a", 1, 0, 64, PoolKind.CXL)
+    view = pools.view(loc, read=True)
+    del view
+    second = pools._install(CXL, FakeMapping(), "e2")
+    pools.close()
+    assert pools.has_old_cxl_reads("e2") and not second.read_views
+    assert pool_maps._KEPT_UNTIL_EXIT == [first, second]
+    assert not first.mapping.closed and not second.mapping.closed
+    assert pools._closer is None and not pools.wait_closed(CXL.pool_id, 0)
 
 
 def test_a_delayed_notice_is_not_taken_for_the_new_runs(attached, monkeypatch):
@@ -267,14 +324,44 @@ def test_no_ack_while_a_detached_mapping_is_still_closing(attached, monkeypatch)
         conn = AttachConn()
         client._take_attach(conn, attach_response("e1", pools=False), [], first=False)
         args = (notice(), client.node_epoch, client._storage, None)
-        client._pool_remove(*args)
-        assert not conn.sent  # the detached mapping is not closed yet
+        worker = threading.Thread(target=client._pool_remove, args=args)
+        worker.start()
+        worker.join(0.3)
+        assert worker.is_alive() and not conn.sent
         resume.set()
-        assert client.pools.flush(5)
-        client._pool_remove(*args)
+        worker.join(5)
+        assert not worker.is_alive()
         assert conn.sent == [NodeMessageType.UNMAP_ACK]
     finally:
         resume.set()
+
+
+def test_pool_remove_waits_for_view_then_acks_once(attached):
+    client = attached
+    conn = client._storage
+    pool = client.pools.get(CXL.pool_id)
+    view = client.pools.view(Location(CXL.pool_id, "a", 1, 0, M, PoolKind.CXL))
+    worker = threading.Thread(
+        target=client._pool_remove, args=(notice(), client.node_epoch, conn, pool)
+    )
+    worker.start()
+    try:
+        worker.join(0.1)
+        assert worker.is_alive() and not conn.sent and not pool.mapping.closed
+        assert client.pools.get(CXL.pool_id) is None
+    finally:
+        del view
+        worker.join(5)
+    assert pool.mapping.closed and conn.sent == [NodeMessageType.UNMAP_ACK]
+
+
+def test_pool_close_defers_a_live_view(attached):
+    pool = attached.pools.get(CXL.pool_id)
+    view = attached.pools.view(Location(CXL.pool_id, "a", 1, 0, M, PoolKind.CXL))
+    attached.pools.close()
+    assert not pool.mapping.closed
+    del view
+    assert attached.pools.wait_closed(CXL.pool_id, 5) and pool.mapping.closed
 
 
 def test_a_late_callback_of_an_ended_connection_is_ignored(client, monkeypatch):

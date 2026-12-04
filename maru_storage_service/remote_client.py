@@ -4,18 +4,28 @@
 
 from __future__ import annotations
 
+import errno
 import hmac
 import logging
+import os
 import secrets
+import selectors
 import socket
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import Future, wait
 from typing import Any
 
-from maru_common.node_protocol import recv_frame, send_frame, send_frame_until
-from maru_common.protocol import MessageHeader
+from maru_common.node_protocol import (
+    PeerClosedError,
+    recv_frame,
+    send_frame,
+    send_frame_until,
+)
+from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
 from maru_common.remote_protocol import (
+    LEGACY_FRAME_VERSION,
     REMOTE_MESSAGE_CLASSES,
     HelloRequest,
     HelloResponse,
@@ -27,8 +37,149 @@ from maru_remote.framing import parse_address
 from maru_remote.framing import recv_frame as recv_proof
 from maru_remote.framing import send_frame as send_proof
 
+from .ports import ServerStopped
+
 logger = logging.getLogger(__name__)
 Reply = Callable[[Any], None]
+
+
+_STOP_POLL_S = 0.05
+
+
+def _startup_io[T](
+    operation: Callable[[], T],
+    interrupted: threading.Event | None,
+    *,
+    sock: socket.socket | None = None,
+) -> T:
+    """Give up a blocked lookup, or wake and join a blocked socket handshake."""
+    if interrupted is None:
+        return operation()
+    if interrupted.is_set():
+        raise ServerStopped()
+    result: Future[T] = Future()
+
+    def run():
+        try:
+            result.set_result(operation())
+        except BaseException as exc:
+            result.set_exception(exc)
+
+    thread = threading.Thread(target=run, name="maru-remote-open", daemon=True)
+    thread.start()
+    while not interrupted.is_set():
+        if wait((result,), timeout=_STOP_POLL_S).done and not interrupted.is_set():
+            return result.result()
+    if sock is not None:
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        thread.join()
+    # A libc lookup cannot be cancelled. Its thread only returns addresses.
+    raise ServerStopped()
+
+
+def _connect(
+    address: tuple[str, int], timeout_s: float, interrupted: threading.Event | None
+) -> socket.socket:
+    """Try each resolved address, allowing the run to stop during a TCP connect."""
+    if interrupted is None:
+        return socket.create_connection(address, timeout_s)
+    addresses = _startup_io(
+        lambda: socket.getaddrinfo(*address, type=socket.SOCK_STREAM), interrupted
+    )
+    last_error = OSError("getaddrinfo returned no addresses")
+    for family, kind, proto, _, endpoint in addresses:
+        if interrupted.is_set():
+            raise ServerStopped()
+        try:
+            sock = socket.socket(family, kind, proto)
+        except OSError as exc:
+            last_error = exc
+            continue
+        try:
+            sock.setblocking(False)
+            deadline = time.monotonic() + timeout_s
+            error = sock.connect_ex(endpoint)
+            if error in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EINTR):
+                with selectors.DefaultSelector() as selector:
+                    selector.register(sock, selectors.EVENT_WRITE)
+                    while not interrupted.is_set():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError("remote connect timed out")
+                        if selector.select(min(remaining, _STOP_POLL_S)):
+                            break
+                    else:
+                        raise ServerStopped()
+                error = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+            if error:
+                raise OSError(error, os.strerror(error))
+            sock.settimeout(timeout_s)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            sock.close()
+        except BaseException:
+            sock.close()
+            raise
+    raise last_error
+
+
+def _handshake(
+    sock: socket.socket, key: bytes, hello: HelloRequest, deadline: float
+) -> tuple[Serializer, HelloResponse]:
+    set_keepalive(sock)
+    challenge = recv_proof(sock)
+    if challenge is None:
+        raise PeerClosedError("connection closed before key challenge")
+    nonce = challenge.get("nonce")
+    if not isinstance(nonce, bytes) or len(nonce) != NONCE_BYTES:
+        raise ConnectionError("missing remote key challenge")
+    mine = secrets.token_bytes(NONCE_BYTES)
+    sock.settimeout(max(0.001, deadline - time.monotonic()))
+    send_proof(
+        sock,
+        {
+            "op": "auth",
+            "nonce": mine,
+            "proof": prove(key, "handler", nonce),
+            "frame_version": PROTOCOL_VERSION,
+        },
+    )
+    reply = recv_proof(sock)
+    if reply is None:
+        raise PeerClosedError("connection closed before key proof")
+    proof = reply.get("proof")
+    if not isinstance(proof, bytes) or not hmac.compare_digest(
+        proof, prove(key, "agent", mine)
+    ):
+        raise ConnectionError("remote key proof failed")
+    peer_version = reply.get("frame_version", LEGACY_FRAME_VERSION)
+    if type(peer_version) is not int:
+        raise ConnectionError("invalid memory node frame protocol version")
+    if peer_version != PROTOCOL_VERSION:
+        raise ConnectionError(
+            f"incompatible frame protocol version (GPU {PROTOCOL_VERSION}, "
+            f"memory {peer_version})"
+        )
+    if not reply.get("ok"):
+        raise ConnectionError("remote authentication refused")
+    serializer = Serializer(REMOTE_MESSAGE_CLASSES)
+    frame = serializer.encode(RemoteMessageType.HELLO, hello)
+    sock.settimeout(max(0.001, deadline - time.monotonic()))
+    send_frame(sock, frame)
+    got = recv_frame(sock)
+    if got is None:
+        raise PeerClosedError("connection closed before HELLO")
+    header, response = serializer.decode_response(got[0])
+    if (
+        header.sequence != MessageHeader.unpack(frame).sequence
+        or header.msg_type != RemoteMessageType.HELLO | RESPONSE_BIT
+    ):
+        raise ConnectionError("unexpected HELLO response")
+    return serializer, response
 
 
 class RemoteConnection:
@@ -57,46 +208,17 @@ class RemoteConnection:
         key: bytes,
         hello: HelloRequest,
         timeout_s: float,
+        *,
+        interrupted: threading.Event | None = None,
     ) -> tuple[RemoteConnection, HelloResponse]:
-        """Prove both keys and exchange HELLO, including a refused HELLO response."""
+        """Prove both keys and exchange HELLO; raise ServerStopped on interruption."""
         deadline = time.monotonic() + timeout_s
-        sock = socket.create_connection(
-            parse_address(address) if isinstance(address, str) else address, timeout_s
-        )
+        endpoint = parse_address(address) if isinstance(address, str) else address
+        sock = _connect(endpoint, timeout_s, interrupted)
         try:
-            set_keepalive(sock)
-            challenge = recv_proof(sock)
-            nonce = None if challenge is None else challenge.get("nonce")
-            if not isinstance(nonce, bytes) or len(nonce) != NONCE_BYTES:
-                raise ConnectionError("missing remote key challenge")
-            mine = secrets.token_bytes(NONCE_BYTES)
-            sock.settimeout(max(0.001, deadline - time.monotonic()))
-            send_proof(
-                sock,
-                {"op": "auth", "nonce": mine, "proof": prove(key, "handler", nonce)},
+            serializer, response = _startup_io(
+                lambda: _handshake(sock, key, hello, deadline), interrupted, sock=sock
             )
-            reply = recv_proof(sock)
-            proof = None if reply is None else reply.get("proof")
-            if (
-                reply is None
-                or not reply.get("ok")
-                or not isinstance(proof, bytes)
-                or not hmac.compare_digest(proof, prove(key, "agent", mine))
-            ):
-                raise ConnectionError("remote key proof failed")
-            serializer = Serializer(REMOTE_MESSAGE_CLASSES)
-            frame = serializer.encode(RemoteMessageType.HELLO, hello)
-            sock.settimeout(max(0.001, deadline - time.monotonic()))
-            send_frame(sock, frame)
-            got = recv_frame(sock)
-            if got is None:
-                raise ConnectionError("connection closed before HELLO")
-            header, response = serializer.decode_response(got[0])
-            if (
-                header.sequence != MessageHeader.unpack(frame).sequence
-                or header.msg_type != RemoteMessageType.HELLO | RESPONSE_BIT
-            ):
-                raise ConnectionError("unexpected HELLO response")
             sock.settimeout(None)
             return cls(sock, serializer), response
         except BaseException:

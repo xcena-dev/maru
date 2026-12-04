@@ -68,6 +68,7 @@ from tests.unit.vllm_connector_helpers import (
     FirstWinsServer,
     attach_capturing_handler,
     cuda_error,
+    cxl_object_keys,
     fake_cached_reqs,
     fake_scheduler_output,
     holds,
@@ -2387,7 +2388,7 @@ def test_a_failed_async_load_computes_without_maru():
 
 def test_layerwise_done_markers_are_asked_for_again():
     a = list(range(1200))
-    keys = _chunk_keys(a, 256)
+    keys = cxl_object_keys(a, 256)
     sched = make_scheduler(16, 256, {"maru_use_layerwise": True})
     sched._handler = _Store(f"{k}_DONE" for k in keys)
     request = SimpleNamespace(request_id="b", prompt_token_ids=a)
@@ -2417,7 +2418,7 @@ def test_a_failed_layerwise_overlap_load_is_not_activated():
     sched = make_scheduler(
         16, 256, {"maru_async_load": True, "maru_overlap_load_with_compute": True}
     )
-    sched._handler = _Store(_chunk_keys(a, 256))
+    sched._handler = _Store(cxl_object_keys(a, 256))
     request = SimpleNamespace(request_id="b", prompt_token_ids=a)
     matched, _ = sched.get_num_new_matched_tokens(request, 0)
     assert matched == 1024
@@ -2434,7 +2435,7 @@ def test_a_failed_layerwise_overlap_load_is_not_activated():
 
 def test_a_single_group_request_asks_maru_again_after_a_failure():
     a = list(range(1200))
-    keys = _chunk_keys(a, 256)
+    keys = cxl_object_keys(a, 256)
     sched = make_scheduler(16, 256)
     sched._handler = _Store(keys)
     first = SimpleNamespace(request_id="b", prompt_token_ids=a)

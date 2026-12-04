@@ -2,6 +2,7 @@
 """Credit ownership, COMMIT boundaries and registration revocation."""
 
 import dataclasses
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -364,6 +365,352 @@ def test_pings_preserve_idle_domains_and_later_write_succeeds(memory, monkeypatc
     assert state(memory, credit) == PageState.READY
 
 
+@pytest.mark.parametrize("setup", ["granted", "failed", "writer_limit", "cancelled"])
+def test_writer_setup_starts_credit_ttl_at_completion(memory, monkeypatch, setup):
+    now = 0
+    ops = memory.ops
+    monkeypatch.setattr(ops, "_clock", lambda: now)
+    monkeypatch.setattr(ops, "reserve_ttl_s", 10)
+    (same_origin,) = memory.reserve(
+        domain=dataclasses.replace(DOMAIN, instance="b")
+    ).credits
+    (silent,) = memory.reserve(
+        domain=dataclasses.replace(DOMAIN, node_id="gpu-b")
+    ).credits
+    writer = memory.parts.writer
+
+    op = memory.op()
+
+    def slow(domain, deadline):
+        nonlocal now
+        now += 13
+        assert ops.sweep() == 1
+        assert state(memory, silent) == PageState.FREE
+        assert state(memory, same_origin) == PageState.CREDITED
+        if setup == "failed":
+            raise OSError("NIC registration failed")
+        if setup == "writer_limit":
+            memory.parts.domains_max = 1
+        if setup == "cancelled":
+            cancel = CancelRequest(memory.op(), reserve_seq=op.seq, domain=domain)
+            assert call(ops.cancel, A, cancel).status == Status.OK
+        return writer(domain, deadline)
+
+    monkeypatch.setattr(memory.parts, "writer", slow)
+
+    swept = []
+
+    def reserve(origin, req, done):
+        def before_reply(reply):
+            swept.append(ops.sweep())
+            done(reply)
+
+        ops.reserve(origin, req, before_reply)
+
+    answer = call(reserve, A, ReserveRequest(op, 1, domain=DOMAIN))
+    assert swept == [0]
+    if setup == "granted":
+        assert answer.status == Status.OK
+        assert state(memory, answer.credits[0]) == PageState.CREDITED
+    else:
+        assert not answer.credits and answer.write_agent is None
+        assert answer.status == (Status.REJECTED if setup == "failed" else Status.OK)
+    now += 9
+    assert ops.sweep() == 0
+    now += 1
+    assert ops.sweep() == 1 + len(answer.credits)
+    assert state(memory, same_origin) == PageState.FREE
+    assert not answer.credits or memory.reserve().domain_fenced
+
+
+def test_grant_rechecks_global_quarantine_after_setup(memory, monkeypatch):
+    old = dataclasses.replace(DOMAIN, instance="old")
+    (issued,) = memory.reserve(domain=old).credits
+    other = dataclasses.replace(DOMAIN, node_id="gpu-b")
+    quarantined = memory.reserve(2, other).credits
+    memory.ops.quarantine_max = 2 * PAGE
+    writer = memory.parts.writer
+    unissued = []
+
+    def reach_limit(domain, deadline):
+        agent = writer(domain, deadline)
+        unissued.extend(memory.ops._domains[domain].credits.values())
+        assert fence(memory, other).result == FenceResult.FAILURE
+        return agent
+
+    with monkeypatch.context() as patch:
+        fail_fence(memory, patch, other)
+        patch.setattr(memory.parts, "writer", reach_limit)
+        answer = memory.reserve(2)
+    assert answer.status == Status.OK and answer.limit == RoomLimit.QUARANTINE
+    assert answer.room == 0 and not answer.credits and answer.write_agent is None
+    assert len(unissued) == 2 and all(
+        state(memory, c) == PageState.FREE for c in unissued
+    )
+    assert state(memory, issued) == PageState.CREDITED
+    assert all(state(memory, c) == PageState.QUARANTINED for c in quarantined)
+    assert not memory.ops._domains[DOMAIN].credits
+    assert all(d != DOMAIN for d, _ in memory.ops._reserves.values())
+    assert fence(memory, other).result == FenceResult.SUCCESS
+    assert memory.reserve().credits
+
+
+def test_writer_setup_exception_fences_and_answers(memory, monkeypatch, caplog):
+    def check():
+        if threading.current_thread().name.startswith("maru-writer-setup"):
+            raise OSError("generation read failed")
+        return True
+
+    monkeypatch.setattr(memory.ops, "check_memory", check)
+    reply = memory.reserve(2)
+    assert reply.status == Status.REJECTED and reply.domain_fenced
+    assert not reply.credits and reply.write_agent is None
+    assert "write registration failed" in caplog.text
+    assert "OSError: generation read failed" in caplog.text
+    assert not memory.parts._writers
+    assert memory.node.pools.bytes_in(PageState.FREE) == 16 * PAGE
+
+
+@pytest.mark.parametrize("constructor", ["NixlExporter", "ConnectProgress"])
+def test_writer_construction_failure_closes_private_transport(
+    memory, monkeypatch, constructor
+):
+    make = memory.parts._make_transport
+    closed = []
+
+    def record(name):
+        transport = make(name)
+        close = transport.close
+
+        def close_once():
+            close()
+            closed.append(name)
+
+        transport.close = close_once
+        return transport
+
+    def fail(_):
+        raise ValueError("could not construct writer")
+
+    monkeypatch.setattr(memory.parts, "_make_transport", record)
+    monkeypatch.setattr(f"maru_storage_service.memory_node.{constructor}", fail)
+    assert memory.reserve().status == Status.REJECTED
+    assert len(closed) == 1 and not memory.parts._pending
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_stalled_private_writer_cannot_hold_shutdown_past_its_deadline(
+    memory, monkeypatch, stop
+):
+    parts = memory.parts
+    other = dataclasses.replace(DOMAIN, instance="published")
+    assert memory.reserve(domain=other).credits
+    entered, resume = threading.Event(), threading.Event()
+    make = parts._make_transport
+
+    def stall(name):
+        entered.set()
+        assert resume.wait(5)
+        return make(name)
+
+    monkeypatch.setattr(parts, "_make_transport", stall)
+    req = ReserveRequest(memory.op(), 1, domain=DOMAIN, writer_setup_timeout_s=0.3)
+    answers = []
+    memory.ops.reserve(A, req, answers.append)
+    try:
+        assert entered.wait(2)
+        with pytest.raises(TimeoutError):
+            if stop:
+                memory.node.role.stop_workers()
+            else:
+                parts.revoke()
+        assert not parts._writers and not parts.exporter.exports()
+        assert all(not mapping.closed for mapping in parts._maps.values())
+    finally:
+        resume.set()
+    wait_until(lambda: answers)
+    assert not answers[0].credits and not parts._pending
+
+
+def test_write_wait_exception_returns_valid_grant_once(memory, caplog):
+    def fail(_):
+        raise OSError("extension unavailable")
+
+    replies = []
+    req = ReserveRequest(memory.op(), 1, domain=DOMAIN, wait_ms=1)
+    memory.ops.reserve(A, req, replies.append, write_wait=fail)
+    wait_until(lambda: replies)
+    assert len(replies) == 1 and len(replies[0].credits) == 1
+    assert state(memory, replies[0].credits[0]) == PageState.CREDITED
+    assert "extension unavailable" in caplog.text
+
+
+def test_writer_setup_logs_a_reply_error_once(memory, caplog):
+    replies = []
+
+    def done(reply):
+        replies.append(reply)
+        raise OSError("reply failed")
+
+    memory.ops.reserve(A, ReserveRequest(memory.op(), 1, domain=DOMAIN), done)
+    memory.ops._setup.shutdown(wait=True)
+    assert len(replies) == 1 and replies[0].status == Status.OK
+    assert "OSError: reply failed" in caplog.text
+    assert state(memory, replies[0].credits[0]) == PageState.CREDITED
+    assert DOMAIN in memory.parts._writers
+
+
+def test_cancel_during_writer_setup_suppresses_the_grant(memory, monkeypatch):
+    entered, resume = threading.Event(), threading.Event()
+    writer = memory.parts.writer
+
+    def slow(domain, deadline):
+        agent = writer(domain, deadline)
+        entered.set()
+        assert resume.wait(5)
+        return agent
+
+    monkeypatch.setattr(memory.parts, "writer", slow)
+    reserve = ReserveRequest(memory.op(), 2, domain=DOMAIN)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(call, memory.ops.reserve, A, reserve)
+        try:
+            assert entered.wait(5)
+            cancel = CancelRequest(
+                memory.op(), reserve_seq=reserve.op.seq, domain=DOMAIN
+            )
+            assert call(memory.ops.cancel, A, cancel).status == Status.OK
+        finally:
+            resume.set()
+        answer = first.result(5)
+    assert answer.status == Status.OK and not answer.credits
+    assert memory.node.pools.bytes_in(PageState.FREE) == 16 * PAGE
+
+
+@pytest.mark.parametrize("end", ["fence", "lost", "retired", "stop", "revoke"])
+def test_domain_ending_during_setup_never_grants_credit(memory, monkeypatch, end):
+    parts = memory.parts
+    entered, resume = threading.Event(), threading.Event()
+    make = parts._make_transport
+    built = []
+
+    def slow(name):
+        transport = make(name)
+        built.append(transport)
+        entered.set()
+        assert resume.wait(5)
+        return transport
+
+    monkeypatch.setattr(parts, "_make_transport", slow)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(memory.reserve)
+        try:
+            assert entered.wait(5)
+            assert not memory.reserve().credits and len(built) == 1
+            if end == "stop":
+                stopping = executor.submit(memory.ops.stop)
+                wait_until(lambda: DOMAIN in parts._closed_domains)
+                assert not stopping.done()
+            elif end == "revoke":
+                revoking = executor.submit(parts.revoke)
+                wait_until(lambda: parts._closed)
+                assert not revoking.done()
+            elif end == "fence":
+                fencing = executor.submit(fence, memory)
+                wait_until(lambda: DOMAIN in parts._closed_domains)
+                assert not fencing.done()
+            else:
+                getattr(memory.ops, f"peer_{end}")(A)
+            assert DOMAIN not in parts._writers
+            assert memory.node.pools.bytes_in(PageState.FREE) == 15 * PAGE
+        finally:
+            resume.set()
+        reply = first.result(5)
+        if end == "fence":
+            assert fencing.result(5).result == FenceResult.SUCCESS
+        if end == "revoke":
+            revoking.result(5)
+        if end == "stop":
+            stopping.result(5)
+    assert reply.status == Status.REJECTED and not reply.credits
+    if end in ("lost", "retired"):
+        assert A not in memory.ops._last_received
+    assert DOMAIN not in parts._writers and not built[0].agent.regs
+    assert memory.node.pools.bytes_in(PageState.FREE) == 16 * PAGE
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_private_revocation_keeps_pages_held_while_another_gpu_pings(
+    memory, monkeypatch, cleanup_fails
+):
+    other, hello = memory.connect(node_id="gpu-b")
+    assert hello.status == Status.OK
+    parts = memory.parts
+    registered, resume = threading.Event(), threading.Event()
+    revoking, finish = threading.Event(), threading.Event()
+    agent = parts._agent
+
+    def pause(domain, entry):
+        deregister = entry.transport.deregister
+
+        def delayed(registration):
+            first_attempt = not revoking.is_set()
+            revoking.set()
+            assert finish.wait(5)
+            if cleanup_fails and first_attempt:
+                raise RuntimeError("NIC busy")
+            deregister(registration)
+
+        monkeypatch.setattr(entry.transport, "deregister", delayed)
+        result = agent(domain, entry)
+        registered.set()
+        assert resume.wait(5)
+        return result
+
+    monkeypatch.setattr(parts, "_agent", pause)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(memory.reserve)
+        try:
+            assert registered.wait(5)
+            (page,) = memory.ops._domains[DOMAIN].credits.values()
+            replies = []
+
+            def request_fence():
+                memory.ops.fence_domain(
+                    A, FenceDomainRequest(memory.op(), DOMAIN), replies.append
+                )
+
+            request_fence()
+            assert not replies
+            resume.set()
+            assert revoking.wait(5)
+            assert (
+                other.call(RemoteMessageType.PING, PingRequest(), 0.5).status
+                == Status.OK
+            )
+            assert state(memory, page) == PageState.CREDITED
+            assert not memory.ops.quarantined[DOMAIN.node_id]
+            request_fence()
+            assert not replies
+        finally:
+            resume.set()
+            finish.set()
+        reply = first.result(5)
+    assert (
+        reply.status == Status.REJECTED
+        and not reply.credits
+        and reply.write_agent is None
+    )
+    expected = FenceResult.FAILURE if cleanup_fails else FenceResult.SUCCESS
+    assert [answer.result for answer in replies] == [expected, expected]
+    if cleanup_fails:
+        assert not reply.domain_fenced
+        assert fence(memory).result == FenceResult.FAILURE
+        assert state(memory, page) == PageState.QUARANTINED
+    else:
+        assert reply.domain_fenced and state(memory, page) == PageState.FREE
+
+
 def test_requests_from_another_peer_do_not_extend_a_silent_peers_ttl(
     memory, monkeypatch
 ):
@@ -430,8 +777,6 @@ def test_conflicting_done_and_unknown_for_the_same_credit_never_publish(
 
 
 def test_write_done_cannot_cross_a_fence_in_progress(memory, monkeypatch):
-    import threading
-
     (credit,) = memory.reserve().credits
     entered, release = threading.Event(), threading.Event()
     original = memory.parts.fence

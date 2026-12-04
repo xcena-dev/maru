@@ -3,7 +3,9 @@
 
 import dataclasses
 import socket
+import time
 from contextlib import ExitStack, closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -314,6 +316,58 @@ def test_agents_are_idempotent_bounded_per_gpu_node_and_connect_each_registratio
     )
     for worker in workers:
         worker.close()
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_private_writer_tracks_agent_changes_until_its_setup_deadline(
+    memory, monkeypatch, expired
+):
+    parts = memory.parts
+    now = time.monotonic()
+    monkeypatch.setattr(
+        "maru_storage_service.memory_node.time", SimpleNamespace(monotonic=lambda: now)
+    )
+    add = parts._add
+    loaded = []
+    with ExitStack() as stack:
+        records = {}
+        for name in ("keep", "one", "two", "three"):
+            worker = stack.enter_context(closing(FakeTransport(name)))
+            records[name] = AgentMetadata(name, worker.metadata())
+
+        def update(names, remove=()):
+            req = AgentsRequest(add=[records[n] for n in names], remove=list(remove))
+            assert call(memory.ops.agents, A, req).status == Status.OK
+
+        def change(transport, name, metadata):
+            nonlocal now
+            add(transport, name, metadata)
+            if transport is parts.transport:
+                return
+            loaded.append(name)
+            if name == "one":
+                update(["two"], ["one"])
+                if expired:
+                    now += 10
+            elif name == "two":
+                update(["three"], ["two"])
+
+        update(["keep", "one"])
+        monkeypatch.setattr(parts, "_add", change)
+        request = ReserveRequest(
+            memory.op(), 1, domain=DOMAIN, writer_setup_timeout_s=5
+        )
+        reply = call(memory.ops.reserve, A, request)
+        if expired:
+            assert loaded == ["keep", "one"]
+            assert (
+                reply.domain_fenced and not reply.credits and reply.write_agent is None
+            )
+            assert not parts._writers and not parts._pending
+        else:
+            assert reply.status == Status.OK and len(reply.credits) == 1
+            assert loaded == ["keep", "one", "two", "three"]
+            assert parts._writers[DOMAIN].transport.agent.peers == {"keep", "three"}
 
 
 @pytest.mark.parametrize("field", ["owner", "name", "metadata", "size"])

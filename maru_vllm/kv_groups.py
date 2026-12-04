@@ -18,9 +18,9 @@ a Mamba group keeps only the state at the chunk's last block. An MLA group
 (DeepSeek-V4.1's compressed KV and indexer keys, or Qwen3.8-Flash-Next's
 full-attention KV with the indexer's compressed keys) keeps the chunk's
 blocks, copied block by block in the layout vLLM gives them. A group vLLM
-does not prefix-cache is not stored. A model with one group keeps the bare
-chunk key; with several, each object is keyed
-``<chunk key>_c<chunk tokens>_g<group id>`` (see :func:`group_object_key`).
+does not prefix-cache is not stored. With several groups, each object is
+keyed ``<chunk key>_c<chunk tokens>_g<group id>``
+(see :func:`group_object_key`).
 """
 
 from __future__ import annotations
@@ -319,6 +319,15 @@ def _group_label(group: KVGroup) -> str:
     if group.member_specs:
         return f"{group.spec_name} of {', '.join(group.member_specs)}"
     return group.spec_name
+
+
+def single_group_object_key(
+    chunk_key: str, shard_suffix: str, chunk_tokens: int, *, node_mode: bool
+) -> str:
+    """Name a KV slice and its chunk length. The node namespace carries the length."""
+    if node_mode:
+        return chunk_key + shard_suffix
+    return f"{chunk_key}{shard_suffix}_c{chunk_tokens}"
 
 
 def group_object_key(chunk_key: str, group_id: int, chunk_tokens: int) -> str:
