@@ -17,7 +17,7 @@ flowchart LR
     W ==>|"mapped copy or direct RDMA"| K[("KV storage")]
 ```
 
-On `cxl`, `MaruHandler` calls plugins implementing `on_memory_hint` and advertising the corresponding `hint_actions`. The memory StorageService checks pool identity, registration, generation and page bounds before calling the extension. Workers announce the start of hinted loads through the same service path.
+On `cxl`, `MaruHandler` calls plugins implementing `on_memory_hint` and advertising the corresponding `hint_actions`. It checks that each range lies inside its region first, and a hint stops before a key whose range does not. The memory StorageService checks pool identity, registration, generation and page bounds before calling the extension. Workers announce the start of hinted loads through the same service path.
 
 | Action | Meaning | Payload |
 |---|---|---|

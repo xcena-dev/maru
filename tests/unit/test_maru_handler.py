@@ -567,6 +567,77 @@ class TestMaruHandlerCoverage:
 
         handler.close()
 
+    def test_batch_retrieve_keeps_refused_ranges_from_plugins(self):
+        """A plugin sees no offset/length that batch_retrieve refused (#59)."""
+        from maru_common import BatchLookupKVResponse, LookupResult
+
+        handler = _make_mock_handler()
+        seen = []
+
+        class Plugin:
+            def on_batch_retrieve(self, handler, keys, batch_resp):
+                seen.append((keys, batch_resp))
+
+        handler._plugins = [Plugin()]
+
+        owned = _make_handle(100, 8192)
+        good = LookupResult(found=True, handle=owned, kv_offset=1024, kv_length=4)
+        # Ends 4 bytes past the 8192-byte region.
+        past_end = LookupResult(found=True, handle=owned, kv_offset=8188, kv_length=8)
+        negative = LookupResult(found=True, handle=owned, kv_offset=-1024, kv_length=4)
+        unmapped = LookupResult(
+            found=True, handle=_make_handle(300, 4096), kv_offset=0, kv_length=4
+        )
+        miss = LookupResult(found=False)
+        batch_resp = BatchLookupKVResponse(
+            entries=[good, past_end, negative, unmapped, miss]
+        )
+        handler._rpc.batch_lookup_kv = MagicMock(return_value=batch_resp)
+        handler._mapper.map_region = MagicMock(side_effect=RuntimeError("mmap failed"))
+
+        keys = ["good", "past_end", "negative", "unmapped", "miss"]
+        results = handler.batch_retrieve(keys=keys)
+        assert [r is not None for r in results] == [True, False, False, False, False]
+
+        ((seen_keys, seen_resp),) = seen
+        assert seen_keys == keys
+        # Entry i still answers keys[i]; the refused ones read as misses.
+        assert seen_resp.entries[0] is good
+        assert seen_resp.entries[4] is miss
+        for entry in seen_resp.entries[1:4]:
+            assert entry == LookupResult(found=False)
+        # The server's response is not edited in place.
+        assert batch_resp.entries == [good, past_end, negative, unmapped, miss]
+
+        handler.close()
+
+    def test_batch_retrieve_gives_plugins_the_response_when_none_refused(self):
+        """No copy of the response on the common path."""
+        from maru_common import BatchLookupKVResponse, LookupResult
+
+        handler = _make_mock_handler()
+        seen = []
+
+        class Plugin:
+            def on_batch_retrieve(self, handler, keys, batch_resp):
+                seen.append(batch_resp)
+
+        handler._plugins = [Plugin()]
+        batch_resp = BatchLookupKVResponse(
+            entries=[
+                LookupResult(
+                    found=True, handle=_make_handle(100, 8192), kv_offset=0, kv_length=4
+                ),
+                LookupResult(found=False),
+            ]
+        )
+        handler._rpc.batch_lookup_kv = MagicMock(return_value=batch_resp)
+
+        handler.batch_retrieve(keys=["hit", "miss"])
+        assert seen == [batch_resp] and seen[0] is batch_resp
+
+        handler.close()
+
     # =================================================================
     # batch_store() paths
     # =================================================================
