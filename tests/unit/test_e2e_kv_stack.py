@@ -26,7 +26,7 @@ from tests.e2e.kv.stack import (
 CASE = Case(name="m/dram/tp1", model="org/model", store="dram")
 SITE = {
     "dax_path": "/dev/daxX.0",
-    "rdma_addr": "10.0.0.1",
+    "rdma_addr": "192.0.2.10",
     "key_file": "/keys/k",
 }
 
@@ -125,12 +125,12 @@ def test_plan_remote_has_memory_node(tmp_path):
     assert mem.env["CUDA_VISIBLE_DEVICES"] == ""
     assert mem.ready.kind == "log" and mem.ready.target == "serving memory node"
     mconf = _config(plan, mem)
-    assert mconf["remote_server"]["listen"] == "10.0.0.1:16000"
+    assert mconf["remote_server"]["listen"] == "192.0.2.10:16000"
     assert mconf["tiers"][0]["store"] == "local_cxl"
     assert mconf["tiers"][0]["dax_path"] == "/dev/daxX.0"
     gconf = _config(plan, _launch(plan, "gpu-storage"))
     assert gconf["tiers"][0]["store"] == "remote"
-    assert gconf["tiers"][0]["url"] == "10.0.0.1:16000"
+    assert gconf["tiers"][0]["url"] == "192.0.2.10:16000"
     assert gconf["tiers"][0]["staging_max_bytes"] == "4GiB"
 
 
