@@ -30,6 +30,8 @@ from .storage_types import (
 )
 
 REMOTE_WIRE_VERSION = 1
+# Before the key proof carried frame_version, both endpoints used frame version 1.
+LEGACY_FRAME_VERSION = 1
 DEFAULT_WRITER_SETUP_TIMEOUT_S = 30.0
 
 
@@ -65,7 +67,7 @@ class TransferEnd(StrEnum):
 
 @unique
 class HelloRefusal(StrEnum):
-    """Why a HELLO was refused (BUSY: not_ready, server_epoch; else REJECTED)."""
+    """Optional reason for a refused HELLO; BUSY can also arrive without one."""
 
     VERSION = "version"
     SERVER_EPOCH = "server_epoch"
