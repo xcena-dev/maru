@@ -41,6 +41,7 @@ from tests.unit.vllm_connector_helpers import (
     make_flash_attn_metadata,
     make_scheduler,
     make_worker,
+    namespace_suffix,
     node_extra,
     tp_model_config,
 )
@@ -435,14 +436,17 @@ def fake_vllm_config(
 
 def test_scheduler_checks_every_slice_of_the_engine():
     connector = MaruKVConnector(fake_vllm_config(2, 8), KVConnectorRole.SCHEDULER)
-    assert connector._scheduler._shard_suffixes == ("_h0-4", "_h4-8")
+    ns = namespace_suffix(connector._scheduler)
+    assert connector._scheduler._shard_suffixes == (ns + "_h0-4", ns + "_h4-8")
 
 
 def test_scheduler_checks_a_replicated_slice_once():
     connector = MaruKVConnector(
         fake_vllm_config(4, 1, use_mla=True), KVConnectorRole.SCHEDULER
     )
-    assert connector._scheduler._shard_suffixes == ("",)
+    assert connector._scheduler._shard_suffixes == (
+        namespace_suffix(connector._scheduler),
+    )
 
 
 def test_worker_takes_mla_from_the_model_config():
@@ -489,7 +493,8 @@ def test_single_group_keys_name_the_aligned_chunk_length():
     scheduler = MaruKVConnector(config, KVConnectorRole.SCHEDULER)._scheduler
     tokens = list(range(8))
     meta = MaruReqMeta("r", tokens, [0, 1], is_store=True)
-    expected = cxl_object_keys(tokens, 8)
+    expected = cxl_object_keys(tokens, 8, namespace_suffix(worker))
+    assert namespace_suffix(worker) == namespace_suffix(scheduler)
     assert worker._slice_chunk_keys(meta) == expected
     scheduler._handler = FirstWinsServer().handler()
     assert scheduler._count_matched_chunks(tokens) == 0

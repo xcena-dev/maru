@@ -891,33 +891,23 @@ def _tensor_parallel_defaults(extra: dict[str, Any], tp_size: int) -> dict[str, 
     return {**extra, knob: True}
 
 
-def _namespace_digest(
-    extra: dict[str, Any],
-    config: Any,
-    kv_groups: Sequence[KVGroup],
-    storage: str | None,
-) -> str:
-    """The namespace engines share KV under: the caller's namespace bound to
-    the engine geometry, the storage it goes to (a backend, or maru_node),
-    the quantization vLLM runs, and above TP=1 or with several KV cache
-    groups those too."""
+def _model_identity(config: Any) -> dict[str, Any]:
+    """What makes two engines compute the same KV for the same tokens: the
+    model config (without where the node keeps the weights), its revision,
+    the dtypes the weights and the KV cache run in, and the quantization."""
     model = config.model_config
-    tp_size = int(getattr(config.parallel_config, "tensor_parallel_size", 1) or 1)
-    model_config = {
-        k: v
-        for k, v in model.hf_config.to_dict().items()
-        if k not in _NODE_LOCAL_CONFIG_FIELDS
-    }
+    hf_config = getattr(model, "hf_config", None)
+    to_dict = getattr(hf_config, "to_dict", None)
+    model_config = (
+        {k: v for k, v in to_dict().items() if k not in _NODE_LOCAL_CONFIG_FIELDS}
+        if callable(to_dict)
+        else {}
+    )
     identity = {
-        "namespace": extra["maru_cache_namespace"],
-        "storage_backend": storage,
         "revision": getattr(model, "revision", None),
         "model_config": model_config,
-        "dtype": str(model.dtype),
-        "kv_dtype": config.cache_config.cache_dtype,
-        "block_size": config.cache_config.block_size,
-        "chunk_tokens": extra.get("maru_kv_chunk_tokens", DEFAULT_KV_CHUNK_TOKENS),
-        "format": "maru-KV_2LTD-v1",
+        "dtype": str(getattr(model, "dtype", None)),
+        "kv_dtype": getattr(config.cache_config, "cache_dtype", None),
     }
     # The method vLLM runs the weights with and its settings, which hf_config
     # does not name when it quantizes them at load (--quantization fp8,
@@ -933,19 +923,78 @@ def _namespace_digest(
             and not isinstance(quantization_config, type)
             else quantization_config
         )
+    return identity
+
+
+def _digest(identity: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, default=str).encode()
+    ).hexdigest()
+
+
+def _namespace_digest(
+    extra: dict[str, Any],
+    config: Any,
+    kv_groups: Sequence[KVGroup],
+    storage: str | None,
+) -> str:
+    """The namespace engines share KV under: the caller's namespace bound to
+    the engine geometry, the storage it goes to (a backend, or maru_node),
+    the quantization vLLM runs, and above TP=1 or with several KV cache
+    groups those too."""
+    tp_size = int(getattr(config.parallel_config, "tensor_parallel_size", 1) or 1)
+    identity = {
+        "namespace": extra["maru_cache_namespace"],
+        "storage_backend": storage,
+        **_model_identity(config),
+        "block_size": config.cache_config.block_size,
+        "chunk_tokens": extra.get("maru_kv_chunk_tokens", DEFAULT_KV_CHUNK_TOKENS),
+        "format": "maru-KV_2LTD-v1",
+    }
     if tp_size > 1:
         identity["tensor_parallel_size"] = tp_size
     if len(kv_groups) > 1:
         identity["kv_groups"] = [asdict(group) for group in kv_groups]
-    digest = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, default=str).encode()
-    ).hexdigest()
+    digest = _digest(identity)
     logger.info(
         "Maru cache namespace %s (from %r); engines share KV only with the same value",
         digest[:16],
         extra["maru_cache_namespace"],
     )
     return digest
+
+
+def _cxl_namespace(extra: dict[str, Any], config: Any) -> str:
+    """The namespace engines share KV under on the cxl backend.
+
+    MaruServer keeps one key space for every engine on it, and a chunk key
+    hashes only the prompt's tokens, so engines that compute other KV for the
+    same tokens must name it apart: another model or weights, revision,
+    dtype, KV cache dtype or quantization. The weights are named by
+    ``maru_cache_namespace`` when it is set, else by the model vLLM serves
+    (its name or path). The TP size is left out, so that engines with other
+    TP sizes still share the KV heads they both hold, and so are the block
+    size and the chunk length: the objects lay KV out token by token (an MLA
+    group's key names its block size) and the key names the chunk length.
+    """
+    model = config.model_config
+    identity = {
+        "weights": extra.get("maru_cache_namespace") or getattr(model, "model", None),
+        "storage_backend": "cxl",
+        **_model_identity(config),
+    }
+    digest = _digest(identity)
+    logger.info(
+        "Maru cxl namespace %s (weights %r); engines share KV only with the same value",
+        digest[:16],
+        identity["weights"],
+    )
+    return digest
+
+
+def _cxl_key_suffix(namespace: str | None) -> str:
+    """The part of a cxl object key that names the engine's namespace."""
+    return f"_m{namespace[:16]}" if namespace else ""
 
 
 def _node_engine_config(
@@ -1985,12 +2034,16 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             extra = _node_engine_config(extra, vllm_config, self._kv_groups)
         else:
             _validate_cxl_parallelism(getattr(vllm_config, "parallel_config", None))
+            extra = {
+                **extra,
+                "maru_cache_namespace": _cxl_namespace(extra, vllm_config),
+            }
         tp_size, total_kv_heads = _tp_geometry(vllm_config)
         if tp_size > 1:
             extra = _tensor_parallel_defaults(extra, tp_size)
-        # Only a namespace-bound backend above TP=1 has a scheduler in another
-        # process than the model (take_worker_namespace).
-        self._namespace_handshake = (node) and tp_size > 1
+        # Above TP=1 the scheduler runs in another process than the model, and
+        # can compute another namespace (take_worker_namespace).
+        self._namespace_handshake = tp_size > 1
         attention_by_rank = _names_attention_by_rank(
             self._kv_groups, tp_size, total_kv_heads
         )
@@ -2055,7 +2108,11 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                 self._kv_chunk_tokens = chunk_tokens
 
         dspark = _speculative_method(vllm_config) == DSPARK_METHOD
-        layout_suffix = _dspark_layout_suffix(self._kv_groups) if dspark else ""
+        # The node keeps each namespace apart itself; MaruServer of the cxl
+        # backend keeps one key space, so its keys name the namespace.
+        layout_suffix = (
+            "" if node else _cxl_key_suffix(extra["maru_cache_namespace"])
+        ) + (_dspark_layout_suffix(self._kv_groups) if dspark else "")
         self._scheduler: MaruSchedulerConnector | None
         self._worker: MaruWorkerConnector | None
         if role == KVConnectorRole.SCHEDULER:
@@ -2399,8 +2456,8 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         return self._worker.take_failed_load_blocks()
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
-        """The worker's namespace and transfer modes, for the scheduler, on
-        maru_node above TP=1; None elsewhere.
+        """The worker's namespace and transfer modes, for the scheduler,
+        above TP=1; None at TP=1.
 
         vLLM collects it from every worker after their KV caches are
         registered and hands it to ``set_xfer_handshake_metadata`` before the
@@ -2417,7 +2474,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
         """Look keys up in the namespace the workers store in, and check
-        their transfer modes (maru_node above TP=1)."""
+        their transfer modes (above TP=1)."""
         if self._scheduler is not None and self._namespace_handshake:
             self._scheduler.take_worker_namespace(metadata)
 
@@ -2749,8 +2806,6 @@ class MaruSchedulerConnector:
             for m in metadata.values()
             if isinstance(m, MaruHandshakeMetadata)
         }
-        if not self._node_mode:
-            return
         if not namespaces:
             if metadata:
                 # vLLM's MultiConnector passes on one connector's metadata.
@@ -2768,14 +2823,18 @@ class MaruSchedulerConnector:
                 f"({', '.join(sorted(namespaces))})"
             )
         (namespace,) = namespaces
-        if namespace == self._extra_config.get("maru_cache_namespace"):
+        ours = self._extra_config.get("maru_cache_namespace")
+        if namespace == ours:
             return
         logger.info(
             "Maru cache namespace %s taken from the workers (the scheduler's "
             "was %s: the model changed its config where the workers loaded it)",
             namespace[:16],
-            str(self._extra_config.get("maru_cache_namespace"))[:16],
+            str(ours)[:16],
         )
+        if not self._node_mode:
+            self._take_cxl_namespace(namespace, ours)
+            return
         # Under the lock: an arrival hint creating a handler sees either the
         # old namespace and handler, which go here, or the new namespace
         with self._handler_lock:
@@ -2796,6 +2855,30 @@ class MaruSchedulerConnector:
                 logger.warning("Maru: could not close the scheduler handler: %s", e)
         # Still starting up: the node answered moments ago
         self.connect_node(_NODE_SESSION_WAIT_S)
+
+    def _take_cxl_namespace(self, namespace: str, ours: str | None) -> None:
+        """Name the workers' namespace in the keys the scheduler looks up.
+
+        On the cxl backend the namespace is part of every object key, at the
+        start of each slice and state suffix (``_cxl_key_suffix``); the
+        handler is not bound to it and stays open.
+        """
+        old, new = _cxl_key_suffix(ours), _cxl_key_suffix(namespace)
+
+        def renamed(suffix: str) -> str:
+            if old and suffix.startswith(old):
+                return new + suffix[len(old) :]
+            return new + suffix
+
+        with self._handler_lock:
+            self._extra_config = {
+                **self._extra_config,
+                "maru_cache_namespace": namespace,
+            }
+            self._shard_suffixes = tuple(renamed(s) for s in self._shard_suffixes)
+            self._state_suffixes = tuple(renamed(s) for s in self._state_suffixes)
+            self._known_keys.clear()
+            self._clear_pass_lookups()
 
     def _chunk_exists_key(self, base_key: str) -> str:
         """Key whose presence means a chunk is fully stored across layers.
@@ -7942,17 +8025,16 @@ class MaruWorkerConnector:
         return failed
 
     def handshake_metadata(self) -> MaruHandshakeMetadata | None:
-        """The namespace and transfer modes this node worker uses.
-
-        The cxl backend has no namespace, and sends nothing.
-        """
-        if self._node_mode:
-            return MaruHandshakeMetadata(
-                self._extra_config["maru_cache_namespace"],
-                async_load=self._async_load,
-                async_store=self._write_behind,
-            )
-        return None
+        """The namespace and transfer modes this worker uses; None from a
+        worker built without a namespace."""
+        namespace = self._extra_config.get("maru_cache_namespace")
+        if not namespace:
+            return None
+        return MaruHandshakeMetadata(
+            namespace,
+            async_load=self._async_load,
+            async_store=self._write_behind,
+        )
 
     def _load_sync(
         self,
