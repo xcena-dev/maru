@@ -1636,12 +1636,31 @@ class MaruClient:
             self.config.read_hints and info and HINT_CAPABILITY in info.capabilities
         )
 
+    @property
+    def batch_hints_enabled(self):
+        """Whether this worker hints each retrieve it READs.
+
+        A worker hints the ranges of each retrieve (a READ batch) with read
+        hints on, and also with read promotes on: a worker that promotes a
+        request its scheduler hinted tells the memory side, batch by batch,
+        how far its READs have come.
+        """
+        info = self.attach_info
+        return bool(
+            self.role == SessionRole.WORKER
+            and (self.config.read_hints or self.config.read_promotes)
+            and info
+            and HINT_CAPABILITY in info.capabilities
+        )
+
     def hint_read(self, request_id, keys, route_key=None):
         if self.read_hints_enabled and not self._stopped.is_set():
             self._hints.hint(request_id, keys)
 
     def end_read_hint(self, request_id):
-        if self.config.read_hints and not self._stopped.is_set():
+        if (
+            self.config.read_hints or self.config.read_promotes
+        ) and not self._stopped.is_set():
             self._hints.end(request_id)
 
     def promote_read(self, request_id, route_key=None):
@@ -1716,12 +1735,13 @@ class MaruClient:
             return pending
         self._ensure()
         try:
-            if self.read_hints_enabled and self.role == SessionRole.WORKER:
+            if self.batch_hints_enabled and not self._stopped.is_set():
                 pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
-                self.hint_read(pending.hint_id, keys)
             for i in range(0, len(keys), MAX_BATCH):
                 pending._chunks.append(
-                    self._start_chunk(keys[i : i + MAX_BATCH], generation)
+                    self._start_chunk(
+                        keys[i : i + MAX_BATCH], generation, pending.hint_id
+                    )
                 )
         except BaseException:
             try:
@@ -1731,7 +1751,7 @@ class MaruClient:
             raise
         return pending
 
-    def _start_chunk(self, keys, generation):
+    def _start_chunk(self, keys, generation, hint_id=""):
         server = self._server
         if not keys or server is None or not self.storage_connected:
             self._count("retrieve_unavailable", len(keys))
@@ -1777,6 +1797,13 @@ class MaruClient:
                         self._take_outcome(server, key, outcome, epoch, node_epoch)
                     )
             if batch:
+                if hint_id:
+                    # The READ batch's ranges, in read order, before its READs
+                    self._hints.hint_ranges(
+                        hint_id,
+                        [("node", [outcomes[i].location for i in chunk.remote])],
+                        append=True,
+                    )
                 self._rdma.post_reads(batch)
         except BaseException:
             self._drop_chunks([chunk])

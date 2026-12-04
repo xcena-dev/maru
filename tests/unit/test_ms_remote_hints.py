@@ -947,3 +947,111 @@ def test_slow_read_hint_keeps_control_and_the_run_alive(
     finally:
         release.set()
         drain(w, scheduler)
+
+
+@pytest.mark.parametrize("option", ["read_hints", "read_promotes"])
+def test_a_worker_hints_each_read_batch_before_its_reads(world, option):
+    w = world()
+    c = w.client(**{option: True})
+    handles = put(c)
+    assert read(c, ["k2", "k0"]) == [b"\x03" * PAGE, b"\x01" * PAGE]
+    assert read(c, ["k1"]) == [b"\x02" * PAGE]
+    drain(w, c)
+    got = actions(w)
+    assert [(a, n) for a, _, n in got] == [
+        ("read_hint", 2),
+        ("read_hint_end", 0),
+        ("read_hint", 1),
+        ("read_hint_end", 0),
+    ]
+    assert got[0][1] == got[1][1] != got[2][1] == got[3][1]
+    assert [r["offset"] for r in w.ext.hints[0][2]] == [
+        handles[i].location.offset for i in (2, 0)
+    ]
+
+
+def test_a_read_batch_is_hinted_apart_from_the_request_it_belongs_to(world):
+    w = world()
+    c = w.client(read_promotes=True)
+    put(c)
+    scheduler = w.client(metadata_only=True, read_hints=True)
+    scheduler.hint_read("r", ["k0", "k1", "k2"])
+    wait_until(lambda: w.ext.hints)
+    c.promote_read("r")
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    scheduler.end_read_hint("r")
+    drain(w, scheduler, c)
+    got = actions(w)
+    assert [(a, n) for a, _, n in got if a == "read_hint"] == [
+        ("read_hint", 3),
+        ("read_hint", 1),
+    ]
+    request = got[0][1]
+    batch = next(r for a, r, n in got if a == "read_hint" and r != request)
+    assert ("read_promote", request, 0) in got
+    assert ("read_hint_end", batch, 0) in got
+
+
+def test_a_worker_without_read_hints_or_promotes_hints_no_batch(world):
+    w = world()
+    c = w.client()
+    put(c, ["k0"])
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    drain(w, c)
+    assert not w.ext.hints
+
+
+class WriteEndExtension(Extension):
+    hint_actions = (*tuple(HintAction), "write_hint_end")
+
+
+def test_a_write_hint_ends_after_the_writes_it_named(world):
+    w = world(WriteEndExtension(), write_hints=True, write_wait_ms=0)
+    c = w.client()
+    handles = put(c, ["k0", "k1"])
+    wait_until(lambda: any(a[0] == "write_hint_end" for a in actions(w)))
+    got = actions(w)
+    hinted = [r for a, r, _ in got if a == "write_hint"]
+    ends = [(r, n) for a, r, n in got if a == "write_hint_end"]
+    assert ends and all(n == 0 for _, n in ends)  # an end has no ranges
+    assert {r for r, _ in ends} <= set(hinted)
+    for request, _ in ends:
+        assert got.index(("write_hint_end", request, 0)) > next(
+            i for i, a in enumerate(got) if a[:2] == ("write_hint", request)
+        )
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    # Written pages are forgotten; credits still at hand stay hinted
+    kept = {p for pages in w.env.node.role._write_hinted.values() for p in pages}
+    assert not kept & {h.location for h in handles}
+
+
+def test_write_hint_ends_go_only_to_an_extension_that_takes_them(world):
+    w = world(write_hints=True, write_wait_ms=0)
+    c = w.client()
+    put(c, ["k0", "k1"])
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    assert not any(a[0] == "write_hint_end" for a in actions(w))
+    assert not w.env.node.role.write_ends
+
+
+def test_the_write_hinted_pages_a_connection_keeps_are_bounded(monkeypatch):
+    from maru_storage_service.memory import service as memory_service
+
+    monkeypatch.setattr(memory_service, "MAX_WRITE_HINTED_PAGES", 2)
+    node = memory_service.MemoryNode()
+    node.extension = WriteEndExtension()
+    node.write_ends = True
+    node.run = SimpleNamespace(node_epoch="e")
+    node._ranges = lambda credits: []
+    request = SimpleNamespace(
+        hint=HintAction.WRITE_HINT, op=SimpleNamespace(origin="o", seq=1), wait_ms=0
+    )
+    node.reserve_hint(7, request, ["a", "b", "c"])
+    assert list(node._write_hinted[7]) == ["b", "c"]
+    node.write_end(7, [SimpleNamespace(location=p) for p in ("a", "b", "c")])
+    assert [(m["action"], m["request"]) for _, m, _ in node.extension.hints] == [
+        ("write_hint", "o:1"),
+        ("write_hint_end", "o:1"),
+    ]
+    node.connection_closed(7)
+    assert 7 not in node._write_hinted
