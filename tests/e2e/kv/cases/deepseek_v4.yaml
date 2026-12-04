@@ -1,0 +1,57 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 XCENA Inc.
+# DeepSeek-V4.1-Flash: sliding-window MLA + compressed MLA latent and indexer
+# cache. See tests/e2e/kv/README.md for the fields.
+#
+# Batch invariant mode does not cover its sparse MLA, and its output differs
+# from run to run even without a cache, so the KV byte comparison judges it.
+# vLLM 0.33.0 defaults: model runner V2 and SWA bounded replay, so Maru stores
+# the MLA group only and vLLM recomputes the windows after a hit.
+cases:
+  - name: deepseek-v4.1-flash
+    model: deepseek-ai/DeepSeek-V4.1-Flash-1017
+    store: dram
+    tp: 4
+    batch_invariant: false
+    vllm_args: ["--max-model-len", "16384", "--gpu-memory-utilization", "0.93",
+                "--max-num-seqs", "4"]
+    kv_extra: {maru_async_load: true}
+    gpu_storage: {page_size: 1MiB}
+    memory_storage: {page_size: 1MiB}
+    matrix: {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [4]}
+    cells:
+      "*":
+        vllm_args: ["--enable-expert-parallel", "--language-model-only"]
+      "dram/tp4":
+        expect_corrupt_detected:
+          {'kv:lsb': [bytes], 'kv:msb': [bytes], 'kv:zero': [bytes], 'kv:swap': [bytes]}
+
+  # One setting changed at a time on node dram. These extend the case above
+  # (store dram, tp 4), not its matrix cells.
+  - name: deepseek-v4.1-flash/dram/tp4/dspark
+    extends: deepseek-v4.1-flash
+    vllm_args: ["--enable-expert-parallel", "--language-model-only",
+                "--speculative-config", '{"method": "dspark", "num_speculative_tokens": 5}']
+
+  - name: deepseek-v4.1-flash/dram/tp4/no-bounded-replay
+    extends: deepseek-v4.1-flash
+    vllm_args: ["--enable-expert-parallel", "--language-model-only",
+                "--no-swa-bounded-replay"]
+
+  - name: deepseek-v4.1-flash/dram/tp4/layerwise
+    extends: deepseek-v4.1-flash
+    vllm_args: ["--enable-expert-parallel", "--language-model-only"]
+    kv_extra: {maru_use_layerwise: true}
+
+  - name: deepseek-v4.1-flash/dram/tp4/no-ep
+    extends: deepseek-v4.1-flash
+    vllm_args: ["--language-model-only"]
+
+  - name: deepseek-v4.1-flash/dram/tp4/runner-v1
+    extends: deepseek-v4.1-flash
+    vllm_args: ["--enable-expert-parallel", "--language-model-only"]
+    env: {VLLM_USE_V2_MODEL_RUNNER: "0"}
+
+  - name: deepseek-v4.1-flash/dram/tp4/vision
+    extends: deepseek-v4.1-flash
+    vllm_args: ["--enable-expert-parallel"]
