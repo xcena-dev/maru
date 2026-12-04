@@ -2,10 +2,8 @@
 # Copyright 2026 XCENA Inc.
 """ServerClient: the node session with MaruServer.
 
-Ops whose result is unknown are resent with the same op. On EPOCH a HANDSHAKE
-tells an expired session, reopened with the same node_epoch, from a MaruServer
-restart or a run MaruServer ended; after those the session is lost for good
-and the run is over.
+Unknown ops are resent within their run. A conditional NODE_OPEN renews an
+expired session while MaruServer still holds that run.
 """
 
 import dataclasses
@@ -23,6 +21,7 @@ from maru_common.protocol import (
     CommitRequest,
     CommitResponse,
     HandshakeRequest,
+    HandshakeResponse,
     MessageType,
     NodeCloseRequest,
     NodeCloseResponse,
@@ -42,7 +41,7 @@ from maru_common.serializer import MessageDecodeError
 from maru_common.storage_types import (
     EPOCH_SEQ_MAX,
     MAX_BATCH,
-    MS_PROTOCOL,
+    NODE_OPEN_PROTOCOL,
     CloseMode,
     ExitCause,
     KeyLocation,
@@ -83,7 +82,6 @@ class ServerClient:
         self.node_id = node_id
         self.node_epoch = node_epoch
         self.host_boot_id = host_boot_id or read_host_boot_id()
-        # The legacy HANDSHAKE tells an expired session from a restart
         self._rpc = MsRpcClient(
             url,
             timeout_s=rpc_timeout_s,
@@ -112,25 +110,67 @@ class ServerClient:
 
     # ---------------------------------------------------------------- session
 
+    def observe_run(self) -> HandshakeResponse:
+        hello = self._startup_call(
+            MessageType.HANDSHAKE, HandshakeRequest(node_id=self.node_id)
+        )
+        if not hello.success or not hello.server_epoch:
+            raise NodeOpenError(f"{self.url} is not a --backend node server")
+        if NODE_OPEN_PROTOCOL not in hello.capabilities:
+            raise NodeOpenError(f"{self.url} does not support {NODE_OPEN_PROTOCOL}")
+        return hello
+
     def open(
         self,
         pools: list[PoolInfo],
         rm_domains: list[RmDomain] | None = None,
         capabilities: list[str] | None = None,
+        *,
+        observed: HandshakeResponse | None = None,
     ) -> NodeOpenResponse:
         """NODE_OPEN until answered; NodeOpenError if refused."""
+        observed = observed or self.observe_run()
         request = NodeOpenRequest(
             node_id=self.node_id,
             node_epoch=self.node_epoch,
             host_boot_id=self.host_boot_id,
-            protocol=MS_PROTOCOL,
+            protocol=NODE_OPEN_PROTOCOL,
+            renew=False,
+            expected_server_epoch=observed.server_epoch,
+            expected_node_epoch=observed.node_epoch or "",
             capabilities=list(capabilities or []),
             pools=list(pools),
             rm_domains=list(rm_domains or []),
             pid_ns=process_identity()[3],
         )
-        self._open_request = request
-        response = self._open_until_answered(request)
+        while True:
+            self._open_request = request
+            response = self._startup_call(MessageType.NODE_OPEN, request)
+            if response.status != Status.EPOCH:
+                break
+            fresh = self.observe_run()
+            # A restarted server can accept this initial open only while the
+            # node is unclaimed. Never adopt a competing run's epoch on retry.
+            if fresh.server_epoch == request.expected_server_epoch or fresh.node_epoch:
+                break
+            request = dataclasses.replace(
+                request,
+                expected_server_epoch=fresh.server_epoch,
+                expected_node_epoch="",
+            )
+        if response.status != Status.OK:
+            raise NodeOpenError(
+                f"MaruServer refused NODE_OPEN: {response.status} {response.error}"
+            )
+        if response.server_epoch != request.expected_server_epoch:
+            raise NodeOpenError("server_epoch changed during NODE_OPEN")
+        if not 0 <= response.epoch_seq <= EPOCH_SEQ_MAX:
+            raise NodeOpenError(f"epoch_seq {response.epoch_seq} is out of range")
+        if response.heartbeat_s <= 0 or response.session_ttl_s <= 0:
+            raise NodeOpenError(
+                f"heartbeat_s {response.heartbeat_s} and session_ttl_s "
+                f"{response.session_ttl_s} must be positive"
+            )
         with self._renew_lock:
             self._take_session(response)
         logger.info(
@@ -156,54 +196,22 @@ class ServerClient:
             cursor = answer.next_cursor
         return items
 
-    def _open_until_answered(self, request: NodeOpenRequest) -> NodeOpenResponse:
+    def _startup_call(self, code, request):
         pause = RESEND_PAUSE_S
-        while True:
-            if self._stop.is_set():
-                raise ServerStopped("stopped before the node session opened")
+        while not self._stop.is_set():
             try:
-                response: NodeOpenResponse = self._rpc.call(
-                    MessageType.NODE_OPEN, request
-                )
+                response = self._rpc.call(code, request)
+                if code != MessageType.NODE_OPEN or response.status != Status.BUSY:
+                    return response
             except RpcUnknownError as e:
-                if (
-                    isinstance(e.__cause__, MessageDecodeError)
-                    and self._is_cxl_server()
-                ):
+                if isinstance(e.__cause__, MessageDecodeError):
                     raise NodeOpenError(
-                        f"{self.url} is not a --backend node server"
+                        f"incompatible {code.name} reply from {self.url}"
                     ) from e
-                logger.warning("NODE_OPEN to %s: %s; trying again", self.url, e)
-                self._stop.wait(pause)
-                pause = min(pause * 2, RESEND_PAUSE_MAX_S)
-                continue
-            if response.status == Status.BUSY:
-                self._stop.wait(pause)
-                pause = min(pause * 2, RESEND_PAUSE_MAX_S)
-                continue
-            if response.status != Status.OK:
-                raise NodeOpenError(
-                    f"MaruServer refused NODE_OPEN: {response.status} {response.error}"
-                )
-            if not 0 <= response.epoch_seq <= EPOCH_SEQ_MAX:
-                raise NodeOpenError(f"epoch_seq {response.epoch_seq} is out of range")
-            if response.heartbeat_s <= 0 or response.session_ttl_s <= 0:
-                raise NodeOpenError(
-                    f"heartbeat_s {response.heartbeat_s} and session_ttl_s "
-                    f"{response.session_ttl_s} must be positive"
-                )
-            return response
-
-    def _is_cxl_server(self) -> bool:
-        try:
-            hello = self._rpc.call(MessageType.HANDSHAKE, HandshakeRequest())
-        except RpcUnknownError:
-            return False
-        return (
-            hello.success
-            and hello.rm_address is not None
-            and hello.server_epoch is None
-        )
+                logger.warning("%s to %s: %s; trying again", code.name, self.url, e)
+            self._stop.wait(pause)
+            pause = min(pause * 2, RESEND_PAUSE_MAX_S)
+        raise ServerStopped("stopped before the node session opened")
 
     def _take_session(self, response: NodeOpenResponse) -> None:
         """Caller holds _renew_lock."""
@@ -332,31 +340,20 @@ class ServerClient:
                 return False
             if self.session != failed_session:
                 return True
-            try:
-                hello = self._rpc.call(MessageType.HANDSHAKE, HandshakeRequest())
-            except RpcUnknownError as e:
-                logger.warning("HANDSHAKE after EPOCH: %s", e)
-                return None
-            if hello.server_epoch != self.server_epoch:
-                self.lost_reason = (
-                    f"MaruServer restarted (server epoch {self.server_epoch} -> "
-                    f"{hello.server_epoch})"
-                )
-                return False
             assert self._open_request is not None
+            request = dataclasses.replace(
+                self._open_request, renew=True, expected_node_epoch=self.node_epoch
+            )
             try:
-                response = self._rpc.call(MessageType.NODE_OPEN, self._open_request)
+                response = self._rpc.call(MessageType.NODE_OPEN, request)
             except RpcUnknownError as e:
                 logger.warning("renewing the node session: %s", e)
                 return None
             if response.status == Status.BUSY:
                 return None
-            if (
-                response.status == Status.OK
-                and response.server_epoch != self.server_epoch
+            if response.server_epoch != self.server_epoch and (
+                response.server_epoch or response.status == Status.OK
             ):
-                # Restarted after the HANDSHAKE: that open made a run there
-                # that the next run's NODE_OPEN ends
                 self.lost_reason = (
                     f"MaruServer restarted (server epoch {self.server_epoch} -> "
                     f"{response.server_epoch})"
@@ -500,7 +497,7 @@ class ServerClient:
             if self._stop.is_set():
                 raise ServerStopped(f"{msg_type.name} op {seq} left unresolved")
             if attempt:
-                # may wait while _renew holds the lock across its two RPCs
+                # may wait while _renew holds the lock during NODE_OPEN
                 with self._renew_lock:
                     session = self.session
                 if self.epoch_lost:

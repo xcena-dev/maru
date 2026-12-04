@@ -362,6 +362,13 @@ def capture_float32(buf: Any) -> torch.Tensor:
     return torch.frombuffer(bytes(buf), dtype=torch.float32).clone()
 
 
+def cxl_object_keys(token_ids: list[int], chunk_tokens: int) -> list[str]:
+    """Expected single-group CXL object keys for a worker holding every head."""
+    from maru_vllm.connector import _chunk_keys
+
+    return [f"{key}_c{chunk_tokens}" for key in _chunk_keys(token_ids, chunk_tokens)]
+
+
 def attach_capturing_handler(
     worker: MaruWorkerConnector,
     capture: Callable[[Any], Any] = capture_bytes,

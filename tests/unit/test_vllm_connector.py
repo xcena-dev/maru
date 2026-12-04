@@ -32,9 +32,11 @@ from maru_vllm.connector import (
 )
 from tests.unit.vllm_connector_helpers import (
     FailingSyncStream,
+    FirstWinsServer,
     attach_capturing_handler,
     capture_float32,
     cuda_error,
+    cxl_object_keys,
     fake_cached_reqs,
     fake_new_request_data,
     fake_scheduler_output,
@@ -252,6 +254,32 @@ class TestChunkKeys:
         # Chunk 1's key should differ from chunking just tokens[256:512]
         keys_second_only = _chunk_keys(tokens[256:], chunk_tokens=256)
         assert keys[1] != keys_second_only[0]
+
+
+@pytest.mark.parametrize("layerwise", [False, True], ids=["packed", "layerwise"])
+def test_shared_cxl_pool_matches_only_the_writers_chunk_length(layerwise):
+    server = FirstWinsServer()
+    config = {"maru_use_layerwise": layerwise, "maru_async_store": False}
+    tokens = list(range(129))
+    writer = make_worker(16, 64, config)
+    writer._handler = server.handler()
+    writer._num_layers = 1
+    kv = torch.arange(2 * 9 * 16, dtype=torch.float32).reshape(2, 9, 16, 1)
+    meta = store_metadata(
+        token_ids=tokens, block_ids=list(range(9)), num_scheduled_tokens=len(tokens)
+    )
+    writer.save_kv_layer(
+        "model.layers.0.self_attn", kv, make_flash_attn_metadata(), meta
+    )
+    writer.shutdown()
+
+    request = SimpleNamespace(request_id="read", prompt_token_ids=tokens)
+    for chunk_tokens, expected_hit in [(64, 128), (128, 0)]:
+        reader = make_scheduler(16, chunk_tokens, config)
+        reader._handler = server.handler()
+        matched, _ = reader.get_num_new_matched_tokens(request, 0)
+        reader.shutdown()
+        assert matched == expected_hit
 
 
 # =============================================================================
@@ -1132,7 +1160,7 @@ class TestCountMatchedChunks:
     def test_local_cache_avoids_rpc(self):
         sched = self._make_scheduler(chunk_tokens=256)
         token_ids = list(range(256))  # 1 chunk
-        keys = _chunk_keys(token_ids, 256)
+        keys = cxl_object_keys(token_ids, 256)
         # Packed default: the chunk's own key is the completion marker.
         sched._known_keys.add(sched._chunk_exists_key(keys[0]))
 
@@ -1230,7 +1258,7 @@ class TestChunkedPrefillFragmentedStore:
             num_scheduled_tokens=self.PROMPT,
             num_computed_tokens=0,
         )
-        return worker, stored, metadata, _chunk_keys(token_ids, self.CHUNK)
+        return worker, stored, metadata, cxl_object_keys(token_ids, self.CHUNK)
 
     def test_dspark_draft_layer_is_added_after_the_forward(self):
         """With DSpark the target's layer is stored from its save_kv_layer
@@ -1317,7 +1345,7 @@ class TestChunkedPrefillFragmentedStore:
         worker.save_kv_layer(target, kv, make_flash_attn_metadata(), metadata)
         worker.wait_for_save(metadata)
 
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert set(stored) == {f"{key}_L0" for key in chunk_keys}
 
     @pytest.mark.parametrize("layout", ["legacy", "vllm023"])
@@ -1336,7 +1364,7 @@ class TestChunkedPrefillFragmentedStore:
             layout,
         )
 
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert len(chunk_keys) == 8
         for ci, base_key in enumerate(chunk_keys):
             data = stored.get(f"{base_key}_L0")
@@ -1370,7 +1398,7 @@ class TestChunkedPrefillFragmentedStore:
                 (list(range(0, 16)), 32, 32),
             ],
         )
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         for ci, base_key in enumerate(chunk_keys):
             data = stored.get(f"{base_key}_L0")
             assert data is not None
@@ -1435,7 +1463,7 @@ class TestStoreLoadRoundtripModernLayout:
         writer.save_kv_layer(
             "model.layers.0.self_attn", src, make_flash_attn_metadata(), metadata
         )
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert all(f"{k}_L0" in stored for k in chunk_keys)
 
         # Load round: a second engine with a zeroed cache of the same shape
@@ -1543,7 +1571,7 @@ class TestPackedStoreLoadRoundtrip:
         caches = self._source_caches()
         stored, token_ids = self._store(caches)
 
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert set(stored) == set(chunk_keys), "one object per chunk, no _L suffix"
 
         names = self._layer_names()
@@ -1565,7 +1593,7 @@ class TestPackedStoreLoadRoundtrip:
         """A second engine reading the same pool rebuilds every layer exactly."""
         src = self._source_caches()
         stored, token_ids = self._store(src)
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
 
         dst = {name: torch.zeros_like(tensor) for name, tensor in src.items()}
         reader = self._make_worker(dst)
@@ -1599,7 +1627,7 @@ class TestPackedStoreLoadRoundtrip:
         """A sync load and the store of the chunks computed after it (#111)."""
         src = self._source_caches()
         stored, token_ids = self._store(src)
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         hit = 2
         loaded_tokens = hit * self.CHUNK
 
@@ -1699,7 +1727,7 @@ class TestPackedStoreLoadRoundtrip:
                 ]
             )
         )
-        other_keys = set(_chunk_keys(other_ids, self.CHUNK)[hit:])
+        other_keys = set(cxl_object_keys(other_ids, self.CHUNK)[hit:])
         assert set(new_objects) == other_keys
 
         # Nor in its later steps, until it finishes.
@@ -1895,7 +1923,7 @@ class TestPackedKernelRoundtripGPU:
         return dst
 
     def _slab_bytes(self, pool, token_ids):
-        keys = _chunk_keys(token_ids, self.CHUNK)
+        keys = cxl_object_keys(token_ids, self.CHUNK)
         return [bytes(pool.objects[key].buf) for key in keys]
 
     @pytest.mark.parametrize(
@@ -1975,7 +2003,7 @@ class TestPackedKernelRoundtripGPU:
         store_calls = [c for c in calls if c[0] == maru_kv_ops.TransferDirection.D2H]
         load_calls = [c for c in calls if c[0] == maru_kv_ops.TransferDirection.H2D]
         staging_ptrs = set()
-        keys = _chunk_keys(token_ids, self.CHUNK)
+        keys = cxl_object_keys(token_ids, self.CHUNK)
         assert len(store_calls) == len(load_calls) == len(keys)
         for key, store, load in zip(keys, store_calls, load_calls, strict=True):
             backing = pool.objects[key].backing
@@ -3729,8 +3757,6 @@ class TestLayerwiseFormatOverlap:
     def test_offthread_job_retrieves_layer_major_keys(self):
         """The loader thread resolves every (chunk, layer) key before any
         release gate can exist, and retains them keyed by true layer index."""
-        from maru_vllm.connector import _chunk_keys
-
         worker = self._layerwise_worker()
         obj_bytes = 2 * self.CHUNK * 4
         infos = [
@@ -3750,7 +3776,7 @@ class TestLayerwiseFormatOverlap:
             torch.device("cpu"),
         )
 
-        chunk_keys = _chunk_keys(meta.token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(meta.token_ids, self.CHUNK)
         expected_keys = [f"{ck}_L0" for ck in chunk_keys] + [
             f"{ck}_L1" for ck in chunk_keys
         ]
@@ -4009,7 +4035,7 @@ class TestLayerwiseFormatOverlap:
         worker._handler.batch_retrieve.assert_not_called()
 
     def test_overlap_off_layerwise_keeps_the_sync_path(self, monkeypatch):
-        from maru_vllm.connector import MaruConnectorMetadata, _chunk_keys
+        from maru_vllm.connector import MaruConnectorMetadata
 
         worker = make_worker(
             block_size=4,
@@ -4049,7 +4075,7 @@ class TestLayerwiseFormatOverlap:
 
         assert submitted == []
         (retrieved_keys,) = worker._handler.batch_retrieve.call_args.args
-        base = _chunk_keys(meta.token_ids, 4)[0]
+        base = cxl_object_keys(meta.token_ids, 4)[0]
         assert retrieved_keys == [f"{base}_L0", f"{base}_L1"]
         assert worker.get_finished_loading() == {"r1"}
         torch.testing.assert_close(kv0, sources[0].view_as(kv0))
@@ -4641,7 +4667,6 @@ class TestPackedStorage:
         from maru_vllm.connector import (
             MaruConnectorMetadata,
             MaruReqMeta,
-            _chunk_keys,
         )
 
         worker, store = self._make_worker()
@@ -4668,7 +4693,7 @@ class TestPackedStorage:
             worker.save_kv_layer(name, kv_layers[li], attn, meta)
 
         # One key per chunk (2), not per (chunk, layer) (6).
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert set(store.keys()) == set(chunk_keys)
         assert worker._pending_slabs == {}
 
@@ -4840,8 +4865,6 @@ class TestPackedStorage:
     def test_draft_layers_are_stored_after_the_forward(self):
         """A DSpark draft layer that never calls save_kv_layer still lands in
         each chunk's slab, stored from wait_for_save."""
-        from maru_vllm.connector import _chunk_keys
-
         worker, store = self._make_worker(store_after_forward=True)
         kv_layers = self._kv_layers()
         names = [f"model.layers.{i}.self_attn" for i in range(self.NUM_LAYERS)]
@@ -4852,7 +4875,7 @@ class TestPackedStorage:
 
         # The target's layers call save_kv_layer; the last, the drafter's, not.
         # Each call writes its layer into the chunks' slabs, as without DSpark.
-        chunk_keys = _chunk_keys(list(range(self.PROMPT)), self.CHUNK)
+        chunk_keys = cxl_object_keys(list(range(self.PROMPT)), self.CHUNK)
         for name, kv in zip(names[:-1], kv_layers[:-1], strict=True):
             worker.save_kv_layer(name, kv, attn, meta)
         assert store == {}
@@ -4875,8 +4898,6 @@ class TestPackedStorage:
         """When the drafter runs eagerly every layer calls save_kv_layer, and
         the chunks are stored from the last call, as without DSpark;
         wait_for_save adds nothing."""
-        from maru_vllm.connector import _chunk_keys
-
         worker, store = self._make_worker(store_after_forward=True)
         kv_layers = self._kv_layers()
         names = [f"model.layers.{i}.self_attn" for i in range(self.NUM_LAYERS)]
@@ -4887,7 +4908,7 @@ class TestPackedStorage:
 
         for name, kv in zip(names, kv_layers, strict=True):
             worker.save_kv_layer(name, kv, attn, meta)
-        chunk_keys = _chunk_keys(list(range(self.PROMPT)), self.CHUNK)
+        chunk_keys = cxl_object_keys(list(range(self.PROMPT)), self.CHUNK)
         assert set(store) == set(chunk_keys)
         allocs = worker._handler.alloc.call_count
 
@@ -4984,8 +5005,6 @@ class TestPackedStorage:
         """vLLM 0.29+ calls start_load_kv between the forward and
         wait_for_save. The slabs the target's layers began must still be
         there for wait_for_save to complete: no slab is allocated twice."""
-        from maru_vllm.connector import _chunk_keys
-
         worker, store = self._make_worker(store_after_forward=True)
         kv_layers = self._kv_layers()
         names = [f"model.layers.{i}.self_attn" for i in range(self.NUM_LAYERS)]
@@ -4993,7 +5012,7 @@ class TestPackedStorage:
         worker._packed_store_kernel_ctx = lambda attn: None  # per-layer fallback
         attn = self._flash_attn()
         meta = self._store_meta()
-        chunk_keys = _chunk_keys(list(range(self.PROMPT)), self.CHUNK)
+        chunk_keys = cxl_object_keys(list(range(self.PROMPT)), self.CHUNK)
 
         for name, kv in zip(names[:-1], kv_layers[:-1], strict=True):
             worker.save_kv_layer(name, kv, attn, meta)
@@ -5158,7 +5177,6 @@ class TestPackedStorage:
         from maru_vllm.connector import (
             MaruConnectorMetadata,
             MaruReqMeta,
-            _chunk_keys,
         )
 
         worker, store = self._make_worker()
@@ -5181,7 +5199,7 @@ class TestPackedStorage:
         meta = MaruConnectorMetadata(requests=[_req("r1"), _req("r2")])
         worker._store_packed_slabs(kernel, meta)
 
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert set(store.keys()) == set(chunk_keys)
         assert kernel[0].multi_layer_kv_transfer.call_count == len(chunk_keys)
         assert worker._handler.batch_store.call_count == 1
@@ -5273,7 +5291,6 @@ class TestPackedStorage:
         from maru_vllm.connector import (
             MaruConnectorMetadata,
             MaruReqMeta,
-            _chunk_keys,
         )
 
         worker, store = self._make_worker()
@@ -5297,7 +5314,7 @@ class TestPackedStorage:
         )
         worker._store_packed_slabs(kernel, meta)
 
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert set(store.keys()) == set(chunk_keys)
         assert kernel[0].multi_layer_kv_transfer.call_count == len(chunk_keys)
         slab_bytes = self.NUM_LAYERS * (2 * self.CHUNK * 1 * 4)
@@ -5335,7 +5352,6 @@ class TestPackedStorage:
         from maru_vllm.connector import (
             MaruConnectorMetadata,
             MaruReqMeta,
-            _chunk_keys,
         )
 
         worker, store = self._make_worker()
@@ -5344,7 +5360,7 @@ class TestPackedStorage:
         worker._kv_caches = dict(zip(names, kv_layers, strict=True))
         kernel = self._fake_store_kernel(kv_layers)
         token_ids = list(range(self.PROMPT))
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
 
         def _meta(computed, scheduled):
             return MaruConnectorMetadata(
@@ -5378,7 +5394,6 @@ class TestPackedStorage:
         from maru_vllm.connector import (
             MaruConnectorMetadata,
             MaruReqMeta,
-            _chunk_keys,
         )
 
         worker, store = self._make_worker()
@@ -5409,7 +5424,7 @@ class TestPackedStorage:
             done = worker.get_finished_saving(set())
 
         assert done == {"r1"}
-        chunk_keys = _chunk_keys(token_ids, self.CHUNK)
+        chunk_keys = cxl_object_keys(token_ids, self.CHUNK)
         assert set(store) == set(chunk_keys)
         assert kernel[0].multi_layer_kv_transfer.call_count == len(chunk_keys)
         assert worker._pending_store_keys == set()

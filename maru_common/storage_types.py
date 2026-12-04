@@ -36,6 +36,7 @@ class StorageUnavailableError(ConnectionError):
 # =============================================================================
 
 MS_PROTOCOL = "ms1"
+NODE_OPEN_PROTOCOL = "ms2"
 HINT_CAPABILITY = "hint_v1"
 # NODE_OPEN capabilities: the node reads and writes memory nodes' pools over
 # RDMA; it is a memory node

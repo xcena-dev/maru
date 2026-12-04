@@ -75,8 +75,9 @@ def _available_memory() -> int | None:
 class CpuReadLease:
     """Keep the pool alive until the caller's final read/copy completes.
 
-    Call release() (or use a context manager). GC is not the synchronization
-    mechanism. The connector releases these after its synchronous H2D copies.
+    Call release() on the lease or use it as a context manager.
+    Create tensors directly from ``view``. Never call release() on the view
+    or on a view from another buffer exporter backed by it.
     """
 
     view: memoryview

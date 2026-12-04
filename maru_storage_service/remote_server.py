@@ -12,14 +12,15 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Protocol
 
-from maru_common.node_protocol import recv_frame, send_frame
-from maru_common.protocol import MessageHeader
+from maru_common.node_protocol import FrameHeaderError, recv_frame, send_frame
+from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
 from maru_common.remote_protocol import (
     LEDGER_CODES,
+    LEGACY_FRAME_VERSION,
     REMOTE_MESSAGE_CLASSES,
     REMOTE_WIRE_VERSION,
     AgentsResponse,
@@ -49,8 +50,10 @@ from maru_common.serializer import (
 from maru_common.storage_types import (
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
+    HintAction,
     ItemOutcome,
     ItemResult,
+    Location,
     OpRef,
     Status,
 )
@@ -74,6 +77,7 @@ logger = logging.getLogger(__name__)
 _JOIN_TIMEOUT_S = 2.0
 _ACCEPT_POLL_S = 0.05
 _MAX_PENDING_HINTS = 64
+_MAX_WRITE_WAIT_MS = 10_000
 
 
 class RemoteOps(Protocol):
@@ -84,6 +88,8 @@ class RemoteOps(Protocol):
         origin: str,
         request: ReserveRequest,
         done: Callable[[ReserveResponse], None],
+        *,
+        write_wait: Callable[[list[Location]], None] | None = None,
     ) -> None:
         """Credit pages to this peer run."""
         ...
@@ -234,8 +240,14 @@ class _Connection:
         ):
             return False
         reply = self.auth.check(message)
+        if self.auth.proved:
+            peer_version = message.get("frame_version", LEGACY_FRAME_VERSION)
+            if "frame_version" in message:
+                reply["frame_version"] = PROTOCOL_VERSION
+            if type(peer_version) is not int or peer_version != PROTOCOL_VERSION:
+                reply["ok"] = False
         send_proof(self.sock, reply)
-        if not self.auth.proved:
+        if not reply["ok"]:
             return False
         self.sock.settimeout(None)
         return True
@@ -249,18 +261,37 @@ class _Connection:
             )
             self._writer.start()
             while not self.closed.is_set() and not self.draining:
-                got = recv_frame(self.sock)
+                try:
+                    got = recv_frame(self.sock)
+                except FrameHeaderError as exc:
+                    if (
+                        self.hello is None
+                        and exc.header.msg_type == RemoteMessageType.HELLO
+                    ):
+                        self.post_response(
+                            exc.header,
+                            HelloResponse(status=Status.REJECTED, error=str(exc)),
+                            close=True,
+                        )
+                    break
                 if got is None:
                     break
                 try:
                     decoded = self.server.serializer.decode_request_payload(got[0])
                 except MessageDecodeError as exc:
-                    if exc.header is None:
-                        break
-                    if exc.header.msg_type == RemoteMessageType.HELLO:
+                    header = exc.header
+                    if header is None:
+                        # recv_frame already validated this header before decoding the payload.
+                        header = MessageHeader.unpack(got[0])
+                        if (
+                            self.hello is not None
+                            or header.msg_type != RemoteMessageType.HELLO
+                        ):
+                            break
+                    if header.msg_type == RemoteMessageType.HELLO:
                         logger.info("remote HELLO refused: invalid payload: %s", exc)
                     self.post_response(
-                        exc.header,
+                        header,
                         {"status": Status.REJECTED, "error": str(exc)},
                         close=self.hello is None,
                     )
@@ -670,20 +701,45 @@ class TcpRemoteServer(RemoteServer):
         if verdict == Verdict.REPLAY:
             return
         done = self._completion(origin, entry)
+        method = getattr(self.ops, RemoteMessageType(code).name.lower())
         if (
             code == RemoteMessageType.RESERVE
+            and req.hint in self.hint_actions
             and self.extension_reserve_hint is not None
         ):
             finish = done
+            advice = req
+
+            def send_hint(credits, hint_req):
+                try:
+                    self.extension_reserve_hint(
+                        conn.extension_id, hint_req, credits, conn.closed.is_set
+                    )
+                except Exception:
+                    logger.exception("extension reserve hint failed")
+
+            if req.hint == HintAction.WRITE_WAIT:
+                if not 0 < req.wait_ms <= _MAX_WRITE_WAIT_MS:
+                    return method, (origin, req, done), response_cls, done
+                action = (
+                    HintAction.WRITE_HINT
+                    if HintAction.WRITE_HINT in self.hint_actions
+                    else HintAction.WRITE_WAIT
+                )
+                advice = replace(req, hint=action, wait_ms=0)
+
+                def wait_for_hint(credits):
+                    nonlocal advice
+                    advice = None  # the extension sees these pages exactly once
+                    send_hint(credits, req)
+
+                method = partial(method, write_wait=wait_for_hint)
 
             def done(response):
-                if response.credits:
-                    self.extension_reserve_hint(
-                        conn.extension_id, req, response.credits, conn.closed.is_set
-                    )
+                if response.credits and advice is not None:
+                    send_hint(response.credits, advice)
                 finish(response)
 
-        method = getattr(self.ops, RemoteMessageType(code).name.lower())
         return method, (origin, req, done), response_cls, done
 
     def _completion(self, origin: str, entry: LedgerEntry) -> Callable[[Any], None]:

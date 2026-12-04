@@ -585,6 +585,87 @@ class TestClientLifecycle:
         assert not node.manager.workers.get(incarnation).detached  # no DETACH
         del held
 
+    @pytest.mark.parametrize("use_read", [False, True], ids=["write", "read"])
+    def test_tensor_keeps_mapping_after_handle_return(
+        self, nodes, handlers, monkeypatch, use_read
+    ):
+        torch = pytest.importorskip("torch")
+        h = handlers(nodes())
+        wait_credit(h)
+        if use_read:
+            assert put(h, "k", value=b"abcd")
+            handle = h.retrieve("k")
+            view = handle.view
+        else:
+            handle = h.alloc(4)
+            view = handle.buf
+            view[:] = b"abcd"
+        maps = h._cpu.pools
+        mapped = maps.get(handle.location.pool_id)
+        calls = []
+        close = mapped.mapping.close
+
+        def record_close():
+            calls.append(threading.current_thread().name)
+            close()
+
+        monkeypatch.setattr(mapped.mapping, "close", record_close)
+        tensor = torch.frombuffer(view, dtype=torch.uint8)[1:3]
+        part = view[1:3]
+        del view
+        if use_read:
+            handle.release()
+        else:
+            h.free(handle)
+        maps.remove_all()
+        assert not maps.wait_closed(mapped.info.pool_id, 0.1)
+        assert bytes(part) == b"bc"
+        del part
+        assert not maps.wait_closed(mapped.info.pool_id, 0.1) and not calls
+        assert tensor.tolist() == list(b"bc")
+        del tensor
+        assert maps.wait_closed(mapped.info.pool_id, 5)
+        assert calls == ["maru-pool-close"]
+
+    @pytest.mark.parametrize("derived", [False, True], ids=["original", "slice"])
+    @pytest.mark.parametrize("release", ["context", "direct"])
+    def test_tensor_keeps_mapping_after_exported_view_release(
+        self, nodes, handlers, monkeypatch, release, derived
+    ):
+        torch = pytest.importorskip("torch")
+        h = handlers(nodes())
+        wait_credit(h)
+        assert put(h, "k", value=b"abcd")
+        handle = h.retrieve("k")
+        maps = h._cpu.pools
+        mapped = maps.get(handle.location.pool_id)
+        calls = []
+        close = mapped.mapping.close
+
+        def record_close():
+            calls.append(threading.current_thread().name)
+            close()
+
+        monkeypatch.setattr(mapped.mapping, "close", record_close)
+        view = handle.view[:] if derived else handle.view
+        if release == "context":
+            with view:
+                tensor = torch.frombuffer(view, dtype=torch.uint8)
+        else:
+            tensor = torch.frombuffer(view, dtype=torch.uint8)
+            view.release()
+        if derived:
+            handle.view.release()
+        del view
+        handle.release()
+        maps.remove_all()
+        assert mapped.read_views == 1
+        assert not maps.wait_closed(mapped.info.pool_id, 0.1) and not calls
+        assert tensor[:4].tolist() == list(b"abcd")
+        del tensor
+        assert maps.wait_closed(mapped.info.pool_id, 5)
+        assert calls == ["maru-pool-close"]
+
     def test_close_keeps_the_pools_of_writing_handles(self, nodes, handlers):
         from maru_handler.client import pool_maps
 

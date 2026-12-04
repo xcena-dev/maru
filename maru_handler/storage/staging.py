@@ -103,8 +103,8 @@ class StagingBuffer:
         """Address of the first byte of a slot."""
         return self.address + slot * self.slot_bytes
 
-    def close(self) -> None:
-        """Unmap the buffer unless a caller still holds an exported view."""
+    def close(self) -> bool:
+        """Return whether the mapping was released before returning."""
         if self.cuda_registered:
             import torch
 
@@ -115,5 +115,14 @@ class StagingBuffer:
                 _clear_cuda_sticky_error()
                 raise RuntimeError(f"cudaHostUnregister of worker staging failed: {rc}")
             self.cuda_registered = False
+        if self._mapping is None:
+            return False
         self._view.release()
-        self._mapping.close()
+        try:
+            self._mapping.close()
+        except BufferError:
+            # External views own the mmap directly. Its final reference will
+            # unmap it; DETACH must not claim this staging budget is free yet.
+            self._mapping = None
+            return False
+        return True

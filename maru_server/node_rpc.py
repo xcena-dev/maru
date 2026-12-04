@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 import zmq
 
 from maru_common import MessageHeader, MessageType, Serializer
-from maru_common.protocol import HEADER_SIZE, MS_MESSAGE_CLASSES
+from maru_common.protocol import HEADER_SIZE, MS_MESSAGE_CLASSES, HandshakeResponse
 from maru_common.serializer import MessageDecodeError
 from maru_common.storage_types import Status
 
@@ -161,11 +161,16 @@ class NodeRpcServer:
         header = MessageHeader.unpack(raw_data[:HEADER_SIZE])
         response: Any
         if header.msg_type == MessageType.HANDSHAKE.value:
-            response = {
-                "success": True,
-                "server_epoch": self._server.server_epoch,
-                "capabilities": [],
-            }
+            try:
+                _, hello = serializer.decode_request(raw_data)
+                if hello.node_id is not None and not isinstance(hello.node_id, str):
+                    raise ValueError("node_id must be a string")
+            except Exception as exc:
+                response = HandshakeResponse(
+                    success=False, error=f"Invalid HANDSHAKE: {exc}"
+                )
+            else:
+                response = self._server.ms_service.node_handshake(hello.node_id)
         elif 0x40 <= header.msg_type <= 0x5F:
             response = {
                 "error": f"message 0x{header.msg_type:02X} is not served by this release"

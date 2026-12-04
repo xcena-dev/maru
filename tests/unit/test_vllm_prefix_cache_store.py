@@ -30,6 +30,7 @@ from maru_vllm.kv_groups import (
 )
 from tests.unit.vllm_connector_helpers import (
     attach_capturing_handler,
+    cxl_object_keys,
     fake_cached_reqs,
     fake_new_request_data,
     fake_scheduler_output,
@@ -151,11 +152,11 @@ def test_a_generated_prefix_is_stored_and_reused_after_gpu_eviction(
                 time.sleep(0.001)
         else:
             worker.save_kv_layer(layer, kv, make_flash_attn_metadata(), meta)
-        assert set(stored) == set(_chunk_keys(request.prompt_token_ids, CHUNK))
+        assert set(stored) == set(cxl_object_keys(request.prompt_token_ids, CHUNK))
 
     # The former decode output occupies [16,24); its exact K/V bytes survive.
     generated = torch.frombuffer(
-        stored[_chunk_keys(list(range(32)), CHUNK)[2]], dtype=torch.float32
+        stored[cxl_object_keys(list(range(32)), CHUNK)[2]], dtype=torch.float32
     )
     expected = torch.stack((kv[0].reshape(-1)[16:24], kv[1].reshape(-1)[16:24]))
     torch.testing.assert_close(generated, expected.reshape(-1))

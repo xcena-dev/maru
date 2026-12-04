@@ -18,6 +18,7 @@ import time
 import weakref
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock, Mock
@@ -50,7 +51,6 @@ from maru_vllm.connector import (
     _LoadMissError,
     _node_engine_config,
     _node_transfer_defaults,
-    _req_chunk_keys,
     _UnconfirmedCopyError,
     _validate_storage_config,
 )
@@ -355,6 +355,17 @@ def test_namespace_tracks_tp_size():
     assert tp1 == _node_engine_config(node_extra(), config)["maru_cache_namespace"]
     config.parallel_config.tensor_parallel_size = 2
     assert _node_engine_config(node_extra(), config)["maru_cache_namespace"] != tp1
+
+
+def test_node_namespace_tracks_chunk_length():
+    config = engine_config()
+    namespaces = {
+        _node_engine_config(node_extra(maru_kv_chunk_tokens=size), config)[
+            "maru_cache_namespace"
+        ]
+        for size in (64, 128)
+    }
+    assert len(namespaces) == 2
 
 
 def test_namespace_tracks_revision_and_kv_dtype():
@@ -1676,7 +1687,7 @@ def test_partial_load_failures_preserve_prefix(start, end, failure):
         load_start_token=start,
         load_end_token=end,
     )
-    keys = _req_chunk_keys(meta, 8, "")
+    keys = _chunk_keys(meta.token_ids, 8)
     slabs = [
         torch.arange(16, dtype=torch.float32).reshape(2, 1, 8, 1) + i * 100
         for i in range(2)
@@ -2349,15 +2360,16 @@ def async_loader(
     return worker, stream, log, reads
 
 
-def async_meta(req_id: str) -> MaruReqMeta:
-    """An async load of two whole chunks."""
+def async_meta(req_id: str, chunks: int = 2) -> MaruReqMeta:
+    """An async load of whole chunks."""
+    tokens = chunks * CHUNK
     return MaruReqMeta(
         req_id=req_id,
-        token_ids=list(range(PROMPT)),
-        block_ids=list(range(NUM_BLOCKS)),
+        token_ids=list(range(tokens)),
+        block_ids=list(range(tokens // BLOCK)),
         is_store=False,
-        num_matched_chunks=2,
-        load_end_token=PROMPT,
+        num_matched_chunks=chunks,
+        load_end_token=tokens,
         async_load=True,
     )
 
@@ -2578,6 +2590,8 @@ def kept_reads(worker) -> list[CpuReadLease]:
     def walk(item) -> None:
         if isinstance(item, CpuReadLease):
             found.append(item)
+        elif isinstance(item, connector_module._LeasedLoad):
+            walk(item.pending)
         elif isinstance(item, list | tuple | deque):
             for each in item:
                 walk(each)
@@ -2655,9 +2669,13 @@ def test_an_async_group_load_is_reported_once_its_copies_end(monkeypatch):
     """The loader goes on to the next load; a load's reads go back, and it is
     reported, once its own copies ended."""
     worker, stream, log, reads = group_loader(monkeypatch)
-    run_async_group_load(worker, "r1")
-    run_async_group_load(worker, "r2")
+    for meta in submit(worker, "r1", "r2"):
+        meta.group_block_ids = [meta.block_ids, meta.block_ids.copy()]
+        worker._run_load_job(
+            meta, worker._group_load_job, meta, torch.device("cpu"), Done()
+        )
     assert log == ["read 0", "copy r1", "read 2", "copy r2"]
+    worker._handler.start_retrieve.assert_not_called()
     assert set(worker._copying_async_loads) == {"r1", "r2"}
     assert worker.get_finished_loading() is None
     worker._handler.release_retrieved.assert_not_called()
@@ -2792,35 +2810,71 @@ class Fetch:
             raise self.error
         return self.reads
 
+    def cancel(self) -> None:
+        self.log.append(f"cancel {self.name}")
 
-def fetching_loader(monkeypatch, depth: int = 2, **kwargs):
-    """async_loader whose requests read their two chunks in one batch from
-    a node that answers a FETCH once it is waited for; ``depth`` is its
-    ``maru_load_read_depth``.
 
-    Returns:
-        The worker, its loader stream, the log, every read in order, and
-        every FETCH in order.
-    """
-    worker, stream, log, reads = async_loader(monkeypatch, **kwargs)
-    monkeypatch.setattr(connector_module, "_LOAD_PIPELINE_CHUNKS", 2)
+@pytest.fixture(params=["node", "pool"])
+def fetch_factory(request):
+    if request.param == "node":
+        yield Fetch
+        return
+
+    gates = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+
+        class PoolFetch(Fetch):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.gate = threading.Event()
+                gates.append(self.gate)
+                self.future = pool.submit(self.receive)
+
+            def receive(self):
+                self.gate.wait()
+                if self.error is not None:
+                    raise self.error
+                return self.reads
+
+            def done(self):
+                return self.future.done()
+
+            def result(self):
+                self.log.append(f"wait {self.name}")
+                self.gate.set()
+                return self.future.result(5)
+
+            def cancel(self):
+                super().cancel()
+                self.future.cancel()
+                self.gate.set()
+
+        try:
+            yield PoolFetch
+        finally:
+            for gate in gates:
+                gate.set()
+
+
+def fetching_loader(monkeypatch, depth: int = 2, factory=Fetch, **kwargs):
+    """A loader posting two chunks per READ to a controlled handler."""
+    worker, stream, log, reads = async_loader(monkeypatch, pipeline=2, **kwargs)
     worker._load_read_depth = depth
     fetches: list[Fetch] = []
 
     def start(keys, **route):
         log.append(f"read {len(reads)}")
         reads.extend(lease(key) for key in keys)
-        fetches.append(Fetch(log, f"f{len(fetches)}", reads[-len(keys) :]))
+        fetches.append(factory(log, f"f{len(fetches)}", reads[-len(keys) :]))
         return fetches[-1]
 
     worker._handler.start_retrieve.side_effect = start
     return worker, stream, log, reads, fetches
 
 
-def submit(worker, *req_ids: str) -> list[MaruReqMeta]:
-    """Queue the async loads of ``req_ids`` as _try_submit_async_load
-    does; run() runs them."""
-    metas = [async_meta(req_id) for req_id in req_ids]
+def submit(worker, *req_ids: str, chunks: int = 2) -> list[MaruReqMeta]:
+    """Queue async loads for run() as _try_submit_async_load does."""
+    metas = [async_meta(req_id, chunks) for req_id in req_ids]
     with worker._loader_jobs_lock:
         worker._loader_jobs += len(metas)
     with worker._async_load_lock:
@@ -2890,6 +2944,335 @@ def test_at_most_depth_loads_have_a_fetch_in_flight(monkeypatch, depth):
     assert log == expected[depth]
 
 
+def test_read_window_posts_the_next_batch_before_copying(monkeypatch, fetch_factory):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, factory=fetch_factory)
+    run(worker, *submit(worker, "r1", chunks=6))
+    assert log == [
+        "read 0",
+        "read 2",
+        "wait f0",
+        "copy r1",
+        "read 4",
+        "wait f1",
+        "copy r1",
+        "wait f2",
+        "copy r1",
+    ]
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3, 4])
+def test_read_window_bounds_batches_across_loads(monkeypatch, depth):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, depth=depth)
+    first, second = submit(worker, "r1", "r2", chunks=10)
+    run(worker, first)
+    assert in_flight(worker) == (["r1"] if depth > 1 else [])
+    assert log.count("copy r1") == (4 if depth > 1 else 5)
+    assert log[:depth] == [f"read {2 * i}" for i in range(depth)]
+    run(worker, second)
+    outstanding = peak = 0
+    for action in log:
+        if action.startswith("read "):
+            outstanding += 1
+            peak = max(peak, outstanding)
+        elif action.startswith("wait f"):
+            outstanding -= 1
+    assert outstanding == 0 and peak == depth
+    assert [entry for entry in log if entry.startswith("wait f")] == [
+        f"wait f{i}" for i in range(10)
+    ]
+    assert (log.index("read 10") < log.index("wait f4")) == (depth > 1)
+
+
+@pytest.mark.parametrize("failure", ["miss", "result", "copy"])
+def test_read_window_cancels_after_the_first_failed_batch(
+    monkeypatch, fetch_factory, failure
+):
+    worker, stream, log, _, fetches = fetching_loader(
+        monkeypatch, depth=3, factory=fetch_factory
+    )
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if fetch.name == "f1":
+            if failure == "miss":
+                fetch.reads[-1] = None
+            if failure == "result":
+                fetch.error = StorageUnavailableError("read failed")
+        return fetch
+
+    def copy(layers, entries, attn, **kwargs):
+        part = entries[0][0]
+        log.append(f"copy {part.load_start_token}")
+        if failure == "copy" and part.load_start_token == 2 * CHUNK:
+            return {part.req_id}
+        return set()
+
+    worker._load_packed = copy
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=10)
+    run(worker, meta)
+    assert len(fetches) == 4
+    assert [x for x in log if x.startswith("cancel ")] == ["cancel f2", "cancel f3"]
+    assert [x for x in log if x.startswith("copy ")] == (
+        ["copy 0", f"copy {2 * CHUNK}"] if failure == "copy" else ["copy 0"]
+    )
+    assert stream.events[0].ended
+    assert log.index("wait e0") < log.index("release [0, 1]")
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[2 * CHUNK // BLOCK :])
+    assert worker.get_finished_loading() == {"r1"}
+
+
+def test_read_window_keeps_fetch_whose_cancel_raises(monkeypatch):
+    worker, _, log, _, fetches = fetching_loader(monkeypatch, depth=3)
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if fetch.name == "f1":
+            fetch.reads[-1] = None
+        if fetch.name == "f2":
+            fetch.cancel = Mock(side_effect=RuntimeError("cancel failed"))
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=10)
+    run(worker, meta)
+    fetches[2].cancel.assert_called_once_with()
+    assert holds(worker, fetches[2])
+    assert "cancel f3" in log
+    assert log.count("copy r1") == 1
+    assert all(r not in released(worker) for r in fetches[2].reads)
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[2 * CHUNK // BLOCK :])
+    assert worker.get_finished_loading() == {"r1"}
+
+
+def test_stop_during_cancel_keeps_the_remaining_read_window(monkeypatch):
+    worker, _, log, _, fetches = fetching_loader(monkeypatch, depth=3)
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if fetch.name == "f0":
+            fetch.reads[-1] = None
+        if fetch.name == "f1":
+            fetch.cancel = Mock(
+                side_effect=lambda: worker._stop_if_unconfirmed(cuda_error())
+            )
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    run(worker, *submit(worker, "r1", chunks=6))
+    fetches[1].cancel.assert_called_once_with()
+    load = next(
+        obj for obj in kept_by(worker) if isinstance(obj, connector_module._LeasedLoad)
+    )
+    assert [started for _, started in load.window] == fetches[1:]
+    assert "cancel f2" not in log and "wait f2" not in log
+    assert not worker._async_load_done and not worker._failed_load_blocks
+
+
+@pytest.mark.parametrize("first_misses", [False, True])
+def test_read_window_settles_earlier_batches_on_post_error(monkeypatch, first_misses):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, depth=3)
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        if "read 2" in log:
+            log.append("post failed")
+            raise StorageUnavailableError("post failed")
+        fetch = start(keys)
+        if first_misses:
+            if fetch.name == "f0":
+                fetch.reads[-1] = None
+            else:
+                fetch.answered = True
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=8)
+    run(worker, meta)
+    assert log.index("post failed") < log.index("wait f0")
+    assert log.count("copy r1") == (0 if first_misses else 2)
+    assert ("cancel f1" in log) == first_misses
+    first_block = 0 if first_misses else 4 * CHUNK // BLOCK
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[first_block:])
+
+
+@pytest.mark.parametrize("last_batch", [False, True])
+def test_read_window_fails_the_batch_whose_ready_check_raises(monkeypatch, last_batch):
+    worker, _, log, _, fetches = fetching_loader(monkeypatch, depth=3)
+    chunks = 6 if last_batch else 8
+    first, next_load = submit(worker, "r1", "r2", chunks=chunks)
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if not last_batch and fetch.name == "f1":
+            fetch.done = Mock(side_effect=StorageUnavailableError("poll failed"))
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    run(worker, first)
+    if last_batch:
+        fetches[2].done = Mock(side_effect=StorageUnavailableError("poll failed"))
+    run(worker, next_load)
+    failed_batch = 2 if last_batch else 1
+    assert f"cancel f{failed_batch}" in log
+    assert log.count("copy r1") == failed_batch
+    assert log.count("copy r2") == chunks // 2
+    assert worker.take_failed_load_blocks() == set(
+        first.block_ids[failed_batch * 2 * CHUNK // BLOCK :]
+    )
+    assert not worker._inflight_async_load_req_ids and not worker._node_reads
+
+
+def test_read_window_takes_oldest_read_and_copy_for_slots(monkeypatch):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, depth=4, slots=4)
+    run(worker, *submit(worker, "r1", chunks=6))
+    assert log == [
+        "read 0",
+        "read 2",
+        "wait f0",
+        "copy r1",
+        "wait e0",
+        "release [0, 1]",
+        "read 4",
+        "wait f1",
+        "copy r1",
+        "wait f2",
+        "copy r1",
+    ]
+    assert not worker.take_failed_load_blocks()
+
+
+def test_read_window_keeps_every_pending_on_cuda_stop(monkeypatch, fetch_factory):
+    worker, _, log, _, fetches = fetching_loader(
+        monkeypatch, depth=3, factory=fetch_factory
+    )
+    worker._load_packed = MagicMock(side_effect=cuda_error())
+    (meta,) = submit(worker, "r1", chunks=8)
+    run(worker, meta)
+    assert log == ["read 0", "read 2", "read 4", "wait f0"]
+    assert stopped(worker, "req r1")
+    assert not worker._async_load_done and not worker._failed_load_blocks
+    worker._handler.release_retrieved.assert_not_called()
+
+    load = next(
+        obj for obj in kept_by(worker) if isinstance(obj, connector_module._LeasedLoad)
+    )
+    assert load.req_meta is meta
+    assert [pending for _, pending in load.window] == fetches[1:]
+
+
+def test_abort_in_read_window_waits_for_copies(monkeypatch):
+    worker, stream, log, reads, _ = fetching_loader(monkeypatch)
+    first, last = submit(worker, "r1", "r2", chunks=6)
+    start = worker._handler.start_retrieve.side_effect
+    posted, resume = threading.Event(), threading.Event()
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if fetch.name == "f1":
+            posted.set()
+            assert resume.wait(5)
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(run, worker, first)
+        try:
+            assert posted.wait(5)
+            assert log == ["read 0", "read 2"]
+            worker.handle_preemptions(MaruConnectorMetadata(finished_req_ids={"r1"}))
+            assert "r1" in worker._inflight_async_load_req_ids
+            assert worker.get_finished_loading() is None
+        finally:
+            resume.set()
+        job.result(5)
+    assert "r1" in worker._inflight_async_load_req_ids and in_flight(worker) == ["r1"]
+    run(worker, last)
+    assert worker.get_finished_loading() is None and not released(worker)
+    for event in stream.events[:3]:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1"} and released(worker) == reads[:6]
+    assert "r1" not in worker._loaded_request_keys
+
+
+class ReadClock:
+    """Virtual NIC with a shared rate or an independent rate per READ."""
+
+    def __init__(self, shared):
+        self.shared = shared
+        self.now = 0
+        self.remaining = {}
+        self.posted = {}
+        self.finished = {}
+
+    def post(self, fetch, size):
+        self.posted[fetch] = self.now
+        self.remaining[fetch] = size
+
+    @property
+    def rate(self):
+        return Fraction(4, len(self.remaining) if self.shared else 1)
+
+    def advance(self, duration):
+        end = self.now + duration
+        while self.remaining and self.now < end:
+            rate = self.rate
+            elapsed = min(end - self.now, min(self.remaining.values()) / rate)
+            self.now += elapsed
+            for fetch in list(self.remaining):
+                self.remaining[fetch] -= elapsed * rate
+                if self.remaining[fetch] == 0:
+                    del self.remaining[fetch]
+                    self.finished[fetch] = self.now
+        self.now = end
+
+    def wait(self, fetch):
+        while fetch in self.remaining:
+            self.advance(min(self.remaining.values()) / self.rate)
+
+    def gaps(self):
+        busy_until = next(iter(self.posted.values()))
+        gaps = []
+        for fetch, posted in self.posted.items():
+            gaps.append(max(0, posted - busy_until))
+            busy_until = max(busy_until, self.finished[fetch])
+        return gaps[1:]
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["shared-rate", "per-read-rate"])
+@pytest.mark.parametrize("depth", [1, 2, 3, 4])
+def test_read_window_hides_host_work_between_reads(monkeypatch, depth, shared):
+    clock = ReadClock(shared)
+
+    class TimedFetch(Fetch):
+        def __init__(self, *args):
+            super().__init__(*args)
+            clock.advance(2)  # lookup and preparation
+            clock.post(self, len(self.reads) * 64)
+            clock.advance(1)  # returning from post
+
+        def done(self):
+            return self in clock.finished
+
+        def result(self):
+            clock.wait(self)
+            return self.reads
+
+    worker, _, _, _, _ = fetching_loader(monkeypatch, depth=depth, factory=TimedFetch)
+
+    def copy(*args, **kwargs):
+        clock.advance(1)
+        return set()
+
+    worker._load_packed = copy
+    run(worker, *submit(worker, "r1", chunks=12))
+    assert clock.gaps() == [3 if depth == 1 else 0] * 5
+
+
 def test_an_answered_fetch_is_taken_before_older_ones(monkeypatch):
     """r2's copies need not wait for r1's FETCH, and r2 may finish first."""
     worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=3)
@@ -2906,7 +3289,7 @@ def test_an_answered_fetch_is_taken_before_older_ones(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["miss", "error"])
-def test_a_failed_fetch_fails_only_its_own_request(monkeypatch, failure):
+def test_a_failed_fetch_fails_only_its_own_request(monkeypatch, failure, caplog):
     """r1's answer misses a chunk, or cannot be taken: r1 is recomputed at
     once, and r2, whose FETCH went out meanwhile, loads."""
     worker, stream, log, reads, fetches = fetching_loader(monkeypatch)
@@ -2917,6 +3300,9 @@ def test_a_failed_fetch_fails_only_its_own_request(monkeypatch, failure):
     else:
         fetches[0].error = StorageUnavailableError("UDS broke")
     run(worker, r2)
+    if failure == "error":
+        (record,) = load_failures(caplog)
+        assert record.args[1] is fetches[0].error
     taken = ["wait f0", "release [0]"] if failure == "miss" else ["wait f0"]
     assert log == ["read 0", "read 2", *taken, "wait f1", "copy r2"]
     assert worker._async_load_done == {"r1"} and worker._failed_load_blocks
@@ -2960,7 +3346,37 @@ def test_a_stop_keeps_a_fetch_in_flight_unread(monkeypatch):
     assert not worker._inflight_async_load_req_ids
 
 
-def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(monkeypatch):
+@pytest.mark.parametrize("failure", ["query", "drain"])
+def test_last_job_keeps_pending_reads_when_handler_stop_raises(monkeypatch, failure):
+    worker, stream, log, reads, _ = fetching_loader(monkeypatch, depth=3)
+    first, second, last = submit(worker, "r1", "r2", "gate")
+    run(worker, first, second)
+    pending = list(worker._node_reads)
+    assert in_flight(worker) == ["r1", "r2"]
+    worker._handler.stop.side_effect = OSError("storage close failed")
+    if failure == "query":
+        stream.record_event = FailedQuery
+        stream.synchronize = Mock(wraps=stream.synchronize)
+    else:
+        worker._end_leased_load = Mock(
+            side_effect=ValueError("could not finish async load")
+        )
+        stream.synchronize = Mock(side_effect=cuda_error())
+    worker._run_load_job(last, lambda: None)
+    assert stopped(worker, "req r1") and not worker._node_reads
+    assert all(holds(worker, fetch) for fetch in pending)
+    assert all(read in kept_reads(worker) for read in reads[:2])
+    assert "wait f1" not in log and "cancel f1" not in log
+    assert stream.synchronize.call_count == (0 if failure == "query" else 1)
+    worker._handler.release_retrieved.assert_not_called()
+    assert not worker._async_load_done and not worker._failed_recv_req_ids
+    assert not worker._failed_load_blocks
+
+
+@pytest.mark.parametrize("chunks", [2, 6])
+def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(
+    monkeypatch, chunks
+):
     """The last loader job takes it and queues its copies; shutdown gives
     the reads back once they drained, then closes the handler."""
     worker, _, log, _, _ = fetching_loader(monkeypatch)
@@ -2973,7 +3389,7 @@ def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(monkeypat
         assert gate.wait(5)
 
     layers = [("layer", torch.zeros(1), 0)]
-    meta = async_meta("r1")
+    meta = async_meta("r1", chunks)
     worker._submit_load_job(async_meta("hold"), hold.wait, 5)
     worker._submit_load_job(
         meta,
@@ -2986,16 +3402,25 @@ def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(monkeypat
     hold.set()
     assert waiting.wait(5)
     # r1's job ended with its FETCH in flight: the gate job follows it
-    assert log == ["read 0"] and in_flight(worker) == ["r1"]
+    assert in_flight(worker) == ["r1"]
+    assert log.count("copy r1") == chunks // 2 - 1
     closing = threading.Thread(target=worker.shutdown)
     closing.start()
     gate.set()
     closing.join(10)
     assert not closing.is_alive()
-    assert log == [
-        *("read 0", "wait f0", "copy r1"),
-        *("wait e0", "release [0, 1]", "close"),
+    last = chunks // 2 - 1
+    if chunks > 2:
+        assert log.index("read 2") < log.index("wait f0")
+    tail = [
+        f"wait f{last}",
+        "copy r1",
+        *(f"wait e{i}" for i in range(last + 1)),
+        f"release {list(range(chunks))}",
+        "close",
     ]
+    assert log[-len(tail) :] == tail
+    assert not worker._node_reads and not worker._inflight_async_load_req_ids
 
 
 def cuda_load_stream(monkeypatch, worker, stream) -> torch.device:
@@ -4083,7 +4508,7 @@ def loaded_store_worker(monkeypatch, *, tokens=24, start=0, end=16, missing=None
         load_start_token=start,
         load_end_token=end,
     )
-    keys = connector_module._req_chunk_keys(load, 8, "")
+    keys = _chunk_keys(load.token_ids, 8)
     worker._batch_retrieve_all = lambda requested, route_key=None: [
         None if keys.index(key) == missing else _view(_slab(keys.index(key)))
         for key in requested
@@ -4167,7 +4592,7 @@ def test_write_behind_still_coalesces_prefill_without_a_node_load(monkeypatch):
     worker._store_packed_slabs_write_behind(kernel, resumed_store(load, computed=8))
     worker.shutdown()
     assert len(allocs) == 3
-    assert stored(published) == connector_module._req_chunk_keys(load, 8, "")
+    assert stored(published) == _chunk_keys(load.token_ids, 8)
 
 
 def test_write_behind_starts_at_the_first_chunk_the_request_computed(monkeypatch):
@@ -4180,7 +4605,7 @@ def test_write_behind_starts_at_the_first_chunk_the_request_computed(monkeypatch
     worker.shutdown()
     # Chunk 1 holds token 12: the request computed part of it.
     assert len(allocs) == 2
-    assert stored(published) == connector_module._req_chunk_keys(load, 8, "")[1:]
+    assert stored(published) == _chunk_keys(load.token_ids, 8)[1:]
 
 
 def test_write_behind_skips_the_chunk_a_full_hit_holds_back(monkeypatch):

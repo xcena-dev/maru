@@ -131,7 +131,7 @@ Prompt: [tok0..tok255 | tok256..tok511 | tok512..tok767 | tok768..tok900]
          chunk 0        chunk 1          chunk 2          (incomplete, not stored)
 ```
 
-Each chunk key = `kv_{hash(tok0..end)}_L{layer}` — a rolling prefix hash that encodes the full context up to that chunk, enabling partial prefix reuse.
+The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_c<chunk_tokens>` with DSpark off and `kv_<hash>_dspark_<digest>_c<chunk_tokens>` with DSpark on. Layerwise storage appends `_L<layer>` to that key.
 
 ### Partial Prefix Reuse
 
@@ -397,9 +397,12 @@ keys and the node namespace unchanged. When either checkpoint revision or the
 draft quantization settings differ, use distinct `maru_cache_namespace` values
 on the node backend or separate CXL pools.
 
-**Upgrading an existing deployment.** An older DSpark reader looks up the
-same key that a new engine writes with DSpark off. An older DSpark writer
-can also leave draft KV under that key. To share a cache across ON/OFF restarts:
+**Upgrading an existing deployment.** On the node backend, DSpark engines that
+predate layout-specific keys can read or write the same keys as an upgraded
+engine with DSpark off. The same risk applies to multi-group models on `cxl`.
+For a single group on `cxl`, the upgraded engine appends `_c<chunk_tokens>`
+and misses the old keys. To share a cache across DSpark ON/OFF restarts, take
+both steps below.
 
 1. Upgrade every participating DSpark reader and writer to a version that
    uses layout-specific keys.
@@ -417,15 +420,15 @@ positive value only if you need request-level backpressure.
 
 ### Storage granularity and overlap
 
-`maru_use_layerwise` selects how a request's KV is grouped into CXL objects. The two layouts differ throughout the store and load paths:
+`maru_use_layerwise` selects how a request's KV is grouped into CXL objects. The two layouts differ throughout the store and load paths. `<object_key>` is a chunk's complete object key, with the suffixes listed under {ref}`vllm-tensor-parallelism`:
 
 | | chunkwise (`false`, default) | layerwise (`true`) |
 |---|---|---|
 | One CXL object holds | every layer of one chunk | one (chunk, layer) pair |
-| Key | `<chunk_key>` | `<chunk_key>_L<layer_idx>` |
+| Key | `<object_key>` | `<object_key>_L<layer_idx>` |
 | Keys per request | chunks | chunks x layers |
 | CXL page size | per-layer size x layers | per-layer size |
-| Completion marker | the chunk key itself, registered once every layer is written | a separate `_DONE` key |
+| Completion marker | the object key itself, registered once every layer is written | a separate `<object_key>_DONE` key |
 | Store | one gathered D2H per chunk | one write per layer |
 | Load | whole slab per chunk, contiguous pages coalesced | one retrieve per (layer, chunk) |
 
@@ -481,6 +484,8 @@ Controls how many tokens per chunk when storing KV cache:
 - **Default 256**: Good balance for most use cases
 - **Auto-aligned**: Automatically adjusted to a multiple of vLLM `block_size`
 
+Single-group `cxl` keys include the chunk length. Upgraded engines miss objects stored under older keys. If MaruServer keeps running, those objects still occupy CXL pages, and new stores can fail when the pool fills. Stop all engines that share the MaruServer, restart it or switch to a fresh pool, then start the upgraded engines.
+
 ### maru_pool_size
 
 For `cxl`, memory an instance gets at a time: its first allocation and each expansion when full. Node stores instead use service `size`; remote capacity belongs to the memory node. The estimate below sizes one `cxl` allocation. Under TP it applies to each rank that stores, and `num_kv_heads` is one rank's share: the model's KV heads divided by the TP size, and at least 1 (see {ref}`vllm-tensor-parallelism`):
@@ -500,15 +505,15 @@ Example (Llama 7B, fp16):
 
 The `cxl` and node backends support tensor parallelism for the KV cache structures listed in {ref}`Supported Models <vllm-model-support>`. vLLM starts one connector per TP worker, and each worker stores and loads only the KV it holds. Every rank hashes a prompt to the same chunk keys, so a key must also name the slice: if all ranks registered their heads under one key, MaruServer would keep the first and every other rank would load heads that are not its own.
 
-Chunk keys therefore name a slice by what it holds:
+For a single KV cache group, the `cxl` backend appends the effective chunk length after the slice name. The node backend's namespace includes the configured chunk length and the block size, so its single-group keys omit `_c<chunk_tokens>`. With DSpark enabled, insert `_dspark_<digest>` immediately after `kv_<hash>` in each example below.
 
-| A worker holds | Chunk key | Example |
+| A worker holds | `cxl` object key | Example |
 |---|---|---|
-| Every KV head: TP=1, or an MLA latent that each rank holds in full | `kv_<hash>` | Unchanged from earlier releases |
-| KV heads `[a, b)` | `kv_<hash>_h<a>-<b>` | Llama-3.1-8B (8 KV heads) at TP=2: `_h0-4` on rank 0, `_h4-8` on rank 1 |
-| Rank `r`'s part of a slice named by rank: each Mamba-type state, and the attention KV of sliding-window and full layers when TP exceeds the KV heads (below) | `kv_<hash>_tp<TP>_r<r>`, then `_c<chunk_tokens>_g<group_id>` with several KV cache groups | Qwen3.5-0.8B at TP=2: `_tp2_r0_c544_g0` on rank 0 |
+| Every KV head: TP=1, or an MLA latent that each rank holds in full | `kv_<hash>_c<chunk_tokens>` | `kv_<hash>_c256` for 256-token chunks |
+| KV heads `[a, b)` | `kv_<hash>_h<a>-<b>_c<chunk_tokens>` | Llama-3.1-8B (8 KV heads) at TP=2 with 256-token chunks uses `_h0-4_c256` on rank 0 and `_h4-8_c256` on rank 1 |
+| Rank `r`'s part of a slice named by rank: each Mamba-type state, and the attention KV of sliding-window and full layers when TP exceeds the KV heads (below) | `kv_<hash>_tp<TP>_r<r>_c<chunk_tokens>`, followed by `_g<group_id>` with several KV cache groups | Qwen3.5-0.8B at TP=2: `_tp2_r0_c544_g0` on rank 0 |
 
-The layerwise format appends its `_L<layer>` and `_DONE` suffixes after the slice. A model with several KV cache groups (see {ref}`vllm-hybrid-models`) appends `_c<chunk_tokens>_g<group_id>`, followed for an MLA group by `_b<block_size>`, since its objects keep vLLM's block layout (see {ref}`vllm-deepseek-v41`). It names the KV heads of each attention group, full or sliding window, as above: Qwen3.5-0.8B at TP=2 stores `kv_<hash>_h0-1_c544_g3` on rank 0.
+The layerwise format appends its `_L<layer>` and `_DONE` suffixes to the complete object key. A model with several KV cache groups (see {ref}`vllm-hybrid-models`) appends `_c<chunk_tokens>_g<group_id>` to the slice name, followed for an MLA group by `_b<block_size>`, since its objects keep vLLM's block layout (see {ref}`vllm-deepseek-v41`). It names the KV heads of each attention group, full or sliding window, as above: Qwen3.5-0.8B at TP=2 stores `kv_<hash>_h0-1_c544_g3` on rank 0.
 
 Ranks that hold identical KV share one slice name: the MLA latent, and the heads vLLM replicates when there are more TP ranks than KV heads (4 KV heads at TP=8 put each head on two ranks). The lowest of those ranks stores the slice and the others only load it. A Mamba-type state is named by rank instead: vLLM divides every state evenly over the ranks, and a rank's Gated DeltaNet conv state gathers its share of the q, k and v channels, which no head range describes. No two ranks hold the same part, so every rank stores its own, including a rank that only loads replicated heads. A model with several attention groups, such as gpt-oss, names its attention KV by rank as well at a tensor parallel size above its KV heads: vLLM then replicates each group's heads by that group's own count, which the connector cannot tell from the model's. Every rank then stores its own copy of its heads. So does a model whose sliding-window and full-attention layers vLLM keeps in one group, as it does with its hybrid KV cache manager off (`--disable-hybrid-kv-cache-manager`, or vLLM before 0.30): one rank's object holds both kinds of layer, and two ranks that share a full-attention head can hold different sliding-window heads.
 
@@ -534,7 +539,7 @@ Pipeline parallelism and decode or prefill context parallelism are refused at st
 
 ## Hybrid models
 
-vLLM puts layers that keep different kinds of KV cache into separate KV cache groups, for example sliding-window and full-attention layers, or Gated DeltaNet (Mamba-type) and full-attention layers. On vLLM 0.30+ the connector stores each group's part of a chunk as its own CXL object, keyed `<chunk_key>_c<chunk_tokens>_g<group_id>`, and reports a hit only for chunks that every group can resume from. A model with one group is stored as before.
+vLLM puts layers that keep different kinds of KV cache into separate KV cache groups, for example sliding-window and full-attention layers, or Gated DeltaNet (Mamba-type) and full-attention layers. On vLLM 0.30+ the connector stores each group's part of a chunk as its own CXL object, keyed `<chunk_key>_c<chunk_tokens>_g<group_id>`, and reports a hit only for chunks that every group can resume from. A single-group object omits the group ID.
 
 The key names the chunk length because a chunk key hashes the prompt only up to the chunk's end. With a Mamba-type group a chunk is one vLLM block, and vLLM sizes that block from the per-rank state and attention page, so engines with different TP sizes (or KV cache dtypes) can use different chunks: Qwen3.5-0.8B has 544-token chunks at TP=2 and 272-token chunks at TP=4. Their objects for the same prompt prefix then get different keys, and neither engine loads the other's.
 

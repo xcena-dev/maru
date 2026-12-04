@@ -47,7 +47,7 @@ from maru_common.remote_protocol import (
 from maru_common.remote_protocol import (
     RemoteMessageType as Code,
 )
-from maru_common.serializer import Serializer, op_digest
+from maru_common.serializer import MessageDecodeError, Serializer, op_digest
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
@@ -439,6 +439,37 @@ def test_hello_refusals_in_order(make_server, changes, ready, refusal, status):
     assert response.node_id == response.node_epoch == response.server_epoch == ""
     assert conn._closed.wait(WAIT)
     assert not h.ops.calls and not h.ops.lost and not h.ops.retired
+
+
+def test_newer_memory_node_explicitly_refuses_a_legacy_gpu(make_server, monkeypatch):
+    monkeypatch.setattr(remote_server, "PROTOCOL_VERSION", 2)
+    h = make_server()
+    with socket.create_connection(h.server.address, WAIT) as sock:
+        nonce = recv_proof(sock)["nonce"]
+        send_proof(
+            sock,
+            {
+                "op": "auth",
+                "nonce": b"n" * NONCE_BYTES,
+                "proof": prove(KEY, "handler", nonce),
+            },
+        )
+        assert recv_proof(sock)["ok"] is False
+        assert sock.recv(1) == b""
+
+
+def test_undecodable_hello_gets_a_rejection(make_server, monkeypatch):
+    h = make_server()
+
+    def reject_payload(frame):
+        raise MessageDecodeError("incompatible payload")
+
+    monkeypatch.setattr(h.server.serializer, "decode_request_payload", reject_payload)
+    conn, response = h.open()
+    assert (
+        response.status == Status.REJECTED and response.error == "incompatible payload"
+    )
+    assert conn._closed.wait(WAIT)
 
 
 def test_wrong_key_and_no_metadata_before_proof(make_server):
