@@ -26,20 +26,34 @@ static constexpr const char *kUsage =
     "wipe daxN.M [--confirm] | drop-holds HOLDER [--confirm] | "
     "release-node NODE [--confirm]\n";
 
-AdminServer::AdminServer(PoolManager &pm, std::string socketPath)
-    : pm_(pm), path_(std::move(socketPath)) {}
+AdminServer::AdminServer(std::string socketPath) : path_(std::move(socketPath)) {}
 
 AdminServer::~AdminServer() { stop(); }
 
-int AdminServer::start() {
+int AdminServer::start(PoolManager &pm) {
+    if (!listenFd_.valid()) return -EINVAL;
+    if (thread_.joinable()) return -EALREADY;
+    if (::pipe2(stopPipe_, O_CLOEXEC) != 0) return -errno;
+    if (::listen(listenFd_.get(), 4) != 0) {
+        const int rc = -errno;
+        stop();
+        return rc;
+    }
+    stopping_ = false;
+    thread_ = std::thread(&AdminServer::loop, this, std::ref(pm));
+    logf(LogLevel::Info, "admin socket: %s", path_.c_str());
+    return 0;
+}
+
+int AdminServer::bindSocket() {
+    if (listenFd_.valid()) return -EALREADY;
     sockaddr_un addr{};
     if (path_.size() >= sizeof(addr.sun_path)) return -ENAMETOOLONG;
     addr.sun_family = AF_UNIX;
     std::memcpy(addr.sun_path, path_.c_str(), path_.size() + 1);
     struct stat st{};
     if (::lstat(path_.c_str(), &st) == 0) {
-        if (!S_ISSOCK(st.st_mode)) return -EEXIST; // Never remove anything else.
-        // Remove only a stale socket, never one another RM still serves.
+        if (!S_ISSOCK(st.st_mode)) return -EEXIST;
         const int probe = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         const bool live =
             probe >= 0 && ::connect(probe, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
@@ -47,25 +61,15 @@ int AdminServer::start() {
         if (live) return -EADDRINUSE;
         ::unlink(path_.c_str());
     }
-    if (::pipe2(stopPipe_, O_CLOEXEC) != 0) return -errno;
-    listenFd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (listenFd_ < 0) {
-        const int rc = -errno;
-        stop();
-        return rc;
-    }
+    UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    if (!fd.valid()) return -errno;
+    // INTENTIONAL: bind before loading providers because umask affects the whole process.
     const mode_t previous = ::umask(0177);
-    int rc = ::bind(listenFd_, reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
+    int rc = ::bind(fd.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
     if (rc != 0) rc = -errno;
     ::umask(previous);
-    bound_ = rc == 0;
-    if (rc == 0 && ::listen(listenFd_, 4) != 0) rc = -errno;
-    if (rc != 0) {
-        stop();
-        return rc;
-    }
-    thread_ = std::thread(&AdminServer::loop, this);
-    logf(LogLevel::Info, "admin socket: %s", path_.c_str());
+    if (rc != 0) return rc;
+    listenFd_ = std::move(fd);
     return 0;
 }
 
@@ -76,13 +80,9 @@ void AdminServer::stop() {
         (void)!::write(stopPipe_[1], &wake, 1);
         thread_.join();
     }
-    if (listenFd_ >= 0) {
-        ::close(listenFd_);
-        listenFd_ = -1;
-    }
-    if (bound_) {
+    if (listenFd_.valid()) {
+        listenFd_.reset();
         ::unlink(path_.c_str());
-        bound_ = false;
     }
     for (int &fd : stopPipe_) {
         if (fd >= 0) ::close(fd);
@@ -90,8 +90,8 @@ void AdminServer::stop() {
     }
 }
 
-void AdminServer::loop() {
-    pollfd fds[2] = {{listenFd_, POLLIN, 0}, {stopPipe_[0], POLLIN, 0}};
+void AdminServer::loop(PoolManager &pm) {
+    pollfd fds[2] = {{listenFd_.get(), POLLIN, 0}, {stopPipe_[0], POLLIN, 0}};
     while (true) {
         if (::poll(fds, 2, -1) < 0) {
             if (errno == EINTR) continue;
@@ -100,7 +100,7 @@ void AdminServer::loop() {
         }
         if (fds[1].revents != 0) return;
         if (fds[0].revents & POLLIN) {
-            const int fd = ::accept4(listenFd_, nullptr, nullptr, SOCK_CLOEXEC);
+            const int fd = ::accept4(listenFd_.get(), nullptr, nullptr, SOCK_CLOEXEC);
             if (fd < 0) {
                 if (errno != EINTR && errno != EAGAIN && errno != ECONNABORTED) {
                     // E.g. EMFILE: the connection stays queued, so back off
@@ -110,7 +110,7 @@ void AdminServer::loop() {
                 }
                 continue;
             }
-            serve(fd); // Admin commands are rare; one at a time is enough.
+            serve(pm, fd);
             ::close(fd);
         }
     }
@@ -123,7 +123,7 @@ static bool peerGone(int fd) {
     return ::poll(&p, 1, 0) == 1 && (p.revents & (POLLHUP | POLLERR)) != 0;
 }
 
-void AdminServer::serve(int fd) {
+void AdminServer::serve(PoolManager &pm, int fd) {
     const timeval timeout{5, 0};
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -153,7 +153,7 @@ void AdminServer::serve(int fd) {
                 logf(LogLevel::Warn, "admin: client left before '%s' ran; skipped", line.c_str());
                 return;
             }
-            reply = handleLine(pm_, line, [this, fd] { return stopping_.load() || peerGone(fd); });
+            reply = handleLine(pm, line, [this, fd] { return stopping_.load() || peerGone(fd); });
             logf(LogLevel::Info, "admin: '%s' -> %.*s", line.c_str(),
                  static_cast<int>(reply.find('\n')), reply.c_str());
         }

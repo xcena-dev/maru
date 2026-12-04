@@ -720,8 +720,30 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.start(expected_failure=True, **options)
         self.assertIn(message, self.log.read_text())
         self.assertFalse((self.state / "rm.sock").exists())
+        self.assertFalse((self.state / "admin.sock").exists())
         with (self.root / "dev/dax0.0").open("rb") as device:
             self.assertEqual(device.read(8), b"\0" * 8)
+
+    def test_chunk_provider_is_not_loaded_when_admin_bind_fails(self):
+        self.install_test_provider("memfd_chunk_provider_bad_abi.so")
+        admin = self.state / "admin.sock"
+        admin.write_text("keep")
+        self.start(expected_failure=True)
+        self.assertIn("cannot create admin socket", self.log.read_text())
+        self.assertEqual(admin.read_text(), "keep")
+
+    def test_chunk_provider_uses_main_admin_socket_with_separate_client_socket(self):
+        self.install_test_provider()
+        self.state.chmod(0o775)
+        self.start(socket_name="client.sock")
+        admin = self.state / "admin.sock"
+        self.assertTrue(admin.is_socket())
+        self.assertEqual(stat.S_IMODE(admin.stat().st_mode), 0o600)
+        self.assertTrue((self.root / "client.sock").is_socket())
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertIn("chunk_provider=", output)
+        self.stop()
 
     def test_chunk_provider_backing_can_start_late(self):
         self.install_test_provider("memfd_chunk_provider_absent.so", "a-absent.so")
@@ -750,6 +772,10 @@ class ProcessRecoveryTest(unittest.TestCase):
     def test_chunk_provider_hold_and_delayed_release(self):
         self.install_test_provider()
         self.start(chunk_provider_config="capacity=1,busy=1")
+        path = self.state / "rm.sock"
+        self.assertTrue(path.is_socket())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertIn(f"socket={path}\n", (self.state / "rm.conf").read_text())
         node, epoch, holder = b"node-a", b"e1", b"w1"
         self.assertEqual(self.node_claim(node, epoch, 1)[0], 0)
         handle = self.node_alloc(node, epoch, 2, path=b"")
@@ -925,15 +951,31 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.install_test_provider()
         self.providers.chmod(0o775)
         self.start(chunk_provider="none")
+        self.assertFalse((self.state / "rm.sock").exists())
+        self.assertNotIn("socket=", (self.state / "rm.conf").read_text())
         self.check_stats()
         self.assertNotIn("chunk_provider=", self.ctl("status")[1])
         self.stop()
+
+    def test_chunk_provider_rejects_line_breaks_in_default_socket_path(self):
+        self.install_test_provider()
+        with tempfile.TemporaryDirectory(prefix="maru-rm-path-") as parent:
+            self.root = self.root.rename(Path(parent) / "with\nline-break")
+            self.state = self.root / "state"
+            try:
+                self.start(expected_failure=True)
+                self.assertIn(
+                    "socket path must not contain line breaks", self.log.read_text()
+                )
+            finally:
+                self.cleanup_process()
 
     def test_chunk_provider_name_limits_discovery(self):
         self.install_test_provider(name="a.so")
         chosen = self.install_test_provider(name="b.so")
         self.install_test_provider("memfd_chunk_provider_bad_abi.so")
         self.start(chunk_provider="b")
+        self.assertTrue((self.state / "rm.sock").is_socket())
         self.assertEqual(self.stats(), {})
         self.assertIn(f"chunk_provider={chosen}\n", self.ctl("status")[1])
         self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)

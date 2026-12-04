@@ -8,6 +8,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -81,6 +82,16 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
     std::signal(SIGHUP, onRescan);
     std::signal(SIGPIPE, SIG_IGN);
 
+    // INTENTIONAL: the admin thread must stop before the pool manager is destroyed.
+    std::optional<maru::PoolManager> pools;
+    maru::AdminServer admin(cfg.stateDir + "/admin.sock");
+    int rc = admin.bindSocket();
+    if (rc != 0) {
+        maru::logf(maru::LogLevel::Error, "cannot create admin socket %s/admin.sock: %s",
+                   cfg.stateDir.c_str(), std::strerror(-rc));
+        return 1;
+    }
+
     std::unique_ptr<maru::ChunkSource> chunkSource;
     const auto firstComponent = providerDirectory.find_first_not_of('/');
     providerDirectory.remove_prefix(std::min(firstComponent, providerDirectory.size()));
@@ -89,22 +100,20 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
         return 1;
     }
     const bool providerMode = chunkSource != nullptr;
-    if (providerMode && cfg.socketPath.empty()) {
-        if (cfg.stateDir.find_first_of("\r\n") != std::string::npos) {
-            maru::logf(maru::LogLevel::Error, "default socket path must not contain line breaks");
-            return 1;
-        }
-        cfg.socketPath = cfg.stateDir + "/rm.sock";
-    }
     if (providerMode) {
+        if (cfg.socketPath.empty()) {
+            if (cfg.stateDir.find_first_of("\r\n") != std::string::npos) {
+                maru::logf(maru::LogLevel::Error, "default socket path must not contain line breaks");
+                return 1;
+            }
+            cfg.socketPath = cfg.stateDir + "/rm.sock";
+        }
         raiseOpenFileLimit(cfg.maxClients, chunkSource->maxChunks());
     }
     if (maru::resolveSocketGroup(cfg) != 0) return 1;
 
-    // Persist config for reference
     maru::writeConfigFile(cfg);
 
-    // Startup banner
     maru::logf(maru::LogLevel::Info, "maru-resource-manager starting");
     maru::logf(maru::LogLevel::Info, "  listen     : %s:%u", cfg.host.c_str(), cfg.port);
     if (cfg.socketPath.empty()) {
@@ -122,9 +131,9 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
     maru::logf(maru::LogLevel::Info, "  node lease  : %ds", cfg.nodeLeaseSec);
     maru::logf(maru::LogLevel::Info, "  hold grace  : %ds", cfg.holdGraceSec);
 
-    maru::PoolManager pm(cfg.stateDir, cfg.gracePeriodSec, cfg.nodeLeaseSec, cfg.holdGraceSec,
-                         std::move(chunkSource));
-    int rc = pm.loadPools();
+    auto &pm = pools.emplace(cfg.stateDir, cfg.gracePeriodSec, cfg.nodeLeaseSec, cfg.holdGraceSec,
+                             std::move(chunkSource));
+    rc = pm.loadPools();
     if (rc != 0) {
         maru::logf(maru::LogLevel::Error,
                    "loadPools failed (rc=%d); refusing to serve or checkpoint invalid state", rc);
@@ -136,10 +145,9 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
                     "or skipped; see maru-rm-ctl status)");
     }
 
-    maru::AdminServer admin(pm, cfg.stateDir + "/admin.sock");
-    rc = admin.start();
+    rc = admin.start(pm);
     if (rc != 0) {
-        maru::logf(maru::LogLevel::Error, "cannot create admin socket %s/admin.sock: %s",
+        maru::logf(maru::LogLevel::Error, "cannot start admin socket %s/admin.sock: %s",
                    cfg.stateDir.c_str(), std::strerror(-rc));
         return 1;
     }

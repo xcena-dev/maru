@@ -56,7 +56,7 @@ flowchart TB
 
 > **Note:** This section describes the Resource Manager's binary IPC protocol. MaruServer (`maru-server --backend cxl`) uses a separate RPC protocol over ZMQ (port 5555) — see the MaruServer documentation for details.
 
-All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. The RM listens on TCP. Its client Unix socket opens only with `--socket PATH` and speaks the same protocol. `MaruShmClient` uses the Unix socket for an address `unix:/path`.
+All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. The RM listens on TCP. Its optional client Unix socket speaks the same protocol and opens when `--socket PATH` is given or a chunk provider is selected. `MaruShmClient` uses the Unix socket for an address `unix:/path`.
 
 For a same-host `MaruHandler` using the `cxl` backend, set `MaruConfig.rm_address` locally to opt in to the Unix socket. MaruServer's network handshake can select a TCP address. A node worker gets its pool descriptions from the StorageService socket selected by its local `maru_node` setting.
 
@@ -118,7 +118,7 @@ All allocation sizes are rounded up to the pool's alignment boundary. For DEV_DA
 
 ### Chunk provider plugins
 
-On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects a chunk provider, it skips DAX discovery and gets its node regions from the provider.
+On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects a chunk provider, it skips DAX discovery and gets its node regions from the provider. It opens `<state-dir>/rm.sock` by default for FD mapping, or the path set by `--socket`.
 
 **Loading.**
 - At startup the RM looks for `.so` files in `<libdir>/maru/chunk-providers/`. CMake sets `<libdir>` from the install prefix and library directory at build time. For a custom install location, set `CMAKE_INSTALL_PREFIX` or `CMAKE_INSTALL_LIBDIR` when configuring the build.
@@ -130,7 +130,7 @@ On some hosts another allocator already keeps the ledger of who owns which bytes
 
 **Deployment.**
 - FD regions require FD mapping support in both StorageService and the worker, delivered in the follow-up worker PR. Deploy in this order: Unix socket support (PR1) → RM provider support (PR2) → StorageService and worker FD support (worker PR) → provider package.
-- Before installing the provider on a `local_cxl` host, point both clients at the RM's Unix socket and remove any `dax_path` settings from the tier. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
+- Before installing the provider on a `local_cxl` host, set `local_cxl.rm` to the RM's `unix:/path` endpoint and remove any `dax_path` settings from the tier. StorageService advertises that RM address to the worker with each pool. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
 - The provider package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
 - On hosts where the RM owns the DAX devices, use `--chunk-provider=none` to skip the provider path checks and keep serving path-backed clients. Automatic discovery can also use DAX when the path checks pass and there is no provider match. Configure `<libdir>` with a path that has no symlink components when using automatic discovery.
 
@@ -256,9 +256,9 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--chunk-provider` | Automatic discovery | Select `NAME.so` by name, or use `none` to force DAX |
 | `--chunk-provider-config` | Plugin settings | Pass an override string to the selected plugin's `open()` |
 
-TCP and the admin socket start by default. Startup requires the client Unix socket when you set `--socket PATH` or run with a chunk provider. Socket paths cannot contain line breaks.
+TCP and the admin socket start in both modes. With a selected provider, the client socket defaults to `<state-dir>/rm.sock`. In DAX mode, including `--chunk-provider=none`, the client socket opens only when `--socket PATH` is given. Startup fails if an enabled client socket cannot be opened. Socket paths cannot contain line breaks.
 
-Use an existing client socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on that directory and keeps a private `.maru-socket-locks` directory there. The state directory holds `admin.sock` and needs read permission for recovery.
+Use an existing client socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on that directory and keeps a private `.maru-socket-locks` directory there. The state directory holds `admin.sock` and needs read permission for recovery. The RM binds `admin.sock` before provider discovery and accepts admin requests after pool recovery.
 
 All RMs that share a client socket parent must run under the same effective UID. To change the user of just one RM, give its client socket a separate parent if it shares one. Use `--socket` to move a client socket. The admin socket follows the state directory, so move the existing state and set `--state-dir` if the admin socket also needs a separate parent. Update the service and client settings below before restarting.
 
