@@ -375,11 +375,18 @@ class Stack:
             time.sleep(0.5 if launch.ready.kind != "http" else 2.0)
 
     def __exit__(self, *exc) -> None:
-        for proc in reversed(self.processes):
-            _stop_group(proc)
-        for log in self._logs:
-            log.close()
-        self._logs = []
+        # A second Ctrl-C or SIGTERM while the stack stops must not leave the
+        # processes not yet reached running; it is delivered afterwards.
+        stopping = {signal.SIGINT, signal.SIGTERM}
+        old = signal.pthread_sigmask(signal.SIG_BLOCK, stopping)
+        try:
+            for proc in reversed(self.processes):
+                _stop_group(proc)
+            for log in self._logs:
+                log.close()
+            self._logs = []
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old)
 
 
 def _stop_group(proc: subprocess.Popen, grace_s: float = 20.0) -> None:

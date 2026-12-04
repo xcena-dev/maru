@@ -180,3 +180,63 @@ with Stack(StackPlan([launch], {{}}, {{}}), extra_env={{}}) as stack:
     else:
         os.killpg(child, signal.SIGKILL)
         raise AssertionError("the stack's process outlived the harness")
+
+
+def test_second_sigterm_during_teardown_still_stops_everything(tmp_path):
+    # a second signal while the stack is stopping must not leave the
+    # processes it has not reached yet running
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    pids = tmp_path / "pids"
+    term = tmp_path / "term"
+    script = f"""
+import sys, time
+from pathlib import Path
+from tests.e2e.kv import run
+from tests.e2e.kv.stack import Launch, Ready, Stack, StackPlan, free_port
+run._exit_on_sigterm()
+def listener(port, extra=""):
+    return (
+        "import signal, socket, sys, time\\n" + extra +
+        f"s = socket.socket(); s.bind(('127.0.0.1', {{port}})); s.listen()\\n"
+        "time.sleep(300)\\n"
+    )
+slow = (
+    "def h(*a):\\n"
+    "    open({str(term)!r}, 'w').write('x'); time.sleep(3); sys.exit(0)\\n"
+    "signal.signal(signal.SIGTERM, h)\\n"
+)
+p1, p2 = free_port(), free_port()
+log = Path({str(tmp_path)!r})
+first = Launch("first", [sys.executable, "-c", listener(p1)], {{}}, log / "1.log",
+               Ready("tcp", f"127.0.0.1:{{p1}}", 30))
+last = Launch("last", [sys.executable, "-c", listener(p2, slow)], {{}}, log / "2.log",
+              Ready("tcp", f"127.0.0.1:{{p2}}", 30))
+with Stack(StackPlan([first, last], {{}}, {{}}), extra_env={{}}) as stack:
+    Path({str(pids)!r}).write_text(" ".join(str(p.pid) for p in stack.processes))
+    time.sleep(300)
+"""
+    repo = Path(__file__).resolve().parents[2]
+    harness = subprocess.Popen([sys.executable, "-c", script], cwd=repo)
+    deadline = time.monotonic() + 30
+    while not pids.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    first = int(pids.read_text().split()[0])
+    harness.send_signal(signal.SIGTERM)
+    while not term.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    harness.send_signal(signal.SIGTERM)  # while "last" is still stopping
+    harness.wait(timeout=60)
+    for _ in range(100):
+        try:
+            os.killpg(first, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.killpg(first, signal.SIGKILL)
+        raise AssertionError("a second SIGTERM left the first process running")
