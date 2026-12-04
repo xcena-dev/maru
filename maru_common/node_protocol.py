@@ -399,6 +399,14 @@ class PeerClosedError(FrameError):
     """The peer closed the stream before the expected message arrived."""
 
 
+class FrameHeaderError(FrameError):
+    """A complete frame header was received but cannot be accepted."""
+
+    def __init__(self, reason: str, header: MessageHeader):
+        super().__init__(reason)
+        self.header = header
+
+
 def _check_frame(frame: bytes) -> None:
     if len(frame) < HEADER_SIZE:
         raise ValueError(f"frame shorter than a header: {len(frame)}")
@@ -490,13 +498,18 @@ def recv_frame(sock: socket.socket, max_fds: int = 0) -> tuple[bytes, list[int]]
             data += _recv_exact(sock, HEADER_SIZE - len(data))
         header = MessageHeader.unpack(data)
         if header.magic != PROTOCOL_MAGIC:
-            raise FrameError(f"not a maru message (magic 0x{header.magic:04X})")
+            raise FrameHeaderError(
+                f"not a maru message (magic 0x{header.magic:04X})", header
+            )
         if header.version != PROTOCOL_VERSION:
-            raise FrameError(
-                f"protocol version {header.version}, this side speaks {PROTOCOL_VERSION}"
+            raise FrameHeaderError(
+                f"protocol version {header.version}, this side speaks {PROTOCOL_VERSION}",
+                header,
             )
         if header.payload_length > MAX_NODE_PAYLOAD:
-            raise FrameError(f"message too large: {header.payload_length} bytes")
+            raise FrameHeaderError(
+                f"message too large: {header.payload_length} bytes", header
+            )
         payload = _recv_exact(sock, header.payload_length)
     except BaseException:
         for fd in fds:

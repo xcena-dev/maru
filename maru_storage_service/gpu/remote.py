@@ -69,6 +69,7 @@ _RETRY_OPEN_ERRNOS = {
     errno.ECONNREFUSED,
     errno.ECONNRESET,
     errno.EPIPE,
+    errno.EHOSTDOWN,
     errno.EHOSTUNREACH,
     errno.ENETDOWN,
     errno.ENETUNREACH,
@@ -124,13 +125,15 @@ class RemoteControl:
         if hello.status != Status.OK:
             conn.close()
             why = hello.refusal or hello.error or "no reason given"
-            if hello.refusal == "page_size":
+            if hello.refusal == HelloRefusal.PAGE_SIZE:
                 why += f" (this node's page_size is {run.config.page_size})"
+            elif hello.refusal == HelloRefusal.SERVER_EPOCH:
+                why += (
+                    " (check that both StorageServices use the same MaruServer, "
+                    f"GPU uses {run.config.server})"
+                )
             reason = f"memory node refused HELLO ({hello.status.value}): {why}"
-            if hello.status == Status.BUSY and hello.refusal in (
-                HelloRefusal.NOT_READY,
-                HelloRefusal.SERVER_EPOCH,
-            ):
+            if hello.status == Status.BUSY:
                 raise MemoryNodeBusyError(reason)
             raise ConnectionError(reason)
         if (

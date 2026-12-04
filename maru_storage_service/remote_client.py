@@ -23,8 +23,9 @@ from maru_common.node_protocol import (
     send_frame,
     send_frame_until,
 )
-from maru_common.protocol import MessageHeader
+from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
 from maru_common.remote_protocol import (
+    LEGACY_FRAME_VERSION,
     REMOTE_MESSAGE_CLASSES,
     HelloRequest,
     HelloResponse,
@@ -140,18 +141,31 @@ def _handshake(
     sock.settimeout(max(0.001, deadline - time.monotonic()))
     send_proof(
         sock,
-        {"op": "auth", "nonce": mine, "proof": prove(key, "handler", nonce)},
+        {
+            "op": "auth",
+            "nonce": mine,
+            "proof": prove(key, "handler", nonce),
+            "frame_version": PROTOCOL_VERSION,
+        },
     )
     reply = recv_proof(sock)
     if reply is None:
         raise PeerClosedError("connection closed before key proof")
     proof = reply.get("proof")
-    if (
-        not reply.get("ok")
-        or not isinstance(proof, bytes)
-        or not hmac.compare_digest(proof, prove(key, "agent", mine))
+    if not isinstance(proof, bytes) or not hmac.compare_digest(
+        proof, prove(key, "agent", mine)
     ):
         raise ConnectionError("remote key proof failed")
+    peer_version = reply.get("frame_version", LEGACY_FRAME_VERSION)
+    if type(peer_version) is not int:
+        raise ConnectionError("invalid memory node frame protocol version")
+    if peer_version != PROTOCOL_VERSION:
+        raise ConnectionError(
+            f"incompatible frame protocol version (GPU {PROTOCOL_VERSION}, "
+            f"memory {peer_version})"
+        )
+    if not reply.get("ok"):
+        raise ConnectionError("remote authentication refused")
     serializer = Serializer(REMOTE_MESSAGE_CLASSES)
     frame = serializer.encode(RemoteMessageType.HELLO, hello)
     sock.settimeout(max(0.001, deadline - time.monotonic()))

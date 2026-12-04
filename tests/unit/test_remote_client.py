@@ -161,6 +161,24 @@ def test_client_verifies_the_agent_before_sending_hello():
             RemoteConnection.open(address, KEY, hello(), WAIT)
 
 
+def test_newer_gpu_recognizes_a_legacy_memory_nodes_frame_version(monkeypatch):
+    monkeypatch.setattr(remote_client, "PROTOCOL_VERSION", 2)
+
+    def legacy_peer(sock):
+        nonce = b"s" * NONCE_BYTES
+        send_proof(sock, {"nonce": nonce})
+        auth = recv_proof(sock)
+        assert auth["proof"] == prove(KEY, "handler", nonce)
+        send_proof(sock, {"ok": True, "proof": prove(KEY, "agent", auth["nonce"])})
+        assert sock.recv(1) == b""
+
+    with scripted_server(legacy_peer) as address:
+        with pytest.raises(
+            ConnectionError, match="incompatible frame protocol version"
+        ):
+            RemoteConnection.open(address, KEY, hello(), WAIT)
+
+
 @pytest.mark.parametrize("stage", ["challenge", "proof", "hello", "partial_hello"])
 def test_open_reports_peer_closure_during_handshake(stage):
     def disconnect(sock):

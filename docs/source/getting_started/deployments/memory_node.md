@@ -94,7 +94,8 @@ Look for `StorageService <epoch> serving memory node memory-1` in the memory
 StorageService log. It prints this line once the pool is registered and the node
 can accept a GPU service's HELLO. The TCP port starts listening earlier.
 If the memory node starts late or restarts, leave the GPU StorageServices running.
-They retry after 1 second and double the wait after each failed run, up to 60 seconds.
+The first retry waits 1 second. The delay doubles between runs up to 60 seconds
+and resets to 1 second when the preceding run lasted at least 5 minutes.
 
 A memory node can serve local CXL instead: start the Resource Manager there and use a `local_cxl` tier.
 
