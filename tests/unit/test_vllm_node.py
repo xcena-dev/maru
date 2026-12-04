@@ -67,6 +67,7 @@ from tests.unit.ms_node_helpers import (
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
+    DSV41_BLOCK,
     QWEN_BLOCKS,
     TINY_BLOCK,
     _check_loaded,
@@ -76,6 +77,8 @@ from tests.unit.test_vllm_kv_groups import (
     _state,
     _store_meta,
     _token_rows,
+    dsv41_config,
+    flash_next_config,
     gpt_oss_config,
     tiny_config,
     tiny_kv_caches,
@@ -347,6 +350,45 @@ def test_a_failed_load_must_be_recomputed():
     config.kv_transfer_config.kv_load_failure_policy = "fail"
     with pytest.raises(ValueError, match="kv_load_failure_policy='recompute'"):
         _node_engine_config(config.kv_transfer_config.kv_connector_extra_config, config)
+
+
+def test_a_model_with_mamba_and_mla_groups_is_accepted():
+    """Qwen3.8-Flash-Next keeps Mamba states beside an MLA group of its
+    indexed attention; its groups are part of the namespace."""
+    groups = describe_kv_groups(flash_next_config("scheduler"))
+    config = engine_config()
+    plain = _node_engine_config(node_extra(), config)["maru_cache_namespace"]
+    assert _node_engine_config(node_extra(), config, groups)[
+        "maru_cache_namespace"
+    ] not in ("", plain)
+
+
+@pytest.mark.parametrize(
+    ("kv_config", "block"),
+    [(flash_next_config, TINY_BLOCK), (dsv41_config, DSV41_BLOCK)],
+)
+def test_the_scheduler_takes_the_worker_namespace_with_several_groups(
+    monkeypatch, kv_config, block
+):
+    """vLLM describes a group to the scheduler by its first layer alone, so
+    at TP=1 too the two compute different namespaces from the groups."""
+    advise(monkeypatch, TransferDefaults(False, False))
+    config = node_vllm_config()
+    config.cache_config.block_size = block
+    worker = MaruKVConnector(config, KVConnectorRole.WORKER, kv_config(side="worker"))
+    scheduler = MaruKVConnector(
+        config, KVConnectorRole.SCHEDULER, kv_config(side="scheduler")
+    )
+    stored = worker._worker._extra_config["maru_cache_namespace"]
+    assert scheduler._scheduler._extra_config["maru_cache_namespace"] != stored
+    scheduler.set_xfer_handshake_metadata({0: worker.get_handshake_metadata()})
+    assert scheduler._scheduler._extra_config["maru_cache_namespace"] == stored
+
+
+def test_one_group_at_tp1_sends_no_handshake(monkeypatch):
+    advise(monkeypatch, TransferDefaults(False, False))
+    worker = MaruKVConnector(node_vllm_config(), KVConnectorRole.WORKER)
+    assert worker.get_handshake_metadata() is None
 
 
 def test_namespace_tracks_tp_size():
