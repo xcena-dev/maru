@@ -18,7 +18,6 @@ import torch
 
 import maru_vllm.connector as connector_module
 from maru_common.storage_types import StorageUnavailableError
-from maru_handler.client import CreditUnavailableError
 from maru_handler.storage.cpu import CpuReadLease
 from maru_vllm.connector import MaruConnectorMetadata, MaruReqMeta
 from maru_vllm.kv_groups import (
@@ -59,12 +58,11 @@ from tests.unit.test_vllm_node import (
 from tests.unit.vllm_connector_helpers import (
     cuda_error,
     holds,
-    make_scheduler,
     make_worker,
 )
 
 
-def group_worker(kind=GROUP_FULL, layerwise=False):
+def group_worker(kind=GROUP_FULL):
     group = KVGroup(0, kind, "test", ("layer",), 4, 32, group_page_bytes=32)
     if kind == GROUP_FULL:
         tensor = torch.zeros(6, 2, 4, 1, 1)
@@ -72,13 +70,13 @@ def group_worker(kind=GROUP_FULL, layerwise=False):
         tensor = torch.zeros(6, 32, dtype=torch.uint8)
         if kind == GROUP_MAMBA:
             group = dataclasses.replace(group, state_bytes=16)
-    worker = make_worker(4, 8, node_extra(maru_use_layerwise=layerwise))
+    worker = make_worker(4, 8, node_extra())
     worker._multi_group = True
     worker._kv_groups = [group]
     layout = (
         worker._resolve_kv_layout({"layer": tensor}) if kind == GROUP_FULL else None
     )
-    cache = GroupCache(group, (tensor,), layout, ((0, 32),))
+    cache = GroupCache(group, (tensor,), layout)
     worker._group_caches = [cache]
     worker._group_kernel = lambda _: None
     worker._ensure_handler = lambda: None
@@ -115,7 +113,7 @@ def test_group_load_copy_errors_keep_the_actual_tensor_arguments(monkeypatch, ki
     worker, cache, meta = group_worker(kind)
     nbytes = cache.group.object_bytes(8)
     read = CpuReadLease(memoryview(bytearray(nbytes)), "object", None)
-    worker._group_load_plan = lambda _: (1, [(cache, 0, None)], ["object"])
+    worker._group_load_plan = lambda _: (1, [(cache, 0)], ["object"])
     worker._batch_retrieve_all = lambda *a, **kw: [read]
     watched = []
 
@@ -143,7 +141,7 @@ def test_group_load_copy_errors_keep_the_actual_tensor_arguments(monkeypatch, ki
 def test_group_kernel_arguments_survive_launch_while_left_copying(monkeypatch, failure):
     worker, cache, meta = group_worker()
     read = CpuReadLease(memoryview(bytearray(cache.group.object_bytes(8))), "a", None)
-    worker._group_load_plan = lambda _: (1, [(cache, 0, None)], ["a"])
+    worker._group_load_plan = lambda _: (1, [(cache, 0)], ["a"])
     worker._batch_retrieve_all = lambda *a, **kw: [read]
     watched = []
     to = torch.Tensor.to
@@ -181,14 +179,9 @@ def test_group_kernel_arguments_survive_launch_while_left_copying(monkeypatch, f
         assert_kept(worker, watched)
 
 
-@pytest.mark.parametrize(
-    ("kind", "layerwise"),
-    [(GROUP_FULL, False), (GROUP_MAMBA, False), (GROUP_MLA, False), (GROUP_MLA, True)],
-)
-def test_group_store_copy_errors_keep_the_actual_tensor_arguments(
-    monkeypatch, kind, layerwise
-):
-    worker, _, meta = group_worker(kind, layerwise)
+@pytest.mark.parametrize("kind", [GROUP_FULL, GROUP_MAMBA, GROUP_MLA])
+def test_group_store_copy_errors_keep_the_actual_tensor_arguments(monkeypatch, kind):
+    worker, _, meta = group_worker(kind)
     meta = dataclasses.replace(meta, is_store=True, num_scheduled_tokens=8)
     watched = []
 
@@ -204,10 +197,8 @@ def test_group_store_copy_errors_keep_the_actual_tensor_arguments(
     assert_kept(worker, watched)
 
 
-def node_layer_writer():
-    worker = _dsv41_worker(
-        dsv41_kv_caches(_dsv41_shared()), extra_config={"maru_use_layerwise": True}
-    )
+def node_group_writer():
+    worker = _dsv41_worker(dsv41_kv_caches(_dsv41_shared()))
     worker._node_mode = True
     worker._handler = MagicMock()
     worker._handler.has_local.return_value = False
@@ -232,93 +223,8 @@ def node_layer_writer():
     return worker, metadata, writes, committed, complete
 
 
-def test_node_group_markers_follow_each_chunks_write_done_and_scheduler_hits():
-    worker, metadata, writes, committed, complete = node_layer_writer()
-    worker.wait_for_save(metadata)
-    assert len(writes) == 2 and all(len(keys) == 8 for keys, _, _ in writes)
-    assert worker._handler.alloc.call_count == 18
-    # Each chunk reserves its marker before any of its layers.
-    assert [c.args[0] for c in worker._handler.alloc.call_args_list][::9] == [1, 1]
-    scheduler = make_scheduler(
-        16,
-        32,
-        {"maru_use_layerwise": True},
-        kv_groups=describe_kv_groups(dsv41_config(side="scheduler")),
-    )
-    scheduler._handler = MagicMock()
-    scheduler._handler.batch_exists.side_effect = lambda keys, **_: [
-        key in committed for key in keys
-    ]
-
-    def lookup():
-        return scheduler._count_matched_group_chunks(
-            "r2", metadata.requests[0].token_ids
-        )
-
-    assert lookup() == 0
-    complete(1, [True] * 8)
-    assert len(writes) == 3 and writes[2][0][0].endswith("_DONE")
-    assert lookup() == 0
-    complete(2, [True])
-    assert lookup() == 0  # the first chunk's answer has not arrived
-    complete(0, [True] * 8)
-    assert len(writes) == 4 and writes[3][0][0].endswith("_DONE")
-    complete(3, [True])
-    assert lookup() == 2
-    assert not worker._pending_store_keys
-
-
-def test_a_failed_group_layer_blocks_only_its_own_marker():
-    worker, metadata, writes, _, complete = node_layer_writer()
-    worker.wait_for_save(metadata)
-    complete(0, [True] * 7 + [False])
-    assert len(writes) == 2
-    assert worker._handler.free.call_count == 1
-    complete(1, [True] * 8)
-    assert len(writes) == 3
-    complete(2, [True])
-    assert not worker._pending_store_keys
-
-
-@pytest.mark.parametrize("success", [True, False])
-def test_a_late_group_reply_after_stop_keeps_the_marker_and_waiters(success):
-    worker, metadata, writes, _, complete = node_layer_writer()
-    worker.wait_for_save(metadata)
-    from tests.unit.test_vllm_node import wait_on
-
-    wait_on(worker, "r2", writes[0][0][0])
-    marker = worker._pending_store_keys - set(writes[0][0]) - set(writes[1][0])
-    assert len(marker) == 2
-    worker._stop_if_unconfirmed(cuda_error())
-    complete(0, [success] * 8)
-    complete(1, [success] * 8)
-    assert len(writes) == 2
-    worker._handler.free.assert_not_called()
-    assert "r2" in worker._request_pending_store_keys
-    assert not worker._finished_store_requests
-
-
-@pytest.mark.parametrize("pages", [0, 4])
-def test_group_marker_credit_is_reserved_before_any_layer_is_published(pages):
-    worker, metadata, writes, _, _ = node_layer_writer()
-    allocated = []
-
-    def alloc(n, **kwargs):
-        if len(allocated) >= pages:
-            raise CreditUnavailableError("no credit")
-        handle = SimpleNamespace(buf=memoryview(bytearray(n)))
-        allocated.append(handle)
-        return handle
-
-    worker._handler.alloc.side_effect = alloc
-    worker.wait_for_save(metadata)
-    assert not writes
-    assert worker._handler.free.call_count == pages
-    assert not worker._pending_store_keys and worker._stopped is None
-
-
 def test_shared_group_chunks_are_published_once_with_immediate_replies():
-    worker, metadata, writes, _, complete = node_layer_writer()
+    worker, metadata, writes, _, complete = node_group_writer()
     store = worker._handler.store_async.side_effect
 
     def immediate(keys, handles):
@@ -329,7 +235,9 @@ def test_shared_group_chunks_are_published_once_with_immediate_replies():
     worker._handler.store_async.side_effect = immediate
     metadata.requests.append(dataclasses.replace(metadata.requests[0], req_id="r2"))
     worker.wait_for_save(metadata)
-    assert len(writes) == 4 and worker._handler.alloc.call_count == 18
+    published = [key for keys, _, _ in writes for key in keys]
+    assert worker._handler.alloc.call_count == 2  # one object per chunk
+    assert len(published) == len(set(published)) == 2
 
 
 @pytest.mark.parametrize("group", [True, False])
@@ -429,10 +337,8 @@ def test_node_event_record_failure_drains_and_cleans_the_whole_batch(
 
 
 @pytest.mark.parametrize("bounded", [True, False])
-@pytest.mark.parametrize("layerwise", [True, False])
-def test_deepseek_step_credit_counts_only_stored_layers_and_markers(bounded, layerwise):
+def test_deepseek_step_credit_counts_only_stored_groups(bounded):
     extra = {
-        "maru_use_layerwise": layerwise,
         "_maru_step_tokens": 64,
         "_maru_step_seqs": 1,
     }
@@ -447,7 +353,7 @@ def test_deepseek_step_credit_counts_only_stored_layers_and_markers(bounded, lay
         groups = describe_kv_groups(_unbounded_config())
     worker._node_mode = True
     worker._handler = MagicMock()
-    expected = (18 if bounded else 106) if layerwise else (2 if bounded else 10)
+    expected = 2 if bounded else 10
     assert worker._kv_groups == groups
     assert worker._step_objects() == expected
     worker.want_step_credit(
@@ -472,7 +378,7 @@ def test_group_load_uses_free_slots_before_waiting_for_async_load_copies(
     )
     worker._group_load_plan = lambda _: (
         1,
-        [(None, i, None) for i in range(5)],
+        [(None, i) for i in range(5)],
         list("abcde"),
     )
     run_async_group_load(worker, "r2")

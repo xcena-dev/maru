@@ -2072,7 +2072,7 @@ def test_a_group_batch_whose_copies_cannot_be_waited_for_keeps_its_reads(
     worker = pinning_worker()
     reads = [lease("a"), lease("b")]
     worker._handler.retrieve_capacity.return_value = 1
-    plan = [(None, 0, None), (None, 1, None)]
+    plan = [(None, 0), (None, 1)]
     monkeypatch.setattr(worker, "_group_load_plan", lambda m: (1, plan, ["a", "b"]))
     monkeypatch.setattr(
         worker, "_batch_retrieve_all", lambda keys, **r: reads[: len(keys)]
@@ -2643,7 +2643,7 @@ def group_loader(monkeypatch, slots: int | None = None, pipeline: int | None = 1
     )
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
     stream.wait_event = lambda event: None
-    plan = [(None, 0, None), (None, 1, None)]
+    plan = [(None, 0), (None, 1)]
     worker._group_load_plan = lambda meta: (1, plan, ["a", "b"])
 
     def retrieve(keys, **route):

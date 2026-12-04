@@ -274,9 +274,7 @@ def test_a_group_batch_wait_that_fails_once_stops_the_worker(monkeypatch):
     worker = worker_of("node")
     stream = FailsOnce()
     reads = views("a")
-    monkeypatch.setattr(
-        worker, "_group_load_plan", lambda m: (1, [(None, 0, None)], ["a"])
-    )
+    monkeypatch.setattr(worker, "_group_load_plan", lambda m: (1, [(None, 0)], ["a"]))
     monkeypatch.setattr(worker, "_batch_retrieve_all", lambda keys, **r: reads)
     monkeypatch.setattr(worker, "_place_group_objects", lambda *a, **k: None)
     loaded = worker._load_group_leased(
@@ -559,7 +557,7 @@ def test_a_failed_group_placement_is_reported_only_once_drained(
     worker._fail_load = lambda meta, e: log.append("report") or report(meta, e)
     worker._group_caches = [SimpleNamespace(tensors=[SimpleNamespace(device=device)])]
     read = views("a")[0]
-    worker._retrieve_group_objects = lambda meta: (1, [(None, 0, None, read)])
+    worker._retrieve_group_objects = lambda meta: (1, [(None, 0, read)])
     worker._place_group_objects = MagicMock(
         side_effect=cuda_error() if error == "cuda" else RuntimeError("place failed")
     )
@@ -585,7 +583,7 @@ def test_a_group_batch_whose_copies_cannot_be_waited_for_keeps_its_reads(
     """One slot: the first of two batches waits for its copies."""
     worker = worker_of(backend)
     worker._handler.retrieve_capacity.return_value = 1
-    plan = [(None, 0, None), (None, 1, None)]
+    plan = [(None, 0), (None, 1)]
     monkeypatch.setattr(worker, "_group_load_plan", lambda m: (1, plan, ["a", "b"]))
     monkeypatch.setattr(worker, "_batch_retrieve_all", lambda keys, **r: views(keys))
     monkeypatch.setattr(worker, "_place_group_objects", lambda *a, **k: None)
@@ -937,7 +935,7 @@ def test_a_group_load_stopped_during_retrieve_keeps_without_placing(
     worker = worker_of(backend)
     reads = views("k")
     monkeypatch.setattr(
-        worker, "_group_load_plan", lambda meta: (1, [(None, 0, None)], ["key"])
+        worker, "_group_load_plan", lambda meta: (1, [(None, 0)], ["key"])
     )
     entered, resume = threading.Event(), threading.Event()
 
@@ -1682,18 +1680,14 @@ def test_a_sync_store_stream_that_cannot_wait_stops_before_any_page(monkeypatch)
 
 
 def test_the_helpers_give_nothing_back_once_stopped():
-    """Refs of copies that ended stay, and no _DONE marker page is taken,
-    once the worker stopped."""
+    """Refs of copies that ended stay, and a parked layerwise load is not
+    injected, once the worker stopped."""
     worker = worker_of("cxl")
     refs = [object()]
     worker._active_load_refs.append((Done(), refs))
     worker._stop_if_unconfirmed(cuda_error(), req_id="r0")
     worker._release_completed_load_refs()
     assert [entry[1] for entry in worker._active_load_refs] == [refs]
-    worker._is_stored = lambda key: True
-    worker._register_done_markers({"base": ["base@0"]})
-    worker._handler.alloc.assert_not_called()
-    worker._handler.batch_store.assert_not_called()
     entry = (load_meta(), 2, torch.arange(PROMPT), views(range(2)))
     worker._async_layerwise_loads["r1"] = entry
     worker._inject_kv_into_layer = MagicMock()

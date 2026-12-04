@@ -466,11 +466,13 @@ def check_multi_group_support(
     """Reject group combinations the connector cannot store correctly.
 
     A model with one group passes (``check_one_group_support`` checks it).
-    Several groups are supported in chunkwise (packed) format with full
+    Several groups are supported in chunkwise (packed) format only, with full
     attention, sliding window, Mamba (``align``) and MLA groups whose
     attention groups share one KV shape, but not a Mamba group beside an MLA
-    group, with async loads; in layerwise format only when every stored
-    group is an MLA group (DeepSeek-V4.1). The one speculative decoding
+    group, with async loads. The layerwise format would gain nothing here:
+    the connector stores such a model after the forward (a Mamba layer has
+    no per-layer hook, and vLLM's DeepSeek-V4.1 attention calls none) and
+    loads it before. The one speculative decoding
     method supported is DSpark (``DSPARK_METHOD``), without a Mamba group:
     vLLM puts its draft layers in groups like any other layer (DeepSeek-V4.1's
     draft windows in the target's window groups), and the drafter writes a
@@ -524,12 +526,12 @@ def check_multi_group_support(
             + "; ".join(f"group {g.group_id}: {_kv_shape_text(g)}" for g in shaped)
             + ")"
         )
-    if use_layerwise and any(g.kind != GROUP_MLA for g in stored):
+    if use_layerwise:
         raise ValueError(
-            "MaruKVConnector supports models with several KV cache groups in "
-            "layerwise format only when every group it stores is an MLA group "
-            "(DeepSeek-V4.1); otherwise only in chunkwise format. Set "
-            f"maru_use_layerwise=false{one_group_hint(groups)}"
+            "MaruKVConnector stores models with several KV cache groups only in "
+            "chunkwise format: they store after the forward and load before it, "
+            "so the layerwise format would overlap nothing and only take more "
+            f"memory. Set maru_use_layerwise=false{one_group_hint(groups)}"
         )
     kinds = {g.kind for g in stored}
     if speculative_method is not None and GROUP_MAMBA in kinds:
@@ -640,15 +642,11 @@ class GroupCache:
             ``b``.
         layout: Paged KV layout of an attention group; None for Mamba and
             MLA groups.
-        spans: For an MLA group, each layer's ``(offset, bytes)`` inside a
-            row of ``tensors[0]``, in the group's layer order: the layerwise
-            format stores one object per span. Empty otherwise.
     """
 
     group: KVGroup
     tensors: tuple[torch.Tensor, ...]
     layout: KVLayout | None = None
-    spans: tuple[tuple[int, int], ...] = ()
 
 
 def state_view(name: str, kv: Any, slot_bytes: int, state_bytes: int) -> torch.Tensor:
@@ -702,9 +700,7 @@ def state_view(name: str, kv: Any, slot_bytes: int, state_bytes: int) -> torch.T
     return view
 
 
-def group_block_view(
-    group: KVGroup, kv_caches: dict[str, Any]
-) -> tuple[torch.Tensor, tuple[tuple[int, int], ...]]:
+def group_block_view(group: KVGroup, kv_caches: dict[str, Any]) -> torch.Tensor:
     """An MLA group's blocks as ``uint8 [num_blocks, group_page_bytes]``.
 
     vLLM can keep every KV cache group in one buffer that gives each block id
@@ -718,10 +714,6 @@ def group_block_view(
         group: An MLA group; ``group_page_bytes`` is its bytes per block.
         kv_caches: ``register_kv_caches``' argument, holding every layer of
             the group.
-
-    Returns:
-        The view, and each layer's ``(offset, bytes)`` inside a row, in the
-        group's layer order.
 
     Raises:
         ValueError: The layers keep a tensor each (``group_page_bytes`` is
@@ -772,11 +764,7 @@ def group_block_view(
         )
     view = torch.empty(0, dtype=torch.uint8, device=first.device)
     view.set_(storage, start, (first.shape[0], page), (stride, 1))
-    spans = tuple(
-        (offset - start, end - offset)
-        for offset, end in zip(offsets, ends, strict=True)
-    )
-    return view, spans
+    return view
 
 
 def group_caches(
@@ -835,8 +823,7 @@ def group_caches(
             caches.append(GroupCache(g, views))
             continue
         if g.kind == GROUP_MLA:
-            view, spans = group_block_view(g, kv_caches)
-            caches.append(GroupCache(g, (view,), spans=spans))
+            caches.append(GroupCache(g, (group_block_view(g, kv_caches),)))
             continue
         if num_kv_heads is None:
             raise ValueError(

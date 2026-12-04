@@ -306,23 +306,27 @@ def test_dsv41_passes_the_support_check():
     _check_dsv41(dsv41_config())
 
 
-def test_dsv41_passes_the_support_check_in_the_layerwise_format():
-    check_multi_group_support(
-        describe_kv_groups(dsv41_config()),
-        block_size=DSV41_BLOCK,
-        use_layerwise=True,
-        speculative_method=None,
-        sync_loads=False,
-    )
+@pytest.mark.parametrize("side", ["scheduler", "worker"])
+def test_dsv41_is_refused_in_the_layerwise_format(side):
+    """Several groups store after the forward and load before it, so the
+    layerwise format would overlap nothing and only take more memory."""
+    with pytest.raises(ValueError, match="only in chunkwise format"):
+        check_multi_group_support(
+            describe_kv_groups(dsv41_config(side=side)),
+            block_size=DSV41_BLOCK,
+            use_layerwise=True,
+            speculative_method=None,
+            sync_loads=False,
+        )
 
 
-def test_connector_starts_with_dsv41_in_the_layerwise_format():
-    connector = MaruKVConnector(
-        _connector_config(128, maru_use_layerwise=True),
-        KVConnectorRole.SCHEDULER,
-        dsv41_config(block=128, side="scheduler"),
-    )
-    assert connector._scheduler._use_layerwise
+def test_connector_refuses_dsv41_in_the_layerwise_format():
+    with pytest.raises(ValueError, match="maru_use_layerwise=false"):
+        MaruKVConnector(
+            _connector_config(128, maru_use_layerwise=True),
+            KVConnectorRole.SCHEDULER,
+            dsv41_config(block=128, side="scheduler"),
+        )
 
 
 @pytest.mark.parametrize(
@@ -383,23 +387,21 @@ def test_dsv41_without_bounded_replay_stores_its_windows(side):
     assert [g.replay_tokens for g in groups] == [0] * 6
 
 
-@pytest.mark.parametrize("layerwise", [False, True], ids=["chunkwise", "layerwise"])
-def test_dsv41_without_bounded_replay_passes_the_support_check(layerwise):
+def test_dsv41_without_bounded_replay_passes_the_support_check():
     """vLLM's block size is then the windows' 4-token one, the smallest of the
     groups it prefix-caches, below the MLA group's 16-token blocks."""
     window = _window_mla(DSV41_BLOCK // 4, bounded_replay=False)
     check_multi_group_support(
         describe_kv_groups(dsv41_config(window=window)),
         block_size=DSV41_BLOCK // 4,
-        use_layerwise=layerwise,
+        use_layerwise=False,
         speculative_method=None,
         sync_loads=False,
     )
 
 
 @pytest.mark.parametrize("bounded_replay", [True, False], ids=["replay", "no-replay"])
-@pytest.mark.parametrize("layerwise", [False, True], ids=["chunkwise", "layerwise"])
-def test_dsv41_with_dspark_passes_the_support_check(bounded_replay, layerwise):
+def test_dsv41_with_dspark_passes_the_support_check(bounded_replay):
     """DSpark's draft layers keep sliding windows like the target's, in the
     target's window groups, which Maru skips or copies block by block."""
     block = DSV41_BLOCK // 4
@@ -407,7 +409,7 @@ def test_dsv41_with_dspark_passes_the_support_check(bounded_replay, layerwise):
     check_multi_group_support(
         describe_kv_groups(dsv41_config(window=window, drafts=True)),
         block_size=DSV41_BLOCK if bounded_replay else block,
-        use_layerwise=layerwise,
+        use_layerwise=False,
         speculative_method="dspark",
         sync_loads=False,
     )
@@ -475,8 +477,11 @@ def _assert_prefix_lookup(scheduler, tokens, stored, expected):
             assert stored.isdisjoint(call.args[0])
 
 
-@pytest.mark.parametrize("multi_group", [False, True], ids=["qwen", "deepseek"])
-@pytest.mark.parametrize("layerwise", [False, True], ids=["packed", "layerwise"])
+@pytest.mark.parametrize(
+    ("multi_group", "layerwise"),
+    [(False, False), (False, True), (True, False)],
+    ids=["qwen-packed", "qwen-layerwise", "deepseek"],
+)
 @pytest.mark.parametrize("writer_dspark", [False, True], ids=["off-on", "on-off"])
 def test_first_lookup_after_dspark_switch(multi_group, layerwise, writer_dspark):
     def engine(role, dspark):
@@ -502,9 +507,8 @@ def test_first_lookup_after_dspark_switch(multi_group, layerwise, writer_dspark)
         _assert_prefix_lookup(scheduler, tokens, stored, expected)
 
 
-@pytest.mark.parametrize("layerwise", [False, True], ids=["packed", "layerwise"])
-def test_dspark_on_reader_misses_after_layer_regrouping(layerwise):
-    config = _connector_config(16, maru_use_layerwise=layerwise)
+def test_dspark_on_reader_misses_after_layer_regrouping():
+    config = _connector_config(16)
     config.speculative_config = SimpleNamespace(
         method="dspark", num_speculative_tokens=5
     )
@@ -573,13 +577,12 @@ def test_dspark_admission_caps_the_window_groups_as_vllm_does():
 @pytest.mark.parametrize(
     ("setting", "chunk"), [(None, 256), (96, 64), (32, 64), (320, 320)]
 )
-@pytest.mark.parametrize("layerwise", [False, True], ids=["chunkwise", "layerwise"])
-def test_connector_starts_with_dsv41_without_bounded_replay(setting, chunk, layerwise):
+def test_connector_starts_with_dsv41_without_bounded_replay(setting, chunk):
     """vLLM sets its block size to the windows' 32 tokens, but schedules in 64:
     a chunk is rounded to whole blocks of every group."""
     extra = {} if setting is None else {"maru_kv_chunk_tokens": setting}
     connector = MaruKVConnector(
-        _connector_config(32, maru_use_layerwise=layerwise, **extra),
+        _connector_config(32, **extra),
         KVConnectorRole.SCHEDULER,
         dsv41_config(
             block=64, side="scheduler", window=_window_mla(32, bounded_replay=False)
@@ -842,7 +845,7 @@ def test_dsv41_prefix_repair_stores_generated_token_bytes(write_behind):
     """Bounded-replay groups are skipped; the retained MLA bytes fill the gap."""
     chunk = 2 * DSV41_BLOCK
     extra = {"maru_async_store": write_behind}
-    worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=extra)
+    worker, store = _dsv41_storing_worker(_dsv41_shared())
     groups = describe_kv_groups(dsv41_config(side="scheduler"))
     scheduler = make_scheduler(DSV41_BLOCK, chunk, extra, kv_groups=groups)
     scheduler._handler = MagicMock()
@@ -863,7 +866,7 @@ def test_dsv41_prefix_repair_stores_generated_token_bytes(write_behind):
         )
         assert entry.store_start_token == (64 if computed else 0)
         worker.wait_for_save(MaruConnectorMetadata(requests=[entry]))
-        assert set(store) == _dsv41_keys(tokens, chunk, end // chunk, False)
+        assert set(store) == _dsv41_keys(tokens, chunk, end // chunk)
 
     # Tokens [64,96) came from the preceding decode, not this turn's prefill.
     key = _mla_key(_chunk_keys(list(range(128)), chunk)[2], DSV41_GROUP, chunk)
@@ -911,78 +914,30 @@ def test_dsv41_store_allocates_without_legacy_routing():
     assert all(not c.kwargs for c in calls)
 
 
-LAYERWISE = {"maru_use_layerwise": True}
-DSV41_FORMATS = pytest.mark.parametrize(
-    "extra", [{}, LAYERWISE], ids=["chunkwise", "layerwise"]
-)
-
-
 def _mla_key(chunk_key, group_id, chunk, block=DSV41_BLOCK):
     """An MLA group's object key, which also names the group's block size."""
     return f"{group_object_key(chunk_key, group_id, chunk)}_b{block}"
 
 
-def _dsv41_keys(tokens, chunk, num_chunks, layerwise, block=DSV41_BLOCK):
-    """Keys the first ``num_chunks`` chunks store: one object per chunk, or
-    one per layer and a ``_DONE`` marker."""
-    keys = set()
-    for key in _chunk_keys(tokens, chunk)[:num_chunks]:
-        base = _mla_key(key, DSV41_GROUP, chunk, block)
-        if layerwise:
-            keys |= {f"{base}_L{i}" for i in range(len(DSV41_MEMBERS))}
-            keys.add(f"{base}_DONE")
-        else:
-            keys.add(base)
-    return keys
+def _dsv41_keys(tokens, chunk, num_chunks, block=DSV41_BLOCK):
+    """Keys the first ``num_chunks`` chunks store: one object per chunk."""
+    return {
+        _mla_key(key, DSV41_GROUP, chunk, block)
+        for key in _chunk_keys(tokens, chunk)[:num_chunks]
+    }
 
 
-def _dsv41_spans():
-    """(offset, bytes) of each layer in a block's bytes for group 4."""
-    spans, at = [], 0
-    for size in DSV41_MEMBERS.values():
-        spans.append((at, DSV41_BLOCK * size))
-        at += DSV41_BLOCK * size
-    return spans
-
-
-@pytest.mark.parametrize("per", [1, 2], ids=["1-block", "2-blocks"])
-def test_dsv41_layerwise_stores_each_layer_and_then_marks_the_chunk(per):
-    chunk = per * DSV41_BLOCK
-    worker, store = _dsv41_storing_worker(
-        _dsv41_shared(), chunk=chunk, extra_config=LAYERWISE
-    )
-    tokens = list(range(80))
-    worker.wait_for_save(_store_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_A), 0, 64))
-    assert set(store) == _dsv41_keys(tokens, chunk, 64 // chunk, layerwise=True)
-    blocks = _cache_of(worker, DSV41_GROUP).tensors[0]
-    for c, key in enumerate(_chunk_keys(tokens, chunk)[: 64 // chunk]):
-        base = _mla_key(key, DSV41_GROUP, chunk)
-        ids = DSV41_BLOCKS_A[c * per : (c + 1) * per]
-        for i, (offset, size) in enumerate(_dsv41_spans()):
-            expected = b"".join(
-                bytes(blocks[b, offset : offset + size].numpy()) for b in ids
-            )
-            assert store[f"{base}_L{i}"] == expected
-    # The markers go in a second RPC, once every layer of their chunk is in.
-    first, second = worker._handler.batch_store.call_args_list
-    assert not any(k.endswith("_DONE") for k in first.args[0])
-    assert all(k.endswith("_DONE") for k in second.args[0])
-    assert worker._page_size_bytes == per * DSV41_BLOCK * max(DSV41_MEMBERS.values())
-
-
-@DSV41_FORMATS
-def test_dsv41_chunk_without_all_its_blocks_is_not_stored(extra):
-    worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=extra)
+def test_dsv41_chunk_without_all_its_blocks_is_not_stored():
+    worker, store = _dsv41_storing_worker(_dsv41_shared())
     tokens = list(range(80))
     worker.wait_for_save(_store_meta(tokens, _dsv41_blocks([5, 2, 0, 9]), 0, 72))
-    assert set(store) == _dsv41_keys(tokens, 32, 1, bool(extra))
+    assert set(store) == _dsv41_keys(tokens, 32, 1)
 
 
-@DSV41_FORMATS
-def test_dsv41_requests_completing_the_same_chunks_queue_them_once(extra):
+def test_dsv41_requests_completing_the_same_chunks_queue_them_once():
     """Two requests whose step completes the same chunks store each object
     once."""
-    worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=extra)
+    worker, store = _dsv41_storing_worker(_dsv41_shared())
     tokens = list(range(80))
     worker.wait_for_save(
         _store_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_A), 0, 64, req_ids=("r1", "r2"))
@@ -990,65 +945,10 @@ def test_dsv41_requests_completing_the_same_chunks_queue_them_once(extra):
     for call in worker._handler.batch_store.call_args_list:
         keys = call.args[0]
         assert len(keys) == len(set(keys))
-    assert set(store) == _dsv41_keys(tokens, 32, 2, bool(extra))
+    assert set(store) == _dsv41_keys(tokens, 32, 2)
 
 
-def _refusing(worker, store, refused):
-    """Make ``worker``'s batch_store refuse the keys in ``refused``, a set the
-    caller can change between steps."""
-
-    def batch_store(keys, handles):
-        results = []
-        for key, handle in zip(keys, handles, strict=True):
-            if key not in refused:
-                store[key] = bytes(handle.buf)
-            results.append(key not in refused)
-        return results
-
-    worker._handler.batch_store.side_effect = batch_store
-
-
-def _dsv41_layerwise_step(worker, req_id):
-    """One step storing tokens 0-63 (chunks 0 and 1); the keys of each
-    batch_store it makes."""
-    calls = len(worker._handler.batch_store.call_args_list)
-    worker.wait_for_save(
-        _store_meta(
-            list(range(80)), _dsv41_blocks(DSV41_BLOCKS_A), 0, 64, req_ids=(req_id,)
-        )
-    )
-    return [c.args[0] for c in worker._handler.batch_store.call_args_list[calls:]]
-
-
-def test_dsv41_layerwise_marks_no_chunk_with_a_layer_missing():
-    """A chunk whose layer failed to register gets no _DONE marker. The next
-    request with the prefix stores that layer alone, then the marker."""
-    worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=LAYERWISE)
-    k0, k1 = (_mla_key(k, DSV41_GROUP, 32) for k in _chunk_keys(range(80), 32))
-    refused = {f"{k0}_L3"}
-    _refusing(worker, store, refused)
-    _dsv41_layerwise_step(worker, "r1")
-    assert f"{k0}_DONE" not in store
-    assert f"{k1}_DONE" in store
-    refused.clear()
-    assert _dsv41_layerwise_step(worker, "r2") == [[f"{k0}_L3"], [f"{k0}_DONE"]]
-
-
-def test_dsv41_layerwise_retries_a_marker_that_failed():
-    """Every layer is in but the marker did not register: the next request
-    with the prefix registers the marker alone."""
-    worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=LAYERWISE)
-    k0, _ = (_mla_key(k, DSV41_GROUP, 32) for k in _chunk_keys(range(80), 32))
-    refused = {f"{k0}_DONE"}
-    _refusing(worker, store, refused)
-    _dsv41_layerwise_step(worker, "r1")
-    assert f"{k0}_DONE" not in store
-    refused.clear()
-    assert _dsv41_layerwise_step(worker, "r2") == [[f"{k0}_DONE"]]
-
-
-@DSV41_FORMATS
-def test_dsv41_only_the_writer_rank_stores_the_blocks(extra):
+def test_dsv41_only_the_writer_rank_stores_the_blocks():
     """Every rank holds the same MLA bytes, so only rank 0 stores them, under
     keys without a slice suffix."""
     server = FirstWinsServer()
@@ -1062,11 +962,10 @@ def test_dsv41_only_the_writer_rank_stores_the_blocks(extra):
             server,
             dsv41_config(),
             chunk,
-            extra_config=extra,
         )
         worker.wait_for_save(_store_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_A), 0, 64))
         workers.append(worker)
-    assert _registered_keys(workers[0]) == _dsv41_keys(tokens, chunk, 2, bool(extra))
+    assert _registered_keys(workers[0]) == _dsv41_keys(tokens, chunk, 2)
     for worker in workers[1:]:
         assert _registered_keys(worker) == set()
 
@@ -1090,13 +989,12 @@ def _dsv41_loading_worker(store, chunk=2 * DSV41_BLOCK, **kwargs):
     return worker
 
 
-@DSV41_FORMATS
 @pytest.mark.parametrize("per", [1, 2, 4], ids=["1-block", "2-blocks", "4-blocks"])
-def test_dsv41_async_load_restores_the_blocks(per, extra):
+def test_dsv41_async_load_restores_the_blocks(per):
     chunk = per * DSV41_BLOCK
-    stored, store = _dsv41_stored(chunk, extra_config=extra)
-    assert set(store) == _dsv41_keys(list(range(80)), chunk, 64 // chunk, bool(extra))
-    worker = _dsv41_loading_worker(store, chunk, extra_config=extra)
+    stored, store = _dsv41_stored(chunk)
+    assert set(store) == _dsv41_keys(list(range(80)), chunk, 64 // chunk)
+    worker = _dsv41_loading_worker(store, chunk)
     meta = _load_meta(
         list(range(80)), _dsv41_blocks(DSV41_BLOCKS_B), 64 // chunk, async_load=True
     )
@@ -1106,16 +1004,15 @@ def test_dsv41_async_load_restores_the_blocks(per, extra):
     assert worker.take_failed_load_blocks() == set()
 
 
-@DSV41_FORMATS
 @pytest.mark.parametrize("per", [1, 2, 4], ids=["1-block", "2-blocks", "4-blocks"])
-def test_dsv41_load_skips_blocks_vllms_cache_holds(per, extra):
+def test_dsv41_load_skips_blocks_vllms_cache_holds(per):
     """vLLM's prefix cache holds tokens 0-15, and that block may be shared.
     With one block per chunk the whole first chunk is skipped; with more,
     only the first block of the first chunk."""
     chunk = per * DSV41_BLOCK
-    stored, store = _dsv41_stored(chunk, extra_config=extra)
-    assert set(store) == _dsv41_keys(list(range(80)), chunk, 64 // chunk, bool(extra))
-    worker = _dsv41_loading_worker(store, chunk, extra_config=extra)
+    stored, store = _dsv41_stored(chunk)
+    assert set(store) == _dsv41_keys(list(range(80)), chunk, 64 // chunk)
+    worker = _dsv41_loading_worker(store, chunk)
     meta = _load_meta(
         list(range(80)),
         _dsv41_blocks(DSV41_BLOCKS_B),
@@ -1130,14 +1027,13 @@ def test_dsv41_load_skips_blocks_vllms_cache_holds(per, extra):
         assert _block_bytes(worker, b) == _block_bytes(stored, a)
 
 
-@DSV41_FORMATS
-def test_dsv41_load_fails_when_it_starts_inside_a_block(extra):
+def test_dsv41_load_fails_when_it_starts_inside_a_block():
     """vLLM's prefix cache holding tokens 0-7 puts the load's start inside the
     first block, whose later tokens nothing would load; the load fails and
     vLLM recomputes."""
     chunk = 2 * DSV41_BLOCK
-    _, store = _dsv41_stored(chunk, extra_config=extra)
-    worker = _dsv41_loading_worker(store, chunk, extra_config=extra)
+    _, store = _dsv41_stored(chunk)
+    worker = _dsv41_loading_worker(store, chunk)
     meta = _load_meta(
         list(range(80)),
         _dsv41_blocks(DSV41_BLOCKS_B),
@@ -1151,19 +1047,18 @@ def test_dsv41_load_fails_when_it_starts_inside_a_block(extra):
     assert _reported_failures(worker) == (set(), {"b"}, {"b"})
 
 
-@DSV41_FORMATS
 @pytest.mark.parametrize("change", [-8, 8], ids=["smaller", "larger"])
-def test_dsv41_load_fails_on_an_object_of_another_size(change, extra):
+def test_dsv41_load_fails_on_an_object_of_another_size(change):
     """An engine with another KV cache layout (DeepSeek-V4.1 writes 528-byte
     records on SM100 and 584-byte ones elsewhere) stores objects of another
     size under the same keys. Loading one fails and vLLM recomputes, rather
     than reading its first bytes as this engine's blocks."""
     chunk = 2 * DSV41_BLOCK
-    _, store = _dsv41_stored(chunk, extra_config=extra)
+    _, store = _dsv41_stored(chunk)
     for key in [k for k in store if not k.endswith("_DONE")]:
         data = bytes(store[key])
         store[key] = data[:change] if change < 0 else data + bytes(change)
-    worker = _dsv41_loading_worker(store, chunk, extra_config=extra)
+    worker = _dsv41_loading_worker(store, chunk)
     meta = _load_meta(
         list(range(80)), _dsv41_blocks(DSV41_BLOCKS_B), 64 // chunk, async_load=True
     )
@@ -1173,8 +1068,7 @@ def test_dsv41_load_fails_on_an_object_of_another_size(change, extra):
         assert _block_bytes(worker, block) == bytes(DSV41_PAGE)
 
 
-@DSV41_FORMATS
-def test_dsv41_every_rank_loads_the_writers_blocks(extra):
+def test_dsv41_every_rank_loads_the_writers_blocks():
     server = FirstWinsServer()
     tokens = list(range(80))
     chunk = 2 * DSV41_BLOCK
@@ -1184,10 +1078,9 @@ def test_dsv41_every_rank_loads_the_writers_blocks(extra):
         server,
         dsv41_config(),
         chunk,
-        extra_config=extra,
     )
     writer.wait_for_save(_store_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_A), 0, 64))
-    assert _registered_keys(writer) == _dsv41_keys(tokens, chunk, 2, bool(extra))
+    assert _registered_keys(writer) == _dsv41_keys(tokens, chunk, 2)
     for rank in range(1, 4):
         target = torch.zeros(DSV41_NUM_BLOCKS * DSV41_BLOCK_BYTES, dtype=torch.uint8)
         worker = _tp_worker(
@@ -1196,7 +1089,6 @@ def test_dsv41_every_rank_loads_the_writers_blocks(extra):
             server,
             dsv41_config(),
             chunk,
-            extra_config=extra,
         )
         meta = _load_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_B), 2, async_load=True)
         worker.start_load_kv(_FORWARD, meta)
@@ -1214,25 +1106,6 @@ def _dsv41_scheduler(stored, chunk=256, **extra):
     )
     sched._handler = _Store(stored)
     return sched
-
-
-def test_dsv41_layerwise_lookup_asks_for_the_done_markers():
-    a = list(range(1100))
-    markers = [
-        _mla_key(k, DSV41_GROUP, 256, 128) + "_DONE" for k in _chunk_keys(a, 256)
-    ]
-    sched = _dsv41_scheduler(set(markers), **LAYERWISE)
-    assert _hit(sched, a) == 1024
-    (query,) = sched._handler.queries
-    assert query == markers
-
-
-def test_dsv41_layerwise_chunk_without_its_marker_is_a_miss():
-    """Its layers may be stored only in part."""
-    a = list(range(1100))
-    stored = _dsv41_keys(a, 256, 4, layerwise=True, block=128)
-    stored.remove(_mla_key(_chunk_keys(a, 256)[2], DSV41_GROUP, 256, 128) + "_DONE")
-    assert _hit(_dsv41_scheduler(stored, **LAYERWISE), a) == 512
 
 
 def test_dsv41_lookup_asks_only_for_the_stored_group():
@@ -1345,31 +1218,20 @@ def _unbounded_blocks(mla_ids, window_ids):
     return (*[list(window_ids)] * 4, list(mla_ids), [])
 
 
-def _window_rows(shared, ids, layer=None):
-    """A window group's bytes in blocks ``ids``, block after block: every
-    layer's, or one layer's."""
-    offset, size = (
-        (0, UNBOUNDED_PAGE)
-        if layer is None
-        else (layer * UNBOUNDED_LAYER_PAGE, UNBOUNDED_LAYER_PAGE)
-    )
+def _window_rows(shared, ids):
+    """A window group's bytes in blocks ``ids``, every layer's, block after
+    block."""
     return b"".join(
-        bytes(shared[b * UNBOUNDED_STRIDE + offset :][:size].numpy()) for b in ids
+        bytes(shared[b * UNBOUNDED_STRIDE :][:UNBOUNDED_PAGE].numpy()) for b in ids
     )
 
 
-def _unbounded_keys(tokens, num_chunks, layerwise):
+def _unbounded_keys(tokens, num_chunks):
     """Keys the first ``num_chunks`` 32-token chunks store: group 4's and each
     window group's."""
-    keys = _dsv41_keys(tokens, 32, num_chunks, layerwise)
+    keys = _dsv41_keys(tokens, 32, num_chunks)
     for key in _chunk_keys(tokens, 32)[:num_chunks]:
-        for g in range(4):
-            base = _mla_key(key, g, 32, UNBOUNDED_BLOCK)
-            if layerwise:
-                keys |= {f"{base}_L{i}" for i in range(UNBOUNDED_LAYERS)}
-                keys.add(f"{base}_DONE")
-            else:
-                keys.add(base)
+        keys |= {_mla_key(key, g, 32, UNBOUNDED_BLOCK) for g in range(4)}
     return keys
 
 
@@ -1396,7 +1258,7 @@ def test_dsv41_unbounded_step_stores_the_windows_last_blocks():
     window = _unbounded_shared()
     worker, store = _unbounded_stored(window)
     tokens = list(range(80))
-    assert set(store) == _unbounded_keys(tokens, 2, layerwise=False)
+    assert set(store) == _unbounded_keys(tokens, 2)
     keys = _chunk_keys(tokens, 32)
     for c in range(2):
         last = UNBOUNDED_WINDOW_A[8 * c + 6 : 8 * c + 8]
@@ -1407,26 +1269,12 @@ def test_dsv41_unbounded_step_stores_the_windows_last_blocks():
     assert worker._page_size_bytes == 2 * DSV41_PAGE  # group 4's chunk is largest
 
 
-def test_dsv41_unbounded_layerwise_stores_each_window_layers_last_blocks():
-    window = _unbounded_shared()
-    _, store = _unbounded_stored(window, extra_config=LAYERWISE)
-    tokens = list(range(80))
-    assert set(store) == _unbounded_keys(tokens, 2, layerwise=True)
-    base = _chunk_keys(tokens, 32)[1]
-    last = UNBOUNDED_WINDOW_A[14:16]
-    for g in range(4):
-        for layer in range(UNBOUNDED_LAYERS):
-            key = f"{_mla_key(base, g, 32, UNBOUNDED_BLOCK)}_L{layer}"
-            assert store[key] == _window_rows(window[g], last, layer)
-
-
-@DSV41_FORMATS
-def test_dsv41_unbounded_load_restores_the_window_at_the_hit_end(extra):
+def test_dsv41_unbounded_load_restores_the_window_at_the_hit_end():
     """vLLM holds only the window's blocks of the hit (positions 14 and 15 of
     16); Maru fills them from chunk 1 and writes nothing else. Chunk 0's
     window objects are gone: the hit needs none of them."""
     window = _unbounded_shared()
-    stored, store = _unbounded_stored(window, extra_config=extra)
+    stored, store = _unbounded_stored(window)
     chunk0 = _chunk_keys(list(range(80)), 32)[0]
     for g in range(4):
         prefix = _mla_key(chunk0, g, 32, UNBOUNDED_BLOCK)
@@ -1437,7 +1285,7 @@ def test_dsv41_unbounded_load_restores_the_window_at_the_hit_end(extra):
         for _ in range(4)
     ]
     mla = torch.zeros(DSV41_NUM_BLOCKS * DSV41_BLOCK_BYTES, dtype=torch.uint8)
-    worker = _unbounded_worker(unbounded_kv_caches(mla, targets), extra_config=extra)
+    worker = _unbounded_worker(unbounded_kv_caches(mla, targets))
     attach_capturing_handler(worker)
     _serve(worker, store)
     held = [0] * 14 + [17, 18]
@@ -1455,21 +1303,18 @@ def test_dsv41_unbounded_load_restores_the_window_at_the_hit_end(extra):
         assert _block_bytes(worker, b) == _block_bytes(stored, a)
 
 
-@DSV41_FORMATS
-def test_dsv41_unbounded_load_skips_blocks_a_long_window_left_behind(extra):
+def test_dsv41_unbounded_load_skips_blocks_a_long_window_left_behind():
     """A 41-token window reaches back over chunk 1 and 2 blocks of chunk 0, so
     the objects hold whole chunks; vLLM gives the blocks before token 24 the
     null block, which Maru leaves alone."""
     window = _unbounded_shared()
-    _, store = _unbounded_stored(window, reach=41, extra_config=extra)
+    _, store = _unbounded_stored(window, reach=41)
     targets = [
         torch.zeros(UNBOUNDED_NUM_BLOCKS * UNBOUNDED_STRIDE, dtype=torch.uint8)
         for _ in range(4)
     ]
     mla = torch.zeros(DSV41_NUM_BLOCKS * DSV41_BLOCK_BYTES, dtype=torch.uint8)
-    worker = _unbounded_worker(
-        unbounded_kv_caches(mla, targets), reach=41, extra_config=extra
-    )
+    worker = _unbounded_worker(unbounded_kv_caches(mla, targets), reach=41)
     attach_capturing_handler(worker)
     _serve(worker, store)
     held = [0] * 6 + [17, 18, 19, 1, 2, 5, 7, 9, 10, 11]
@@ -1485,8 +1330,7 @@ def test_dsv41_unbounded_load_skips_blocks_a_long_window_left_behind(extra):
         assert not targets[g][:UNBOUNDED_STRIDE].any()  # the null block
 
 
-@DSV41_FORMATS
-def test_dsv41_unbounded_every_rank_loads_the_writers_windows(extra):
+def test_dsv41_unbounded_every_rank_loads_the_writers_windows():
     """Every rank holds the same windows, so rank 0 alone stores them and the
     other ranks load its objects."""
     server = FirstWinsServer()
@@ -1500,10 +1344,9 @@ def test_dsv41_unbounded_every_rank_loads_the_writers_windows(extra):
         server,
         config,
         2 * DSV41_BLOCK,
-        extra_config=extra,
     )
     writer.wait_for_save(_store_meta(tokens, blocks_a, 0, 64))
-    assert _registered_keys(writer) == _unbounded_keys(tokens, 2, bool(extra))
+    assert _registered_keys(writer) == _unbounded_keys(tokens, 2)
     for rank in range(1, 4):
         targets = [
             torch.zeros(UNBOUNDED_NUM_BLOCKS * UNBOUNDED_STRIDE, dtype=torch.uint8)
@@ -1516,7 +1359,6 @@ def test_dsv41_unbounded_every_rank_loads_the_writers_windows(extra):
             server,
             config,
             2 * DSV41_BLOCK,
-            extra_config=extra,
         )
         worker.wait_for_save(_store_meta(tokens, blocks_a, 0, 64))
         assert _registered_keys(worker) == set()

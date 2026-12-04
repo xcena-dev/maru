@@ -445,9 +445,8 @@ def _group_load_items(
     first: int,
     hit: int,
     chunk_tokens: int,
-    layers_of: Callable[[KVGroup], int],
-) -> list[tuple[KVGroup, int, int | None]]:
-    """The (group, chunk, layer) objects a hit of ``hit`` chunks loads.
+) -> list[tuple[KVGroup, int]]:
+    """The (group, chunk) objects a hit of ``hit`` chunks loads.
 
     The scheduler's hit rule decides which: full attention and MLA groups
     every hit chunk, sliding window the chunks its window covers at the
@@ -460,14 +459,11 @@ def _group_load_items(
         first: First chunk to load.
         hit: Hit chunks (at least 1).
         chunk_tokens: Tokens per Maru chunk.
-        layers_of: A group's object count per chunk when it keeps one object
-            per layer (an MLA group stored layerwise), else 0.
 
     Returns:
-        ``[(group, chunk index, layer)]``, group by group, where layer is the
-        layer's position in the group, or None for a whole-chunk object.
+        ``[(group, chunk index)]``, group by group.
     """
-    items: list[tuple[KVGroup, int, int | None]] = []
+    items: list[tuple[KVGroup, int]] = []
     for group in groups:
         if group.kind == GROUP_SKIP:
             continue
@@ -478,9 +474,7 @@ def _group_load_items(
             chunks = range(max(window.start, first), window.stop)
         else:
             chunks = range(first, hit)
-        count = layers_of(group)
-        layers: list[int | None] = list(range(count)) if count else [None]
-        items += [(group, ci, layer) for ci in chunks for layer in layers]
+        items += [(group, ci) for ci in chunks]
     return items
 
 
@@ -1920,11 +1914,9 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             failed CUDA registration, and on maru_node a slab loaded off the
             engine thread, is staged through one chunk of GPU memory and
             still placed by the kernel. See design note P6. A model
-            with several KV cache groups takes layerwise only when every
-            group it stores is an MLA group (DeepSeek-V4.1): each layer of a
-            (chunk, group) object is keyed <object key>_L<position in the
-            group>, it is stored after the forward and loaded before it, and
-            its _DONE marker follows its layers.
+            with several KV cache groups takes chunkwise only: it stores
+            after the forward and loads before it, so layerwise would
+            overlap nothing.
 
     Diagnostics and fallback guards — leave these alone in normal operation:
 
@@ -3045,26 +3037,16 @@ class MaruSchedulerConnector:
             # Which Mamba state and sliding-window chunks load depends on
             # the hit; the lookup does not hint again.
             groups = [g for g in groups if g.kind != GROUP_MAMBA and not g.windowed]
-        items = _group_load_items(
-            groups,
-            first,
-            end,
-            ct,
-            lambda g: (
-                len(g.layer_names) if self._use_layerwise and g.kind == GROUP_MLA else 0
-            ),
-        )
+        items = _group_load_items(groups, first, end, ct)
         items.sort(key=lambda item: item[1])  # chunk by chunk, stable
         objects: list[str] = []
-        for group, ci, layer in items:
+        for group, ci in items:
             suffixes = (
                 self._state_suffixes
                 if group.kind == GROUP_MAMBA
                 else self._shard_suffixes
             )
-            for suffix in suffixes:
-                key = group.object_key(keys[ci] + suffix, ct)
-                objects.append(key if layer is None else _chunk_layer_key(key, layer))
+            objects += [group.object_key(keys[ci] + suffix, ct) for suffix in suffixes]
         return objects
 
     def _end_hint(self, request_id: str) -> None:
@@ -3226,14 +3208,11 @@ class MaruSchedulerConnector:
         # RPC below asks about every one: build each key list once.
         @functools.cache
         def object_keys(i: int, g: KVGroup) -> list[str]:
-            # Layerwise, a (chunk, group) is looked up by its _DONE marker.
             suffixes = (
                 self._state_suffixes if g.kind == GROUP_MAMBA else self._shard_suffixes
             )
             return [
-                self._chunk_exists_key(
-                    g.object_key(chunk_keys[i] + suffix, chunk_tokens)
-                )
+                g.object_key(chunk_keys[i] + suffix, chunk_tokens)
                 for suffix in suffixes
             ]
 
@@ -4527,17 +4506,11 @@ class MaruWorkerConnector:
                     objects += min(seqs, tokens) if seqs > 0 else tokens
                 else:
                     full = self._write_behind and g.kind == GROUP_FULL
-                    objects += (behind if full else chunks) * self._group_chunk_pages(
-                        g, len(g.layer_names)
-                    )
+                    objects += behind if full else chunks
             return objects
         if self._use_layerwise:
             return chunks * (self._num_layers + 1)
         return behind if self._write_behind else chunks
-
-    def _group_chunk_pages(self, group: KVGroup, layers: int) -> int:
-        """Pages per stored chunk, including an MLA layerwise marker."""
-        return layers + 1 if self._use_layerwise and group.kind == GROUP_MLA else 1
 
     def register_kv_caches(
         self,
@@ -4597,18 +4570,9 @@ class MaruWorkerConnector:
             head_size=self._head_size,
             num_blocks=self._num_blocks,
         )
-        if self._use_layerwise:
-            # One object per (chunk, layer) of an MLA group, the only kind
-            # several groups store in this format.
-            self._page_size_bytes = max(
-                c.group.stored_blocks(self._kv_chunk_tokens) * size
-                for c in self._group_caches
-                for _, size in c.spans
-            )
-        else:
-            self._page_size_bytes = max(
-                g.object_bytes(self._kv_chunk_tokens) for g in self._kv_groups
-            )
+        self._page_size_bytes = max(
+            g.object_bytes(self._kv_chunk_tokens) for g in self._kv_groups
+        )
         configured = self._extra_config.get("maru_chunk_size")
         if configured is not None and _parse_size(configured) < self._page_size_bytes:
             raise ValueError(
@@ -5206,20 +5170,18 @@ class MaruWorkerConnector:
 
     def _group_load_plan(
         self, req_meta: MaruReqMeta
-    ) -> tuple[int, list[tuple[GroupCache, int, int | None]], list[str]] | None:
+    ) -> tuple[int, list[tuple[GroupCache, int]], list[str]] | None:
         """The objects the request's hit needs, and their keys.
 
         The scheduler's hit rule decides which: full attention and MLA
         groups every hit chunk, sliding window the chunks its window covers
         at the hit's end, Mamba the last hit chunk. Chunks wholly before
         ``load_start_token``, which vLLM's prefix cache already holds, are
-        skipped. An MLA group in layerwise format has one object per layer
-        of each chunk.
+        skipped.
 
         Returns:
-            ``(hit chunks, [(group, chunk index, layer)], keys)``, where
-            layer is the layer's position in an MLA group stored layerwise
-            and None otherwise; or None after reporting the failure.
+            ``(hit chunks, [(group, chunk index)], keys)``, or None after
+            reporting the failure.
         """
         ct = self._kv_chunk_tokens
         hit = min(req_meta.num_matched_chunks, len(req_meta.token_ids) // ct)
@@ -5229,32 +5191,23 @@ class MaruWorkerConnector:
         first = req_meta.load_start_token // ct
         caches = {cache.group.group_id: cache for cache in self._group_caches}
         plan = [
-            (caches[group.group_id], ci, layer)
-            for group, ci, layer in _group_load_items(
-                [cache.group for cache in self._group_caches],
-                first,
-                hit,
-                ct,
-                lambda g: (
-                    len(caches[g.group_id].spans)
-                    if self._use_layerwise and g.kind == GROUP_MLA
-                    else 0
-                ),
+            (caches[group.group_id], ci)
+            for group, ci in _group_load_items(
+                [cache.group for cache in self._group_caches], first, hit, ct
             )
         ]
         chunk_keys = {
             c.group.group_id: self._slice_chunk_keys(req_meta, c.group)
             for c in self._group_caches
         }
-        keys = []
-        for c, ci, layer in plan:
-            key = c.group.object_key(chunk_keys[c.group.group_id][ci], ct)
-            keys.append(key if layer is None else _chunk_layer_key(key, layer))
+        keys = [
+            c.group.object_key(chunk_keys[c.group.group_id][ci], ct) for c, ci in plan
+        ]
         return hit, plan, keys
 
     def _retrieve_group_objects(
         self, req_meta: MaruReqMeta
-    ) -> tuple[int, list[tuple[GroupCache, int, int | None, Any]]] | None:
+    ) -> tuple[int, list[tuple[GroupCache, int, Any]]] | None:
         """Fetch every object the request's hit needs, in one batch.
 
         The objects are those of ``_group_load_plan``. All or nothing: an
@@ -5262,8 +5215,8 @@ class MaruWorkerConnector:
         recomputes.
 
         Returns:
-            ``(hit chunks, [(group, chunk index, layer, object info)])``, or
-            None after reporting the failure.
+            ``(hit chunks, [(group, chunk index, object info)])``, or None
+            after reporting the failure.
         """
         planned = self._group_load_plan(req_meta)
         if planned is None:
@@ -5281,10 +5234,7 @@ class MaruWorkerConnector:
                 RuntimeError(f"{missing} of {len(keys)} objects missing"),
             )
             return None
-        return hit, [
-            (c, ci, layer, info)
-            for (c, ci, layer), info in zip(plan, infos, strict=True)
-        ]
+        return hit, [(c, ci, info) for (c, ci), info in zip(plan, infos, strict=True)]
 
     def _load_group_leased(
         self,
@@ -5361,10 +5311,7 @@ class MaruWorkerConnector:
                 placed = list(zip(plan[batch], infos, strict=True))
                 self._place_group_objects(
                     req_meta,
-                    (
-                        hit,
-                        [(c, ci, layer, info) for (c, ci, layer), info in placed],
-                    ),
+                    (hit, [(c, ci, info) for (c, ci), info in placed]),
                     device,
                     stage=offthread,
                     refs=refs,
@@ -5401,7 +5348,7 @@ class MaruWorkerConnector:
     def _place_group_objects(
         self,
         req_meta: MaruReqMeta,
-        objects: tuple[int, list[tuple[GroupCache, int, int | None, Any]]],
+        objects: tuple[int, list[tuple[GroupCache, int, Any]]],
         device: torch.device,
         stage: bool,
         refs: list[Any],
@@ -5413,7 +5360,7 @@ class MaruWorkerConnector:
         as an async load must (see ``_place_chunk``).
         """
         hit, placed = objects
-        for cache, ci, layer, info in placed:
+        for cache, ci, info in placed:
             block_ids = req_meta.group_block_ids[cache.group.group_id]
             if cache.group.kind == GROUP_MAMBA:
                 self._place_state(cache, info, block_ids, req_meta, hit, device, refs)
@@ -5426,7 +5373,6 @@ class MaruWorkerConnector:
                     req_meta.load_start_token,
                     device,
                     refs,
-                    layer,
                 )
             else:
                 self._place_chunk(
@@ -5578,16 +5524,14 @@ class MaruWorkerConnector:
         start: int,
         device: torch.device,
         refs: list[Any],
-        layer: int | None = None,
     ) -> None:
         """Write an MLA group's object into the chunk's blocks.
 
-        ``layer`` names the layer of a layerwise object; None for a chunkwise
-        object, which holds every layer's bytes of each block. The object
-        holds the chunk's last ``stored_blocks`` blocks. Skips the blocks
-        before ``start``, which vLLM's prefix cache already holds (possibly
-        shared with running requests), and for a sliding window the null
-        blocks vLLM gives the tokens its window has left behind.
+        The object holds every layer's bytes of each of the chunk's last
+        ``stored_blocks`` blocks. Skips the blocks before ``start``, which
+        vLLM's prefix cache already holds (possibly shared with running
+        requests), and for a sliding window the null blocks vLLM gives the
+        tokens its window has left behind.
 
         Raises:
             RuntimeError: ``start`` falls inside a block, whose tokens from
@@ -5606,9 +5550,7 @@ class MaruWorkerConnector:
         (blocks,) = cache.tensors
         per = self._kv_chunk_tokens // group.block_size
         stored = group.stored_blocks(self._kv_chunk_tokens)
-        offset, width = (
-            (0, group.group_page_bytes) if layer is None else cache.spans[layer]
-        )
+        width = group.group_page_bytes
         if info.view.nbytes != stored * width:
             raise RuntimeError(
                 f"group {group.group_id}: the object holds {info.view.nbytes} "
@@ -5630,7 +5572,7 @@ class MaruWorkerConnector:
                 raise RuntimeError(
                     f"group {group.group_id} has no block at position {position}"
                 )
-            dst, source = blocks[block, offset : offset + width], src[j]
+            dst, source = blocks[block], src[j]
             refs.extend([dst, source])
             dst.copy_(source, non_blocking=True)
 
@@ -7554,14 +7496,11 @@ class MaruWorkerConnector:
             return behind if behind_ok and full else step
 
         if self._multi_group:
-            caches = {c.group.group_id: c for c in self._group_caches}
+            cached = {c.group.group_id for c in self._group_caches}
             pages = sum(
-                requests
-                if g.kind == GROUP_MAMBA
-                else count(g.kind == GROUP_FULL)
-                * self._group_chunk_pages(g, len(caches[g.group_id].spans))
+                requests if g.kind == GROUP_MAMBA else count(g.kind == GROUP_FULL)
                 for g in self._kv_groups
-                if g.kind != GROUP_SKIP and self._stores(g) and g.group_id in caches
+                if g.kind != GROUP_SKIP and self._stores(g) and g.group_id in cached
             )
         elif self._use_layerwise:
             pages = step * (self._num_layers + 1)
@@ -9315,9 +9254,6 @@ class MaruWorkerConnector:
         keys: list[str] = []
         handles: list = []
         refs: list[Any] = []
-        # Layerwise: each (chunk, group) object key -> its layers' keys, whose
-        # _DONE marker goes in once they are all registered.
-        markers: dict[str, list[str]] = {}
         for cache in self._group_caches:
             if self._stopped is not None:
                 break
@@ -9331,9 +9267,7 @@ class MaruWorkerConnector:
                     self._gather_states(cache, metadata, keys, handles, refs)
                     continue
                 if group.kind == GROUP_MLA:
-                    self._gather_group_blocks(
-                        cache, metadata, keys, handles, markers, refs
-                    )
+                    self._gather_group_blocks(cache, metadata, keys, handles, refs)
                     continue
                 target = self._group_target(cache)
                 kernel = self._group_kernel(cache)
@@ -9350,7 +9284,6 @@ class MaruWorkerConnector:
                     "Maru store of KV cache group %d failed: %s", group.group_id, e
                 )
         self._register_objects(keys, handles, "group")
-        self._register_done_markers(markers)
         self._raise_if_stopped()
 
     @property
@@ -9439,32 +9372,6 @@ class MaruWorkerConnector:
             self._store_packed_slabs_write_behind(kernel, metadata)
         else:
             self._store_packed_slabs(kernel, metadata)
-
-    def _register_done_markers(self, markers: dict[str, list[str]]) -> None:
-        """Register the ``_DONE`` marker of each chunk whose layers are stored.
-
-        The markers go in one ``batch_store`` after the layers' own. The
-        scheduler looks a layerwise chunk up by its marker, so a marker never
-        names a chunk with a layer missing. A stopped worker stores none.
-        """
-        if self._stopped is not None:
-            return
-        handler = self._handler
-        assert handler is not None
-        keys: list[str] = []
-        handles: list = []
-        for base, layer_keys in markers.items():
-            if not all(self._is_stored(key, recheck=False) for key in layer_keys):
-                continue
-            handle = None
-            try:
-                handle = handler.alloc(1)
-            except Exception as e:
-                logger.warning("Maru _DONE marker alloc failed for %s: %s", base, e)
-                continue
-            keys.append(_chunk_done_key(base))
-            handles.append(handle)
-        self._register_objects(keys, handles, "layerwise marker")
 
     def _register_objects_behind(self, keys: list[str], handles: list) -> None:
         """Publish copied node objects without waiting for COMMIT."""
@@ -9733,17 +9640,13 @@ class MaruWorkerConnector:
         metadata: MaruConnectorMetadata,
         keys: list[str],
         handles: list,
-        markers: dict[str, list[str]],
         refs: list[Any],
     ) -> None:
         """Copy the blocks of every chunk an MLA group's step completed.
 
-        Chunkwise, the object holds the chunk's blocks in order, each in the
-        layout vLLM gives the group in that block (DeepSeek-V4.1's compressed
-        KV and indexer keys side by side), not laid out token by token.
-        Layerwise, the i-th layer of the group gets its own object, keyed
-        ``<object key>_L<i>``, with that layer's bytes of the chunk's blocks,
-        and the object key goes into ``markers`` for its ``_DONE`` marker.
+        The object holds the chunk's blocks in order, each in the layout vLLM
+        gives the group in that block (DeepSeek-V4.1's compressed KV and
+        indexer keys side by side), not laid out token by token.
 
         For a sliding window only the chunk's last ``stored_blocks`` blocks
         go in, the ones a hit at its end needs. The request still holds them
@@ -9762,7 +9665,8 @@ class MaruWorkerConnector:
         ct = self._kv_chunk_tokens
         per = ct // group.block_size
         stored = group.stored_blocks(ct)
-        spans = cache.spans if self._use_layerwise else ((0, group.group_page_bytes),)
+        size = group.group_page_bytes
+        nbytes = stored * size
         queued = set(keys)  # the keys already queued, for constant-time lookups
         for req_meta in self._store_entries(metadata):
             chunk_keys = self._slice_chunk_keys(req_meta, group)
@@ -9770,22 +9674,8 @@ class MaruWorkerConnector:
             for ci in _step_chunks(req_meta, ct, len(chunk_keys)):
                 if self._stopped is not None:
                     return
-                base = group.object_key(chunk_keys[ci], ct)
-                if self._node_mode and self._use_layerwise:
-                    done_key = _chunk_done_key(base)
-                    if done_key in queued or self._store_pending(done_key):
-                        continue
-                object_keys = (
-                    [_chunk_layer_key(base, i) for i in range(len(spans))]
-                    if self._use_layerwise
-                    else [base]
-                )
-                if all(self._is_stored(k) or k in queued for k in object_keys):
-                    if self._use_layerwise and not self._is_stored(
-                        _chunk_done_key(base)
-                    ):
-                        # Its layers are in but its marker failed: retry it.
-                        markers[base] = object_keys
+                key = group.object_key(chunk_keys[ci], ct)
+                if self._is_stored(key) or key in queued:
                     continue
                 ids = block_ids[(ci + 1) * per - stored : (ci + 1) * per]
                 if len(ids) < stored or 0 in ids:
@@ -9798,81 +9688,29 @@ class MaruWorkerConnector:
                         ids,
                     )
                     continue
-                if self._node_mode and self._use_layerwise:
-                    self._store_group_layers(cache, req_meta, base, ids, refs)
-                    queued.add(done_key)
-                    continue
                 index = torch.tensor(ids, device=blocks.device)
-                for key, (offset, size) in zip(object_keys, spans, strict=True):
-                    if self._is_stored(key) or key in queued:
-                        continue
-                    nbytes = stored * size
-                    handle = None
-                    held = [blocks, index]
-                    refs.append(held)
-                    try:
-                        handle = handler.alloc(nbytes)
-                        obj = torch.frombuffer(handle.buf[:nbytes], dtype=torch.uint8)
-                        dst = obj.view(stored, size)
-                        source = blocks[index, offset : offset + size]
-                        held.extend([obj, dst, source])
-                        dst.copy_(source)
-                    except Exception as e:
-                        if self._stop_if_unconfirmed(e, handle, refs):
-                            raise _UnconfirmedCopyError(self._stopped) from e
-                        logger.error("Maru group store error: %s: %s", key, e)
-                        if handle is not None:
-                            self._free_handles_best_effort([handle])
-                        refs.pop()
-                        continue
-                    refs.pop()  # the blocking copy finished
-                    keys.append(key)
-                    handles.append(handle)
-                    queued.add(key)
-                if self._use_layerwise:
-                    markers[base] = object_keys
-
-    def _store_group_layers(
-        self,
-        cache: GroupCache,
-        req_meta: MaruReqMeta,
-        base: str,
-        ids: list[int],
-        refs: list[Any],
-    ) -> None:
-        """Reserve a chunk's pages, copy its layers and publish after WRITE_DONE."""
-        handler = self._handler
-        assert handler is not None
-        (blocks,) = cache.tensors
-        pages: list[Any] = []
-        held: list[Any] = [blocks, pages]
-        refs.append(held)
-        layers = {}
-        try:
-            marker = handler.alloc(1)
-            pages.append(marker)
-            for i, (_, width) in enumerate(cache.spans):
-                handle = handler.alloc(len(ids) * width)
-                pages.append(handle)
-                layers[i] = (_chunk_layer_key(base, i), handle)
-            index = torch.tensor(ids, device=blocks.device)
-            held.append(index)
-            for i, (offset, width) in enumerate(cache.spans):
-                dst = torch.frombuffer(
-                    layers[i][1].buf[: len(ids) * width], dtype=torch.uint8
-                ).view(len(ids), width)
-                source = blocks[index, offset : offset + width]
-                held.extend([dst, source])
-                dst.copy_(source)
-                del held[-2:]  # the blocking copy finished
-        except Exception as e:
-            if self._stop_if_unconfirmed(e, refs):
-                raise _UnconfirmedCopyError(self._stopped) from e
-            self._note_store_skip(base, e, "group layerwise store")
-            self._free_handles_best_effort(pages)
-        else:
-            self._publish_chunk_layers(base, marker, layers)
-        refs.pop()  # the blocking copies finished
+                handle = None
+                held = [blocks, index]
+                refs.append(held)
+                try:
+                    handle = handler.alloc(nbytes)
+                    obj = torch.frombuffer(handle.buf[:nbytes], dtype=torch.uint8)
+                    dst = obj.view(stored, size)
+                    source = blocks[index]
+                    held.extend([obj, dst, source])
+                    dst.copy_(source)
+                except Exception as e:
+                    if self._stop_if_unconfirmed(e, handle, refs):
+                        raise _UnconfirmedCopyError(self._stopped) from e
+                    logger.error("Maru group store error: %s: %s", key, e)
+                    if handle is not None:
+                        self._free_handles_best_effort([handle])
+                    refs.pop()
+                    continue
+                refs.pop()  # the blocking copy finished
+                keys.append(key)
+                handles.append(handle)
+                queued.add(key)
 
     def _packed_store_kernel_ctx(self, attn_metadata: Any) -> tuple | None:
         """Kernel ctx for the coalesced packed store, or None for the fallback.
