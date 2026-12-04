@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 XCENA Inc.
+"""Judge a KV verification run.
+
+Every case needs the load proof (R3 really loaded from Maru) and an exact KV
+byte comparison. A case run under vLLM's batch invariant mode must also
+generate exactly the same tokens and logprobs in R3 as in R1 and R2. Other
+cases record their outputs without judging them: without batch invariance a
+full prefill and a cache hit may round differently even when Maru returns
+every byte it stored.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Literal
+
+from tests.e2e.kv.cases import Case
+
+
+@dataclass(frozen=True)
+class Output:
+    tokens: list[str]
+    lps: list[float]
+    top: list[dict[str, float]]
+
+
+@dataclass(frozen=True)
+class Hits:
+    """Counter deltas of one request."""
+
+    local: int  # vLLM prefix cache hit tokens
+    maru: int  # external (Maru) prefix cache hit tokens
+    transferred: int  # prompt tokens vLLM took from the KV transfer
+
+
+@dataclass(frozen=True)
+class PromptRun:
+    prompt_tokens: int
+    outputs: dict[str, Output]  # "R1", "R2", "R3"
+    hits: dict[str, Hits]
+
+
+@dataclass(frozen=True)
+class Diff:
+    exact: bool
+    first_token_diff: int | None
+    max_lp_diff: float
+    top5_set_equal: bool
+
+
+@dataclass
+class Verdict:
+    status: Literal["PASS", "FAIL", "KNOWN", "SETUP"]
+    load_proof: bool | None = None
+    kv_bytes: bool | None = None
+    output: bool | None = None
+    corrupt: dict | None = None
+    reasons: list[str] = field(default_factory=list)
+
+
+def compare(ref: Output, got: Output) -> Diff:
+    """Compare two greedy outputs up to the first differing token."""
+    n = min(len(ref.tokens), len(got.tokens))
+    first = next((i for i in range(n) if ref.tokens[i] != got.tokens[i]), None)
+    if first is None and len(ref.tokens) != len(got.tokens):
+        first = n
+    end = n if first is None else first
+    lp_diff = max(
+        (abs(a - b) for a, b in zip(ref.lps[:end], got.lps[:end], strict=True)),
+        default=0.0,
+    )
+    sets_equal = True
+    for a, b in zip(ref.top[:end], got.top[:end], strict=True):
+        if set(a) != set(b):
+            sets_equal = False
+            continue
+        for token, value in a.items():
+            lp_diff = max(lp_diff, abs(value - b[token]))
+    exact = first is None and lp_diff == 0.0 and sets_equal
+    return Diff(exact, first, lp_diff, sets_equal)
+
+
+def load_proof(case: Case, runs: list[PromptRun]) -> tuple[bool, list[str]]:
+    """R3 must load from Maru alone, and only R3 may load from Maru."""
+    reasons: list[str] = []
+    for i, run in enumerate(runs):
+        r1, r2, r3 = run.hits["R1"], run.hits["R2"], run.hits["R3"]
+        p = f"prompt {i}"
+        if r1.maru != 0:
+            reasons.append(f"{p}: R1 hit {r1.maru} tokens in Maru, expected 0")
+        if r2.local <= 0:
+            reasons.append(f"{p}: R2 hit nothing in vLLM's prefix cache")
+        if r2.maru != 0:
+            reasons.append(f"{p}: R2 hit {r2.maru} tokens in Maru, expected 0")
+        if r3.local != 0:
+            reasons.append(
+                f"{p}: R3 hit {r3.local} tokens in vLLM's local prefix cache, "
+                "expected 0 after the reset"
+            )
+        if r3.maru <= 0:
+            reasons.append(f"{p}: R3 hit nothing in Maru")
+        if r3.transferred != r3.maru:
+            reasons.append(
+                f"{p}: R3 transferred {r3.transferred} tokens but hit {r3.maru} in Maru"
+            )
+        if case.expect_hit is not None and r3.maru != case.expect_hit:
+            reasons.append(f"{p}: R3 hit {r3.maru} tokens, expected {case.expect_hit}")
+    if not runs:
+        reasons.append("no prompt ran")
+    return not reasons, reasons
+
+
+def output_diffs(runs: list[PromptRun]) -> list[dict]:
+    """R3 against R1 and R2 for every prompt, for the record."""
+    return [
+        {
+            "R3_vs_R1": asdict(compare(run.outputs["R1"], run.outputs["R3"])),
+            "R3_vs_R2": asdict(compare(run.outputs["R2"], run.outputs["R3"])),
+        }
+        for run in runs
+    ]
+
+
+def output_check(case: Case, runs: list[PromptRun]) -> tuple[bool | None, list[str]]:
+    """Exact R3 == R1 == R2 under batch invariance; None otherwise."""
+    if not case.batch_invariant:
+        return None, []
+    reasons: list[str] = []
+    for i, run in enumerate(runs):
+        for ref in ("R1", "R2"):
+            d = compare(run.outputs[ref], run.outputs["R3"])
+            if d.exact:
+                continue
+            where = (
+                f"token {d.first_token_diff}"
+                if d.first_token_diff is not None
+                else "logprobs only"
+            )
+            reasons.append(
+                f"prompt {i}: R3 differs from {ref} at {where} "
+                f"(max logprob diff {d.max_lp_diff:g}, top-5 sets equal "
+                f"{d.top5_set_equal})"
+            )
+    return not reasons, reasons
+
+
+def judge(
+    case: Case,
+    runs: list[PromptRun] | None,
+    kv: dict | None,
+    corrupt: tuple[str, str] | None,
+    setup_error: str | None,
+) -> Verdict:
+    """Judge one case run (or one negative-control run with ``corrupt``)."""
+    if setup_error is not None:
+        return Verdict("SETUP", reasons=[setup_error])
+    if runs is None or kv is None:
+        missing = "probe results" if runs is None else "witness analysis"
+        return Verdict("SETUP", reasons=[f"no {missing}"])
+
+    proof, proof_reasons = load_proof(case, runs)
+    output, output_reasons = output_check(case, runs)
+    kv_ok = bool(kv.get("ok"))
+    reasons = proof_reasons + output_reasons
+    if not kv_ok:
+        reasons += kv.get("reasons") or ["KV byte comparison failed"]
+
+    if corrupt is not None:
+        target, mode = corrupt
+        key = f"{target}:{mode}"
+        if key not in case.expect_corrupt_detected:
+            return Verdict(
+                "SETUP",
+                proof,
+                kv_ok,
+                output,
+                reasons=[f"no expectation for {key} in expect_corrupt_detected"],
+            )
+        expected = sorted(case.expect_corrupt_detected[key])
+        # In a corrupt run the analysis is ok only when it reports exactly
+        # the corrupted blocks on every rank.
+        found = set()
+        if kv_ok:
+            found.add("bytes")
+        if output is False:
+            found.add("output")
+        detected = sorted(found)
+        info = {
+            "target": target,
+            "mode": mode,
+            "expected": expected,
+            "detected": detected,
+        }
+        ok = proof and detected == expected
+        reasons = list(proof_reasons)
+        if detected != expected:
+            reasons.append(f"{key}: detected {detected}, expected {expected}")
+            if not kv_ok:
+                reasons += kv.get("reasons") or []
+        return Verdict("PASS" if ok else "FAIL", proof, kv_ok, output, info, reasons)
+
+    passed = proof and kv_ok and output is not False
+    status: Literal["PASS", "FAIL", "KNOWN", "SETUP"] = "PASS" if passed else "FAIL"
+    if case.known_issue:
+        if passed:
+            reasons.append(f"known_issue resolved: {case.known_issue}")
+        else:
+            status = "KNOWN"
+            reasons.append(f"known issue: {case.known_issue}")
+    return Verdict(status, proof, kv_ok, output, None, reasons)
