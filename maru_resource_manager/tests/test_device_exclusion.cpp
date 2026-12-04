@@ -399,10 +399,7 @@ TEST_F(DeviceExclusionTest, AdminSocketIsPrivateAndParsesStrictly) {
         UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
         ASSERT_TRUE(fd.valid());
         const auto addr = unixAddress(path);
-        const int rc = ::connect(fd.get(), reinterpret_cast<const sockaddr *>(&addr), sizeof(addr));
-        const int error = errno;
-        EXPECT_EQ(rc, -1);
-        EXPECT_EQ(error, ECONNREFUSED);
+        EXPECT_EQ(::connect(fd.get(), reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0);
     }
     ASSERT_EQ(admin.start(pm), 0);
     EXPECT_EQ(ask(path, "status\n").rfind("OK\npool=0 ", 0), 0u);
@@ -616,10 +613,10 @@ TEST_F(DeviceExclusionTest, LiveAdminSocketIsNeverTakenOver) {
     const std::string path = state + "/admin.sock";
     AdminServer first(path);
     ASSERT_EQ(first.bindSocket(), 0);
-    ASSERT_EQ(first.start(pm), 0);
     AdminServer second(path);
-    EXPECT_EQ(second.bindSocket(), -EADDRINUSE);
+    ASSERT_EQ(second.bindSocket(), -EADDRINUSE);
     second.stop();
+    ASSERT_EQ(first.start(pm), 0);
     EXPECT_EQ(ask(path, "status\n").rfind("OK\n", 0), 0u); // Still served.
     first.stop();
     // A stale socket (no server) is replaced.

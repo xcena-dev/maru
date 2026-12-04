@@ -745,6 +745,46 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertIn("chunk_provider=", output)
         self.stop()
 
+    def test_chunk_provider_refuses_admin_device_commands(self):
+        self.install_test_provider()
+        devices = [self.root / "dev/dax0.0", self.add_device(1)]
+        for device in devices:
+            with device.open("r+b") as stream:
+                stream.write(f"fixture {device.name}".encode())
+        original = {device: device.read_bytes() for device in devices}
+        excluded = self.state / "excluded_devices"
+        excluded.write_text("dax0.0\n")
+        self.start()
+
+        for command in (
+            "exclude dax1.0",
+            "wipe dax0.0 --confirm",
+            "include dax0.0 --reinit",
+            "discard dax0.0 --confirm",
+        ):
+            with self.subTest(command=command):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                    conn.settimeout(REQUEST_S)
+                    conn.connect(str(self.state / "admin.sock"))
+                    conn.sendall(command.encode() + b"\n")
+                    with conn.makefile("rb") as reply:
+                        status = reply.readline()
+                        self.assertTrue(
+                            status.startswith(f"ERR {errno.EOPNOTSUPP} ".encode()),
+                            status,
+                        )
+                        self.assertEqual(
+                            reply.readline(),
+                            b"devices are managed by the chunk provider\n",
+                        )
+
+        with self.subTest(file=excluded.name):
+            self.assertEqual(excluded.read_text(), "dax0.0\n")
+        for device, contents in original.items():
+            with self.subTest(file=device.name):
+                self.assertTrue(device.read_bytes() == contents)
+        self.stop()
+
     def test_chunk_provider_backing_can_start_late(self):
         self.install_test_provider("memfd_chunk_provider_absent.so", "a-absent.so")
         plugin = self.install_test_provider(name="b-present.so")

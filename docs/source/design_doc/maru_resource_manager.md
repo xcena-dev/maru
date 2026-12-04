@@ -134,6 +134,8 @@ On some hosts another allocator already keeps the ledger of who owns which bytes
 - The provider package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
 - On hosts where the RM owns the DAX devices, use `--chunk-provider=none` to skip the provider path checks and keep serving path-backed clients. Automatic discovery can also use DAX when the path checks pass and there is no provider match. Configure `<libdir>` with a path that has no symlink components when using automatic discovery.
 
+**Device commands.** In provider mode, the provider manages the devices. `maru-rm-ctl exclude`, `include`, `discard`, and `wipe` return `-EOPNOTSUPP` before touching the devices or the excluded device list. `status` and `allocations` remain available.
+
 **Regions.**
 - `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it a region of the chunk's size, of access type `FD` (no path; see "Region fds" in §2).
 - The plugin's errors reach the StorageService unchanged:
@@ -258,7 +260,7 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 
 TCP and the admin socket start in both modes. With a selected provider, the client socket defaults to `<state-dir>/rm.sock`. In DAX mode, including `--chunk-provider=none`, the client socket opens only when `--socket PATH` is given. Startup fails if an enabled client socket cannot be opened. Socket paths cannot contain line breaks.
 
-Use an existing client socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on that directory and keeps a private `.maru-socket-locks` directory there. The state directory holds `admin.sock` and needs read permission for recovery. The RM binds `admin.sock` before provider discovery and accepts admin requests after pool recovery.
+Use an existing client socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on that directory and keeps a private `.maru-socket-locks` directory there. The state directory holds `admin.sock` and needs read permission for recovery. The RM binds and listens on `admin.sock` before provider discovery and starts serving admin requests after pool recovery.
 
 All RMs that share a client socket parent must run under the same effective UID. To change the user of just one RM, give its client socket a separate parent if it shares one. Use `--socket` to move a client socket. The admin socket follows the state directory, so move the existing state and set `--state-dir` if the admin socket also needs a separate parent. Update the service and client settings below before restarting.
 

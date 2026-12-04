@@ -76,7 +76,6 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
         return 1;
     }
 
-    // Signal handlers
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
     std::signal(SIGHUP, onRescan);

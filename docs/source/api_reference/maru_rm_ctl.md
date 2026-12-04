@@ -27,6 +27,8 @@ Devices are named `daxN.M` or `/dev/daxN.M`. The RM serves device `daxN.M` as po
 | `drop-holds HOLDER [--confirm]` | List the regions held by HOLDER. For a node service or worker, use its run-specific name (`<name>@<node_epoch>`). For a `MaruShmClient` mapping, use `mmap:<host>:<pid>:<id>` from `allocations`. Once the holder is permanently gone, `--confirm` drops its holds |
 | `release-node NODE [--confirm]` | Free every region of GPU node NODE and forget the node; stop its StorageService first. One still running sees its lease expired at its next renewal and starts a new run, which claims regions again |
 
+When a chunk provider is selected, `exclude`, `include`, `discard`, and `wipe` are unavailable because the provider manages the devices. `status` and `allocations` remain available.
+
 `discard` and `release` refuse while a local owner process is still running. `--force` releases anyway, for a PID that is running but is not the owner, such as a PID reused after a reboot. Before either command, stop every process that maps the regions on every host: the RM cannot see remote owners.
 
 A freed region stays out of use until its last hold ends. On the same boot, the RM can confirm process exit only for holders that share its hostname and PID namespace. For a remote or isolated process, confirm it has stopped before dropping its holds.

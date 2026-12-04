@@ -1687,8 +1687,15 @@ static std::string unsyncedExclusionNote(const std::string &stateDir, int syncRc
            "' until it succeeds\n";
 }
 
+static constexpr char kProviderManagedDevices[] = "devices are managed by the chunk provider\n";
+
 int PoolManager::adminExclude(const std::string &device, std::string &out)
 {
+    if (chunkSource_)
+    {
+        out = kProviderManagedDevices;
+        return -EOPNOTSUPP;
+    }
     std::string name;
     uint32_t poolId = 0;
     if (!normalizeDaxName(device, name) || !parseRegionIndexFromDaxName(name, poolId))
@@ -1796,6 +1803,11 @@ int PoolManager::adminExclude(const std::string &device, std::string &out)
 
 int PoolManager::adminInclude(const std::string &device, IncludeMode mode, std::string &out)
 {
+    if (chunkSource_)
+    {
+        out = kProviderManagedDevices;
+        return -EOPNOTSUPP;
+    }
     std::string name;
     uint32_t poolId = 0;
     if (!normalizeDaxName(device, name) || !parseRegionIndexFromDaxName(name, poolId))
@@ -1967,6 +1979,11 @@ int PoolManager::adminRelease(uint64_t regionId, bool confirmed, bool force, std
 int PoolManager::adminDiscard(const std::string &device, bool confirmed, bool force,
                               std::string &out)
 {
+    if (chunkSource_)
+    {
+        out = kProviderManagedDevices;
+        return -EOPNOTSUPP;
+    }
     std::string name;
     uint32_t poolId = 0;
     if (!normalizeDaxName(device, name) || !parseRegionIndexFromDaxName(name, poolId))
@@ -2051,6 +2068,11 @@ int PoolManager::adminDiscard(const std::string &device, bool confirmed, bool fo
 int PoolManager::adminWipe(const std::string &device, bool confirmed, std::string &out,
                            const std::function<bool()> &cancelled)
 {
+    if (chunkSource_)
+    {
+        out = kProviderManagedDevices;
+        return -EOPNOTSUPP;
+    }
     std::string name;
     if (!normalizeDaxName(device, name))
     {

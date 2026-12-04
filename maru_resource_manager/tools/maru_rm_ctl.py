@@ -45,6 +45,9 @@ own user only):
                                and forgets the node, once its StorageService
                                is stopped and no worker maps them
 
+When a chunk provider is selected, exclude, include, discard, and wipe are
+unavailable because the provider manages the devices.
+
 Exit codes: 0 = done, 1 = refused by the RM, 2 = RM unreachable,
 3 = sent but no reply in time (the command may still complete; run status),
 4 = done but not on disk yet (a power loss could undo it; run it again).

@@ -34,11 +34,6 @@ int AdminServer::start(PoolManager &pm) {
     if (!listenFd_.valid()) return -EINVAL;
     if (thread_.joinable()) return -EALREADY;
     if (::pipe2(stopPipe_, O_CLOEXEC) != 0) return -errno;
-    if (::listen(listenFd_.get(), 4) != 0) {
-        const int rc = -errno;
-        stop();
-        return rc;
-    }
     stopping_ = false;
     thread_ = std::thread(&AdminServer::loop, this, std::ref(pm));
     logf(LogLevel::Info, "admin socket: %s", path_.c_str());
@@ -70,6 +65,11 @@ int AdminServer::bindSocket() {
     ::umask(previous);
     if (rc != 0) return rc;
     listenFd_ = std::move(fd);
+    if (::listen(listenFd_.get(), 4) != 0) {
+        const int error = -errno;
+        stop();
+        return error;
+    }
     return 0;
 }
 
