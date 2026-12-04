@@ -236,3 +236,11 @@ def test_judge_corrupt_extra_detection_passes():
     assert v.status == "PASS"
     assert v.corrupt["detected"] == ["bytes", "output"]
     assert v.corrupt["output_prompts"] == [1, 3]
+
+
+def test_judge_missing_rank_fails():
+    # a TP=2 case whose witness has rank 0 only
+    case = dataclasses.replace(CASE, tp=2)
+    v = judge(case, [_run()], {"ok": True, "reasons": [], "ranks": [0]}, None, None)
+    assert v.status == "FAIL"
+    assert any("rank" in r for r in v.reasons)

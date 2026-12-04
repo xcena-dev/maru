@@ -25,6 +25,7 @@ def _rec(ev: str, rank: int, req: str, layers: dict, zero=()) -> dict:
     for name, (kind, prefixes, digests) in layers.items():
         out[name] = {
             "kind": kind,
+            "group": int(name[1 : name.index(".")]),
             "blocks": list(range(len(prefixes))),
             "prefix": list(prefixes),
             "digest": list(digests),
@@ -104,10 +105,11 @@ def test_analyze_empty_dir_fails(tmp_path):
 
 
 def test_analyze_equal_other_across_ranks(tmp_path):
-    # rank 1 holds the same latent, stores nothing, and loads rank 0's object
+    # rank 1 holds the same latent, computed nothing for it, and loads rank
+    # 0's object
     recs = [
-        _register(0),
-        _register(1),
+        _register(0, kinds=("mla",)),
+        _register(1, kinds=("mla",)),
         _rec("S", 0, "r1", KV),
         _rec("L", 0, "r3", KV),
         _rec("L", 1, "r3", KV),
@@ -294,3 +296,70 @@ def test_analyze_error_event_fails(tmp_path):
     res = analyze(_write(tmp_path, recs))
     assert not res["ok"]
     assert res["errors"]
+
+
+def test_analyze_rank_mixup_fails(tmp_path):
+    # TP=2 with split heads: rank 1 loading rank 0's heads must not pass
+    recs = [
+        _register(0),
+        _register(1),
+        _rec("S", 0, "r1", {"g0.l0": ("kv", ["p1"], ["heads0"])}),
+        _rec("S", 1, "r1", {"g0.l0": ("kv", ["p1"], ["heads1"])}),
+        _rec("L", 0, "r3", {"g0.l0": ("kv", ["p1"], ["heads0"])}),
+        _rec("L", 1, "r3", {"g0.l0": ("kv", ["p1"], ["heads0"])}),
+    ]
+    res = analyze(_write(tmp_path, recs))
+    assert not res["ok"]
+    assert res["differ"] == 1
+    assert res["equal_other"] == 0
+
+
+def test_analyze_cross_rank_fallback_only_for_mla(tmp_path):
+    # a full-attention rank without its own reference has nothing to compare
+    recs = [
+        _register(0),
+        _register(1),
+        _rec("S", 0, "r1", KV),
+        _rec("L", 0, "r3", KV),
+        _rec("L", 1, "r3", KV),
+    ]
+    res = analyze(_write(tmp_path, recs))
+    assert not res["ok"]
+    assert res["equal_other"] == 0
+
+
+def test_analyze_group_not_compared_fails(tmp_path):
+    # two KV cache groups registered, only one compared
+    recs = [
+        _register(0, kinds=("full", "full")),
+        _rec("S", 0, "r1", KV),
+        _rec("L", 0, "r3", KV),
+    ]
+    res = analyze(_write(tmp_path, recs))
+    assert not res["ok"]
+    assert any("group 1" in r for r in res["reasons"])
+
+
+def test_analyze_one_of_several_state_groups_not_compared_fails(tmp_path):
+    recs = [
+        _register(0, kinds=("full", "mamba", "mamba")),
+        _rec("S", 0, "r1", {**KV, **STATE}),
+        _rec("L", 0, "r3", {**KV, **STATE}),
+    ]
+    res = analyze(_write(tmp_path, recs))
+    assert not res["ok"]
+    assert any("group 2" in r for r in res["reasons"])
+
+
+def test_analyze_rank_with_nothing_compared_fails(tmp_path):
+    # rank 1 has a load, but none of its entries had a reference from
+    # another request
+    recs = [
+        *_basic(0),
+        _register(1),
+        _rec("S", 1, "r3", KV),
+        _rec("L", 1, "r3", KV),
+    ]
+    res = analyze(_write(tmp_path, recs))
+    assert not res["ok"]
+    assert any("rank 1" in r for r in res["reasons"])

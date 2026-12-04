@@ -165,6 +165,10 @@ def judge(
     reasons = proof_reasons + output_reasons
     if not kv_ok:
         reasons += kv.get("reasons") or ["KV byte comparison failed"]
+    if "ranks" in kv and kv["ranks"] != list(range(case.tp)):
+        # every rank of the case must have witnessed its KV
+        kv_ok = False
+        reasons.append(f"witness ranks {kv['ranks']}, expected 0..{case.tp - 1}")
 
     if corrupt is not None:
         target, mode = corrupt

@@ -75,6 +75,14 @@ def analyze(witness_dir: Path) -> dict:
             )
             break
     state_groups = sum(1 for g in groups if g["kind"] == "mamba")
+    # (rank, group) -> kind, from every rank's register
+    kinds = {
+        (r["rank"], g["group"]): g["kind"]
+        for r in recs
+        if r["ev"] == "register"
+        for g in r["groups"]
+    }
+    compared: collections.Counter = collections.Counter()  # (rank, group) -> L
 
     errors = [r for r in recs if r["ev"] == "error"]
     for e in errors:
@@ -119,10 +127,12 @@ def analyze(witness_dir: Path) -> dict:
                 others = {
                     k: v for k, v in ref_any.get(key[1:], {}).items() if k != r["rank"]
                 }
+                mla = kinds.get((r["rank"], w.get("group"))) == "mla"
                 if key not in ref or ref[key][0] == r["req"]:
-                    if r["ev"] == "L" and not state and key not in ref and others:
-                        # this rank computed nothing for the block: judge it
-                        # against the rank that stored it
+                    if r["ev"] == "L" and mla and key not in ref and others:
+                        # An MLA latent is the same on every rank and only
+                        # the lowest rank stores it: a rank that computed
+                        # nothing for the block is judged against the others.
                         verdict = (
                             "equal_other" if digest in others.values() else "differ"
                         )
@@ -131,10 +141,11 @@ def analyze(witness_dir: Path) -> dict:
                         continue
                 elif digest == ref[key][1]:
                     verdict = "equal"
-                elif r["ev"] == "L" and not state and digest in others.values():
-                    verdict = "equal_other"
                 else:
+                    # never another rank's bytes: a rank must get its own KV
                     verdict = "differ"
+                if r["ev"] == "L":
+                    compared[(r["rank"], w.get("group"))] += 1
                 nbytes += per_block
                 if not state and w["nonzero"][i] == 0:
                     c["zero"] += 1
@@ -186,6 +197,14 @@ def analyze(witness_dir: Path) -> dict:
         reasons.append(
             f"ranks with a load {sorted(seen_load)} of {ranks}: some rank loaded nothing"
         )
+    for rank, group in sorted(
+        kinds, key=lambda k: (k[0], -1 if k[1] is None else k[1])
+    ):
+        if not compared[(rank, group)]:
+            reasons.append(
+                f"rank {rank} group {group} ({kinds[(rank, group)]}): nothing "
+                "loaded was compared with a computed reference"
+            )
     if total["equal"] + total["equal_other"] == 0:
         reasons.append("no loaded KV block had a computed reference to compare with")
     if total["noref"]:
