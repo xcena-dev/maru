@@ -364,6 +364,7 @@ class TcpRemoteServer(RemoteServer):
         hint_actions: list[str] | None = None,
         extension_hint: Callable | None = None,
         extension_reserve_hint: Callable | None = None,
+        extension_write_end: Callable | None = None,
         connection_closed: Callable[[int], None] | None = None,
     ):
         if not key:
@@ -381,6 +382,7 @@ class TcpRemoteServer(RemoteServer):
         self.hint_actions = hint_actions or []
         self.extension_hint = extension_hint
         self.extension_reserve_hint = extension_reserve_hint
+        self.extension_write_end = extension_write_end
         self.connection_closed = connection_closed
         self.agent_metadata = agent_metadata
         self._cv = threading.Condition(threading.RLock())
@@ -739,6 +741,26 @@ class TcpRemoteServer(RemoteServer):
                 if response.credits and advice is not None:
                     send_hint(response.credits, advice)
                 finish(response)
+
+        if (
+            code == RemoteMessageType.WRITE_DONE
+            and self.extension_write_end is not None
+        ):
+            committed = done
+            ended = threading.Event()
+
+            def done(response):
+                committed(response)
+                if ended.is_set():
+                    return
+                ended.set()
+                # The WRITEs are over whatever the answer
+                try:
+                    self.extension_write_end(
+                        conn.extension_id, req.items, conn.closed.is_set
+                    )
+                except Exception:
+                    logger.exception("extension write hint end failed")
 
         return method, (origin, req, done), response_cls, done
 

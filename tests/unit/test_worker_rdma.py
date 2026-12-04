@@ -1455,7 +1455,13 @@ def test_client_cancel_finishes_all_requests_and_raises_the_first_error(
     with pytest.raises(RuntimeError, match="cancel failed"):
         pending.cancel()
 
-    hints.hint.assert_called_once_with(pending.hint_id, ["a", "b", "c"])
+    # One READ batch hint per lookup batch, with its ranges in read order
+    assert [c.args for c in hints.hint_ranges.call_args_list] == [
+        (pending.hint_id, [("node", [r.outcome.location for r in (first, second)])]),
+        (pending.hint_id, [("node", [third.outcome.location])]),
+    ]
+    assert all(c.kwargs == {"append": True} for c in hints.hint_ranges.mock_calls)
+    hints.hint.assert_not_called()
     hints.end.assert_called_once_with(pending.hint_id)
     assert all(r.decided for r in (first, second, third))
     assert second.reason == third.reason == "cancelled"
@@ -1485,8 +1491,9 @@ def test_client_ends_read_hint_when_start_and_cleanup_fail(env, client, monkeypa
     with pytest.raises(RuntimeError, match="lookup failed"):
         client.start_retrieve(["a", "b"])
 
-    hint_id, keys = hints.hint.call_args.args
-    assert hint_id and keys == ["a", "b"]
+    # The first batch was hinted before its READ; the failed lookup's was not
+    ((hint_id, groups),) = [c.args for c in hints.hint_ranges.call_args_list]
+    assert hint_id and [len(ranges) for _, ranges in groups] == [1]
     hints.end.assert_called_once_with(hint_id)
     assert env.unpins == ["a"]
     assert env.reader.capacity() == env.reader.slot_count
