@@ -1,18 +1,23 @@
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <thread>
 
 #include "admin_server.h"
 #include "log.h"
+#include "plugin_chunk_source.h"
 #include "pool_manager.h"
 #include "reaper.h"
+#include "resource_manager_main.h"
 #include "server_config.h"
 #include "tcp_server.h"
 #include "util.h"
@@ -23,10 +28,37 @@ static volatile std::sig_atomic_t gRescan = 0;
 static void onSignal(int) { gStop = 1; }
 static void onRescan(int) { gRescan = 1; }
 
-int main(int argc, char **argv) {
+static void raiseOpenFileLimit(int maxClients, uint64_t maxChunks) {
+    rlimit limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) {
+        maru::logf(maru::LogLevel::Warn, "cannot read the open file limit: %s",
+                   std::strerror(errno));
+        return;
+    }
+    if (limit.rlim_cur < limit.rlim_max) {
+        const rlimit raised{limit.rlim_max, limit.rlim_max};
+        if (::setrlimit(RLIMIT_NOFILE, &raised) == 0) {
+            limit = raised;
+        } else {
+            maru::logf(maru::LogLevel::Warn, "cannot raise the open file limit: %s",
+                       std::strerror(errno));
+        }
+    }
+    const uint64_t clients = static_cast<uint64_t>(maxClients);
+    if (maxChunks != 0 && limit.rlim_cur != RLIM_INFINITY &&
+        (limit.rlim_cur < clients || maxChunks > limit.rlim_cur - clients)) {
+        maru::logf(maru::LogLevel::Warn,
+                   "open file limit %llu is below capacity for %llu provider chunks and %d "
+                   "clients; raise LimitNOFILE",
+                   static_cast<unsigned long long>(limit.rlim_cur),
+                   static_cast<unsigned long long>(maxChunks), maxClients);
+    }
+}
+
+int maru::runResourceManager(int argc, char **argv, const std::string &providerRoot,
+                            std::string_view providerDirectory) {
     maru::ServerConfig cfg = maru::parseArgs(argc, argv);
     maru::setLogLevel(cfg.logLevel);
-    if (maru::resolveSocketGroup(cfg) != 0) return 1;
 
     // Ensure state directory exists
     maru::ensureDirExists(cfg.stateDir);
@@ -44,10 +76,43 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    // Persist config for reference
+    std::signal(SIGINT, onSignal);
+    std::signal(SIGTERM, onSignal);
+    std::signal(SIGHUP, onRescan);
+    std::signal(SIGPIPE, SIG_IGN);
+
+    // INTENTIONAL: the admin thread must stop before the pool manager is destroyed.
+    std::optional<maru::PoolManager> pools;
+    maru::AdminServer admin(cfg.stateDir + "/admin.sock");
+    int rc = admin.bindSocket();
+    if (rc != 0) {
+        maru::logf(maru::LogLevel::Error, "cannot create admin socket %s/admin.sock: %s",
+                   cfg.stateDir.c_str(), std::strerror(-rc));
+        return 1;
+    }
+
+    std::unique_ptr<maru::ChunkSource> chunkSource;
+    const auto firstComponent = providerDirectory.find_first_not_of('/');
+    providerDirectory.remove_prefix(std::min(firstComponent, providerDirectory.size()));
+    if (maru::PluginChunkSource::select(providerRoot, providerDirectory, cfg.chunkProvider,
+                                        cfg.chunkProviderConfig, chunkSource) != 0) {
+        return 1;
+    }
+    const bool providerMode = chunkSource != nullptr;
+    if (providerMode) {
+        if (cfg.socketPath.empty()) {
+            if (cfg.stateDir.find_first_of("\r\n") != std::string::npos) {
+                maru::logf(maru::LogLevel::Error, "default socket path must not contain line breaks");
+                return 1;
+            }
+            cfg.socketPath = cfg.stateDir + "/rm.sock";
+        }
+        raiseOpenFileLimit(cfg.maxClients, chunkSource->maxChunks());
+    }
+    if (maru::resolveSocketGroup(cfg) != 0) return 1;
+
     maru::writeConfigFile(cfg);
 
-    // Startup banner
     maru::logf(maru::LogLevel::Info, "maru-resource-manager starting");
     maru::logf(maru::LogLevel::Info, "  listen     : %s:%u", cfg.host.c_str(), cfg.port);
     if (cfg.socketPath.empty()) {
@@ -65,33 +130,23 @@ int main(int argc, char **argv) {
     maru::logf(maru::LogLevel::Info, "  node lease  : %ds", cfg.nodeLeaseSec);
     maru::logf(maru::LogLevel::Info, "  hold grace  : %ds", cfg.holdGraceSec);
 
-    // Signal handlers
-    std::signal(SIGINT, onSignal);
-    std::signal(SIGTERM, onSignal);
-    std::signal(SIGHUP, onRescan);
-    std::signal(SIGPIPE, SIG_IGN);
-
-    // Initialize components with explicit config injection
-    maru::PoolManager pm(cfg.stateDir, cfg.gracePeriodSec, cfg.nodeLeaseSec, cfg.holdGraceSec);
-    int rc = pm.loadPools();
+    auto &pm = pools.emplace(cfg.stateDir, cfg.gracePeriodSec, cfg.nodeLeaseSec, cfg.holdGraceSec,
+                             std::move(chunkSource));
+    rc = pm.loadPools();
     if (rc != 0) {
         maru::logf(maru::LogLevel::Error,
                    "loadPools failed (rc=%d); refusing to serve or checkpoint invalid state", rc);
         return 1;
     }
-    // loadPools returns 0 even when no devices found (scanDevices succeeds
-    // with empty list). Report this, but keep rescanning even with live pools:
-    // other devices may appear later during boot or after hot-add.
-    if (!pm.hasPools()) {
+    if (!providerMode && !pm.hasPools()) {
         maru::logf(maru::LogLevel::Warn,
                     "no pool is served yet (no CXL/DAX device, or every device was refused "
                     "or skipped; see maru-rm-ctl status)");
     }
 
-    maru::AdminServer admin(pm, cfg.stateDir + "/admin.sock");
-    rc = admin.start();
+    rc = admin.start(pm);
     if (rc != 0) {
-        maru::logf(maru::LogLevel::Error, "cannot create admin socket %s/admin.sock: %s",
+        maru::logf(maru::LogLevel::Error, "cannot start admin socket %s/admin.sock: %s",
                    cfg.stateDir.c_str(), std::strerror(-rc));
         return 1;
     }
@@ -123,18 +178,16 @@ int main(int argc, char **argv) {
     maru::logf(maru::LogLevel::Info, "ready — listening on %s:%u",
                cfg.host.c_str(), cfg.port);
 
-    // Main loop — runs until SIGINT/SIGTERM
     auto lastRescan = std::chrono::steady_clock::now();
     while (!gStop) {
         if (gRescan) {
             gRescan = 0;
-            pm.rescanDevices();
+            if (!providerMode) pm.rescanDevices();
             lastRescan = std::chrono::steady_clock::now();
         }
 
         auto now = std::chrono::steady_clock::now();
-        if (now - lastRescan >= std::chrono::seconds(10)) {
-            // rescanDevices skips existing pools, preserving live allocations.
+        if (!providerMode && now - lastRescan >= std::chrono::seconds(10)) {
             maru::logf(maru::LogLevel::Debug,
                        "rescanning for newly available CXL/DAX devices...");
             int ret = pm.rescanDevices();
@@ -161,4 +214,10 @@ int main(int argc, char **argv) {
     }
     maru::logf(maru::LogLevel::Info, "shutdown complete");
     return 0;
+}
+
+int main(int argc, char **argv) {
+    constexpr std::string_view directory = MARU_CHUNK_PROVIDER_DIRECTORY;
+    static_assert(directory.front() == '/');
+    return maru::runResourceManager(argc, argv, "/", directory);
 }

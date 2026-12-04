@@ -6,6 +6,9 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
 
+set_source_files_properties(src/main.cpp PROPERTIES COMPILE_DEFINITIONS
+    "MARU_CHUNK_PROVIDER_DIRECTORY=\"${CMAKE_INSTALL_FULL_LIBDIR}/maru/chunk-providers\"")
+
 find_package(OpenSSL REQUIRED)
 
 add_executable(maru_resource_manager
@@ -17,6 +20,8 @@ add_executable(maru_resource_manager
     src/main.cpp
     src/server_config.cpp
     src/log.cpp
+    src/plugin_chunk_source.cpp
+    src/pool_chunks.cpp
     src/pool_holds.cpp
     src/pool_manager.cpp
     src/pool_recovery.cpp
@@ -36,7 +41,7 @@ target_include_directories(maru_resource_manager PRIVATE include src)
 
 target_compile_options(maru_resource_manager PRIVATE -Wall -Wextra -Wpedantic)
 
-target_link_libraries(maru_resource_manager PRIVATE pthread OpenSSL::Crypto)
+target_link_libraries(maru_resource_manager PRIVATE pthread OpenSSL::Crypto ${CMAKE_DL_LIBS})
 
 set_target_properties(maru_resource_manager PROPERTIES OUTPUT_NAME "maru-resource-manager")
 
@@ -47,6 +52,7 @@ install(PROGRAMS tools/maru_rm_ctl.py
     DESTINATION ${CMAKE_INSTALL_BINDIR}
     RENAME maru-rm-ctl
 )
+install(FILES include/maru/chunk_provider.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/maru)
 
 # Test client tool (not installed by default)
 option(MARU_BUILD_TOOLS "Build test/debug tools" ON)
@@ -75,6 +81,8 @@ if(MARU_BUILD_TESTS)
         src/util.cpp
         src/server_config.cpp
         src/log.cpp
+        src/plugin_chunk_source.cpp
+        src/pool_chunks.cpp
         src/pool_holds.cpp
         src/pool_manager.cpp
         src/pool_recovery.cpp
@@ -105,6 +113,7 @@ if(MARU_BUILD_TESTS)
         GTest::gtest_main
         pthread
         OpenSSL::Crypto
+        ${CMAKE_DL_LIBS}
     )
 
     include(GoogleTest)
@@ -120,25 +129,42 @@ if(MARU_BUILD_TESTS)
         tests/test_header_recovery.cpp tests/test_device_exclusion.cpp
         tests/test_region_holds.cpp tests/test_node_ownership.cpp tests/test_node_holds.cpp
         tests/test_map_holds.cpp
+        tests/test_chunk_regions.cpp
         tests/fake_dax_fs.cpp
         tests/checkpoint_fault.cpp ${RM_LIB_SOURCES})
     target_include_directories(maru_rm_recovery_tests PRIVATE include src)
     target_compile_options(maru_rm_recovery_tests PRIVATE -Wall -Wextra -Wpedantic)
-    target_link_options(maru_rm_recovery_tests PRIVATE ${TEST_SYSCALL_WRAPS})
-    target_link_libraries(maru_rm_recovery_tests PRIVATE GTest::gtest_main pthread OpenSSL::Crypto)
+    target_link_options(maru_rm_recovery_tests PRIVATE ${TEST_SYSCALL_WRAPS}
+        -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_unlock)
+    target_link_libraries(maru_rm_recovery_tests PRIVATE GTest::gtest_main pthread
+        OpenSSL::Crypto ${CMAKE_DL_LIBS})
     gtest_discover_tests(maru_rm_recovery_tests)
 
     # Real main, signals, TCP and persistence, with device paths redirected to
     # temporary files. This fixture executable is not an install target.
     find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
+    set(TEST_CHUNK_PROVIDERS memfd_chunk_provider memfd_chunk_provider_bad_abi
+        memfd_chunk_provider_absent memfd_chunk_provider_probe_error)
+    foreach(provider IN LISTS TEST_CHUNK_PROVIDERS)
+        add_library(${provider} MODULE tests/memfd_chunk_provider.cpp)
+        set_target_properties(${provider} PROPERTIES PREFIX "")
+        target_include_directories(${provider} PRIVATE include src)
+        target_compile_options(${provider} PRIVATE -Wall -Wextra -Wpedantic)
+    endforeach()
+    target_compile_definitions(memfd_chunk_provider_bad_abi PRIVATE MARU_TEST_BAD_PROVIDER_ABI)
+    target_compile_definitions(memfd_chunk_provider_absent PRIVATE MARU_TEST_PROVIDER_PROBE_RESULT=0)
+    target_compile_definitions(memfd_chunk_provider_probe_error PRIVATE MARU_TEST_PROVIDER_PROBE_RESULT=-EIO)
+    target_link_options(memfd_chunk_provider_absent PRIVATE -Wl,-z,nodelete)
     add_executable(maru_rm_process_test_daemon
         src/main.cpp tests/process_test_device.cpp tests/fake_dax_fs.cpp
         tests/checkpoint_fault.cpp ${RM_LIB_SOURCES})
+    add_dependencies(maru_rm_process_test_daemon ${TEST_CHUNK_PROVIDERS})
     target_include_directories(maru_rm_process_test_daemon PRIVATE include src)
     target_compile_options(maru_rm_process_test_daemon PRIVATE -Wall -Wextra -Wpedantic)
     target_link_options(maru_rm_process_test_daemon PRIVATE
         -Wl,--wrap=main -Wl,--wrap=bind -Wl,--wrap=connect ${TEST_SYSCALL_WRAPS})
-    target_link_libraries(maru_rm_process_test_daemon PRIVATE pthread OpenSSL::Crypto)
+    target_link_libraries(maru_rm_process_test_daemon PRIVATE pthread OpenSSL::Crypto
+        ${CMAKE_DL_LIBS})
     # One entry per test_* method, read at configure time; a method whose name
     # cannot be read stops the configure instead of being skipped.
     set(PROCESS_TEST ${CMAKE_CURRENT_SOURCE_DIR}/tests/process_recovery_test.py)

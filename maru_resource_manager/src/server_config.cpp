@@ -108,8 +108,10 @@ void printUsage(const char *prog) {
         "  -G, --hold-grace SEC      Drop a process's hold SEC seconds after that process is\n"
         "                            seen gone on this host (default: 5)\n"
         "      --socket PATH         Enable the client Unix socket at PATH (mode 0600)\n"
-        "                            The socket is off by default.\n"
+        "                            Default: STATE_DIR/rm.sock with a provider, off otherwise.\n"
         "      --socket-group GROUP  Make the enabled socket mode 0660 and owned by GROUP (name or gid)\n"
+        "      --chunk-provider NAME Select NAME.so, or none for DAX (default: auto-detect)\n"
+        "      --chunk-provider-config STRING  Override the selected plugin's settings\n"
         "  -h, --help                Show this help\n",
         prog);
 }
@@ -162,6 +164,8 @@ int resolveSocketGroup(ServerConfig &cfg) {
 
 static constexpr int kOptSocket = 1000;
 static constexpr int kOptSocketGroup = 1001;
+static constexpr int kOptChunkProvider = 1002;
+static constexpr int kOptChunkProviderConfig = 1003;
 
 ServerConfig parseArgs(int argc, char **argv) {
     ServerConfig cfg;
@@ -177,6 +181,8 @@ ServerConfig parseArgs(int argc, char **argv) {
         {"hold-grace",   required_argument, nullptr, 'G'},
         {"socket",       required_argument, nullptr, kOptSocket},
         {"socket-group", required_argument, nullptr, kOptSocketGroup},
+        {"chunk-provider", required_argument, nullptr, kOptChunkProvider},
+        {"chunk-provider-config", required_argument, nullptr, kOptChunkProviderConfig},
         {"help",         no_argument,       nullptr, 'h'},
         {nullptr, 0, nullptr, 0}
     };
@@ -250,6 +256,16 @@ ServerConfig parseArgs(int argc, char **argv) {
             break;
         case kOptSocketGroup:
             cfg.socketGroupName = optarg;
+            break;
+        case kOptChunkProvider:
+            cfg.chunkProvider = optarg;
+            if (cfg.chunkProvider.empty()) {
+                std::fprintf(stderr, "--chunk-provider needs a name or none\n");
+                std::exit(1);
+            }
+            break;
+        case kOptChunkProviderConfig:
+            cfg.chunkProviderConfig = optarg;
             break;
         case 'h': printUsage(argv[0]); std::exit(0);
         default:  printUsage(argv[0]); std::exit(1);

@@ -211,9 +211,10 @@ class TestDoInstall:
             patch(
                 "maru_common.resource_manager_installer._run",
                 side_effect=mock_run_side_effect,
-            ),
+            ) as run,
         ):
             assert _do_install(args) == 0
+        assert f"-DCMAKE_INSTALL_PREFIX={args.prefix}" in run.call_args_list[0].args[0]
 
     def test_build_output_missing(self, tmp_path):
         src_dir = tmp_path / "src"

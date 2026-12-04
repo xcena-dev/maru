@@ -13,10 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include "chunk_source.h"
 #include "log.h"
 #include "node_owners.h"
 #include "region_holds.h"
 #include "types.h"
+#include "unique_fd.h"
 
 namespace maru
 {
@@ -29,6 +31,8 @@ struct Extent
 
 /// Max client_id length for fixed-size serialization (hostname:pid).
 static constexpr size_t kMaxClientIdLen = 128;
+
+static constexpr uint32_t kChunkPoolId = UINT32_MAX;
 
 struct Allocation
 {
@@ -82,7 +86,8 @@ class PoolManager
 
 public:
     explicit PoolManager(const std::string &stateDir, int gracePeriodSec = 30,
-                         int nodeLeaseSec = 900, int holdGraceSec = 5);
+                         int nodeLeaseSec = 900, int holdGraceSec = 5,
+                         std::unique_ptr<ChunkSource> chunkSource = nullptr);
     ~PoolManager();
 
     const std::string &stateDir() const { return stateDir_; }
@@ -91,6 +96,8 @@ public:
     /// The RM's own ID (rm_domain), set by loadPools.
     std::string rmId() const;
     uint32_t allocationCount() const;
+
+    void releaseRetiredChunks();
 
     int loadPools();
     int rescanDevices();
@@ -140,6 +147,7 @@ public:
         std::string devPath;     // "" while the region's pool is not served
         std::string deviceUuid;
         std::vector<std::pair<std::string, HoldRecord>> holders;  // NODE_CLAIM, NODE_HOLDS
+        bool fdAccess{false};
     };
     /// Make `epoch` the node's current run and list its regions. -ESTALE if
     /// the run has ended, -EEXIST if the node is bound to another host. A
@@ -165,6 +173,9 @@ public:
     /// instance = holder drops it.
     int nodeHold(const Handle &handle, const std::string &nodeId, const std::string &holder,
                  const HoldRecord &who, std::string &outPath);
+    int nodeHold(const Handle &handle, const std::string &nodeId, const std::string &holder,
+                 const HoldRecord &who, bool fdTransport, std::string &outPath,
+                 UniqueFd &outFd, bool replayFd = false);
 
     void getStats(std::vector<PoolState> &out);
     /// Lightweight check: returns true if at least one pool is loaded.
@@ -372,6 +383,14 @@ private:
     std::vector<std::string> endedRunsOf(const std::string &nodeId) const;
     void restoreEndedLocked(const std::string &nodeId, std::vector<std::string> runs);
 
+    int nodeAllocChunk(const std::string &nodeId, const std::string &epoch, uint64_t size,
+                       NodeRegion &out);
+    int addChunkRegionLocked(const std::string &nodeId, const std::string &epoch,
+                             uint64_t size, Chunk &chunk, NodeRegion &out);
+    int dupChunkFdLocked(uint64_t regionId, UniqueFd &out);
+    void retireChunkLocked(uint64_t regionId);
+    int dropChunkRegionsLocked(bool &dropped);
+
     mutable std::mutex mu_;
     std::string stateDir_;
     int gracePeriodSec_;
@@ -435,6 +454,9 @@ private:
     int nodesSyncRc_{0};
     std::chrono::milliseconds nodeLease_;
     std::string rmId_;
+    const std::unique_ptr<ChunkSource> chunkSource_;
+    std::map<uint64_t, Chunk> chunks_;
+    std::vector<Chunk> retiredChunks_;
     uint64_t nextRegionId_{1};
 
     // client_id → {pid, start_time} for reaper PID-reuse detection (in-memory only)

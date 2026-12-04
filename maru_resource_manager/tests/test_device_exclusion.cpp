@@ -14,6 +14,7 @@
 #include "checkpoint_fault.h"
 #include "device_exclusion.h"
 #include "device_wipe.h"
+#include "unique_fd.h"
 
 namespace {
 constexpr auto npos = std::string::npos;
@@ -389,11 +390,18 @@ TEST_F(DeviceExclusionTest, AdminSocketIsPrivateAndParsesStrictly) {
     PoolManager pm(state);
     ASSERT_EQ(pm.loadPools(), 0);
     const std::string path = state + "/admin.sock";
-    AdminServer admin(pm, path);
-    ASSERT_EQ(admin.start(), 0);
+    AdminServer admin(path);
+    ASSERT_EQ(admin.bindSocket(), 0);
     struct stat st{};
     ASSERT_EQ(::lstat(path.c_str(), &st), 0);
     EXPECT_EQ(st.st_mode & 0777, 0600u);
+    {
+        UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
+        ASSERT_TRUE(fd.valid());
+        const auto addr = unixAddress(path);
+        EXPECT_EQ(::connect(fd.get(), reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0);
+    }
+    ASSERT_EQ(admin.start(pm), 0);
     EXPECT_EQ(ask(path, "status\n").rfind("OK\npool=0 ", 0), 0u);
     for (const char *bad : {"exclude\n", "release 12abc --confirm\n", "include dax1.0 --force\n",
                             "bogus\n", "status"})
@@ -404,8 +412,8 @@ TEST_F(DeviceExclusionTest, AdminSocketIsPrivateAndParsesStrictly) {
     EXPECT_FALSE(fs::exists(path));
     // Anything but a stale socket in its place is never removed.
     std::ofstream(path) << "keep";
-    AdminServer other(pm, path);
-    EXPECT_EQ(other.start(), -EEXIST);
+    AdminServer other(path);
+    EXPECT_EQ(other.bindSocket(), -EEXIST);
     EXPECT_TRUE(fs::exists(path));
 }
 
@@ -496,8 +504,9 @@ TEST_F(DeviceExclusionTest, UnsyncedListIsNotReportedAsReadyForHandover) {
     // retry is neither a success nor a refusal on the admin socket.
     {
         const std::string sock = state + "/admin.sock";
-        AdminServer admin(pm, sock);
-        ASSERT_EQ(admin.start(), 0);
+        AdminServer admin(sock);
+        ASSERT_EQ(admin.bindSocket(), 0);
+        ASSERT_EQ(admin.start(pm), 0);
         const std::string reply = ask(sock, "exclude dax1.0\n");
         admin.stop();
         EXPECT_EQ(reply.rfind("INCOMPLETE\n", 0), 0u) << reply;
@@ -602,11 +611,12 @@ TEST_F(DeviceExclusionTest, LiveAdminSocketIsNeverTakenOver) {
     PoolManager pm(state);
     ASSERT_EQ(pm.loadPools(), 0);
     const std::string path = state + "/admin.sock";
-    AdminServer first(pm, path);
-    ASSERT_EQ(first.start(), 0);
-    AdminServer second(pm, path);
-    EXPECT_EQ(second.start(), -EADDRINUSE);
+    AdminServer first(path);
+    ASSERT_EQ(first.bindSocket(), 0);
+    AdminServer second(path);
+    ASSERT_EQ(second.bindSocket(), -EADDRINUSE);
     second.stop();
+    ASSERT_EQ(first.start(pm), 0);
     EXPECT_EQ(ask(path, "status\n").rfind("OK\n", 0), 0u); // Still served.
     first.stop();
     // A stale socket (no server) is replaced.
@@ -616,8 +626,9 @@ TEST_F(DeviceExclusionTest, LiveAdminSocketIsNeverTakenOver) {
         ASSERT_EQ(::bind(fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)), 0);
         ::close(fd);
     }
-    AdminServer third(pm, path);
-    EXPECT_EQ(third.start(), 0);
+    AdminServer third(path);
+    ASSERT_EQ(third.bindSocket(), 0);
+    EXPECT_EQ(third.start(pm), 0);
 }
 
 TEST_F(DeviceExclusionTest, HeaderIsWrittenBeforeTheListReleasesTheDevice) {
@@ -734,8 +745,9 @@ TEST_F(DeviceExclusionTest, RequestOfADepartedClientIsNotRun) {
     PoolManager pm(state);
     ASSERT_EQ(pm.loadPools(), 0);
     const std::string path = state + "/admin.sock";
-    AdminServer admin(pm, path);
-    ASSERT_EQ(admin.start(), 0);
+    AdminServer admin(path);
+    ASSERT_EQ(admin.bindSocket(), 0);
+    ASSERT_EQ(admin.start(pm), 0);
     auto connectTo = [&] {
         const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
         const auto addr = unixAddress(path);
