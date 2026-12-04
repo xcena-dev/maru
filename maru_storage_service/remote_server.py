@@ -16,10 +16,11 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Protocol
 
-from maru_common.node_protocol import recv_frame, send_frame
-from maru_common.protocol import MessageHeader
+from maru_common.node_protocol import FrameHeaderError, recv_frame, send_frame
+from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
 from maru_common.remote_protocol import (
     LEDGER_CODES,
+    LEGACY_FRAME_VERSION,
     REMOTE_MESSAGE_CLASSES,
     REMOTE_WIRE_VERSION,
     AgentsResponse,
@@ -239,8 +240,14 @@ class _Connection:
         ):
             return False
         reply = self.auth.check(message)
+        if self.auth.proved:
+            peer_version = message.get("frame_version", LEGACY_FRAME_VERSION)
+            if "frame_version" in message:
+                reply["frame_version"] = PROTOCOL_VERSION
+            if type(peer_version) is not int or peer_version != PROTOCOL_VERSION:
+                reply["ok"] = False
         send_proof(self.sock, reply)
-        if not self.auth.proved:
+        if not reply["ok"]:
             return False
         self.sock.settimeout(None)
         return True
@@ -254,18 +261,37 @@ class _Connection:
             )
             self._writer.start()
             while not self.closed.is_set() and not self.draining:
-                got = recv_frame(self.sock)
+                try:
+                    got = recv_frame(self.sock)
+                except FrameHeaderError as exc:
+                    if (
+                        self.hello is None
+                        and exc.header.msg_type == RemoteMessageType.HELLO
+                    ):
+                        self.post_response(
+                            exc.header,
+                            HelloResponse(status=Status.REJECTED, error=str(exc)),
+                            close=True,
+                        )
+                    break
                 if got is None:
                     break
                 try:
                     decoded = self.server.serializer.decode_request_payload(got[0])
                 except MessageDecodeError as exc:
-                    if exc.header is None:
-                        break
-                    if exc.header.msg_type == RemoteMessageType.HELLO:
+                    header = exc.header
+                    if header is None:
+                        # recv_frame already validated this header before decoding the payload.
+                        header = MessageHeader.unpack(got[0])
+                        if (
+                            self.hello is not None
+                            or header.msg_type != RemoteMessageType.HELLO
+                        ):
+                            break
+                    if header.msg_type == RemoteMessageType.HELLO:
                         logger.info("remote HELLO refused: invalid payload: %s", exc)
                     self.post_response(
-                        exc.header,
+                        header,
                         {"status": Status.REJECTED, "error": str(exc)},
                         close=self.hello is None,
                     )
