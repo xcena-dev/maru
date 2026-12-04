@@ -335,3 +335,55 @@ def test_site_merge(tmp_path):
     b = _write(tmp_path / "b.yaml", "site: {rm_address: y}\ncases: []\n")
     _, site = load_cases([a, b])
     assert site == {"dax_path": "/dev/dax0.0", "rm_address": "y"}
+
+
+CELLS = """\
+cases:
+  - name: m
+    model: m
+    store: dram
+    vllm_args: ["--a"]
+    matrix: {store: [dram, remote_dram], tp: [1, 2]}
+    cells:
+      "*/tp1": {gpu_storage: {page_size: 32MiB}}
+      "*/tp2": {gpu_storage: {page_size: 16MiB}, vllm_args: ["--b"]}
+      "remote_*/tp2": {gpu_storage: {budgets: {credit_total_max_bytes: 1GiB}}}
+"""
+
+
+def test_matrix_cells_override(tmp_path):
+    cases, _ = load_cases([_write(tmp_path / "c.yaml", CELLS)])
+    assert cases["m/dram/tp1"].gpu_storage == {"page_size": "32MiB"}
+    assert cases["m/dram/tp1"].vllm_args == ("--a",)
+    assert cases["m/dram/tp2"].gpu_storage == {"page_size": "16MiB"}
+    assert cases["m/dram/tp2"].vllm_args == ("--a", "--b")
+    assert cases["m/remote_dram/tp2"].gpu_storage == {
+        "page_size": "16MiB",
+        "budgets": {"credit_total_max_bytes": "1GiB"},
+    }
+
+
+def test_cells_not_inherited_by_extends(tmp_path):
+    text = CELLS + "  - {name: opt, extends: m}\n"
+    cases, _ = load_cases([_write(tmp_path / "c.yaml", text)])
+    assert cases["opt"].gpu_storage == {}
+
+
+def test_cells_without_matrix_rejected(tmp_path):
+    f = _write(
+        tmp_path / "c.yaml",
+        "cases:\n  - {name: a, model: m, store: dram, cells: {'*': {tp: 2}}}\n",
+    )
+    with pytest.raises(CaseError, match="cells"):
+        load_cases([f])
+
+
+@pytest.mark.parametrize("key", ["name", "matrix", "extends", "store", "tp", "nope"])
+def test_cells_bad_override_key_rejected(tmp_path, key):
+    f = _write(
+        tmp_path / "c.yaml",
+        "cases:\n  - {name: a, model: m, store: dram, matrix: {tp: [1]}, "
+        f"cells: {{'*': {{{key}: x}}}}}}\n",
+    )
+    with pytest.raises(CaseError, match="cells"):
+        load_cases([f])

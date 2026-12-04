@@ -10,7 +10,9 @@ them, so a model's flags live in its case file, not in the harness.
 ``extends: <name>`` starts a case from another one: mappings are merged,
 lists are appended to, and the child's scalars win. A case with
 ``matrix: {store: [...], tp: [...]}`` is not run itself; it expands into one
-case per (store, tp) named ``<name>/<store>/tp<tp>``.
+case per (store, tp) named ``<name>/<store>/tp<tp>``, and ``cells:`` maps
+patterns of ``<store>/tp<tp>`` to settings merged into the matching cells,
+in order, the way ``extends`` merges them.
 """
 
 from __future__ import annotations
@@ -70,7 +72,15 @@ _SCALAR_FIELDS = (
     "expect_hit",
     "known_issue",
 )
-_META_FIELDS = ("extends", "matrix")
+_META_FIELDS = ("extends", "matrix", "cells")
+# what a matrix cell override may change
+_CELL_FIELDS = (
+    "batch_invariant",
+    "expect_hit",
+    "known_issue",
+    *_LIST_FIELDS,
+    *_DICT_FIELDS,
+)
 _FIELDS = _SCALAR_FIELDS + _LIST_FIELDS + _DICT_FIELDS + _META_FIELDS
 
 
@@ -129,7 +139,9 @@ def deep_merge(base: dict, over: dict) -> dict:
 
 
 def _inherit(parent: dict, child: dict) -> dict:
-    out = {k: copy.deepcopy(v) for k, v in parent.items() if k not in ("matrix",)}
+    out = {
+        k: copy.deepcopy(v) for k, v in parent.items() if k not in ("matrix", "cells")
+    }
     for key, value in child.items():
         if key == "extends":
             continue
@@ -216,9 +228,21 @@ def load_cases(paths: list[Path]) -> tuple[dict[str, Case], dict[str, str]]:
 
 def _expand(entry: dict) -> list[dict]:
     matrix = entry.get("matrix")
-    if matrix is None:
-        return [entry]
     name = entry.get("name")
+    overrides = entry.get("cells")
+    if matrix is None:
+        if overrides is not None:
+            raise CaseError(f"case {name!r}: cells needs a matrix")
+        return [entry]
+    if overrides is None:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        raise CaseError(f"case {name!r}: cells must map patterns to overrides")
+    for pattern, override in overrides.items():
+        if not isinstance(override, dict) or set(override) - set(_CELL_FIELDS):
+            raise CaseError(
+                f"case {name!r}: cells {pattern!r} may set only {_CELL_FIELDS}"
+            )
     if not isinstance(matrix, dict) or set(matrix) - {"store", "tp"}:
         raise CaseError(f"case {name!r}: matrix takes store and tp lists only")
     stores = matrix.get("store", [entry.get("store")])
@@ -228,8 +252,15 @@ def _expand(entry: dict) -> list[dict]:
     cells = []
     for store in stores:
         for tp in tps:
-            cell = {k: copy.deepcopy(v) for k, v in entry.items() if k != "matrix"}
+            cell = {
+                k: copy.deepcopy(v)
+                for k, v in entry.items()
+                if k not in ("matrix", "cells")
+            }
             cell.update(name=f"{name}/{store}/tp{tp}", store=store, tp=tp)
+            for pattern, override in overrides.items():
+                if fnmatch.fnmatchcase(f"{store}/tp{tp}", pattern):
+                    cell = _inherit(cell, override)
             cells.append(cell)
     return cells
 
