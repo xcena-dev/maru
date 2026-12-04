@@ -70,7 +70,7 @@ class MaruConfig:
     eager_map: bool = True  # Pre-map all shared regions on connect
     auto_expand: bool = True  # Auto-expand when pool is exhausted
     expand_size: int | None = None  # Expansion size in bytes (None means use pool_size)
-    rm_address: str = "127.0.0.1:9850"  # Resource manager TCP address (host:port)
+    rm_address: str = "127.0.0.1:9850"  # RM address (host:port or unix:/path)
     enable_stats: bool = False  # Enable handler-side stats reporting to server
     storage_backend: str = "cxl"
     metadata_only: bool = False

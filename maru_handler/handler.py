@@ -27,6 +27,7 @@ from typing import cast
 
 from maru_common import MaruConfig
 from maru_shm import MaruHandle
+from maru_shm.client import is_unix_rm_address
 
 from .client.maru_client import CreditHandle
 from .memory import (
@@ -336,12 +337,21 @@ class MaruHandler:
                     "Multi-node UUID resolution will not work."
                 )
 
-            try:
-                handshake_resp = self._rpc.handshake()
-                rm_address = handshake_resp.get("rm_address") or self._config.rm_address
-            except Exception:
-                logger.debug("Handshake failed, using config rm_address", exc_info=True)
-                rm_address = self._config.rm_address
+            rm_address = self._config.rm_address
+            if not is_unix_rm_address(rm_address):
+                try:
+                    advertised = self._rpc.handshake().get("rm_address")
+                    if advertised:
+                        if is_unix_rm_address(advertised):
+                            logger.warning(
+                                "Set rm_address locally to use a resource manager Unix socket"
+                            )
+                        else:
+                            rm_address = advertised
+                except Exception:
+                    logger.debug(
+                        "Handshake failed, using config rm_address", exc_info=True
+                    )
             self._mapper = DaxMapper(rm_address=rm_address, device_table=device_table)
 
             # 2. Initialize managers

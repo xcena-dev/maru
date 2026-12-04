@@ -1637,6 +1637,34 @@ class TestPremapSharedRegions:
         handler.close()
 
 
+@pytest.mark.parametrize(
+    ("local", "advertised", "chosen"),
+    [
+        ("localhost:9850", "unix:/run/remote/rm.sock", "localhost:9850"),
+        (
+            "unix:/run/local/rm.sock",
+            "unix:/run/remote/rm.sock",
+            "unix:/run/local/rm.sock",
+        ),
+        ("unix:/run/local/rm.sock", "remote:9850", "unix:/run/local/rm.sock"),
+        ("localhost:9850", "unix:9850", "unix:9850"),
+    ],
+)
+def test_connect_keeps_unix_rm_selection_local(monkeypatch, local, advertised, chosen):
+    handler = MaruHandler(MaruConfig(auto_connect=False, rm_address=local))
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.return_value = {"rm_address": advertised}
+    handler._rpc.request_alloc.return_value.success = False
+    monkeypatch.setattr("maru_shm.device_scanner.scan_dax_devices", lambda: {})
+    mapper = MagicMock()
+    monkeypatch.setattr("maru_handler.handler.DaxMapper", mapper)
+    try:
+        assert not handler.connect()
+        mapper.assert_called_once_with(rm_address=chosen, device_table={})
+    finally:
+        handler.close()
+
+
 # =============================================================================
 # alloc() / free() / store(handle=) zero-copy API tests
 # =============================================================================

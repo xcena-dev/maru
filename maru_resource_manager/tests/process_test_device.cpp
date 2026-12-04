@@ -4,7 +4,9 @@
 // without its fixture.
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -20,6 +22,7 @@
 
 extern "C" int __real_main(int, char **);
 extern "C" int __real_bind(int, const struct sockaddr *, socklen_t);
+extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
 
 extern "C" int __wrap_main(int, char **) {
     const char *root = std::getenv("MARU_TEST_DAX_ROOT");
@@ -69,6 +72,17 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back("--hold-grace");
         args.push_back(holdGrace);
     }
+    if (const char *group = std::getenv("MARU_TEST_SOCKET_GROUP")) {
+        args.push_back("--socket-group");
+        args.push_back(group);
+    }
+    if (const char *name = std::getenv("MARU_TEST_SOCKET_NAME")) {
+        const std::filesystem::path path(name);
+        if (path.filename().empty() || (path.has_parent_path() && path.parent_path() != "state"))
+            return 2;
+        args.push_back("--socket");
+        args.push_back(fakeRoot + "/" + name);
+    }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
@@ -76,11 +90,29 @@ extern "C" int __wrap_main(int, char **) {
 }
 
 extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t size) {
-    // The admin socket lives in the fixture's state directory.
-    if (!fakeRoot.empty() && address->sa_family == AF_UNIX &&
-        std::string(reinterpret_cast<const sockaddr_un *>(address)->sun_path)
-                .rfind(fakeRoot + "/", 0) == 0)
-        return __real_bind(fd, address, size);
+    if (!fakeRoot.empty() && address->sa_family == AF_UNIX) {
+        const auto *path = reinterpret_cast<const sockaddr_un *>(address)->sun_path;
+        std::error_code error;
+        const auto resolved = std::filesystem::weakly_canonical(path, error);
+        if (error || resolved.string().rfind(fakeRoot + "/", 0) != 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        struct stat parent{};
+        if (::stat(resolved.parent_path().c_str(), &parent) != 0 ||
+            (parent.st_mode & S_IRWXU) != S_IRWXU) {
+            std::fprintf(stderr, "Socket directory lacks owner permissions at bind: %s\n", path);
+            errno = EACCES;
+            return -1;
+        }
+        if (__real_bind(fd, address, size) != 0) return -1;
+        struct stat st{};
+        if (::lstat(path, &st) == 0 && !(st.st_mode & (S_IRWXG | S_IRWXO))) return 0;
+        std::fprintf(stderr, "Socket was accessible beyond its owner at bind: %s\n", path);
+        ::unlink(path);
+        errno = EACCES;
+        return -1;
+    }
     if (fakeRoot.empty() || size != sizeof(sockaddr_in) ||
         address->sa_family != AF_INET) {
         errno = EINVAL;
@@ -99,4 +131,12 @@ extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t siz
     portFile.close();
     if (!portFile) { errno = EIO; return -1; }
     return 0;
+}
+
+extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t size) {
+    if (address->sa_family == AF_UNIX && std::getenv("MARU_TEST_DENY_SOCKET_PROBE")) {
+        errno = EACCES;
+        return -1;
+    }
+    return __real_connect(fd, address, size);
 }

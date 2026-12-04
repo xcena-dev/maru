@@ -24,9 +24,10 @@
 namespace maru {
 
 TcpServer::TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
-                     int numWorkers, int maxClients)
-    : pm_(pm), handler_(pm), host_(host), port_(port),
-      numWorkers_(numWorkers), maxClients_(maxClients) {}
+                     int numWorkers, int maxClients, std::string unixPath,
+                     std::optional<gid_t> unixGroup)
+    : pm_(pm), handler_(pm), host_(host), port_(port), numWorkers_(numWorkers),
+      unixPath_(std::move(unixPath)), unixGroup_(unixGroup), maxClients_(maxClients) {}
 
 TcpServer::~TcpServer() { stop(); }
 
@@ -105,6 +106,30 @@ int TcpServer::start() {
         return err;
     }
 
+    if (!unixPath_.empty()) {
+        int err = unixListener_.start(unixPath_, 64, SOCK_NONBLOCK, unixGroup_);
+        if (err == 0) {
+            struct epoll_event uev{};
+            uev.events = EPOLLIN;
+            uev.data.fd = unixListener_.fd();
+            if (epoll_ctl(epollFd_, EPOLL_CTL_ADD, unixListener_.fd(), &uev) != 0) {
+                err = -errno;
+                unixListener_.stop();
+            }
+        }
+        if (err != 0) {
+            logf(LogLevel::Error, "cannot create socket %s: %s", unixPath_.c_str(),
+                 std::strerror(-err));
+            unixFailed_ = true;
+            ::close(fd);
+            ::close(epollFd_);
+            epollFd_ = -1;
+            return err;
+        }
+        logf(LogLevel::Info, "socket: %s (mode %s)", unixPath_.c_str(),
+             unixGroup_ ? "0660" : "0600");
+    }
+
     listenFd_ = fd;
     stop_ = false;
 
@@ -132,6 +157,7 @@ void TcpServer::stop() {
     if (eventTh_.joinable()) {
         eventTh_.join();
     }
+    unixListener_.stop();
 
     // Wake up all workers and join
     queueCv_.notify_all();
@@ -243,9 +269,9 @@ void TcpServer::eventLoop() {
         for (int i = 0; i < n; ++i) {
             int fd = events[i].data.fd;
 
-            if (fd == listenFd_.load()) {
-                // Accept all pending connections (non-blocking listen socket)
-                while (true) {
+            const bool unixSocket = fd == unixListener_.fd();
+            if (fd == listenFd_.load() || unixSocket) {
+                while (!stop_) {
                     int cfd = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
                     if (cfd < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -253,18 +279,19 @@ void TcpServer::eventLoop() {
                         break;
                     }
 
-                    int flag = 1;
-                    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &flag,
-                               sizeof(flag));
+                    if (!unixSocket) {
+                        int flag = 1;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &flag,
+                                   sizeof(flag));
 
-                    // Enable TCP keepalive to detect dead remote clients
-                    setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
-                    int idle = 10;  // seconds before first probe
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-                    int intvl = 5;  // seconds between probes
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
-                    int cnt = 3;    // failed probes before disconnect
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+                        setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
+                        int idle = 10;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+                        int interval = 5;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+                        int probeCount = 3;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &probeCount, sizeof(probeCount));
+                    }
 
                     // Safety timeout for partial reads in workers
                     struct timeval tv{};

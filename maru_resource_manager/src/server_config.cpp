@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <getopt.h>
+#include <grp.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <vector>
 
 namespace maru {
 
@@ -68,6 +70,7 @@ void writeConfigFile(const ServerConfig &cfg) {
     }
     std::fprintf(fp, "host=%s\n", cfg.host.c_str());
     std::fprintf(fp, "port=%u\n", cfg.port);
+    if (!cfg.socketPath.empty()) std::fprintf(fp, "socket=%s\n", cfg.socketPath.c_str());
     std::fprintf(fp, "log_level=%s\n", logLevelStr(cfg.logLevel));
     if (!bootMarker.empty()) std::fprintf(fp, "%s%s\n", kBootMarkerKey, bootMarker.c_str());
     bool writeOk = (std::ferror(fp) == 0);
@@ -104,9 +107,61 @@ void printUsage(const char *prog) {
         "                            alloc or renew from its current run (default: 900)\n"
         "  -G, --hold-grace SEC      Drop a process's hold SEC seconds after that process is\n"
         "                            seen gone on this host (default: 5)\n"
+        "      --socket PATH         Enable the client Unix socket at PATH (mode 0600)\n"
+        "                            The socket is off by default.\n"
+        "      --socket-group GROUP  Make the enabled socket mode 0660 and owned by GROUP (name or gid)\n"
         "  -h, --help                Show this help\n",
         prog);
 }
+
+static constexpr size_t kMaxGroupEntryBytes = 1 << 20;
+
+static int lookupGroup(const char *name, std::optional<gid_t> &gid) {
+    char *end = nullptr;
+    errno = 0;
+    const unsigned long long id = std::strtoull(name, &end, 10);
+    if (errno == 0 && end != name && *end == '\0' && name[0] != '-' &&
+        id < static_cast<unsigned long long>(static_cast<gid_t>(-1))) {
+        gid = static_cast<gid_t>(id);
+        return 0;
+    }
+    std::vector<char> buf(16384);
+    for (;;) {
+        struct group entry{};
+        struct group *found = nullptr;
+        const int rc = ::getgrnam_r(name, &entry, buf.data(), buf.size(), &found);
+        if (rc == ERANGE && buf.size() < kMaxGroupEntryBytes) {
+            buf.resize(buf.size() * 2);
+            continue;
+        }
+        if (rc != 0) return rc;
+        if (found) gid = found->gr_gid;
+        return 0;
+    }
+}
+
+int resolveSocketGroup(ServerConfig &cfg) {
+    if (!cfg.socketGroupName) return 0;
+    if (cfg.socketPath.empty()) {
+        logf(LogLevel::Warn, "socket off, --socket-group unused");
+        return 0;
+    }
+    const auto &name = *cfg.socketGroupName;
+    const int rc = lookupGroup(name.c_str(), cfg.socketGroup);
+    if (rc != 0) {
+        logf(LogLevel::Error, "cannot look up socket-group %s: %s", name.c_str(),
+             std::strerror(rc));
+        return -rc;
+    }
+    if (!cfg.socketGroup) {
+        logf(LogLevel::Error, "unknown socket-group: %s", name.c_str());
+        return -ENOENT;
+    }
+    return 0;
+}
+
+static constexpr int kOptSocket = 1000;
+static constexpr int kOptSocketGroup = 1001;
 
 ServerConfig parseArgs(int argc, char **argv) {
     ServerConfig cfg;
@@ -120,6 +175,8 @@ ServerConfig parseArgs(int argc, char **argv) {
         {"max-clients",  required_argument, nullptr, 'm'},
         {"node-lease",   required_argument, nullptr, 'N'},
         {"hold-grace",   required_argument, nullptr, 'G'},
+        {"socket",       required_argument, nullptr, kOptSocket},
+        {"socket-group", required_argument, nullptr, kOptSocketGroup},
         {"help",         no_argument,       nullptr, 'h'},
         {nullptr, 0, nullptr, 0}
     };
@@ -184,9 +241,23 @@ ServerConfig parseArgs(int argc, char **argv) {
             cfg.holdGraceSec = g;
             break;
         }
+        case kOptSocket:
+            if (optarg[0] == '\0') {
+                std::fprintf(stderr, "--socket needs a path\n");
+                std::exit(1);
+            }
+            cfg.socketPath = optarg;
+            break;
+        case kOptSocketGroup:
+            cfg.socketGroupName = optarg;
+            break;
         case 'h': printUsage(argv[0]); std::exit(0);
         default:  printUsage(argv[0]); std::exit(1);
         }
+    }
+    if (cfg.socketPath.find_first_of("\r\n") != std::string::npos) {
+        std::fprintf(stderr, "--socket path must not contain line breaks\n");
+        std::exit(1);
     }
     return cfg;
 }
