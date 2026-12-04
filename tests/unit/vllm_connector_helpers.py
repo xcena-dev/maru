@@ -362,11 +362,26 @@ def capture_float32(buf: Any) -> torch.Tensor:
     return torch.frombuffer(bytes(buf), dtype=torch.float32).clone()
 
 
-def cxl_object_keys(token_ids: list[int], chunk_tokens: int) -> list[str]:
-    """Expected single-group CXL object keys for a worker holding every head."""
+def cxl_object_keys(
+    token_ids: list[int], chunk_tokens: int, namespace: str = ""
+) -> list[str]:
+    """Expected single-group CXL object keys for a worker holding every head;
+    ``namespace`` is the key suffix of a connector's namespace
+    (``namespace_suffix``)."""
     from maru_vllm.connector import _chunk_keys
 
-    return [f"{key}_c{chunk_tokens}" for key in _chunk_keys(token_ids, chunk_tokens)]
+    return [
+        f"{key}{namespace}_c{chunk_tokens}"
+        for key in _chunk_keys(token_ids, chunk_tokens)
+    ]
+
+
+def namespace_suffix(part: Any) -> str:
+    """The key suffix naming the namespace of a scheduler or worker built by
+    ``MaruKVConnector``; "" for one built without a namespace."""
+    from maru_vllm.connector import _cxl_key_suffix
+
+    return _cxl_key_suffix(part._extra_config.get("maru_cache_namespace"))
 
 
 def attach_capturing_handler(

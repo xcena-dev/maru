@@ -122,6 +122,8 @@ The CXL mmap region is pinned via `cudaHostRegister` by MaruHandler's DaxMapper,
 
 If CUDA registration fails for a region, the packed connector checks each slab's actual pin status before passing a host pointer to the placement kernel. Sync loads copy an unpinned slab to the GPU and run the placement kernel on that copy, as async loads already do for every slab. Stores gather into one reusable GPU slab and copy it to CXL before publishing the keys. Pinned slabs keep the direct kernel path, including in batches that also contain unpinned slabs. This preserves caching when pinning fails, at reduced transfer performance.
 
+(vllm-chunk-keys)=
+
 ### Chunk-Based Storage
 
 Tokens are divided into fixed-size chunks (default 256 tokens) for storage:
@@ -131,7 +133,9 @@ Prompt: [tok0..tok255 | tok256..tok511 | tok512..tok767 | tok768..tok900]
          chunk 0        chunk 1          chunk 2          (incomplete, not stored)
 ```
 
-The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_c<chunk_tokens>` with DSpark off and `kv_<hash>_dspark_<digest>_c<chunk_tokens>` with DSpark on. Layerwise storage appends `_L<layer>` to that key.
+The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_m<namespace>_c<chunk_tokens>` with DSpark off and `kv_<hash>_m<namespace>_dspark_<digest>_c<chunk_tokens>` with DSpark on. Layerwise storage appends `_L<layer>` to that key.
+
+MaruServer keeps one key space for every engine on the `cxl` backend, so `_m<namespace>` names what makes an engine compute its KV: the weights, their revision, the model config, the dtype, the KV cache dtype and the quantization vLLM runs. The weights are named by `maru_cache_namespace` when it is set, else by the model vLLM serves (its name or path). Engines that differ in any of these miss each other's KV instead of loading it. The TP size, the block size and the chunk length are left out: engines of different TP sizes still share the slices that hold the same heads, and keys name the chunk length. Engines that load the same weights from different paths share KV only with the same `maru_cache_namespace`. Above TP=1 the scheduler, which loads no model, takes the namespace the workers computed, since a model can change its config where a worker loads it.
 
 ### Partial Prefix Reuse
 
@@ -308,6 +312,7 @@ Settings in `kv_connector_extra_config`:
 | `maru_pool_size` | str/int | `1G` | `cxl` allocation size; node stores set `size` in service JSON |
 | `maru_chunk_size` | str/int | `4M` | Maru page size (CXL allocation unit) |
 | `maru_instance_id` | str | auto | Unique instance ID (default: auto-generated UUID) |
+| `maru_cache_namespace` | str | model name or path | `cxl`: names the weights in the namespace that keys carry, so engines loading the same weights from different paths can share KV (see {ref}`vllm-chunk-keys`); required on node stores |
 | `maru_eager_map` | bool | `true` | Pre-map other instances' CXL regions on connect |
 | `maru_kv_chunk_tokens` | int | `256` | KV cache chunk granularity (in tokens) |
 
@@ -505,7 +510,7 @@ Example (Llama 7B, fp16):
 
 The `cxl` and node backends support tensor parallelism for the KV cache structures listed in {ref}`Supported Models <vllm-model-support>`. vLLM starts one connector per TP worker, and each worker stores and loads only the KV it holds. Every rank hashes a prompt to the same chunk keys, so a key must also name the slice: if all ranks registered their heads under one key, MaruServer would keep the first and every other rank would load heads that are not its own.
 
-For a single KV cache group, the `cxl` backend appends the effective chunk length after the slice name. The node backend's namespace includes the configured chunk length and the block size, so its single-group keys omit `_c<chunk_tokens>`. With DSpark enabled, insert `_dspark_<digest>` immediately after `kv_<hash>` in each example below.
+For a single KV cache group, the `cxl` backend appends the effective chunk length after the slice name. The node backend's namespace includes the configured chunk length and the block size, so its single-group keys omit `_c<chunk_tokens>`. On the `cxl` backend, insert `_m<namespace>` immediately after `kv_<hash>` in each example below (see {ref}`vllm-chunk-keys`), and with DSpark enabled `_dspark_<digest>` after it.
 
 | A worker holds | `cxl` object key | Example |
 |---|---|---|
