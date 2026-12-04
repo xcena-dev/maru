@@ -264,3 +264,13 @@ def test_stack_precheck_failure_raises(tmp_path):
     with pytest.raises(StackError, match="bad config"):
         with Stack(StackPlan([launch], {}, {}), extra_env={}):
             pass
+
+
+def test_plan_every_launch_imports_this_repo(tmp_path):
+    # the Maru processes must run this checkout's code, not whatever the
+    # venv has installed
+    plan = _plan(tmp_path, dataclasses.replace(CASE, store="remote_dram"))
+    for launch in plan.launches:
+        assert launch.env["PYTHONPATH"].split(os.pathsep)[0] == "/repo", launch.name
+        if launch.precheck:
+            assert "--check" in launch.precheck

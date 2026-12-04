@@ -110,6 +110,11 @@ def plan_stack(
     run_dir = Path(run_dir)
     safe = re.sub(r"[^A-Za-z0-9_.-]", "-", case.name)
     run_id = hashlib.sha1(str(run_dir).encode()).hexdigest()[:12]
+    pythonpath = os.pathsep.join(
+        p for p in (str(repo_root), os.environ.get("PYTHONPATH", "")) if p
+    )
+    # every process runs this checkout's code, not a venv's installed copy
+    repo_env = {"PYTHONPATH": pythonpath}
     server_url = f"tcp://127.0.0.1:{server_port}"
     launches: list[Launch] = []
     files: dict[Path, str] = {}
@@ -133,7 +138,7 @@ def plan_stack(
         Launch(
             "server",
             server_argv,
-            {},
+            dict(repo_env),
             run_dir / "server.log",
             Ready("tcp", f"127.0.0.1:{server_port}", 60.0),
         )
@@ -172,7 +177,7 @@ def plan_stack(
                 Launch(
                     "memory-storage",
                     argv,
-                    {"CUDA_VISIBLE_DEVICES": ""},
+                    {**repo_env, "CUDA_VISIBLE_DEVICES": ""},
                     run_dir / "memory-storage.log",
                     Ready("log", "serving memory node", 300.0),
                     precheck=[*argv, "--check"],
@@ -203,7 +208,7 @@ def plan_stack(
             Launch(
                 "gpu-storage",
                 argv,
-                {"CUDA_VISIBLE_DEVICES": gpus},
+                {**repo_env, "CUDA_VISIBLE_DEVICES": gpus},
                 run_dir / "gpu-storage.log",
                 Ready("socket", gpu["socket"], 120.0),
                 precheck=[*argv, "--check"],
@@ -221,9 +226,6 @@ def plan_stack(
         "kv_role": "kv_both",
         "kv_connector_extra_config": deep_merge(extra, case.kv_extra),
     }
-    pythonpath = os.pathsep.join(
-        p for p in (str(repo_root), os.environ.get("PYTHONPATH", "")) if p
-    )
     env = {
         **case.env,
         "PYTHONPATH": pythonpath,
