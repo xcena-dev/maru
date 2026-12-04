@@ -276,3 +276,20 @@ def test_plan_every_launch_imports_this_repo(tmp_path):
         assert launch.env["PYTHONPATH"].split(os.pathsep)[0] == "/repo", launch.name
         if launch.precheck:
             assert "--check" in launch.precheck
+
+
+def test_stack_removes_stale_socket(tmp_path):
+    # a socket file left by a killed run must not count as ready
+    stale = tmp_path / "s.sock"
+    with socket.socket(socket.AF_UNIX) as s:
+        s.bind(str(stale))
+    launch = Launch(
+        name="no-socket",
+        argv=[sys.executable, "-c", "import time; time.sleep(30)"],
+        env={},
+        log=tmp_path / "n.log",
+        ready=Ready("socket", str(stale), 1.0),
+    )
+    with pytest.raises(StackError, match="not ready"):
+        with Stack(StackPlan([launch], {}, {}), extra_env={}):
+            pass

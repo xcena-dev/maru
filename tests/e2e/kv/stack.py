@@ -328,6 +328,9 @@ class Stack:
 
     def _start(self, launch: Launch) -> None:
         launch.log.parent.mkdir(parents=True, exist_ok=True)
+        if launch.ready.kind == "socket":
+            # a socket left by a killed run must not count as ready
+            Path(launch.ready.target).unlink(missing_ok=True)
         env = self._env(launch)
         if launch.precheck:
             check_log = launch.log.with_suffix(".check.log")
