@@ -13,7 +13,7 @@ The structure table describes the native connector; node store restrictions are 
 |---|---|---|---|
 | Full attention (MHA, GQA), one KV cache group | Llama 3.1, Qwen3 (dense and MoE) | 🟢 | 🟢 |
 | Sliding window + full attention | gpt-oss | 🟢 | 🟢 |
-| Gated DeltaNet (Mamba-type) + full attention | Qwen3.5, Qwen3.6, Qwen3.8 (except Flash-Next), Qwen3-Next | 🟢 | 🟢 |
+| Gated DeltaNet (Mamba-type) + full attention | Qwen3.5, Qwen3.6, Qwen3.8, Qwen3-Next | 🟢 | 🟢 |
 | Gated DeltaNet (Mamba-type) + indexed attention: full attention with compressed indexer keys | Qwen3.8-Flash-Next | 🟢 | 🟢 |
 | Sliding-window MLA + compressed MLA latent and indexer cache | DeepSeek-V4.1-Flash | 🟢 | 🟢 |
 | Attention groups whose KV heads differ in count or size | Gemma 4, MiMo-V2 | ❌ | ❌ |
