@@ -24,7 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Literal
 
-from tests.e2e.kv.cases import Case, deep_merge
+from tests.e2e.kv.cases import HARNESS_ENV, Case, deep_merge
 
 _SERVER_MAIN = "import sys; from maru_server.cli import main; sys.exit(main())"
 _STORAGE_MAIN = (
@@ -312,7 +312,10 @@ class Stack:
         self._logs: list[IO] = []
 
     def _env(self, launch: Launch) -> dict[str, str]:
-        return {**os.environ, **self.extra_env, **launch.env}
+        # The harness's own variables come only from the plan, never from the
+        # shell, so a run uses exactly the settings its result records.
+        inherited = {k: v for k, v in os.environ.items() if k not in HARNESS_ENV}
+        return {**inherited, **self.extra_env, **launch.env}
 
     def __enter__(self) -> Stack:
         try:

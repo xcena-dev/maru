@@ -293,3 +293,18 @@ def test_stack_removes_stale_socket(tmp_path):
     with pytest.raises(StackError, match="not ready"):
         with Stack(StackPlan([launch], {}, {}), extra_env={}):
             pass
+
+
+def test_stack_env_drops_owned_variables_from_the_shell(monkeypatch, tmp_path):
+    # a variable the harness owns, exported in the shell, must not reach a
+    # case that did not ask for it (and that result.json would not show)
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
+    monkeypatch.setenv("MARU_E2E_CORRUPT", "zero")
+    monkeypatch.setenv("HF_HOME", "/somewhere")
+    plan = _plan(tmp_path)  # batch_invariant false, no corruption
+    stack = Stack(plan, extra_env={})
+    env = stack._env(_launch(plan, "vllm"))
+    assert "VLLM_BATCH_INVARIANT" not in env
+    assert "MARU_E2E_CORRUPT" not in env
+    assert env["HF_HOME"] == "/somewhere"
+    assert env["VLLM_SERVER_DEV_MODE"] == "1"
