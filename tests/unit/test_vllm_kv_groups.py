@@ -1040,6 +1040,39 @@ def test_dsv41_layerwise_stores_each_layer_and_then_marks_the_chunk(per):
     assert worker._page_size_bytes == per * DSV41_BLOCK * max(DSV41_MEMBERS.values())
 
 
+def test_dsv41_layerwise_chunk_gets_back_a_marker_that_alone_was_deleted():
+    """The scheduler finds a layerwise chunk by its marker. With the marker
+    deleted and every layer left, the marker is registered again the second
+    time the chunk is computed (the worker learns of a delete after the step
+    that skipped the key), and no layer is copied again."""
+    worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=LAYERWISE)
+    worker._handler.batch_exists.side_effect = lambda keys, strict=False: [
+        key in store for key in keys
+    ]
+    tokens = list(range(80))
+    meta = _store_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_A), 0, 64)
+
+    def step():
+        worker.wait_for_save(meta)
+        worker.confirm_skipped_stores()  # As get_finished() does after a step.
+
+    step()
+    stored = _dsv41_keys(tokens, 32, 2, layerwise=True)
+    assert set(store) == stored
+    marker = _mla_key(_chunk_keys(tokens, 32)[0], DSV41_GROUP, 32) + "_DONE"
+    del store[marker]  # Another client deletes the first chunk's marker.
+    worker._handler.batch_store.reset_mock()
+
+    step()
+    assert marker not in store
+    worker._handler.batch_store.assert_not_called()
+
+    step()
+    assert set(store) == stored
+    assert [c.args[0] for c in worker._handler.batch_store.call_args_list] == [[marker]]
+    worker.shutdown()
+
+
 @DSV41_FORMATS
 def test_dsv41_chunk_without_all_its_blocks_is_not_stored(extra):
     worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=extra)
