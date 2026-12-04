@@ -29,7 +29,7 @@ def _rec(ev: str, rank: int, req: str, layers: dict, zero=()) -> dict:
             "prefix": list(prefixes),
             "digest": list(digests),
             "nonzero": [0 if p in zero else 1 for p in prefixes],
-            "bytes": 100 * len(prefixes),
+            "bytes": 100,  # of one entry, as the witness writes it
         }
     return {"ev": ev, "rank": rank, "req": req, "lo": 0, "hi": 0, "layers": out}
 

@@ -106,7 +106,7 @@ def analyze(witness_dir: Path) -> dict:
         nbytes = 0
         for layer, w in r["layers"].items():
             state = w.get("kind") == "state"
-            per_block = w["bytes"] // max(len(w["blocks"]), 1)
+            per_block = w["bytes"]  # bytes of one entry
             for i, block in enumerate(w["blocks"]):
                 key = (r["rank"], layer, w["prefix"][i])
                 digest = w["digest"][i]
