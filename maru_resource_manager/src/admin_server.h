@@ -5,8 +5,6 @@
 #include <string>
 #include <thread>
 
-#include "unix_listener.h"
-
 namespace maru {
 
 class PoolManager;
@@ -22,6 +20,8 @@ public:
     AdminServer(const AdminServer &) = delete;
     AdminServer &operator=(const AdminServer &) = delete;
 
+    /// Must run before other threads start: the socket is created under a
+    /// temporary process umask so it is never accessible to other users.
     int start();
     void stop();
 
@@ -36,7 +36,8 @@ private:
 
     PoolManager &pm_;
     std::string path_;
-    UnixListener listener_;
+    int listenFd_{-1};
+    bool bound_{false}; // Only then is the path ours to unlink.
     int stopPipe_[2]{-1, -1};
     std::thread thread_;
     std::atomic<bool> stopping_{false};

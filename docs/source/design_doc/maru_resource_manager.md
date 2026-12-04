@@ -56,7 +56,7 @@ flowchart TB
 
 > **Note:** This section describes the Resource Manager's binary IPC protocol. MaruServer (`maru-server --backend cxl`) uses a separate RPC protocol over ZMQ (port 5555) — see the MaruServer documentation for details.
 
-All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. Communication is over TCP, or over the RM's Unix socket (`<state-dir>/rm.sock`, `--socket`), which speaks the same protocol. `MaruShmClient` uses the Unix socket for an address `unix:/path`.
+All messages use a fixed-size binary header (12 bytes) containing protocol magic, version (v2), message type, and payload length, followed by a type-specific payload. The RM listens on TCP. Its client Unix socket opens only with `--socket PATH` and speaks the same protocol. `MaruShmClient` uses the Unix socket for an address `unix:/path`.
 
 For a same-host `MaruHandler` using the `cxl` backend, set `MaruConfig.rm_address` locally to opt in to the Unix socket. MaruServer's network handshake can select a TCP address. A node worker gets its pool descriptions from the StorageService socket selected by its local `maru_node` setting.
 
@@ -179,13 +179,13 @@ The secret is generated on first start and persisted to the state directory. On 
 
 **Device permissions:** Since clients open device paths directly (instead of receiving FDs from the server), client processes must have read/write access to the CXL device files. Configure via `chmod` or group-based permissions.
 
-**Unix socket.** The socket is mode 0600. With `--socket-group GROUP`, it is mode 0660 and owned by that group. The RM creates it privately and publishes it with the final permissions. A denied client gets an error naming `--socket-group`. Clients need search permission on the directories leading to the socket.
+**Client Unix socket.** When enabled, the socket is mode 0600. With `--socket-group GROUP`, it is mode 0660 and owned by that group. The RM creates it privately and publishes it with the final permissions. A denied client gets an error naming `--socket-group`. Clients need search permission on the directories leading to the socket.
 
 ---
 
 ## 7. Server Configuration
 
-The server is configured via CLI arguments. On startup, the resource manager writes host, port, socket path, and log level to `rm.conf` in the state directory (atomic tmp+rename) for reference. The same file holds the `boot_id=` line used by recovery (§4).
+The server is configured via CLI arguments. On startup, the resource manager writes host, port, and log level to `rm.conf` in the state directory (atomic tmp+rename) for reference. It records the client socket path when that socket is enabled. The same file holds the `boot_id=` line used by recovery (§4).
 
 | Option | Default | Description |
 |--------|---------|-------------|
@@ -196,14 +196,14 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--num-workers`, `-w` | `32` | Worker thread pool size |
 | `--grace-period`, `-g` | `30` | Seconds to wait before reaping a disconnected remote client's allocations |
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
-| `--socket` | `<state-dir>/rm.sock` | Unix socket with the TCP port's protocol; mode 0600 unless `--socket-group` |
-| `--socket-group` | (none) | Make the Unix socket mode 0660 and owned by this group (name or gid) |
+| `--socket` | Off | Enable the client Unix socket at this path. Mode 0600 by default. |
+| `--socket-group` | (none) | Set the enabled client socket's group (name or gid) and mode 0660. With the socket off, the RM logs a warning. |
 
-Startup requires both listeners, even when all clients use TCP. If the default Unix path is already in use, point `--socket` at a free path. Socket paths cannot contain line breaks.
+TCP and the admin socket start by default. Startup requires the client Unix socket when you set `--socket PATH`. Socket paths cannot contain line breaks.
 
-Use an existing socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on the socket parent. The state directory also needs read permission for recovery and holds `admin.sock`. The RM keeps a private `.maru-socket-locks` directory in each socket parent.
+Use an existing client socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on that directory and keeps a private `.maru-socket-locks` directory there. The state directory holds `admin.sock` and needs read permission for recovery.
 
-All RMs that share a socket parent must run under the same effective UID. To change the user of just one RM, give its sockets separate parents wherever they currently share one. Use `--socket` to move a client socket. The admin socket follows the state directory, so move the existing state and set `--state-dir` if the admin socket also needs a separate parent. Update the service and client settings below before restarting.
+All RMs that share a client socket parent must run under the same effective UID. To change the user of just one RM, give its client socket a separate parent if it shares one. Use `--socket` to move a client socket. The admin socket follows the state directory, so move the existing state and set `--state-dir` if the admin socket also needs a separate parent. Update the service and client settings below before restarting.
 
 Stop every RM using the affected socket parents before moving them or changing ownership. As an administrator, make sure the state directory and socket parents meet the permission requirements for the new user, and verify that the new service account can access the devices the RM serves. Transfer ownership of existing RM state files to the new user and keep their modes. Set the owner of each existing `.maru-socket-locks` directory used by the new user to that user and its mode to 0700. If a stopped RM left any of its socket files behind, remove them before restarting the service.
 
@@ -219,12 +219,12 @@ sudo systemctl start maru-resource-manager
 
 To customize options, use `sudo systemctl edit maru-resource-manager` and override `ExecStart`.
 
-When moving the state directory, create the new directory, move the state while the service is stopped, and update both `ExecStart` and `ReadWritePaths` in the unit drop-in. This example moves state to `/var/lib/maru-rm` and keeps the default client socket location relative to that directory.
+When moving the state directory, create the new directory, move the state while the service is stopped, and update both `ExecStart` and `ReadWritePaths` in the unit drop-in. This example moves state to `/var/lib/maru-rm` and enables the client socket in the same directory.
 
 ```ini
 [Service]
 ExecStart=
-ExecStart=/usr/local/bin/maru-resource-manager --state-dir /var/lib/maru-rm
+ExecStart=/usr/local/bin/maru-resource-manager --state-dir /var/lib/maru-rm --socket /var/lib/maru-rm/rm.sock
 ReadWritePaths=
 ReadWritePaths=/var/lib/maru-rm
 ```

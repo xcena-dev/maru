@@ -1038,8 +1038,42 @@ class ProcessRecoveryTest(unittest.TestCase):
         tcp, self.connection = self.connection, unix
         return tcp
 
-    def test_unix_socket_serves_the_tcp_protocol(self):
+    def test_unix_socket_is_off_until_requested(self):
+        path = self.state / "rm.sock"
         self.start()
+        self.assertFalse(path.exists())
+        self.assertTrue((self.state / "admin.sock").is_socket())
+        self.assertIn("socket     : off", self.log.read_text())
+        self.assertNotIn("socket=", (self.state / "rm.conf").read_text())
+        self.check_stats()
+        self.stop()
+
+        self.start(socket_name="state/rm.sock")
+        self.assertTrue(path.is_socket())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertIn(f"socket={path}\n", (self.state / "rm.conf").read_text())
+        self.check_stats()
+        self.stop()
+
+    def test_tcp_and_admin_start_in_a_group_writable_state_directory(self):
+        self.state.chmod(0o775)
+        self.start()
+        self.assertFalse((self.state / "rm.sock").exists())
+        self.assertTrue((self.state / "admin.sock").is_socket())
+        self.check_stats()
+        self.stop()
+
+    def test_unix_socket_ignores_group_while_off(self):
+        self.start(socket_group="unused/group")
+        self.assertFalse((self.state / "rm.sock").exists())
+        self.assertEqual(
+            self.log.read_text().count("socket off, --socket-group unused"), 1
+        )
+        self.check_stats()
+        self.stop()
+
+    def test_unix_socket_serves_the_tcp_protocol(self):
+        self.start(socket_name="state/rm.sock")
         handle = self.allocate()
         over_tcp = self.stats()
         tcp = self.connect_unix(self.state / "rm.sock")
@@ -1077,7 +1111,7 @@ class ProcessRecoveryTest(unittest.TestCase):
                 self.assertFalse(path.exists())
 
     def test_unix_socket_starts_with_a_restrictive_umask(self):
-        self.start(umask=0o200)
+        self.start(socket_name="state/rm.sock", umask=0o200)
         mode = stat.S_IMODE((self.state / "rm.sock").stat().st_mode)
         self.assertEqual(mode, 0o600)
         self.check_stats()
@@ -1103,14 +1137,14 @@ class ProcessRecoveryTest(unittest.TestCase):
         if inherited is not None:
             os.chown(self.state, -1, inherited)
             self.state.chmod(0o2755)
-        self.start(umask=0)
+        self.start(socket_name="state/rm.sock", umask=0)
         sock = os.lstat(self.state / "rm.sock")
         self.assertEqual(stat.S_IMODE(sock.st_mode), 0o600)
         if inherited is not None:
             self.assertEqual(sock.st_gid, inherited)
         self.stop()
         for group in (gid, grp.getgrgid(gid).gr_name):
-            self.start(socket_group=group, umask=0)
+            self.start(socket_name="state/rm.sock", socket_group=group, umask=0)
             sock = os.lstat(self.state / "rm.sock")
             self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660, group)
             self.assertEqual(sock.st_gid, gid, group)
@@ -1125,9 +1159,11 @@ class ProcessRecoveryTest(unittest.TestCase):
 
     def test_unix_socket_refuses_a_writable_parent(self):
         self.state.chmod(0o775)
-        self.start(expected_failure=True)
-        self.assertIn("cannot create admin socket", self.log.read_text())
-        self.assertFalse((self.state / "admin.sock").exists())
+        self.start(
+            socket_name="state/rm.sock", expected_failure=True, expect_tcp_bind=True
+        )
+        self.assertIn("cannot create socket", self.log.read_text())
+        self.assertFalse((self.state / "rm.sock").exists())
 
     def test_unix_socket_does_not_replace_an_endpoint_on_probe_error(self):
         path = self.root / "custom.sock"
@@ -1207,7 +1243,7 @@ class ProcessRecoveryTest(unittest.TestCase):
             self.assertEqual(path.stat().st_ino, inode)
 
     def test_unix_socket_shutdown_needs_no_new_descriptors(self):
-        self.start()
+        self.start(socket_name="state/rm.sock")
         self.allocate()
         _, hard = resource.prlimit(self.process.pid, resource.RLIMIT_NOFILE)
         resource.prlimit(self.process.pid, resource.RLIMIT_NOFILE, (0, hard))

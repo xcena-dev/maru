@@ -70,7 +70,7 @@ void writeConfigFile(const ServerConfig &cfg) {
     }
     std::fprintf(fp, "host=%s\n", cfg.host.c_str());
     std::fprintf(fp, "port=%u\n", cfg.port);
-    std::fprintf(fp, "socket=%s\n", cfg.socketPath.c_str());
+    if (!cfg.socketPath.empty()) std::fprintf(fp, "socket=%s\n", cfg.socketPath.c_str());
     std::fprintf(fp, "log_level=%s\n", logLevelStr(cfg.logLevel));
     if (!bootMarker.empty()) std::fprintf(fp, "%s%s\n", kBootMarkerKey, bootMarker.c_str());
     bool writeOk = (std::ferror(fp) == 0);
@@ -107,9 +107,9 @@ void printUsage(const char *prog) {
         "                            alloc or renew from its current run (default: 900)\n"
         "  -G, --hold-grace SEC      Drop a process's hold SEC seconds after that process is\n"
         "                            seen gone on this host (default: 5)\n"
-        "      --socket PATH         Unix socket with the TCP port's protocol; mode 0600\n"
-        "                            unless --socket-group (default: STATE_DIR/rm.sock)\n"
-        "      --socket-group GROUP  Make the socket mode 0660 and owned by GROUP (name or gid)\n"
+        "      --socket PATH         Enable the client Unix socket at PATH (mode 0600)\n"
+        "                            The socket is off by default.\n"
+        "      --socket-group GROUP  Make the enabled socket mode 0660 and owned by GROUP (name or gid)\n"
         "  -h, --help                Show this help\n",
         prog);
 }
@@ -138,6 +138,26 @@ static int lookupGroup(const char *name, std::optional<gid_t> &gid) {
         if (found) gid = found->gr_gid;
         return 0;
     }
+}
+
+int resolveSocketGroup(ServerConfig &cfg) {
+    if (!cfg.socketGroupName) return 0;
+    if (cfg.socketPath.empty()) {
+        logf(LogLevel::Warn, "socket off, --socket-group unused");
+        return 0;
+    }
+    const auto &name = *cfg.socketGroupName;
+    const int rc = lookupGroup(name.c_str(), cfg.socketGroup);
+    if (rc != 0) {
+        logf(LogLevel::Error, "cannot look up socket-group %s: %s", name.c_str(),
+             std::strerror(rc));
+        return -rc;
+    }
+    if (!cfg.socketGroup) {
+        logf(LogLevel::Error, "unknown socket-group: %s", name.c_str());
+        return -ENOENT;
+    }
+    return 0;
 }
 
 static constexpr int kOptSocket = 1000;
@@ -228,27 +248,13 @@ ServerConfig parseArgs(int argc, char **argv) {
             }
             cfg.socketPath = optarg;
             break;
-        case kOptSocketGroup: {
-            std::optional<gid_t> gid;
-            const int rc = lookupGroup(optarg, gid);
-            if (rc != 0) {
-                std::fprintf(stderr, "cannot look up socket-group %s: %s\n", optarg,
-                             std::strerror(rc));
-                std::exit(1);
-            }
-            if (!gid) {
-                std::fprintf(stderr, "unknown socket-group: %s\n", optarg);
-                std::exit(1);
-            }
+        case kOptSocketGroup:
             cfg.socketGroupName = optarg;
-            cfg.socketGroup = gid;
             break;
-        }
         case 'h': printUsage(argv[0]); std::exit(0);
         default:  printUsage(argv[0]); std::exit(1);
         }
     }
-    if (cfg.socketPath.empty()) cfg.socketPath = cfg.stateDir + "/rm.sock";
     if (cfg.socketPath.find_first_of("\r\n") != std::string::npos) {
         std::fprintf(stderr, "--socket path must not contain line breaks\n");
         std::exit(1);

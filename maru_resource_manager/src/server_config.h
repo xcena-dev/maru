@@ -21,11 +21,12 @@ struct ServerConfig {
     int nodeLeaseSec = 900;
     int holdGraceSec = 5;
     std::string socketPath;
-    std::string socketGroupName;
+    std::optional<std::string> socketGroupName;
     std::optional<gid_t> socketGroup;
 };
 
 ServerConfig parseArgs(int argc, char **argv);
+int resolveSocketGroup(ServerConfig &cfg);
 void printUsage(const char *prog);
 void writeConfigFile(const ServerConfig &cfg);
 
