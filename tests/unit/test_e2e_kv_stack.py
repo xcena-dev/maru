@@ -82,7 +82,9 @@ def test_plan_dram_tp1(tmp_path):
     assert kv["kv_connector"] == "CheckedMaruKVConnector"
     assert kv["kv_connector_module_path"] == "tests.e2e.kv.kvcheck"
     assert kv["kv_connector_extra_config"]["maru_node"] == config["socket"]
-    assert "kv_load_failure_policy" not in kv
+    # the node backend refuses any other policy; a failed load still shows
+    # in the byte comparison, since the blocks it left do not match
+    assert kv["kv_load_failure_policy"] == "recompute"
     assert json.loads(vllm.argv[vllm.argv.index("--kv-transfer-config") + 1]) == kv
 
 

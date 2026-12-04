@@ -224,6 +224,9 @@ def plan_stack(
         "kv_connector": "CheckedMaruKVConnector",
         "kv_connector_module_path": "tests.e2e.kv.kvcheck",
         "kv_role": "kv_both",
+        # required by the node backend; a load that fails is recomputed, and
+        # its blocks then differ from the computed ones in the byte check
+        "kv_load_failure_policy": "recompute",
         "kv_connector_extra_config": deep_merge(extra, case.kv_extra),
     }
     env = {
