@@ -135,3 +135,48 @@ def test_cli_bad_case_file_exits_2(tmp_path, capsys, no_launch):
     bad.write_text("cases:\n  - {name: a, model: m, store: ssd}\n")
     assert run.main(["--cases", str(bad), "--list"]) == 2
     assert "ssd" in capsys.readouterr().err
+
+
+def test_sigterm_stops_the_stack(tmp_path):
+    # a harness stopped with SIGTERM must still stop the processes it started
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    pid_file = tmp_path / "pid"
+    script = f"""
+import os, sys, time
+from pathlib import Path
+from tests.e2e.kv import run
+from tests.e2e.kv.stack import Launch, Ready, Stack, StackPlan, free_port
+run._exit_on_sigterm()
+port = free_port()
+child = (
+    "import socket, time; s = socket.socket(); "
+    f"s.bind(('127.0.0.1', {{port}})); s.listen(); time.sleep(300)"
+)
+launch = Launch("sleeper", [sys.executable, "-c", child], {{}},
+                Path({str(tmp_path)!r}) / "s.log", Ready("tcp", f"127.0.0.1:{{port}}", 30))
+with Stack(StackPlan([launch], {{}}, {{}}), extra_env={{}}) as stack:
+    Path({str(pid_file)!r}).write_text(str(stack.processes[0].pid))
+    time.sleep(300)
+"""
+    repo = Path(__file__).resolve().parents[2]
+    harness = subprocess.Popen([sys.executable, "-c", script], cwd=repo)
+    deadline = time.monotonic() + 30
+    while not pid_file.exists() and time.monotonic() < deadline:
+        time.sleep(0.1)
+    child = int(pid_file.read_text())
+    harness.send_signal(signal.SIGTERM)
+    assert harness.wait(timeout=60) != 0
+    for _ in range(100):
+        try:
+            os.killpg(child, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.05)
+    else:
+        os.killpg(child, signal.SIGKILL)
+        raise AssertionError("the stack's process outlived the harness")

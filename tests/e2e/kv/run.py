@@ -18,6 +18,7 @@ import argparse
 import json
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -193,6 +194,15 @@ def _run_case(
     return summary_row(case, verdict, runs, kv)
 
 
+def _exit_on_sigterm() -> None:
+    """Turn SIGTERM into SystemExit, so a stopped run still stops its stack."""
+
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, handler)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
@@ -226,4 +236,5 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    _exit_on_sigterm()
     sys.exit(main())
