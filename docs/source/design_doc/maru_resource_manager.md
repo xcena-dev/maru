@@ -134,7 +134,7 @@ On some hosts another allocator already keeps the ledger of who owns which bytes
 - The provider package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
 - On hosts where the RM owns the DAX devices, use `--chunk-provider=none` to skip the provider path checks and keep serving path-backed clients. Automatic discovery can also use DAX when the path checks pass and there is no provider match. Configure `<libdir>` with a path that has no symlink components when using automatic discovery.
 
-**Device commands.** In provider mode, the provider manages the devices. `maru-rm-ctl exclude`, `include`, `discard`, and `wipe` return `-EOPNOTSUPP` before touching the devices or the excluded device list. `status` and `allocations` remain available.
+**Device commands.** In provider mode, the provider manages the devices. The RM refuses `exclude`, `include`, `discard`, and `wipe` with `EOPNOTSUPP` before touching the devices or the excluded device list, and `maru-rm-ctl` prints the refusal and exits with status 1. `status` and `allocations` remain available.
 
 **Regions.**
 - `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it a region of the chunk's size, of access type `FD` (no path; see "Region fds" in §2).
