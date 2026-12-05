@@ -17,7 +17,7 @@ flowchart LR
     W ==>|"mapped copy or direct RDMA"| K[("KV storage")]
 ```
 
-On `cxl`, `MaruHandler` calls plugins implementing `on_memory_hint` and advertising the corresponding `hint_actions`. The memory StorageService checks pool identity, registration, generation and page bounds before calling the extension. Workers announce the start of hinted loads through the same service path.
+On `cxl`, `MaruHandler` calls plugins implementing `on_memory_hint` and advertising the corresponding `hint_actions`. The memory StorageService checks pool identity, registration, generation and page bounds before calling the extension. Workers announce the start of hinted loads through the same service path. A worker with read hints or read promotes also hints each retrieve it reads (a READ batch) under a name of its own, with the ranges its lookup returned, before posting the READs, and ends that hint when the retrieve's result is collected. An extension that knows the request a batch belongs to (its ranges are part of a promoted request's ranges) learns how far that load's READs have come.
 
 | Action | Meaning | Payload |
 |---|---|---|
@@ -26,6 +26,7 @@ On `cxl`, `MaruHandler` calls plugins implementing `on_memory_hint` and advertis
 | `read_hint_end` | Load ended or request finished | Request ID |
 | `write_hint` | Reserved pages are about to be written | Ranges |
 | `write_wait` | Bounded preparation before replying to reservation | Ranges and wait limit |
+| `write_hint_end` | The WRITEs to pages a write hint named are over, committed or not; sent by the memory node after each WRITE_DONE that reports such pages | The write hint's request ID |
 
 The extension receives `{"handle": {"region_id", "offset", "length", ...}, "offset", "length"}` ranges. Inner offsets are relative to the handle. Scheduler and worker messages can arrive on separate connections, so extensions must tolerate a promote arriving before its hint.
 
@@ -47,7 +48,7 @@ Memory nodes advertise accepted actions. A `local_cxl` memory node loads its ext
 
 Place this object under the memory-node configuration's `region_extension`. The opaque `config` string is passed to the factory with the run epoch. Both intervals and the integer request limit must be positive. The factory must implement `validate_access`, `mapped`, `hint`, `retire` and `close`. Optional hooks are `memory_generation` and `connection_closed`; `hint_actions` advertises supported actions.
 
-GPU `remote.write_hints` defaults to `false`. With it enabled, reservation sends a supported `write_hint` or `write_wait` before the worker's WRITE. `write_wait_ms` defaults to `50` and accepts integers from `0` to `10000`; `0` disables preparation waits. Reservation proceeds after the bounded wait even if preparation is incomplete. Read hints do not enable write hints implicitly.
+GPU `remote.write_hints` defaults to `false`. With it enabled, reservation sends a supported `write_hint` or `write_wait` before the worker's WRITE. `write_wait_ms` defaults to `50` and accepts integers from `0` to `10000`; `0` disables preparation waits. Reservation proceeds after the bounded wait even if preparation is incomplete. Read hints do not enable write hints implicitly. An extension whose `hint_actions` names `write_hint_end` hears one after each WRITE_DONE for every write hint whose pages it reports, so memory whose cache the writes displaced can bring back what readers still need. A write hint whose pages come back in several WRITE_DONEs gets an end after each.
 
 Hint callback errors are logged and do not fail KV transfers. Mapping and generation checks protect access and can refuse service. Hooks must be thread-safe; ordinary hints, generation and retirement answer promptly from local state. Only `write_wait` may wait for preparation, up to its timeout. A hint never authorizes reuse of an in-use page.
 

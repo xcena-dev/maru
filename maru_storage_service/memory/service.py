@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -31,6 +32,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 EXTENSION_DRAIN_S = 30.0
 MAX_HINT_RANGES = 4096
+#: Write-hinted pages kept per connection for their write hint end; past it
+#: the oldest are forgotten (their end is advice and never comes)
+MAX_WRITE_HINTED_PAGES = 1 << 16
 
 
 class MemoryNode:
@@ -46,8 +50,12 @@ class MemoryNode:
         self.extension = None
         self.generation = None
         self.hint_actions = []
+        # The extension takes write hint ends (region_extension.WRITE_HINT_END)
+        self.write_ends = False
         self._regions = {}
         self._hint_requests = {}
+        # Connection -> write-hinted page -> its write hint's request
+        self._write_hinted: dict[int, OrderedDict] = {}
         self._extension_lock = threading.Lock()
         self._fence_failed = None
         self._extension_closed = False
@@ -93,6 +101,9 @@ class MemoryNode:
                         region_extension.DEFAULT_HINT_ACTIONS,
                     )
                 ]
+                self.write_ends = region_extension.WRITE_HINT_END in getattr(
+                    self.extension, "hint_actions", ()
+                )
             except ServerStopped:
                 raise
             except Exception as exc:
@@ -265,6 +276,7 @@ class MemoryNode:
     def connection_closed(self, conn: int) -> None:
         with self._extension_lock:
             self._hint_requests.pop(conn, None)
+            self._write_hinted.pop(conn, None)
         callback = getattr(self.extension, "connection_closed", None)
         if callback is not None:
             try:
@@ -349,12 +361,13 @@ class MemoryNode:
     def reserve_hint(self, conn, request, credits, is_closed=lambda: False) -> None:
         if is_closed():
             return
+        token = f"{request.op.origin}:{request.op.seq}"
         try:
             self.extension.hint(
                 conn,
                 {
                     "action": str(request.hint),
-                    "request": f"{request.op.origin}:{request.op.seq}",
+                    "request": token,
                     "epoch": self.run.node_epoch,
                     "timeout_ms": request.wait_ms,
                 },
@@ -362,6 +375,44 @@ class MemoryNode:
             )
         except Exception:
             logger.debug("extension write hint failed", exc_info=True)
+            return
+        if self.write_ends:
+            with self._extension_lock:
+                if is_closed():
+                    return
+                hinted = self._write_hinted.setdefault(conn, OrderedDict())
+                for credit in credits:
+                    hinted[credit] = token
+                    hinted.move_to_end(credit)
+                while len(hinted) > MAX_WRITE_HINTED_PAGES:
+                    hinted.popitem(last=False)
+
+    def write_end(self, conn, items, is_closed=lambda: False) -> None:
+        """A WRITE_DONE reported ``items``: their WRITEs are over.
+
+        Sends the extension a write hint end for each write hint that named
+        one of the items' pages, in the order of the items.
+        """
+        if not self.write_ends or is_closed():
+            return
+        with self._extension_lock:
+            hinted = self._write_hinted.get(conn)
+            if not hinted:
+                return
+            tokens = [hinted.pop(item.location, None) for item in items]
+        for token in dict.fromkeys(t for t in tokens if t is not None):
+            try:
+                self.extension.hint(
+                    conn,
+                    {
+                        "action": region_extension.WRITE_HINT_END,
+                        "request": token,
+                        "epoch": self.run.node_epoch,
+                    },
+                    [],
+                )
+            except Exception:
+                logger.debug("extension write hint end failed", exc_info=True)
 
     def worker_settled(self, run: NodeRun, incarnation: str) -> None:
         pass
