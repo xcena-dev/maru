@@ -527,6 +527,42 @@ def test_busy_post_is_a_terminal_miss(env, which):
         assert env.reader.capacity() == 4
 
 
+@pytest.mark.parametrize("which", ["read", "write"])
+def test_post_waits_out_a_brief_transport_hold(env, which):
+    """A poll or post holding the transport lock briefly delays a post; it does
+    not fail it (a failed READ was a recomputed load, a failed WRITE a lost
+    store)."""
+    lock = env.reader.transport._lock
+    held = threading.Event()
+
+    def hold():
+        with lock:
+            held.set()
+            time.sleep(0.001)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    held.wait(1)
+    try:
+        if which == "read":
+            request = env.start()
+            assert request.reason == ""
+            assert bytes(take(env, request).view) == b"a" * PAGE
+        else:
+            transport = env.reader.transport
+            pending = transport.post_nowait(
+                "WRITE",
+                env.remote._agent.name,
+                [(env.reader.staging.addr(0), buffer_address(env.memory), PAGE)],
+            )
+            assert pending is not None
+            while not transport.poll_nowait(pending):
+                time.sleep(0.0002)
+            assert pending.completed
+    finally:
+        holder.join(1)
+
+
 def test_hit_decision_obeys_the_same_gate(env):
     request = env.start()
     env.reader.progress()

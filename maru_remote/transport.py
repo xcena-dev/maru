@@ -34,6 +34,11 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 _POLL_SLEEP_S = 0.0002
+# How long a post waits for the transport lock. Polls of other transfers hold
+# it for one NIXL call each, so a post finds it free within microseconds; a
+# post that gave up at once failed loads (vLLM recomputed them) and dropped
+# stores whenever a poll or another post held it at that instant.
+_POST_LOCK_WAIT_S = 0.005
 # What NIXL raises for a transfer whose peer is gone: its agent or
 # registration ended, or NIXL invalidated the peer agent once its connection
 # failed (its process died: the RC retries ran out)
@@ -523,8 +528,13 @@ class NixlTransport:
         return True
 
     def post_nowait(self, op, peer, pairs):
-        """Post once without waiting for transport ownership; None means busy."""
-        if not self._lock.acquire(False):
+        """Post once without waiting for the transfer to end; None means busy.
+
+        The post waits up to ``_POST_LOCK_WAIT_S`` for the transport lock,
+        which other threads hold only for one NIXL call at a time (a post or
+        a completion poll). Only a lock held longer than that returns None.
+        """
+        if not self._lock.acquire(timeout=_POST_LOCK_WAIT_S):
             return None
         pending = None
         try:
