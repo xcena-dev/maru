@@ -2,6 +2,7 @@
 """Exercise worker staging through an attached client and real Catalog RPCs."""
 
 import gc
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -2212,3 +2213,126 @@ def test_two_instances_read_same_location(attached, monkeypatch):
         other.close()
     wait_until(lambda: pools.io_ref_count == 0)
     assert pools.bytes_in(PageState.READY) == PAGE
+
+
+def next_run(a):
+    """Stop the run; start the next one on the same file, ledger and ownership."""
+    from maru_storage_service.service import StorageService
+
+    old = a.node
+    old._owns_ownership = False
+    old.stop()
+    run = StorageService(
+        a.config,
+        rpc_timeout_s=0.3,
+        gpu_drain_grace_s=0.3,
+        evict_interval_s=0.02,
+        kept_backoff_s=0.2,
+    )
+    run._ownership, run._owns_ownership = old._ownership, False
+    run.ssd_file, run.staging_ledger = old.ssd_file, old.staging_ledger
+    a.node = run
+    run.start()
+    return run
+
+
+def end_runs(a):
+    a.node.stop()
+    a.node.ssd_file.close()
+    a.node.staging_ledger.close()
+    a.node._ownership.close()
+
+
+def reattached(a, reader):
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not reader)
+    a.reader, a.conn = a.client._ssd, a.client._ssd.conn
+    a.endpoint = a.node.manager.workers.endpoint(a.client.identity.incarnation)
+
+
+def test_adopted_ssd_frees_unlisted_pages_at_once(attached):
+    a = attached
+    stored = a.store("k", b"kept")
+    pool_id, reader = stored.pool_id, a.reader
+    try:
+        pools = next_run(a).pools
+        # Checked as soon as start returns: nothing waits for unlisted pages.
+        assert a.node.adopted == [pool_id]
+        (ref,) = pools.pages_in(pool_id, PageState.READY)
+        page = pools.page(ref)
+        assert ref.index == stored.offset // PAGE and page.key == Key("ns", "k")
+        assert page.location == replace(stored, length=4)
+        unlisted = pools.pool_info(pool_id).capacity - PAGE
+        assert (
+            pools.bytes_in(PageState.FREE, pool_id)
+            + pools.bytes_in(PageState.CREDITED, pool_id)
+            == unlisted
+        )
+        assert not pools.bytes_in(PageState.QUARANTINED, pool_id)
+        assert pools.creditable(pool_id)
+        reattached(a, reader)
+        reads = a.read().result()
+        try:
+            assert [bytes(r.view) for r in reads] == [b"kept"]
+        finally:
+            a.client.release_retrieved(reads)
+    finally:
+        end_runs(a)
+
+
+def test_fd_is_never_dup_or_sent(attached, pool_file, monkeypatch):
+    from maru_handler.client import storage_conn
+    from maru_storage_service.gpu import local_server
+
+    a = attached
+    st = os.stat(pool_file[1] / "pool.data")
+    inode = (st.st_dev, st.st_ino)
+    passed = []
+
+    def on_pool(fds):
+        for fd in fds:
+            s = os.fstat(fd)
+            passed.append((s.st_dev, s.st_ino) == inode)
+
+    send = local_server.send_frame
+
+    def sending(sock, frame, fds=()):
+        on_pool(fds)
+        return send(sock, frame, fds)
+
+    recv = storage_conn.recv_frame
+
+    def receiving(*args, **kwargs):
+        got = recv(*args, **kwargs)
+        if got:
+            on_pool(got[1])
+        return got
+
+    monkeypatch.setattr(local_server, "send_frame", sending)
+    monkeypatch.setattr(storage_conn, "recv_frame", receiving)
+
+    def holders():
+        out = []
+        for name in os.listdir("/proc/self/fd"):
+            try:
+                s = os.stat(f"/proc/self/fd/{name}")
+            except OSError:
+                continue
+            if (s.st_dev, s.st_ino) == inode:
+                out.append(int(name))
+        return out
+
+    fd = a.node.ssd_file._file.fd
+    assert holders() == [fd]
+    try:
+        for restart in (False, True, False):
+            reader, seen = a.reader, len(passed)
+            if restart:
+                next_run(a)
+            else:
+                a.break_connection()
+            wait_until(lambda seen=seen: len(passed) > seen)
+            assert not any(passed)
+            reattached(a, reader)
+            assert a.node.ssd_file._file.fd == fd and holders() == [fd]
+    finally:
+        end_runs(a)

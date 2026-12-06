@@ -8,8 +8,10 @@ import fcntl
 import os
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -17,7 +19,7 @@ from maru_common.node_protocol import Budgets, process_start_time
 from maru_common.storage_types import Key
 from maru_storage_service.drivers import ssd, ssd_alignment, ssd_fs, ssd_io
 from maru_storage_service.gpu import ssd_staging
-from maru_storage_service.gpu.ssd_ops import Extent, InvalidBatchError
+from maru_storage_service.gpu.ssd_ops import Extent, InvalidBatchError, SsdOps
 from maru_storage_service.gpu.ssd_staging import Owner, StagingBusyError, StagingLedger
 from maru_storage_service.ownership import NodeOwnership
 from maru_storage_service.page_table import PageState
@@ -851,3 +853,157 @@ def test_writes_use_available_lanes_under_read_load():
         release_all.set()
         release_one.set()
         executor.stop()
+
+
+def test_submit_batch_is_single_append_marked_before():
+    executor = ssd_io.SsdExecutor(1, 8)
+    executor.start()
+    entered, resume = threading.Event(), threading.Event()
+    finished = threading.Semaphore(0)
+
+    def block():
+        entered.set()
+        assert resume.wait(3)
+
+    def submit(write):
+        queue = executor._writes if write else executor._reads
+        before = list(queue)
+        jobs = collections.deque(
+            ssd_io.Job(lambda: None, lambda _: finished.release()) for _ in range(3)
+        )
+        seen = []
+
+        def publishing():
+            queued = (*executor._reads, *executor._writes)
+            seen.append(executor._cv._is_owned() and all(b is not jobs for b in queued))
+
+        assert executor.submit_batch(jobs, write=write, publishing=publishing)
+        assert seen == [True] and len(jobs) == 3
+        assert len(queue) == len(before) + 1 and queue[-1] is jobs
+        assert all(a is b for a, b in zip(before, list(queue)[:-1], strict=True))
+
+    try:
+        assert executor.submit_batch(
+            collections.deque([ssd_io.Job(block, lambda _: None)]),
+            write=False,
+            publishing=lambda: None,
+        )
+        assert entered.wait(3)
+        submit(write=False)
+        submit(write=True)
+    finally:
+        resume.set()
+    try:
+        assert all(finished.acquire(timeout=3) for _ in range(6))
+    finally:
+        executor.stop()
+
+
+class HeldLock:
+    """An RLock; the next acquisition by a held thread name waits for its go event."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._holds = {}
+        self.threads = {}
+        self.idle = threading.Event()
+
+    def hold(self, name):
+        arrived, go = threading.Event(), threading.Event()
+        self._holds[name] = (arrived, go)
+        return arrived, go
+
+    def _gate(self):
+        thread = threading.current_thread()
+        gate = self._holds.pop(thread.name, None)
+        if gate:
+            self.threads[thread.name] = thread
+            gate[0].set()
+            assert gate[1].wait(3)
+
+    def acquire(self, blocking=True, timeout=-1):
+        self._gate()
+        return self._lock.acquire(blocking, timeout)
+
+    __enter__ = acquire
+
+    def release(self):
+        self._lock.release()
+
+    def __exit__(self, *exc):
+        self._lock.release()
+
+    def _is_owned(self):
+        return self._lock._is_owned()
+
+    def _release_save(self):
+        if threading.current_thread().name.startswith("ssd-io-"):
+            self.idle.set()
+        return self._lock._release_save()
+
+    def _acquire_restore(self, state):
+        self._gate()
+        self._lock._acquire_restore(state)
+
+
+@pytest.mark.parametrize("first", ["cancel", "dequeue"])
+def test_cancel_and_dequeue_are_exclusive(service_ops, monkeypatch, first):
+    svc, st = service_ops
+    executor = ssd_io.SsdExecutor(1, 4)
+    lock = HeldLock()
+    executor._cv = threading.Condition(lock)
+    ops = SsdOps(svc.ops.file, ssd.SsdDrain(svc.pm, executor), 16 * PAGE)
+    finish = Mock(wraps=ops._finish)
+    monkeypatch.setattr(ops, "_finish", finish)
+    running, resume, done = threading.Event(), threading.Event(), threading.Event()
+    batches = []
+
+    def transfer(*args, **kwargs):
+        running.set()
+        assert resume.wait(3)
+
+    def answered(batch):
+        batches.append(batch)
+        batch.release()
+        done.set()
+
+    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", transfer)
+    executor.start()
+    assert lock.idle.wait(3)
+    # The worker is woken for the job and waits at the executor lock.
+    worker_arrived, worker_go = lock.hold("ssd-io-0")
+    item = Extent(Key("ns", "0"), svc.sources[0], 0, PAGE)
+    deadline = time.monotonic() + 30
+    try:
+        assert (
+            ops.submit(
+                st, "I", "ns", [item], write=False, deadline=deadline, done=answered
+            )
+            == "OK"
+        )
+        assert worker_arrived.wait(3)
+        if first == "cancel":
+            ops.stop()
+            worker_go.set()
+        else:
+            stopper_arrived, stopper_go = lock.hold("stopper")
+            stopper = threading.Thread(target=ops.stop, name="stopper")
+            stopper.start()
+            assert stopper_arrived.wait(3)
+            worker_go.set()
+            assert running.wait(3)
+            stopper_go.set()
+            stopper.join(3)
+            assert not stopper.is_alive()
+            resume.set()
+        worker = lock.threads["ssd-io-0"]
+        worker.join(3)
+        assert running.is_set() == (first == "dequeue")
+        assert not worker.is_alive() and done.wait(3)
+    finally:
+        worker_go.set()
+        resume.set()
+    expected = ssd_io.Result.CANCELLED if first == "cancel" else ssd_io.Result.DONE
+    assert [c.args[-1] for c in finish.call_args_list] == [expected]
+    assert [b.results for b in batches] == [[expected]] and executor.drained
+    assert svc.pm.io_ref_count == 0 and not st.pages and not st.jobs
