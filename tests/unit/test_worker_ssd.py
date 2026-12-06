@@ -2270,6 +2270,8 @@ def test_adopted_ssd_frees_unlisted_pages_at_once(attached):
         assert not pools.bytes_in(PageState.QUARANTINED, pool_id)
         assert pools.creditable(pool_id)
         reattached(a, reader)
+        # The worker session moves to the new run after the re-ATTACH.
+        wait_until(lambda: a.client.server_conn.session_node_epoch == a.node.node_epoch)
         reads = a.read().result()
         try:
             assert [bytes(r.view) for r in reads] == [b"kept"]
@@ -2460,3 +2462,188 @@ def test_kept_view_staging_reported_and_reattach_proceeds(attached, monkeypatch,
         kept[0] not in sent[-1].ssd_mapped
         and old.desc.staging_id not in ledger._entries
     )
+
+
+@pytest.mark.parametrize("attached", [{"io_threads": 1}], indirect=True)
+def test_writes_never_expire(attached, monkeypatch):
+    from types import SimpleNamespace
+
+    from maru_storage_service.drivers import ssd_io
+
+    a = attached
+    a.store("held", b"held")
+    a.store("late", b"late")
+    skew = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0])
+    monkeypatch.setattr(ssd_ops, "time", clock)
+    monkeypatch.setattr(ssd_io, "time", clock)
+    transfer, writes = ssd_ops.transfer, []
+    entered, resume = threading.Event(), threading.Event()
+
+    def held(*args, **kwargs):
+        if kwargs["write"]:
+            writes.append(args[1])
+        elif not entered.is_set():
+            entered.set()
+            assert resume.wait(5)
+        return transfer(*args, **kwargs)
+
+    monkeypatch.setattr(ssd_ops, "transfer", held)
+    wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+    handle = a.client.alloc(3)
+    handle.buf[:3] = b"new"
+    executor = a.node.tier("ssd").executor
+    first = a.client.start_retrieve(["held"], offthread=True)
+    try:
+        assert entered.wait(2)
+        queued_read = a.client.start_retrieve(["late"], offthread=True)
+        stored = a.client.store_async(["new"], [handle])
+        wait_until(lambda: executor.live == 3)
+        # Both queued ops wait past timeout_s on the service clock.
+        skew[0] = 2 * a.reader.desc.timeout_s
+    finally:
+        resume.set()
+    assert stored.result(3) == [True] and len(writes) == 1
+    assert queued_read.result() == [None]
+    for pending, value in (
+        (first, b"held"),
+        (a.client.start_retrieve(["new"]), b"new"),
+    ):
+        (lease,) = pending.result()
+        assert bytes(lease.view) == value
+        lease.release()
+
+
+@pytest.mark.parametrize(
+    "attached", [{"instance_inflight_max_bytes": 2 * PAGE}], indirect=True
+)
+def test_busy_cancels_whole_batch(attached, monkeypatch):
+    a = attached
+    for key in ("held", "a", "b"):
+        a.store(key, key.encode())
+    assert a.reader.desc.max_frame_items == 2
+    ops, stage = a.node.tier("ssd").ops, a.endpoint.staging
+    post = Mock(wraps=a.endpoint.post_response)
+    monkeypatch.setattr(a.endpoint, "post_response", post)
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    held = a.client.start_retrieve(["held"], offthread=True)
+    try:
+        assert entered.wait(2)
+        # The first item fits the instance cap; the second does not.
+        assert a.client.batch_retrieve(["a", "b"]) == [None, None]
+        (busy,) = [
+            c.args[1]
+            for c in post.call_args_list
+            if isinstance(c.args[1], StageResponse)
+        ]
+        assert busy.status == Status.BUSY
+        assert [(i.end, i.reason) for i in busy.items] == [
+            (StageEnd.CANCELLED, "busy")
+        ] * 2
+        assert a.node.pools.io_ref_count == 1 and len(stage.pages) == 1
+        assert sum(ops._instance_bytes.values()) == PAGE
+        assert sum(ops._worker_bytes.values()) == PAGE
+    finally:
+        resume.set()
+    (lease,) = held.result()
+    assert bytes(lease.view) == b"held"
+    lease.release()
+    wait_until(lambda: not ops._instance_bytes and not ops._worker_bytes)
+    assert a.node.pools.io_ref_count == 0 and not stage.pages
+
+
+def test_control_replies_use_outbox_on_ssd_node(attached, monkeypatch):
+    from maru_common.ms_rpc import PLACEHOLDER_OP
+    from maru_common.node_protocol import CreditRequest
+
+    a = attached
+    a.store()
+    ops = a.node.tier("ssd").ops
+    submit, admitted = ops.submit, threading.Event()
+
+    def record(*args, **kwargs):
+        status = submit(*args, **kwargs)
+        admitted.set()
+        return status
+
+    monkeypatch.setattr(ops, "submit", record)
+    manager = a.node.manager
+    credit, replied = manager.credit, threading.Event()
+
+    def credit_reply(*args):
+        response = credit(*args)
+        replied.set()
+        return response
+
+    monkeypatch.setattr(manager, "credit", credit_reply)
+    send, senders = a.endpoint.send, []
+
+    def recording_send(*args, **kwargs):
+        senders.append(threading.current_thread().name)
+        return send(*args, **kwargs)
+
+    monkeypatch.setattr(a.endpoint, "send", recording_send)
+    request = CreditRequest(op=PLACEHOLDER_OP, worker_session="", want_bytes=PAGE)
+    with ThreadPoolExecutor(1) as pool:
+        # A stalled socket writer: no frame can go out.
+        with a.endpoint.send_lock:
+            reply = pool.submit(a.conn.request, NodeMessageType.CREDIT, request, 5)
+            assert replied.wait(2)
+            pending = a.read(offthread=True)
+            assert admitted.wait(2)
+            assert not reply.done() and not pending.done()
+        assert reply.result(3).status == Status.REJECTED
+    (lease,) = pending.result()
+    assert bytes(lease.view) == b"hello"
+    lease.release()
+    assert senders and set(senders) == {"maru-local-send"}
+
+
+def test_post_commit_and_unmap_run_outside_locks(attached, monkeypatch):
+    import collections
+    import mmap
+
+    a = attached
+    lock = a.node.pools.io_lock
+    owned = collections.defaultdict(list)
+
+    def observed(name, fn):
+        def call(*args, **kwargs):
+            owned[name].append(lock._is_owned())
+            return fn(*args, **kwargs)
+
+        return call
+
+    store = a.node.store
+    monkeypatch.setattr(
+        store, "commit_written", observed("commit", store.commit_written)
+    )
+    monkeypatch.setattr(
+        a.endpoint, "post_response", observed("post", a.endpoint.post_response)
+    )
+    a.store()
+    (lease,) = a.read().result()
+    lease.release()
+    stage = a.endpoint.staging
+
+    class Mapping(mmap.mmap):
+        def close(self):
+            owned["unmap"].append(lock._is_owned())
+            super().close()
+
+    # The service mapping is closed by the last job of the retired staging.
+    previous, stage.mapping = stage.mapping, Mapping(-1, stage.size)
+    previous.close()
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    pending = a.read(offthread=True)
+    try:
+        assert entered.wait(2)
+        a.break_connection()
+        wait_until(lambda: stage.retired)
+        assert not owned["unmap"]
+    finally:
+        resume.set()
+    assert pending.result() == [None]
+    wait_until(lambda: owned["unmap"])
+    assert owned["commit"] == [False] and owned["unmap"] == [False]
+    assert len(owned["post"]) >= 3 and not any(owned["post"])

@@ -158,7 +158,8 @@ def test_mismatch_preserves_existing_file(pool_file, damage):
 
 @pytest.mark.parametrize("write", [False, True])
 @pytest.mark.parametrize(
-    "pattern", ["eintr", "aligned", "unaligned", "eof", "stalled", "enospc", "eio"]
+    "pattern",
+    ["eintr", "aligned", "unaligned", "eof", "stalled", "enospc", "eio", "part_eio"],
 )
 def test_partial_extent(monkeypatch, write, pattern):
     responses = {
@@ -169,6 +170,7 @@ def test_partial_extent(monkeypatch, write, pattern):
         "stalled": [1, 1, 1],
         "enospc": [-errno.ENOSPC],
         "eio": [-errno.EIO],
+        "part_eio": [1024, -errno.EIO],
     }
     calls = []
     chunks = iter(responses[pattern])
@@ -195,12 +197,13 @@ def test_partial_extent(monkeypatch, write, pattern):
                 -1, 0, buf, ssd_alignment.DioAlignment(512, 512), write=write
             )
 
-        if pattern in ("eof", "stalled", "enospc", "eio"):
+        if pattern in ("eof", "stalled", "enospc", "eio", "part_eio"):
             with pytest.raises(OSError) as raised:
                 run()
             assert raised.value.errno == (
                 errno.ENOSPC if pattern == "enospc" else errno.EIO
             )
+            assert pattern != "part_eio" or calls == [0, 1024]
         else:
             run()
             assert bytes(buf) == disk
@@ -922,7 +925,7 @@ def test_queue_deadline_skips_io_and_limits_survive_completion(
     saved[1].release()
 
 
-@pytest.mark.parametrize("result", [errno.EIO, errno.ENOSPC, "drain"])
+@pytest.mark.parametrize("result", [errno.EIO, errno.ENOSPC, "partial", "drain"])
 def test_pwritev_error_frees_only_unpublished_slot(service_ops, monkeypatch, result):
     svc, st = service_ops
     ready = svc.pm.pages_in(svc.info.pool_id, PageState.READY)
@@ -935,6 +938,11 @@ def test_pwritev_error_frees_only_unpublished_slot(service_ops, monkeypatch, res
 
     def fail(*_):
         calls.append(1)
+        if result == "partial":
+            # Part of the extent is written before the device fails.
+            if len(calls) == 1:
+                return 1024
+            raise OSError(errno.EIO, "injected")
         raise OSError(result, "injected")
 
     def done(batch):
@@ -954,7 +962,7 @@ def test_pwritev_error_frees_only_unpublished_slot(service_ops, monkeypatch, res
         assert svc.executor.submit_batch(jobs, write=True, publishing=lambda: None)
         running.wait(3)
     try:
-        item = Extent(Key("ns", "new"), loc, 0, 1)
+        item = Extent(Key("ns", "new"), loc, 0, PAGE if result == "partial" else 1)
         assert (
             svc.ops.submit(st, "I", "ns", [item], write=True, deadline=None, done=done)
             == "OK"
@@ -963,7 +971,7 @@ def test_pwritev_error_frees_only_unpublished_slot(service_ops, monkeypatch, res
             svc.ops.stop()
         assert finished.wait(3)
         assert received == ["CANCELLED" if result == "drain" else "ERR"]
-        assert len(calls) == (0 if result == "drain" else 1)
+        assert len(calls) == {"drain": 0, "partial": 2}.get(result, 1)
         assert svc.pm.bytes_in(PageState.FREE) == free
         assert svc.pm.bytes_in(PageState.PENDING) == svc.pm.io_ref_count == 0
         assert svc.pm.pages_in(svc.info.pool_id, PageState.READY) == ready
@@ -1519,3 +1527,72 @@ def test_allocations_are_serialized(monkeypatch):
     finally:
         resume.set()
         ledger.close()
+
+
+def test_stalled_write_stops_credit(service_ops, monkeypatch):
+    from types import SimpleNamespace
+
+    from maru_storage_service import pool_manager
+
+    svc, st = service_ops
+    now = [100.0]
+    monkeypatch.setattr(pool_manager, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    loc = svc.pm.credit(st.owner.incarnation, PAGE)[0]
+    entered, resume, finished = threading.Event(), threading.Event(), threading.Event()
+    results = []
+
+    def held(*args, **kwargs):
+        entered.set()
+        assert resume.wait(3)
+
+    def done(batch):
+        results.extend(batch.results)
+        batch.release()
+        finished.set()
+
+    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", held)
+    item = Extent(Key("ns", "new"), loc, 0, 1)
+    try:
+        assert (
+            svc.ops.submit(st, "I", "ns", [item], write=True, deadline=None, done=done)
+            == "OK"
+        )
+        assert entered.wait(3)
+        now[0] += 29.9
+        assert len(svc.pm.credit("other", PAGE)) == 1
+        now[0] += 0.1
+        assert svc.pm.credit("other", PAGE) == [] and svc.pm.credit_room("other") == 0
+        assert svc.pm.credit_short["stalled"] == 1
+        assert svc.pm.bytes_in(PageState.TRANSFER) == PAGE
+    finally:
+        resume.set()
+    assert finished.wait(3) and results == [ssd_io.Result.DONE]
+    assert len(svc.pm.credit("other", PAGE)) == 1
+    assert svc.pm.credit_short["stalled"] == 1
+
+
+def test_append_failure_keeps_refs_and_logs(service_ops, monkeypatch, caplog):
+    svc, st = service_ops
+
+    def append_failed(jobs, *, write, publishing):
+        publishing()
+        raise MemoryError("append failed")
+
+    monkeypatch.setattr(svc.executor, "submit_batch", append_failed)
+    items = [Extent(Key("ns", str(i)), svc.sources[i], i * PAGE, PAGE) for i in (0, 1)]
+    with pytest.raises(MemoryError):
+        svc.ops.submit(
+            st,
+            "I",
+            "ns",
+            items,
+            write=False,
+            deadline=time.monotonic() + 30,
+            done=lambda _: pytest.fail("answered"),
+        )
+    assert svc.ops.unpublished_refs == 2
+    assert svc.pm.io_ref_count == 2 and st.jobs == 2 and st.pages == {0, PAGE}
+    assert svc.ops._worker_bytes[st.owner.incarnation] == 2 * PAGE
+    assert "SSD batch publication uncertain, retaining refs" in caplog.text
+    svc.ops.stop()
+    assert not svc.drain.drained
