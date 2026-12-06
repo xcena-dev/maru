@@ -2864,11 +2864,12 @@ def test_pin_handoff_loads_each_request_flight_once(attached):
             return SimpleNamespace(pending=None) if len(loads) == 1 else None
 
     reader = attached.reader
-    reader._pin_waiters.append(Waiting())
-    try:
-        assert reader._end_pins() is False  # progress unpins it next
-    finally:
-        reader._pin_waiters.clear()
+    with reader.gate:  # keeps the running progress() off the queue
+        reader._pin_waiters.append(Waiting())
+        try:
+            assert reader._end_pins() is False  # progress unpins it next
+        finally:
+            reader._pin_waiters.clear()
 
 
 @pytest.mark.parametrize("attached", [{"timeout_s": 5}], indirect=True)
