@@ -74,7 +74,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
 
-`kv_load_failure_policy` must be `recompute`. Remote stores reject `maru_use_layerwise` and `maru_overlap_load_with_compute`. Synchronous loads require TP=1, one KV group and async scheduling off. See {doc}`../integration/vllm` for transfer modes and model restrictions.
+`kv_load_failure_policy` must be `recompute`. Remote and SSD stores reject `maru_use_layerwise` and `maru_overlap_load_with_compute`. Synchronous loads require TP=1, one KV group and async scheduling off. See {doc}`../integration/vllm` for transfer modes and model restrictions.
 
 | Configuration | Keys the connector rejects with `maru_node` |
 |---|---|
@@ -84,7 +84,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | Remote credentials and write hints | `maru_remote_cxl_agent_key_file`, `maru_write_hints`, `maru_write_wait_ms` |
 | Remote staging and RDMA | `maru_rdma_device`, `maru_rdma_staging_size`, `maru_rdma_timeout_s` |
 
-An SSD read batch misses if it does not complete within the GPU node SSD tier's `timeout_s` (30 s by default).
+An SSD read frame misses if it does not complete within the GPU node SSD tier's `timeout_s` (30 s by default) from when the worker queues it. An SSD node advises async loads.
 
 Configure remote staging size, RDMA device and timeout on the GPU StorageService. ATTACH supplies the effective values to the worker.
 

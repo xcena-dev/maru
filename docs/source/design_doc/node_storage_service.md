@@ -7,14 +7,14 @@ The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backe
 | Process | Responsibility |
 |---|---|
 | MaruServer | Catalog, node and worker sessions, publication, pins and retirement |
-| `maru-storage --role gpu` | GPU-node pools, worker attachment, credit and memory-node control |
+| `maru-storage --role gpu` | GPU-node pools, worker attachment, credit, memory-node control and SSD direct I/O |
 | `maru-storage --role memory` | Memory-node pools, RDMA registrations, publication and shared LRU eviction |
 | vLLM worker | GPU copies and, with `remote`, direct RDMA READ and WRITE |
 | Resource Manager | CXL region ownership and holds; needed for `local_cxl` |
 
 ![Remote workers look up and pin keys in the Catalog, then transfer KV between their staging and the registered memory-node pool over RDMA. The GPU StorageService manages credit. The memory StorageService commits keys and evicts eligible unpinned keys under capacity pressure.](../image/node_remote.png)
 
-The figure shows `remote`. For `dram` and `local_cxl`, workers map the node-owned pool and copy directly between that mapping and GPU memory. With `remote`, the GPU service carries control messages; KV bytes move through each worker's own staging. Workers and their GPU service must share a PID namespace so the service can verify process identity and exit.
+The figure shows `remote`. For `dram` and `local_cxl`, workers map the node-owned pool and copy directly between that mapping and GPU memory. With `remote`, the GPU service carries control messages; KV bytes move through each worker's own staging. Workers and their GPU service must share a PID namespace so the service can verify process identity and exit. With `ssd`, the GPU service reads and writes the SSD file directly to and from each worker's staging, and the worker copies between staging and GPU memory.
 
 ## Stores and reads
 
@@ -178,19 +178,33 @@ Each usable `local_cxl` region is one pool. A node registers at most 1,024 pools
 
 Set `staging_max_bytes` for the number of simultaneous workers, including TP and DP ranks. The service rejects attachment when another worker's staging would exceed this cap. Remote staging has no `hugepage` option.
 
+`ssd` is GPU-only and accepts these keys in its tier object:
+
+| Key | Default | Rule |
+|---|---|---|
+| `path` | Required | Absolute directory for `pool.data` on a supported local SSD (see {ref}`ssd-requirements`) |
+| `size` | Required | At least two pages; capacity uses whole pages |
+| `staging_size` | `max(1GiB, 64 * page_size)`, rounded up to a multiple of `page_size` | Per worker; at least two whole pages and a multiple of `page_size` |
+| `staging_max_bytes` | `8 * staging_size` | Node-wide cap for live and retired staging; at least `staging_size` |
+| `hugepage` | `false` | Back staging with default huge pages; `staging_size` must then hold whole huge pages |
+| `io_threads` | `8` | Positive integer; service threads issuing direct reads and writes |
+| `instance_inflight_max_bytes` | `staging_max_bytes` | At least one page; admitted SSD read and write bytes per vLLM instance, across its TP and DP workers. Each worker is also limited to its `staging_size`. |
+| `io_inflight_max_bytes` | `4 * io_threads * page_size` | At least one page; SSD bytes queued or running on the I/O threads |
+| `timeout_s` | `30` | Positive read deadline in seconds. While an SSD write has been outstanding this long, the service grants no credit. |
+
 `remote_server` accepts `listen` and `key_file` (both required), `rdma_device` (empty by default), `reserve_ttl_s` (positive, default `60`; how long a GPU node run may send no control request before its open write domains are fenced), `peer_quarantine_max` (positive bytes, default twice the **memory node's** derived `credit_max_bytes`) and `quarantine_max` (positive bytes, default `max(page_size, registered capacity / 8)`). Configure it on a memory node to serve remote workers.
 
 `region_extension` requires a memory-node `local_cxl` store. Its keys are `name` (required), `config` (empty string), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`) and `hint_requests_max` (`4096`). Both intervals and the integer request limit must be positive.
 
 ### Budgets
 
-| Budget | Sized local store | GPU `remote` store |
-|---|---|---|
-| `credit_total_max_bytes` (shared by writers) | 25% of store size | `max(16 pages, 512MiB)` |
-| `credit_max_bytes` (per worker) | Node total rounded down to whole pages, at least one page | Same |
-| `credit_refill_high` | Smaller of the worker cap and `max(16 pages, 512MiB)`, rounded down to whole pages | Same |
-| `credit_refill_low` | 25% of high | 50% of high |
-| `commit_pending_max_bytes` | Node total | Node total |
+| Budget | Sized local store | GPU `remote` store | GPU `ssd` store |
+|---|---|---|---|
+| `credit_total_max_bytes` (shared by writers) | 25% of store size | `max(16 pages, 512MiB)` | Smaller of `max(16 pages, 512MiB)` and 25% of store size, at least one page |
+| `credit_max_bytes` (per worker) | Node total rounded down to whole pages, at least one page | Same | Same |
+| `credit_refill_high` | Smaller of the worker cap and `max(16 pages, 512MiB)`, rounded down to whole pages | Same | Same |
+| `credit_refill_low` | 25% of high | 50% of high | 25% of high |
+| `commit_pending_max_bytes` | Node total | Node total | Node total |
 
 With 32 MiB pages, one remote writer can keep 16 pages at hand. This covers a 4,096-token document when each 256-token chunk occupies one page. When unused credit drops below eight pages, the background refill requests the gap to 16 in one batched RESERVE, subject to available credit and the protocol batch limit. A worker can also request credit before a step's forward pass. The default engine-thread credit wait is zero. A store skips a chunk if the refill has yet to arrive and the worker has used its last credit.
 
@@ -198,7 +212,7 @@ Each stored chunk takes one whole page, also under tensor parallelism where a ra
 
 The memory node grants pages from its own shared credit budget and free pool space above the transfer reserve. Granted pages occupy pool capacity even while idle in a worker's credit cache. For simultaneous writers, size the GPU node's total for their combined demand and the memory node's credit budget for the GPU nodes it serves. Larger grants can leave more unconfirmed pages in quarantine after a failed fence. The memory node checks its per-peer and global quarantine thresholds before granting new reservations.
 
-`transfer_reserve_bytes` defaults to 5% of each local store's size and accepts a byte size or a map keyed by `dram` or `local_cxl`. Credit excludes these bytes. Memory nodes copy no KV data themselves; they retain this setting and evict as needed to make one credit page available beyond the reserve. Memory nodes reject the worker-only `credit_max_bytes`, `credit_refill_low` and `credit_refill_high` keys.
+`transfer_reserve_bytes` defaults to 5% of each local memory store's size and accepts a byte size or a map keyed by `dram` or `local_cxl`. An `ssd` store has no transfer reserve and ignores this setting. Credit excludes these bytes. Memory nodes copy no KV data themselves; they retain this setting and evict as needed to make one credit page available beyond the reserve. Memory nodes reject the worker-only `credit_max_bytes`, `credit_refill_low` and `credit_refill_high` keys.
 
 Validation requires `credit_refill_low <= credit_refill_high <= credit_max_bytes <= credit_total_max_bytes`, at least one page of worker credit, and, for a sized local store, total credit plus pending writes plus transfer reserve no greater than capacity. Sizes accept integer bytes or binary suffixes such as `M`, `MiB`, `G` and `GiB`.
 
@@ -274,10 +288,30 @@ Use matching page sizes for the stores and workers. Run the same software releas
 
 The GPU service registers a local SSD pool with `ssd_v1`. Each worker negotiates `ssd_stage_v1` and receives a new size-sealed staging memfd on each attachment. The service owns the only file descriptor for `pool.data`. It issues aligned direct reads and writes between the file and staging. A write becomes visible after the Catalog commits it. A read holds its staging page through the final service answer and any GPU copy.
 
-Configure one GPU tier, for example `{"store":"ssd","path":"/mnt/nvme/maru","size":"1TiB","staging_size":"2GiB"}`. Use a directory on a supported local ext4 or XFS filesystem backed by a single PCIe NVMe device. The service creates and preallocates `pool.data` and locks it for its lifetime. Keep this file in place while serving. To reinitialize, stop the service and retire its Catalog entries before replacing the file. A restart on the same boot and Catalog can adopt the same file at the next generation. An outstanding write holds its slot and prevents a new run from opening that file until I/O drains.
+Configure one GPU tier, for example `{"store":"ssd","path":"/mnt/nvme/maru","size":"1TiB","staging_size":"2GiB"}`. The service creates and preallocates `pool.data` and locks it for its lifetime. Keep this file in place while serving. To reinitialize, stop the service and retire its Catalog entries before replacing the file. A restart on the same boot and Catalog can adopt the same file at the next generation. An outstanding write holds its slot and prevents a new run from opening that file until I/O drains.
+
+(ssd-requirements)=
+
+### Requirements
+
+The service checks the directory and `pool.data` when it starts and refuses to serve the store unless:
+
+- The directory is on a local ext4 or XFS filesystem.
+- That filesystem's block device is an NVMe namespace or one of its partitions. Device-mapper, MD RAID and loop devices are refused.
+- The namespace's NVMe subsystem has exactly one controller, using the PCIe transport. NVMe over Fabrics and multipath subsystems are refused.
+- `/sys/dev/block` and `/sys/class/nvme-subsystem` are readable, also inside a container.
+- `pool.data` takes direct I/O with a known alignment, and `page_size` is a multiple of it. On ext4 this excludes `data=journal` mounts and encrypted, data-journaled, verity or inline-data files, including files created in encrypted or data-journaled directories.
+- No other service holds `pool.data`, and `pool.data` is a regular file, not a symbolic link. A directory lock only serializes opening the file.
+- An existing `pool.data` has the configured size, page size, node ID and direct I/O alignment.
+
+### Sizing
+
+Each stored object takes one page-sized slot, and I/O transfers only the object's length rounded up to the direct I/O alignment. Under tensor parallelism each rank stores its own share of a chunk, so set `page_size` close to the largest object one rank stores. A larger page leaves the rest of each slot unused and enlarges the default staging, which holds at least 64 pages per worker.
 
 Allow node and cgroup memory for `staging_max_bytes`, including retired mappings. The default admits eight worker staging buffers. Each buffer must contain at least two whole pages. With `hugepage` enabled it must also contain whole default huge pages. A worker whose attachment exceeds the budget computes misses while it reconnects in the background.
 
-Async loading is the SSD service default. A STAGE misses when it reaches the SSD tier's `timeout_s` (30 s by default), measured from enqueue. A synchronous load can block the engine until this deadline for a read it issued immediately. Busy resources or an expired deadline produce a miss. Late I/O retains its page until the final response or connection retirement.
+### Loads and stores
 
-ATTACH reports the maximum pages per SSD frame. An async chunk load reduces its read depth to the number of batches that fit within that limit. For a batch larger than the limit, the worker issues each frame once, after the preceding frame's answer. All read frames share the load deadline. A busy service can refuse a frame immediately.
+An SSD node advises async loads. A STAGE misses when it reaches the SSD tier's `timeout_s` (30 s by default), measured from when the worker queues it. A synchronous load can block the engine until this deadline for a read it issued immediately. Busy resources or an expired deadline produce a miss. Late I/O retains its page until the final response or connection retirement. SSD loads read chunkwise objects in leased batches, so SSD nodes reject layerwise format and overlapped loads at startup, as remote nodes do. Writes have no deadline. A write keeps its slot until its I/O ends. While the oldest SSD write has been outstanding for `timeout_s`, the service grants no credit and stores skip.
+
+ATTACH reports the maximum pages per SSD frame: the smallest of the staging pages, both in-flight caps in pages and the protocol batch limit. An async chunk load reduces its read depth to the number of batches that fit within that limit. An async group load reads at most the staging pages divided by `maru_load_read_depth` per batch. For a batch larger than the frame limit, the worker issues each frame once, after the preceding frame's answer. Each frame has its own deadline from when it is queued. A frame still waiting for the preceding answer misses when that answer's deadline passes. A busy service can refuse a frame immediately.

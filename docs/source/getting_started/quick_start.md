@@ -194,6 +194,12 @@ Press Ctrl+C in the engine terminals, then in the GPU StorageService terminal an
 
 To use local CXL instead of DRAM, complete {doc}`bios_setup`, start the Resource Manager (`sudo systemctl start maru-resource-manager`) and use `{"store": "local_cxl", "size": "16GiB"}` as the tier.
 
+(quickstart-local-ssd)=
+
+## Local SSD
+
+To keep KV on a local NVMe SSD instead, mount a local ext4 or XFS filesystem of a PCIe NVMe device and use `{"store": "ssd", "path": "/mnt/nvme/maru", "size": "64GiB"}` as the tier. The service creates the directory and preallocates `pool.data` there if they are missing, so check that `path` is on that mount. Check the {ref}`SSD requirements <ssd-requirements>` first: the service refuses, for example, LVM, RAID and network filesystems.
+
 ## Next steps
 
 - {doc}`deployments/index` — Choose a setup for your nodes
