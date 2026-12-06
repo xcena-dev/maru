@@ -2863,44 +2863,57 @@ def test_busy_sync_post_wakes_the_sender(attached, monkeypatch):
     assert len(source.reads) == 1
     monkeypatch.setattr(source, "send_queued", send_queued)
 
-    def engine_post(items, *, read=False, nowait=False):
+    busy = []
+
+    def engine_post(items, *, read=False, nowait=False, future=None):
         with source.cv:  # the loader's send_queued() finds the lock held
             loader = threading.Thread(target=send_queued)
             loader.start()
             loader.join()
-            return post(items, read=read, nowait=nowait)
+            busy.append(nowait and bool(source.reads))
+            return post(items, read=read, nowait=nowait, future=future)
 
     monkeypatch.setattr(source, "post", engine_post)
     assert a.client.start_retrieve(["k2"], offthread=False).result() == [None]
+    assert busy == [True]  # refused in the busy branch with the read queued
     monkeypatch.setattr(source, "post", post)
     (read,) = pending.result()
     assert read is not None and time.monotonic() - started < 2
     a.client.release_retrieved([read])
 
 
+@pytest.mark.parametrize("where", ["post", "submit"])
 def test_read_interrupted_after_its_stage_went_out_keeps_its_page(
-    attached, monkeypatch
+    attached, monkeypatch, where
 ):
-    """A sync STAGE went out, then its caller was interrupted: the read
-    misses and its page stays out of the free list while the service may
-    still read into it."""
+    """A sync STAGE went out, then its caller was interrupted before the
+    reader recorded the read: the read misses and its page stays out of
+    the free list while the service may still read into it."""
     a = attached
     a.client.config.rdma_load_reserve = 0.0
     a.store("k", b"hello")
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    transport = a.reader.transport
-    post = transport.post
+    transport, reader = a.reader.transport, a.reader
+    post, submit = transport.post, reader._submit_reads
     offsets = []
 
-    def interrupted(*args, **kwargs):
+    def post_then_raise(*args, **kwargs):
         assert post(*args, **kwargs) is not None
         offsets.append(args[0][0].offset)
         raise RuntimeError("interrupted after the send")
 
+    def submit_then_raise(flights):
+        assert submit(flights) is not None
+        offsets.append(flights[0].slot * reader.staging.slot_bytes)
+        raise RuntimeError("interrupted after the submit")
+
     held = []
     try:
         with monkeypatch.context() as m:
-            m.setattr(transport, "post", interrupted)
+            if where == "post":
+                m.setattr(transport, "post", post_then_raise)
+            else:
+                m.setattr(reader, "_submit_reads", submit_then_raise)
             assert a.client.batch_retrieve(["k"]) == [None]
         assert entered.wait(2)
         wait_until(lambda: a.client.credits.unused_bytes >= PAGE)

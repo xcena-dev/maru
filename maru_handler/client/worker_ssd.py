@@ -380,9 +380,10 @@ class WorkerSsd(StagingReader):
             if all(r.reason or r.decided for f in flights for r in f.waiters):
                 self.transport.cancel_unsent(future)
 
-        for end in ends.values():
+        for flight, end in ends.items():
             end.answer = future
             end.cancel_unsent = cancel_unsent
+            flight.pending = end  # the flight owns its page from here
         future.add_done_callback(answer)
         try:
             posted = self.transport.post(
@@ -401,6 +402,7 @@ class WorkerSsd(StagingReader):
             raise
         if posted is None:
             for flight in flights:
+                flight.pending = None
                 for request in flight.waiters:
                     request.flight = None
                     request.reason = "transport_busy"
@@ -428,7 +430,8 @@ class WorkerSsd(StagingReader):
         self._wake.set()
 
     def _item_pending(self, pending, flight):
-        return pending[flight] if pending else None
+        # A STAGE posted before an exception keeps the end set on its flight
+        return pending[flight] if pending else flight.pending
 
     def alloc_write(self, credit, run):
         if not self.gate.acquire(False):
