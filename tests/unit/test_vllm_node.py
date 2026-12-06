@@ -4856,6 +4856,42 @@ def test_ssd_capacity_loss_recomputes_from_unanswered_batch(monkeypatch, depth):
     assert worker.take_failed_load_blocks() == set(range(4, 12))
 
 
+@pytest.mark.parametrize("stall", ["read", "event"])
+def test_ssd_loader_never_waits_for_same_load_event_or_other_read(monkeypatch, stall):
+    """r1's copies keep four of six slots. r2's second batch finds no slot
+    and misses at once: no wait for a READ (r1's or its own) or a copy."""
+    worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=6)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2.0
+    handler.get_chunk_size.return_value = 4096
+    start = handler.start_retrieve.side_effect
+
+    def retrieve(keys, **kwargs):
+        assert kwargs == {"offthread": True}
+        fetch = start(keys, **kwargs)
+        # r2's first READ stays unanswered, or is answered and copying.
+        fetch.answered = stall == "event" and len(fetches) == 3
+        return fetch
+
+    handler.start_retrieve.side_effect = retrieve
+    r1, r2 = submit(worker, "r1", "r2", chunks=4)
+    run(worker, r1)
+    # r1 takes its own READs, so no READ of r1 is left in flight for r2.
+    assert log == ["read 0", "read 2", "wait f0", "copy r1", "wait f1", "copy r1"]
+    assert not worker._node_reads
+    mark = len(log)
+    run(worker, r2)
+    first = "cancel f2" if stall == "read" else "copy r2"
+    assert log[mark:] == ["read 4", first]
+    assert not any(event.ended for event in stream.events)
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1", "r2"}
+    missed = range(8) if stall == "read" else range(4, 8)
+    assert worker.take_failed_load_blocks() == set(missed)
+    assert released(worker) == (reads[:4] if stall == "read" else reads)
+
+
 def test_ssd_sync_capacity_loss_recomputes_only_the_uncopied_range(monkeypatch):
     worker, _, log, _ = async_loader(monkeypatch)
     handler = worker._handler
