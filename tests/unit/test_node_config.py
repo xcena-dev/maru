@@ -687,3 +687,97 @@ def test_ssd_hugepage_requires_whole_huge_pages(monkeypatch):
     raw["page_size"] = 4096
     with pytest.raises(NodeConfigError, match="huge pages"):
         parse_node_config(raw)
+
+
+SSD_NODE = with_tier(GPU_NODE, 0, store="ssd", path="/mnt/nvme0/maru")
+
+
+def test_ssd_config_rejects_memory_role():
+    raw = edit(MEMORY_NODE, tiers=copy.deepcopy(SSD_NODE["tiers"]))
+    rejects(raw, "a memory node cannot have a ssd tier", role="memory")
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "high_watermark",
+        "low_watermark",
+        "demotion",
+        "fetch_request_max_bytes",
+        "fetch_max_inflight_bytes",
+        "rdma_device",
+        "url",
+        "key_file",
+        "quarantine_max",
+    ],
+)
+def test_ssd_config_rejects_watermarks_demotion_fetch_keys(key):
+    rejects(with_tier(SSD_NODE, 0, **{key: 1}), "unknown keys")
+
+
+@pytest.mark.parametrize(
+    "key,value,match",
+    [
+        ("path", None, r"\.path: required"),
+        ("size", None, r"\.size: required"),
+        ("path", "", "non-empty string"),
+        ("path", "mnt/nvme0", "absolute path"),
+    ],
+)
+def test_ssd_config_requires_absolute_path_and_size(key, value, match):
+    raw = copy.deepcopy(SSD_NODE)
+    if value is None:
+        del raw["tiers"][0][key]
+    else:
+        raw["tiers"][0][key] = value
+    rejects(raw, match)
+
+
+def test_ssd_one_page_refused_two_pages_commit():
+    page = 32 * M
+    for size in (page, 2 * page - 1):
+        rejects(with_tier(SSD_NODE, 0, size=size), "at least two pages")
+    for size, kept in ((2 * page, 2 * page), (2 * page + page // 2, 2 * page)):
+        assert parse_node_config(with_tier(SSD_NODE, 0, size=size)).top.size == kept
+
+
+@pytest.mark.parametrize(
+    "page,expected", [("4K", G), ("12M", 1032 * M), ("32M", 2 * G)]
+)
+def test_ssd_staging_rules_match_remote(page, expected):
+    ssd = edit(SSD_NODE, page_size=page)
+    remote = edit(REMOTE_NODE, page_size=page)
+    for raw in (ssd, remote):
+        assert parse_node_config(raw).top.options["staging_size"] == expected
+    page = parse_size(page, "page")
+    for raw in (ssd, remote):
+        rejects(with_tier(raw, 0, staging_size=page), "staging")
+        opts = parse_node_config(with_tier(raw, 0, staging_size=2 * page)).top.options
+        assert opts["staging_size"] == 2 * page
+
+
+@pytest.mark.parametrize(
+    "page,size,credit_total",
+    [
+        ("4K", "64G", 512 * M),  # 512 MiB above 16 pages
+        ("32M", "64G", 512 * M),
+        ("64M", "64G", G),  # 16 pages above 512 MiB
+        ("32M", "1G", 256 * M),  # a quarter of the SSD
+        ("32M", "64M", 32 * M),  # never under one page
+    ],
+)
+def test_ssd_budget_defaults(page, size, credit_total):
+    config = parse_node_config(edit(with_tier(SSD_NODE, 0, size=size), page_size=page))
+    assert config.budgets.credit_total_max_bytes == credit_total
+    opts = config.top.options
+    assert opts["instance_inflight_max_bytes"] == opts["staging_max_bytes"]
+    raw = with_tier(SSD_NODE, 0, staging_max_bytes="32G")
+    assert parse_node_config(raw).top.options["instance_inflight_max_bytes"] == 32 * G
+
+
+def test_ssd_options_carry_path():
+    config = parse_node_config(SSD_NODE)
+    assert config.top.options["path"] == "/mnt/nvme0/maru"
+    data = config_to_dict(config)
+    assert data["tiers"][0]["path"] == "/mnt/nvme0/maru"
+    assert parse_node_config(data) == config

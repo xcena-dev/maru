@@ -3,12 +3,20 @@
 """File metadata, scheduling and admission with CPU-only I/O doubles."""
 
 import collections
+import ctypes
 import errno
 import fcntl
+import io
 import os
+import shutil
+import struct
+import subprocess
+import sys
 import tempfile
 import threading
 import time
+import types
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import Mock
@@ -227,6 +235,341 @@ def test_device_chain_and_alignment_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(fcntl, "ioctl", lambda *_: (0x800).to_bytes(8, "little"))
     with pytest.raises(ssd_alignment.SsdAlignmentError):
         ssd_alignment.direct_alignment(-1)
+
+
+MAGIC = {"ext2": 0xEF53, "ext3": 0xEF53, "ext4": 0xEF53, "xfs": 0x58465342}
+
+
+@pytest.fixture
+def host(monkeypatch, tmp_path):
+    """Fake /proc mounts, fstatfs, statx, inode ioctls and sysfs for any fd.
+
+    statx: (mem, off) answers DIOALIGN, None omits it, an int fails with
+    that errno. dioinfo: (mem, off, max) or an errno; None must not be asked.
+    """
+    state = types.SimpleNamespace(
+        kind="ext4",
+        options="rw,data=ordered",
+        magic=None,
+        statx=None,
+        btime=None,
+        flags=0,
+        dioinfo=None,
+        sys=tmp_path / "sysroot",
+    )
+    real_open = open
+
+    def fake_open(path, *args, **kwargs):
+        if str(path).startswith("/proc/self/fdinfo/"):
+            return io.StringIO("pos:\t0\nflags:\t02100002\nmnt_id:\t42\n")
+        if path == "/proc/self/mountinfo":
+            lines = ["4 1 0:20 / /proc rw - proc proc rw\n"]
+            if state.kind:
+                lines.append(
+                    f"42 4 259:1 / /mnt rw - {state.kind} /dev/nvme0n1p1 {state.options}\n"
+                )
+            return io.StringIO("".join(lines))
+        return real_open(path, *args, **kwargs)
+
+    def fstatfs(fd, buf):
+        magic = MAGIC.get(state.kind, 0) if state.magic is None else state.magic
+        ctypes.c_long.from_buffer(buf).value = magic
+        return 0
+
+    def statx(fd, path, flags, mask, buf):
+        if isinstance(state.statx, int):
+            ctypes.set_errno(state.statx)
+            return -1
+        got = 0
+        if state.statx and mask & ssd_alignment._STATX_DIOALIGN:
+            got |= ssd_alignment._STATX_DIOALIGN
+            struct.pack_into("=II", buf, 0x98, *state.statx)
+        if state.btime and mask & 0x800:
+            got |= 0x800
+            struct.pack_into("=qI", buf, 80, *state.btime)
+        struct.pack_into("=I", buf, 0, got)
+        return 0
+
+    def ioctl(fd, request, arg):
+        if request == ssd_alignment._FS_IOC_GETFLAGS:
+            return struct.pack("=I", state.flags).ljust(len(arg), b"\0")
+        assert request == ssd_alignment._XFS_IOC_DIOINFO and state.dioinfo
+        if isinstance(state.dioinfo, int):
+            raise OSError(state.dioinfo, os.strerror(state.dioinfo))
+        return struct.pack("=III", *state.dioinfo)
+
+    def sys_path(name):
+        name = str(name)
+        return Path(f"{state.sys}{name}" if name.startswith("/sys/") else name)
+
+    state.libc = types.SimpleNamespace(fstatfs=fstatfs, statx=statx)
+    monkeypatch.setattr(ssd_alignment, "open", fake_open, raising=False)
+    monkeypatch.setattr(ssd_alignment, "_LIBC", state.libc)
+    monkeypatch.setattr(ssd_fs, "_LIBC", state.libc)
+    monkeypatch.setattr(ssd_fs, "Path", sys_path)
+    monkeypatch.setattr(fcntl, "ioctl", ioctl)
+    monkeypatch.setattr(os, "fstatvfs", lambda fd: types.SimpleNamespace(f_bsize=8192))
+    return state
+
+
+def nvme_sysfs(root, dev):
+    """One partition of a single-controller PCIe NVMe subsystem."""
+    controller = root / "sys/devices/pci0000:00/0000:00:01.0/nvme/nvme0"
+    partition = controller / "nvme0n1/nvme0n1p1"
+    partition.mkdir(parents=True)
+    (partition / "partition").write_text("1\n")
+    (controller / "transport").write_text("pcie\n")
+    entry = root / f"sys/dev/block/{os.major(dev)}:{os.minor(dev)}"
+    entry.parent.mkdir(parents=True)
+    entry.symlink_to(partition)
+    subsystem = root / "sys/class/nvme-subsystem/nvme-subsys0"
+    subsystem.mkdir(parents=True)
+    (subsystem / "nvme0").symlink_to(controller)
+    return entry, controller, subsystem
+
+
+@pytest.fixture
+def dir_fd(host, tmp_path):
+    """A directory fd whose device is a PCIe NVMe partition in the fake sysfs."""
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    nvme_sysfs(host.sys, os.fstat(fd).st_dev)
+    yield fd
+    os.close(fd)
+
+
+XFS_LIMITS = (256, 4096, 1 << 20)
+
+
+@pytest.mark.parametrize(
+    "kind,statx,dioinfo,expected",
+    [
+        pytest.param("xfs", (512, 4096), None, (512, 4096), id="statx-xfs"),
+        pytest.param("ext4", (4096, 512), None, (4096, 512), id="statx-ext4"),
+        pytest.param("xfs", None, XFS_LIMITS, (256, 4096), id="no-dioalign-mask"),
+        pytest.param("xfs", "absent", XFS_LIMITS, (256, 4096), id="no-statx"),
+        pytest.param("xfs", errno.ENOSYS, XFS_LIMITS, (256, 4096), id="statx-enosys"),
+        pytest.param("xfs", errno.EINVAL, XFS_LIMITS, (256, 4096), id="statx-einval"),
+        pytest.param("ext4", None, errno.ENOTTY, (8192, 8192), id="ext4-block"),
+        pytest.param(
+            "ext4", None, errno.EOPNOTSUPP, (8192, 8192), id="ext4-eopnotsupp"
+        ),
+        pytest.param("xfs", None, errno.ENOTTY, "refused", id="enotty-not-ext4"),
+        pytest.param("btrfs", None, errno.ENOTTY, "refused", id="enotty-btrfs"),
+        pytest.param("ext4", None, errno.EIO, "refused", id="dioinfo-eio"),
+        pytest.param("xfs", None, (512, 4096, 2048), "refused", id="max-below-offset"),
+        pytest.param("xfs", (3000, 512), None, "refused", id="not-power-of-two"),
+        pytest.param("xfs", None, (512, 2 << 20, 4 << 20), "refused", id="over-1mib"),
+        pytest.param("xfs", errno.EIO, None, "error", id="statx-eio"),
+    ],
+)
+def test_direct_alignment_detection(host, kind, statx, dioinfo, expected):
+    host.kind, host.statx, host.dioinfo = kind, statx, dioinfo
+    if statx == "absent":
+        host.statx = None
+        del host.libc.statx
+    if expected == "refused":
+        with pytest.raises(ssd_alignment.SsdAlignmentError):
+            ssd_alignment.direct_alignment(-1)
+    elif expected == "error":
+        with pytest.raises(OSError) as raised:
+            ssd_alignment.direct_alignment(-1)
+        assert raised.value.errno == errno.EIO
+    else:
+        found = ssd_alignment.direct_alignment(-1)
+        assert found == ssd_alignment.DioAlignment(*expected)
+
+
+@pytest.mark.parametrize(
+    "options,flags",
+    [
+        ("rw,relatime,data=journal", 0),
+        ("rw", 0x00004000),  # journal data
+        ("rw", 0x00100000),  # verity
+        ("rw", 0x10000000),  # inline data
+    ],
+)
+def test_ext4_buffered_files_refused_even_with_statx(host, options, flags):
+    host.statx = (512, 4096)
+    found = ssd_alignment.direct_alignment(-1)
+    assert found == ssd_alignment.DioAlignment(512, 4096)
+    host.options, host.flags = options, flags
+    with pytest.raises(ssd_alignment.SsdAlignmentError, match="direct I/O"):
+        ssd_alignment.direct_alignment(-1)
+
+
+def test_ext2_ext3_rejected_by_mount_type(host, dir_fd):
+    for kind in ("ext4", "xfs"):
+        host.kind = kind
+        ssd_fs.check_filesystem(dir_fd)
+    for kind in ("ext2", "ext3"):
+        host.kind = kind
+        with pytest.raises(ssd_fs.SsdFsError, match=f"found {kind}"):
+            ssd_fs.check_filesystem(dir_fd)
+
+
+@pytest.mark.parametrize(
+    "kind,magic",
+    [
+        ("nfs4", 0x6969),
+        ("fuse.sshfs", 0x65735546),
+        ("tmpfs", 0x01021994),
+        ("overlay", 0x794C7630),
+        ("btrfs", 0x9123683E),
+        ("ext4", MAGIC["xfs"]),
+        ("xfs", MAGIC["ext4"]),
+        (None, MAGIC["ext4"]),  # no mount entry for the fd
+    ],
+)
+def test_refuses_non_ext4_xfs(host, dir_fd, kind, magic):
+    ssd_fs.check_filesystem(dir_fd)
+    host.kind, host.magic = kind, magic
+    with pytest.raises(ssd_fs.SsdFsError, match=f"found {kind}"):
+        ssd_fs.check_filesystem(dir_fd)
+
+
+@pytest.mark.parametrize(
+    "chain",
+    [
+        "virtual/block/dm-0",
+        "virtual/block/md0",
+        "virtual/block/loop0",
+        "pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda",
+        "pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda/sda1",
+        "pci0000:00/0000:00:04.0/virtio1/block/vda",
+        "virtual/block/nbd0",
+        "virtual/block/rbd0",
+        "virtual/block/drbd0",
+        "virtual/block/zram0",
+    ],
+)
+def test_refuses_dm_md_loop_sd_vd_nbd_rbd(tmp_path, chain):
+    entry, _, subsystem = nvme_sysfs(tmp_path, os.makedev(259, 1))
+    ssd_fs.check_device(entry, subsystem.parent)
+    block = tmp_path / "sys/devices" / chain
+    block.mkdir(parents=True)
+    if block.name == "sda1":
+        (block / "partition").write_text("1\n")
+    other = entry.with_name("8:1")
+    other.symlink_to(block)
+    name = block.parent.name if block.name == "sda1" else block.name
+    with pytest.raises(ssd_fs.SsdFsError, match=f"/{name}: expected an NVMe namespace"):
+        ssd_fs.check_device(other, subsystem.parent)
+
+
+@pytest.mark.parametrize(
+    "damage", [None, "device_entry", "transport", "dangling", "unreadable"]
+)
+def test_unreadable_sysfs_is_refused(pool_file, host, monkeypatch, damage):
+    file, path, _, _ = pool_file
+    monkeypatch.setattr(ssd, "check_filesystem", ssd_fs.check_filesystem)
+    entry, controller, subsystem = nvme_sysfs(host.sys, path.stat().st_dev)
+    if damage == "device_entry":
+        entry.unlink()
+    elif damage == "transport":
+        (controller / "transport").unlink()
+    elif damage == "dangling":
+        (subsystem / "nvme0").unlink()
+        (subsystem / "nvme0").symlink_to(controller.with_name("nvme9"))
+    elif damage == "unreadable":
+        iterdir = Path.iterdir
+
+        def denied(self):
+            if self == subsystem:
+                raise PermissionError(errno.EACCES, "denied", str(self))
+            return iterdir(self)
+
+        monkeypatch.setattr(Path, "iterdir", denied)
+    run = new_drain()
+    if damage is None:
+        assert file.start_run(str(path), "n", 2 * PAGE, PAGE, run)
+        run.executor.stop()
+        return
+    with pytest.raises(OSError):
+        file.start_run(str(path), "n", 2 * PAGE, PAGE, run)
+    assert not (path / "pool.data").exists()
+    assert not (path / "pool.data.init").exists()
+
+
+def test_device_id_names_uuid_inode_and_birth_time(pool_file, host):
+    file, path, _, _ = pool_file
+    host.btime = (1_700_000_000, 123)
+    target = path / "pool.data"
+
+    def start():
+        run = new_drain()
+        opened = file.start_run(str(path), "n", 2 * PAGE, PAGE, run)
+        run.executor.stop()
+        st = target.stat()
+        identity = uuid.UUID(bytes=target.read_bytes()[12:28])
+        btime = 1_700_000_000_000_000_123
+        assert identity.int
+        assert opened.info.device_id == f"{identity}@{st.st_dev}:{st.st_ino}:{btime}"
+        return opened.info.device_id
+
+    first = start()
+    assert file.close()
+    shutil.copyfile(target, path / "copy")
+    os.replace(path / "copy", target)
+    second = start()
+    assert second != first and second.split("@")[0] == first.split("@")[0]
+    host.btime = None
+    assert ssd_fs.birth_time(-1) == "-"
+    host.statx = errno.EBADF
+    assert ssd_fs.birth_time(-1) == "-"
+    del host.libc.statx
+    assert ssd_fs.birth_time(-1) == "-"
+
+
+@pytest.mark.parametrize("memory,offset", [(8192, 512), (512, 8192)])
+def test_page_size_must_be_multiple_of_dio_step(pool_file, monkeypatch, memory, offset):
+    file, path, _, _ = pool_file
+    alignment = ssd_alignment.DioAlignment(memory, offset)
+    monkeypatch.setattr(ssd, "direct_alignment", lambda fd: alignment)
+    with pytest.raises(ValueError, match="unaligned SSD page size"):
+        file.start_run(str(path), "n", 4 * PAGE, PAGE, new_drain())
+    assert not (path / "pool.data").exists()
+    assert not (path / "pool.data.init").exists()
+    run = new_drain()
+    created = file.start_run(str(path), "n", 4 * PAGE, 2 * PAGE, run)
+    assert created.header_size == 2 * PAGE
+    run.executor.stop()
+
+
+LOCK_PROBE = """
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("free")
+except BlockingIOError:
+    print("held")
+fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+"""
+
+
+def probe_lock(target):
+    """flock state seen by another process; its POSIX lock must succeed."""
+    return subprocess.run(
+        [sys.executable, "-c", LOCK_PROBE, str(target)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=60,
+    ).stdout.strip()
+
+
+def test_lock_is_bsd_flock(pool_file):
+    file, path, _, _ = pool_file
+    run = new_drain()
+    file.start_run(str(path), "n", 2 * PAGE, PAGE, run)
+    target = path / "pool.data"
+    # Closing another fd drops this process's POSIX locks, never its flock.
+    with target.open("r+b") as other:
+        fcntl.lockf(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    assert probe_lock(target) == "held"
+    run.executor.stop()
+    assert file.close()
+    assert probe_lock(target) == "free"
 
 
 def test_scheduler_write_cap_and_progress():
