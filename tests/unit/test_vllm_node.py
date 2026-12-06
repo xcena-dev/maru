@@ -2396,6 +2396,7 @@ def async_loader(
     worker._load_packed = copy
     handler = worker._handler
     handler.ssd_max_frame_items = 32
+    handler.ssd_staging_pages = 1 << 20
     handler.start_retrieve.side_effect = retrieve
     handler.release_retrieved.side_effect = lambda infos: log.append(
         f"release {[reads.index(info) for info in infos if info is not None]}"
@@ -4845,6 +4846,30 @@ def test_ssd_async_connector_load_hits_all_stored_keys(attached, monkeypatch):
     assert not worker.take_failed_load_blocks()
     assert copied == values and worker._loaded_request_keys["warm"][1] == set(keys)
     assert [len(c.args[0]) for c in post.call_args_list] == [4] * 4
+
+
+@pytest.mark.parametrize("staging, batches", [(8, [2] * 8), (16, [5, 5, 5, 1])])
+def test_ssd_chunk_batches_leave_room_for_a_copying_batch(
+    monkeypatch, staging, batches
+):
+    """Two READs in flight and one batch copying fit in staging, so a load
+    longer than staging never finds its own slots taken."""
+    worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=staging)
+    monkeypatch.setattr(connector_module, "_LOAD_PIPELINE_CHUNKS", 8)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2.0
+    handler.ssd_staging_pages = staging
+    handler.get_chunk_size.return_value = 4096
+    # Copies end before the next READ is answered, as on a GPU
+    monkeypatch.setattr(Copies, "query", lambda self: True)
+    (meta,) = submit(worker, "r1", chunks=16)
+    run(worker, meta)
+    assert [len(f.reads) for f in fetches] == batches
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert not worker.take_failed_load_blocks()
+    assert released(worker) == reads
 
 
 @pytest.mark.parametrize("depth", [2, 5])

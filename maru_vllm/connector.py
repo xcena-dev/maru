@@ -6866,6 +6866,11 @@ class MaruWorkerConnector:
         fetches = pipelined and self._node_mode
         ssd_depth = None
         if fetches and options:
+            # The read window and the batch still copying fit in staging: the
+            # SSD loader takes no slot it would have to wait for
+            step = min(
+                step, max(1, handler.ssd_staging_pages // (self._load_read_depth + 1))
+            )
             ssd_depth = min(
                 self._load_read_depth, max(1, handler.ssd_max_frame_items // step)
             )
