@@ -2336,3 +2336,127 @@ def test_fd_is_never_dup_or_sent(attached, pool_file, monkeypatch):
             assert a.node.ssd_file._file.fd == fd and holders() == [fd]
     finally:
         end_runs(a)
+
+
+def test_same_run_reattach_gets_a_new_staging_and_keeps_credit(attached, monkeypatch):
+    a = attached
+    client, reader = a.client, a.reader
+    high = client.attach_info.budgets.credit_refill_high
+    wait_until(lambda: client.credits.unused_bytes == high)
+    # No refill: a dropped cache would otherwise come back as a replayed CREDIT.
+    monkeypatch.setattr(client, "_refill_once", lambda: False)
+    credits = list(client.credits._credits)
+    incarnation, run = client.identity.incarnation, client.node_epoch
+    held = a.node.pools.held_bytes(incarnation)
+    codes = []
+    local = a.node.local
+    dispatch = local.dispatch
+
+    def recorded(conn, decoded):
+        codes.append(decoded.header.msg_type)
+        return dispatch(conn, decoded)
+
+    monkeypatch.setattr(local, "dispatch", recorded)
+    a.break_connection()
+    reattached(a, reader)
+    assert client.node_epoch == run
+    assert a.reader.desc.staging_id != reader.desc.staging_id
+    assert NodeMessageType.CREDIT_RETURN not in codes
+    assert client.credits.unused_bytes == high
+    assert list(client.credits._credits) == credits
+    assert a.node.pools.held_bytes(incarnation) == held
+    handle = client.alloc(5)
+    assert handle.location == credits[0] and handle.ssd_page.owner is a.reader
+    handle.buf[:5] = b"again"
+    assert client.batch_store(["k"], [handle]) == [True]
+    (lease,) = a.read().result()
+    try:
+        assert bytes(lease.view) == b"again"
+    finally:
+        client.release_retrieved([lease])
+
+
+@pytest.mark.parametrize("attached", [{"staging_max_bytes": 8 * PAGE}], indirect=True)
+def test_attach_memory_shortage_is_busy_not_rejected(attached, monkeypatch):
+    from maru_storage_service.gpu import local_server, ssd_staging
+
+    a = attached
+    ledger = a.node.staging_ledger
+    short = threading.Event()
+    short.set()
+    available = ssd_staging.available_memory
+    monkeypatch.setattr(
+        ssd_staging, "available_memory", lambda: 0 if short.is_set() else available()
+    )
+    answers = []
+    respond = local_server.Connection.respond
+
+    def recorded(conn, header, response, fds=()):
+        if header.msg_type == NodeMessageType.ATTACH:
+            answers.append((response.status, response.error))
+        return respond(conn, header, response, fds)
+
+    monkeypatch.setattr(local_server.Connection, "respond", recorded)
+    reader = a.reader
+    a.break_connection()
+    # The background loop keeps retrying a transient refusal.
+    wait_until(lambda: len(answers) >= 3)
+    short.clear()
+    reattached(a, reader)
+    busy = (Status.BUSY, "insufficient staging memory")
+    assert answers[:3] == [busy] * 3 and answers[-1][0] == Status.OK
+    assert a.client.off is None and a.client.refused is None
+    assert ledger.stats()["ssd_attach_busy"]["insufficient staging memory"] >= 3
+
+
+@pytest.mark.parametrize(
+    "attached, room",
+    [({"staging_max_bytes": 8 * PAGE}, True), ({}, False)],
+    indirect=["attached"],
+)
+def test_kept_view_staging_reported_and_reattach_proceeds(attached, monkeypatch, room):
+    from maru_common.node_protocol import SsdMapped
+
+    a = attached
+    ledger = a.node.staging_ledger
+    a.store()
+    (lease,) = a.read().result()
+    view = lease.view
+    lease.release()
+    old = a.reader
+    kept = [SsdMapped(old.desc.staging_id, old.desc.size)]
+    sent = []
+    make = a.client._attach_request
+
+    def recorded():
+        request = make()
+        sent.append(request)
+        return request
+
+    monkeypatch.setattr(a.client, "_attach_request", recorded)
+    a.break_connection()
+    if room:
+        reattached(a, old)
+        (request,) = sent
+        assert request.ssd_mapped == kept and ledger.used == 8 * PAGE
+        assert not ledger.stats()["ssd_attach_busy"]
+    else:
+        wait_until(lambda: len(sent) >= 2)
+        assert all(r.ssd_mapped == kept for r in sent[:2])
+        assert set(ledger.stats()["ssd_attach_busy"]) == {
+            "SSD staging byte limit (retired_export)"
+        }
+        assert ledger.used == 4 * PAGE and not a.client.storage_connected
+    assert not old.unmapped.is_set() and bytes(view[:5]) == b"hello"
+    del view
+    assert old.unmapped.wait(2)
+    if room:
+        reader = a.reader
+        a.break_connection()
+        reattached(a, reader)
+    else:
+        reattached(a, old)
+    assert (
+        kept[0] not in sent[-1].ssd_mapped
+        and old.desc.staging_id not in ledger._entries
+    )

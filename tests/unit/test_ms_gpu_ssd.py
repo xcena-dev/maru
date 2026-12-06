@@ -2,10 +2,12 @@
 # Copyright 2026 XCENA Inc.
 """SsdOps admission, staging bytes and COMMIT outcomes on a real node and client."""
 
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -236,3 +238,299 @@ def test_stage_reads_location_length_only(attached, monkeypatch):
     data = a.endpoint.staging.mapping
     assert data[PAGE : PAGE + 5] == b"hello"
     assert data[PAGE + n : 2 * PAGE] == pattern[PAGE + n : 2 * PAGE]
+
+
+def raw_attach(a, **fields):
+    """An ATTACH of another incarnation on a new connection of this process."""
+    from maru_handler.client.storage_conn import StorageConn
+
+    req = replace(a.client._attach_request(), ssd_mapped=[], ssd_report_seq=1, **fields)
+    conn = StorageConn(
+        a.config.socket, on_notify=lambda *args: None, on_lost=lambda *args: None
+    )
+    try:
+        return conn, conn.connect(req, 5)
+    except BaseException:
+        conn.close()
+        raise
+
+
+def owned_bytes(ledger, pid):
+    with ledger._lock:
+        return sum(e.size for e in ledger._entries.values() if e.owner.pid == pid)
+
+
+def staging_inodes(*pids):
+    return {
+        line.split()[4]
+        for pid in pids
+        for line in Path(f"/proc/{pid}/maps").read_text().splitlines()
+        if "memfd:maru-staging-" in line
+    }
+
+
+@pytest.mark.parametrize("hugepage", [False, True])
+def test_hugepage_option_uses_mfd_hugetlb(attached, monkeypatch, hugepage):
+    a = attached
+    tier = a.node.local.ssd
+    monkeypatch.setattr(tier, "config", replace(tier.config, hugepage=hugepage))
+    requested = []
+    create = os.memfd_create
+
+    def memfd_create(name, flags):
+        requested.append(flags)
+        # No reserved huge pages are needed: the memfd itself is ordinary.
+        return create(name, flags & ~os.MFD_HUGETLB)
+
+    monkeypatch.setattr(os, "memfd_create", memfd_create)
+    a.break_connection()
+    wait_until(lambda: a.client.storage_connected and a.client._ssd is not a.reader)
+    (flags,) = requested
+    huge = os.MFD_HUGETLB if hugepage else 0
+    assert flags == os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING | huge
+
+
+@pytest.mark.parametrize("attached", [{"staging_max_bytes": 8 * PAGE}], indirect=True)
+def test_fallocate_failure_is_busy(attached, monkeypatch):
+    import errno
+
+    from maru_handler.client.storage_conn import AttachRefusedError
+
+    a = attached
+    ledger = a.node.staging_ledger
+    names = []
+    create = os.memfd_create
+
+    def memfd_create(name, flags):
+        names.append(name)
+        return create(name, flags)
+
+    def no_space(fd, offset, size):
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(os, "memfd_create", memfd_create)
+    monkeypatch.setattr(os, "posix_fallocate", no_space)
+    entries, used = set(ledger._entries), ledger.used
+    with pytest.raises(StorageUnavailableError, match="allocation failed") as refused:
+        raw_attach(a, incarnation="other")
+    assert not isinstance(refused.value, AttachRefusedError)
+    assert ledger.used == used and set(ledger._entries) == entries
+    assert ledger.stats()["ssd_attach_busy"] == {"SSD staging allocation failed": 1}
+    assert a.node.manager.workers.get("other") is None
+    (name,) = names
+    targets = []
+    for fd in Path("/proc/self/fd").iterdir():
+        try:
+            targets.append(os.readlink(fd))
+        except OSError:
+            pass
+    assert not any(name in target for target in targets)
+    assert a.client.storage_connected and a.client._ssd is a.reader
+
+
+@pytest.mark.parametrize("attached", [{"staging_max_bytes": 8 * PAGE}], indirect=True)
+def test_foreign_pid_ns_uses_observed_pid(attached, monkeypatch):
+    from maru_common.node_protocol import process_start_time
+    from maru_handler.client.storage_conn import close_fds
+    from maru_storage_service.gpu import local_server
+
+    a = attached
+    ledger = a.node.staging_ledger
+    pid = os.getpid()
+    start = process_start_time(pid)
+    watched = []
+    watch = ledger._watcher.watch
+
+    def recorded(key, pid, pid_start):
+        watched.append((key, pid, pid_start))
+        return watch(key, pid, pid_start)
+
+    monkeypatch.setattr(ledger._watcher, "watch", recorded)
+    monkeypatch.setattr(local_server, "same_pid_namespace", lambda pid: False)
+    conn, (info, fds) = raw_attach(
+        a, incarnation="foreign", pid=pid + 100_000, pid_start=start + 1
+    )
+    try:
+        assert info.status == Status.OK and info.ssd is not None
+        assert info.pid == pid and info.pid_start == start
+        assert watched == [("foreign", pid, start)]
+        assert ledger._watcher.watching("foreign")
+        (entry,) = [
+            e for e in ledger._entries.values() if e.owner.incarnation == "foreign"
+        ]
+        assert (entry.owner.pid, entry.owner.start) == (pid, start)
+        ident = a.node.manager.workers.get("foreign").ident
+        assert (ident.pid, ident.pid_start) == (pid, start)
+    finally:
+        close_fds(fds)
+        conn.close()
+
+
+@pytest.mark.parametrize("attached", [{"staging_max_bytes": 8 * PAGE}], indirect=True)
+def test_cuda_stopped_worker_holds_until_exit(attached, tmp_path):
+    from tests.unit.ms_node_helpers import Agent
+
+    a = attached
+    ledger = a.node.staging_ledger
+    agent = Agent(a.config.socket, engine="stopped", chunk=PAGE, log_dir=str(tmp_path))
+    try:
+        agent.connect()
+        staging = a.node.manager.workers.endpoint(agent.incarnation).staging
+        assert owned_bytes(ledger, agent.pid) == 4 * PAGE
+        assert agent.call("ssd_stop") == [0, 0, False]
+        assert agent.call("close")
+        # The service released its mapping; a stopped worker never reports.
+        wait_until(lambda: staging.mapping.closed)
+        assert staging.id in ledger._entries
+        assert owned_bytes(ledger, agent.pid) == 4 * PAGE
+        assert ledger.stats()["ssd_staging_retired_bytes"] == 4 * PAGE
+        assert staging.id in Path(f"/proc/{agent.pid}/maps").read_text()
+    finally:
+        agent.stop()
+    wait_until(lambda: owned_bytes(ledger, agent.pid) == 0)
+    assert ledger.used == 4 * PAGE
+
+
+@pytest.mark.parametrize("attached", [{"staging_max_bytes": 8 * PAGE}], indirect=True)
+def test_exit_watch_survives_detach_and_run_end(attached, tmp_path):
+    from tests.unit.ms_node_helpers import Agent
+    from tests.unit.test_worker_ssd import end_runs, next_run, reattached
+
+    a = attached
+    ledger = a.node.staging_ledger
+    agent = Agent(
+        a.config.socket,
+        engine="leaver",
+        chunk=PAGE,
+        log_dir=str(tmp_path),
+        read_only=True,
+    )
+    try:
+        agent.connect()
+        assert owned_bytes(ledger, agent.pid) == 4 * PAGE
+        workers = a.node.manager.workers
+        assert agent.call("close")
+        # DETACH: the run forgets the worker and its own pidfd.
+        wait_until(lambda: workers.get(agent.incarnation) is None)
+        reader = a.reader
+        next_run(a)
+        reattached(a, reader)
+        assert owned_bytes(ledger, agent.pid) == 4 * PAGE
+        agent.stop()
+        wait_until(lambda: owned_bytes(ledger, agent.pid) == 0)
+    finally:
+        agent.stop()
+        end_runs(a)
+
+
+def connect_rank(a, stack, name):
+    from maru_common.config import MaruConfig
+    from maru_handler.handler import MaruHandler
+
+    handler = MaruHandler(
+        MaruConfig(
+            maru_node=a.config.socket,
+            engine_id=name,
+            cache_namespace="ns",
+            chunk_size_bytes=PAGE,
+            auto_connect=False,
+        )
+    )
+    handler._cpu.reconnect_s = 0.05
+    handler.connect()
+    stack.callback(handler.close)
+    return handler._cpu
+
+
+@pytest.mark.parametrize("attached", [{"staging_max_bytes": 12 * PAGE}], indirect=True)
+def test_reconnect_loop_stays_within_ledger_cap(attached):
+    from contextlib import ExitStack
+
+    a = attached
+    ledger = a.node.staging_ledger
+    opts = a.node.local.ssd.config.options
+    share, cap = opts["staging_size"], opts["staging_max_bytes"]
+    with ExitStack() as stack:
+        clients = [a.client] + [connect_rank(a, stack, f"rank-{i}") for i in (1, 2)]
+        assert ledger.used == cap
+        for cycle in range(24):
+            client = clients[cycle % len(clients)]
+            old = client._ssd
+            if cycle % 2:
+                old.conn._fail("test connection loss")
+            else:
+                a.node.manager.workers.endpoint(client.identity.incarnation).close()
+
+            def reconnected(client=client, old=old):
+                assert ledger.used <= cap
+                return client.storage_connected and client._ssd is not old
+
+            wait_until(reconnected)
+            assert ledger.used == cap
+            assert len(staging_inodes(os.getpid())) <= cap // share
+        assert all(c.storage_connected for c in clients)
+
+
+@pytest.mark.parametrize("attached", [{"staging_max_bytes": 16 * PAGE}], indirect=True)
+def test_admitted_staging_bytes_never_exceed_cap(attached, tmp_path):
+    from concurrent.futures import wait
+
+    from tests.unit.ms_node_helpers import Agent
+
+    a = attached
+    ledger = a.node.staging_ledger
+    opts = a.node.local.ssd.config.options
+    share, cap = opts["staging_size"], opts["staging_max_bytes"]
+    agents = [
+        Agent(
+            a.config.socket,
+            engine=f"churn-{i}",
+            chunk=PAGE,
+            log_dir=str(tmp_path),
+            read_only=True,
+        )
+        for i in range(3)
+    ]
+
+    def churn(agent):
+        def moved(old):
+            state = agent.call("state")
+            return state["storage_connected"] and state["staging"] != old
+
+        for _ in range(3):
+            old = agent.call("ssd_reconnect")
+            wait_until(lambda old=old: moved(old), timeout=20)
+
+    def churn_local():
+        client = a.client
+        for _ in range(6):
+            old = client._ssd
+            old.conn._fail("test connection loss")
+            wait_until(
+                lambda old=old: client.storage_connected and client._ssd is not old
+            )
+
+    try:
+        for agent in agents:
+            agent.connect()
+        assert ledger.used == cap
+        samples = []
+        with ThreadPoolExecutor(len(agents) + 1) as pool:
+            futures = [pool.submit(churn, agent) for agent in agents]
+            futures.append(pool.submit(churn_local))
+            while wait(futures, timeout=0.002).not_done:
+                stats = ledger.stats()
+                samples.append(
+                    sum(
+                        stats[f"ssd_staging_{name}_bytes"]
+                        for name in ("live", "retired", "prior_process")
+                    )
+                )
+            for future in futures:
+                future.result()
+        assert len(samples) > 10 and max(samples) == cap
+        pids = [os.getpid(), *(agent.pid for agent in agents)]
+        assert len(staging_inodes(*pids)) <= cap // share
+    finally:
+        for agent in agents:
+            agent.stop()

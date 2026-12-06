@@ -32,6 +32,7 @@ from maru_storage_service.gpu.ssd_staging import Owner, StagingBusyError, Stagin
 from maru_storage_service.ownership import NodeOwnership
 from maru_storage_service.page_table import PageState
 from maru_storage_service.pool_manager import PoolManager
+from tests.unit.ms_node_helpers import wait_until
 from tests.unit.ssd_harness import PAGE, STAGING
 
 
@@ -1350,3 +1351,171 @@ def test_cancel_and_dequeue_are_exclusive(service_ops, monkeypatch, first):
     assert [c.args[-1] for c in finish.call_args_list] == [expected]
     assert [b.results for b in batches] == [[expected]] and executor.drained
     assert svc.pm.io_ref_count == 0 and not st.pages and not st.jobs
+
+
+def test_ledger_counts_live_and_retired():
+    pid, pm, ledger = os.getpid(), manager(), StagingLedger()
+    owner = Owner("w", pid, process_start_time(pid))
+
+    def attach(seq, mapped):
+        return ledger.attach(
+            pm, owner, pid, seq, mapped, size=STAGING, limit=3 * STAGING, alignment=512
+        )
+
+    def counts():
+        stats = ledger.stats()
+        parts = tuple(
+            stats[f"ssd_staging_{name}_bytes"]
+            for name in ("live", "retired", "prior_process")
+        )
+        assert sum(parts) == ledger.used
+        return parts
+
+    try:
+        st = attach(1, {"prior": STAGING})
+        assert counts() == (STAGING, 0, STAGING)
+        st.sent()
+        with pm.io_lock:
+            st.jobs += 1
+        st.retire()
+        assert counts() == (0, STAGING, STAGING)
+        with pm.io_lock:
+            st.jobs -= 1
+        st.release_if_idle()
+        # The service released it; the worker still maps it until a report.
+        assert st.mapping.closed and counts() == (0, STAGING, STAGING)
+        second = attach(2, {"prior": STAGING})
+        assert counts() == (STAGING, 0, STAGING)
+        second.sent()
+        third = attach(3, {})
+        assert second.mapping.closed and counts() == (STAGING, 0, 0)
+        third.sent()
+        third.retire()
+    finally:
+        ledger.close()
+
+
+@pytest.mark.parametrize("end", ["report", "exit"])
+def test_no_time_based_return(monkeypatch, end):
+    import subprocess
+    import sys
+
+    pm, ledger = manager(), StagingLedger()
+    offset = [0.0]
+    monotonic, wall = time.monotonic, time.time
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic() + offset[0])
+    monkeypatch.setattr(time, "time", lambda: wall() + offset[0])
+
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys;sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE,
+    ) as child:
+        owner = Owner("w", child.pid, process_start_time(child.pid))
+
+        def attach(seq, mapped):
+            return ledger.attach(
+                pm,
+                owner,
+                child.pid,
+                seq,
+                mapped,
+                size=STAGING,
+                limit=STAGING,
+                alignment=512,
+            )
+
+        try:
+            st = attach(1, {})
+            st.sent()
+            with pm.io_lock:
+                st.jobs += 1
+            st.retire()
+            exported = {st.id: STAGING}
+            for seq in (2, 3):
+                offset[0] += 3600  # far past any timeout_s
+                with pytest.raises(StagingBusyError, match="retired_export"):
+                    attach(seq, exported)
+                assert ledger.used == STAGING
+                if seq == 2:
+                    with pm.io_lock:
+                        st.jobs -= 1
+                    st.release_if_idle()
+                    assert st.mapping.closed
+            offset[0] += 3600
+            assert ledger.used == STAGING
+            if end == "report":
+                new = attach(4, {})
+                assert new.id != st.id and ledger.used == STAGING
+                new.sent()
+                new.retire()
+            else:
+                child.stdin.close()
+                assert child.wait(3) == 0
+                wait_until(lambda: not ledger.used, timeout=3)
+        finally:
+            if not child.stdin.closed:
+                child.stdin.close()
+            ledger.close()
+
+
+def test_allocations_are_serialized(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from maru_storage_service.gpu.ssd_staging import Staging
+
+    pid, pm, ledger = os.getpid(), manager(), StagingLedger()
+    available = [STAGING]  # room for one share
+    monkeypatch.setattr(ssd_staging, "available_memory", lambda: available[0])
+    entered, resume, waiting = threading.Event(), threading.Event(), threading.Event()
+    fallocate = os.posix_fallocate
+
+    def allocate(fd, offset, size):
+        if not entered.is_set():
+            entered.set()
+            assert resume.wait(3)
+        fallocate(fd, offset, size)
+        available[0] -= size
+
+    lock = ledger._allocate
+
+    class Observed:
+        def __enter__(self):
+            if entered.is_set():
+                waiting.set()
+            lock.acquire()
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    monkeypatch.setattr(os, "posix_fallocate", allocate)
+    monkeypatch.setattr(ledger, "_allocate", Observed())
+
+    def attach(incarnation):
+        owner = Owner(incarnation, pid, process_start_time(pid))
+        return ledger.attach(
+            pm, owner, pid, 1, {}, size=STAGING, limit=2 * STAGING, alignment=512
+        )
+
+    outcomes = []
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(attach, "a")
+            assert entered.wait(3)
+            second = pool.submit(attach, "b")
+            try:
+                wait_until(lambda: waiting.is_set() or second.done(), timeout=3)
+            finally:
+                resume.set()
+            for future in (first, second):
+                try:
+                    outcomes.append(future.result(3))
+                except StagingBusyError as exc:
+                    outcomes.append(exc)
+        (won,) = [o for o in outcomes if isinstance(o, Staging)]
+        (lost,) = [o for o in outcomes if isinstance(o, StagingBusyError)]
+        assert "insufficient" in str(lost) and ledger.used == STAGING
+        won.sent()
+        won.retire()
+    finally:
+        resume.set()
+        ledger.close()
