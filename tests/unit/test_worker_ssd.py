@@ -3073,19 +3073,25 @@ def test_gpu_accessible_reports_ssd_staging(attached, monkeypatch):
 
     a = attached
     reader = a.reader
-    assert not reader.staging.cuda_registered  # no GPU here
-    assert not a.client.storage_gpu_accessible()
+    real_unregister = SharedStaging.cuda_unregister
+    faked = set()
 
     def register(staging):
+        faked.add(staging)
         staging.cuda_registered = True
         return True
 
     def unregister(staging, addr):
-        staging.cuda_registered = False
+        if staging in faked:
+            staging.cuda_registered = False
+        else:
+            real_unregister(staging, addr)
 
     monkeypatch.setattr(SharedStaging, "cuda_register", register)
     monkeypatch.setattr(SharedStaging, "cuda_unregister", unregister)
-    reader.staging.cuda_register()
+    if not reader.staging.cuda_registered:  # a GPU host registers it at ATTACH
+        assert not a.client.storage_gpu_accessible()
+        reader.staging.cuda_register()
     assert a.client.storage_gpu_accessible()
     wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
     handle = a.client.alloc(1)  # keeps the retired staging and holds re-ATTACH
