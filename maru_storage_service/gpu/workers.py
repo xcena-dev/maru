@@ -132,6 +132,8 @@ class WorkerOps(NodeStore):
         if getattr(self, "staging_ledger", None) is not None:
             stats.update(self.staging_ledger.stats())
             stats["ssd_drain_pending"] = self.ssd_drain_pending
+            ops = self.ssd_tier.ops
+            stats["ssd_unpublished_refs"] = ops.unpublished_refs if ops else 0
         return stats
 
     def stop(self) -> None:

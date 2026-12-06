@@ -2647,3 +2647,10 @@ def test_post_commit_and_unmap_run_outside_locks(attached, monkeypatch):
     wait_until(lambda: owned["unmap"])
     assert owned["commit"] == [False] and owned["unmap"] == [False]
     assert len(owned["post"]) >= 3 and not any(owned["post"])
+
+
+def test_stats_export_unpublished_refs(attached):
+    a = attached
+    assert a.node.manager.stats()["ssd_unpublished_refs"] == 0
+    a.node.tier("ssd").ops.unpublished_refs = 3
+    assert a.node.manager.stats()["ssd_unpublished_refs"] == 3

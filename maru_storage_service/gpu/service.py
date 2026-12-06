@@ -99,6 +99,7 @@ class GpuNode:
             self.local.staging_ledger = run.staging_ledger
             run.store.staging_ledger = run.staging_ledger
             run.store.ssd_drain_pending = tier.file is None
+            run.store.ssd_tier = tier
         from .orphans import OrphanWatch
 
         self.orphans = OrphanWatch(run.store, run.server.host_boot_id)
