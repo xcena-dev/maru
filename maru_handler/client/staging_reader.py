@@ -469,8 +469,9 @@ class StagingReader:
                     else:
                         self._remove_join(flight)
                 if flight is not None:
-                    defer_pin = flight.pending is not None and not self._ended(flight)
+                    # Reclaiming can end an unsent read: unpin it now
                     self._reclaim(flight)
+                    defer_pin = flight.pending is not None and not self._ended(flight)
             finally:
                 self.gate.release()
         if not self.stopped.is_set() and request.outcome.pin_id:

@@ -2776,6 +2776,7 @@ def test_unpin_after_final_answer_only(attached, monkeypatch, end):
     if end == "unknown":
         # Progress ends with the old mapping; the pin is never sent.
         assert a.reader.unmapped.wait(2) and a.client._unknown_ssd_read.is_set()
+        wait_until(lambda: not a.reader._thread.is_alive())
         unpin.assert_not_called()
         assert not unpinned(pin) and request in a.reader._pin_waiters
         return
@@ -2784,6 +2785,62 @@ def test_unpin_after_final_answer_only(attached, monkeypatch, end):
     unpin.assert_called_once_with([pin], epoch=server.server_epoch)
     wait_until(lambda: unpinned(pin))
     assert not a.reader._pin_waiters
+
+
+def test_unsent_read_unpins_after_its_staging_unmaps(attached, monkeypatch):
+    """The connection drops while a STAGE is queued, and the read is decided
+    after the staging could unmap: the read ends unsent and its pin goes."""
+    a = attached
+    a.store()
+    server = a.client.server_conn
+    unpin = Mock(wraps=server.unpin)
+    monkeypatch.setattr(server, "unpin", unpin)
+    source = a.reader.transport
+    monkeypatch.setattr(source, "send_queued", lambda: None)  # STAGE stays queued
+    pending = a.read(offthread=True)
+    request = pending._chunks[0].remote[0]
+    with source.cv:  # finish() runs before the sender drains the queue
+        a.break_connection()
+        assert a.reader.unmapped.wait(2)
+        finish = threading.Thread(target=pending.result)
+        finish.start()
+        finish.join(5)
+        assert request.decided and request in a.reader._pin_waiters
+    wait_until(lambda: unpin.call_count)
+    unpin.assert_called_once_with([request.outcome.pin_id], epoch=server.server_epoch)
+    assert request.flight.pending.finished and not request.flight.pending.completed
+    wait_until(lambda: not a.reader._thread.is_alive())
+    assert not a.reader._pin_waiters
+
+
+@pytest.mark.parametrize("attached", [{"timeout_s": 5}], indirect=True)
+def test_busy_sync_post_wakes_the_sender(attached, monkeypatch):
+    """A sync read that finds an async STAGE queued is refused at once and
+    wakes the sender, which a send_queued() that found the lock busy left."""
+    a = attached
+    a.store("k", b"hello")
+    a.store("k2", b"world")
+    source = a.reader.transport
+    send_queued, post = source.send_queued, source.post
+    monkeypatch.setattr(source, "send_queued", lambda: None)
+    started = time.monotonic()
+    pending = a.read(offthread=True)
+    assert len(source.reads) == 1
+    monkeypatch.setattr(source, "send_queued", send_queued)
+
+    def engine_post(items, *, read=False, nowait=False):
+        with source.cv:  # the loader's send_queued() finds the lock held
+            loader = threading.Thread(target=send_queued)
+            loader.start()
+            loader.join()
+            return post(items, read=read, nowait=nowait)
+
+    monkeypatch.setattr(source, "post", engine_post)
+    assert a.client.start_retrieve(["k2"], offthread=False).result() == [None]
+    monkeypatch.setattr(source, "post", post)
+    (read,) = pending.result()
+    assert read is not None and time.monotonic() - started < 2
+    a.client.release_retrieved([read])
 
 
 @pytest.mark.parametrize("status", ["rejected", "busy"])

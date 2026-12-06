@@ -64,6 +64,7 @@ class SsdStageSource:
             if self.reader.closed or self.reader.conn.closed:
                 return None
             if nowait and (self.sending or self.reads or self.writes):
+                self.cv.notify()  # a send_queued() that found the lock busy relies on it
                 return None
             future.deadline = (
                 time.monotonic() + self.reader.desc.timeout_s if read else None
@@ -485,10 +486,11 @@ class WorkerSsd(StagingReader):
         self._wake.set()
 
     def _run(self):
+        unmapping = False
         while not self.stopped.is_set():
             active = self.progress()
             addr = None
-            if self.closed:
+            if self.closed and not unmapping:
                 with self.gate:
                     if (
                         not self.stopped.is_set()
@@ -497,17 +499,41 @@ class WorkerSsd(StagingReader):
                     ):
                         addr = self.staging.take_address()
                 if addr:
+                    unmapping = True
                     threading.Thread(
                         target=self._close_mapping,
                         args=(addr,),
                         name="ssd-closer",
                         daemon=True,
                     ).start()
-                    return
+            if unmapping and not self._reads_settling():
+                return
             self._wake.wait(
                 UNMAP_RECHECK_S if self.closed else 0.001 if active else None
             )
             self._wake.clear()
+
+    def _reads_settling(self):
+        """Whether a read can still end and need a deferred UNPIN; a read
+        whose send failed keeps its pin."""
+        if not self.gate.acquire(False):
+            return True
+        try:
+            ends = [f.pending for f in self._flights]
+            for request in self._pin_waiters:
+                end = request.flight.pending if request.flight else None
+                if end is None or end.finished:
+                    return True  # the next progress() unpins it
+                ends.append(end)
+        finally:
+            self.gate.release()
+        for end in ends:
+            if end is None or end.finished:
+                continue
+            answer = end.answer
+            if not answer.done() or answer.cancelled() or not answer.exception():
+                return True  # its answer is still to come or being taken
+        return False
 
     def _close_mapping(self, addr):
         if self.stopped.is_set():
