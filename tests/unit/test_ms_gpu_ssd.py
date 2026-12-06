@@ -260,13 +260,24 @@ def owned_bytes(ledger, pid):
         return sum(e.size for e in ledger._entries.values() if e.owner.pid == pid)
 
 
-def staging_inodes(*pids):
+def staging_maps(*pids):
+    prefix = "/memfd:maru-staging-"
     return {
-        line.split()[4]
+        fields[4]: fields[5].removeprefix(prefix)
         for pid in pids
-        for line in Path(f"/proc/{pid}/maps").read_text().splitlines()
-        if "memfd:maru-staging-" in line
+        for fields in map(str.split, Path(f"/proc/{pid}/maps").read_text().splitlines())
+        if len(fields) > 5 and fields[5].startswith(prefix)
     }
+
+
+def staging_inodes(*pids, skip=frozenset()):
+    return set(staging_maps(*pids)) - skip
+
+
+def earlier_staging(ledger):
+    """Staging inodes earlier tests left mapped in this process."""
+    idents = set(ledger._entries)
+    return {i for i, ident in staging_maps(os.getpid()).items() if ident not in idents}
 
 
 @pytest.mark.parametrize("hugepage", [False, True])
@@ -450,6 +461,7 @@ def test_reconnect_loop_stays_within_ledger_cap(attached):
     ledger = a.node.staging_ledger
     opts = a.node.local.ssd.config.options
     share, cap = opts["staging_size"], opts["staging_max_bytes"]
+    earlier = earlier_staging(ledger)
     with ExitStack() as stack:
         clients = [a.client] + [connect_rank(a, stack, f"rank-{i}") for i in (1, 2)]
         assert ledger.used == cap
@@ -467,7 +479,7 @@ def test_reconnect_loop_stays_within_ledger_cap(attached):
 
             wait_until(reconnected)
             assert ledger.used == cap
-            assert len(staging_inodes(os.getpid())) <= cap // share
+            assert len(staging_inodes(os.getpid(), skip=earlier)) <= cap // share
         assert all(c.storage_connected for c in clients)
 
 
@@ -481,6 +493,7 @@ def test_admitted_staging_bytes_never_exceed_cap(attached, tmp_path):
     ledger = a.node.staging_ledger
     opts = a.node.local.ssd.config.options
     share, cap = opts["staging_size"], opts["staging_max_bytes"]
+    earlier = earlier_staging(ledger)
     agents = [
         Agent(
             a.config.socket,
@@ -530,7 +543,7 @@ def test_admitted_staging_bytes_never_exceed_cap(attached, tmp_path):
                 future.result()
         assert len(samples) > 10 and max(samples) == cap
         pids = [os.getpid(), *(agent.pid for agent in agents)]
-        assert len(staging_inodes(*pids)) <= cap // share
+        assert len(staging_inodes(*pids, skip=earlier)) <= cap // share
     finally:
         for agent in agents:
             agent.stop()
