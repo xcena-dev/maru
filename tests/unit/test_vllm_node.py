@@ -4787,6 +4787,16 @@ def test_ssd_read_window_recomputes_from_first_missed_batch(monkeypatch, prior_c
     )
 
 
+def test_real_ssd_attach_rejects_layerwise_and_overlap(attached):
+    from maru_vllm.connector import _check_node_modes
+
+    handler = SimpleNamespace(_cpu=attached.client)
+    for knob in ("maru_use_layerwise", "maru_overlap_load_with_compute"):
+        with pytest.raises(ValueError, match="SSD nodes do not support"):
+            _check_node_modes(handler, {knob: True})
+    _check_node_modes(handler, {})
+
+
 @pytest.mark.parametrize(
     "attached",
     [

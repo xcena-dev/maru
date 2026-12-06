@@ -21,11 +21,12 @@ from tests.unit.test_worker_rdma import env as env
     "knob", ["maru_use_layerwise", "maru_overlap_load_with_compute"]
 )
 @pytest.mark.parametrize("role", ["worker", "scheduler"])
-def test_remote_attach_rejects_unsupported_load_modes_at_startup(knob, role):
+@pytest.mark.parametrize("capability", ["worker_rdma_v1", "ssd_stage_v1"])
+def test_staged_attach_rejects_unsupported_load_modes_at_startup(
+    knob, role, capability
+):
     handler = SimpleNamespace(
-        _cpu=SimpleNamespace(
-            attach_info=SimpleNamespace(capabilities=["worker_rdma_v1"])
-        ),
+        _cpu=SimpleNamespace(attach_info=SimpleNamespace(capabilities=[capability])),
         wait_attached=lambda _: True,
         wait_connected=lambda _: True,
         connected=True,

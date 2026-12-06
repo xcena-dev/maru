@@ -1507,13 +1507,20 @@ def _check_node_modes(handler: Any, extra_config: dict[str, Any]) -> None:
         )
     ):
         logger.warning("Maru: read hints have no effect on this non-remote maru_node")
-    if info is not None and "worker_rdma_v1" in info.capabilities:
-        if _get_knob(extra_config, "maru_use_layerwise") or _get_knob(
-            extra_config, "maru_overlap_load_with_compute"
-        ):
-            raise ValueError(
-                "Maru: remote nodes do not support layerwise or overlap loads"
-            )
+    # Staged stores load chunkwise in leased batches; layerwise and overlap
+    # loads read all of a request's objects at once.
+    staged = {"worker_rdma_v1": "remote", "ssd_stage_v1": "SSD"}
+    store = next(
+        (name for cap, name in staged.items() if info and cap in info.capabilities),
+        None,
+    )
+    if store and (
+        _get_knob(extra_config, "maru_use_layerwise")
+        or _get_knob(extra_config, "maru_overlap_load_with_compute")
+    ):
+        raise ValueError(
+            f"Maru: {store} nodes do not support layerwise or overlap loads"
+        )
 
 
 # ============================================================================
