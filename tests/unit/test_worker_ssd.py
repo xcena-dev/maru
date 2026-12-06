@@ -2815,6 +2815,39 @@ def test_unsent_read_unpins_after_its_staging_unmaps(attached, monkeypatch):
     assert not a.reader._pin_waiters
 
 
+def test_unpin_deferred_after_progress_ended_goes_at_once(attached, monkeypatch):
+    """finish() decides to defer the UNPIN, and progress ends before the
+    request is queued: the read ended unsent, so the pin goes at once."""
+    a = attached
+    a.store()
+    server = a.client.server_conn
+    unpin = Mock(wraps=server.unpin)
+    monkeypatch.setattr(server, "unpin", unpin)
+    source = a.reader.transport
+    monkeypatch.setattr(source, "send_queued", lambda: None)  # STAGE stays queued
+    pending = a.read(offthread=True)
+    request = pending._chunks[0].remote[0]
+    defer = a.reader._defer_unpin
+    reached, go = threading.Event(), threading.Event()
+
+    def late(req):
+        reached.set()
+        assert go.wait(5)
+        defer(req)
+
+    monkeypatch.setattr(a.reader, "_defer_unpin", late)
+    finish = threading.Thread(target=pending.result)
+    with source.cv:  # the sender drains the queue only after this
+        a.break_connection()
+        finish.start()
+        assert reached.wait(5)
+    wait_until(lambda: not a.reader._thread.is_alive())
+    go.set()
+    finish.join(5)
+    unpin.assert_called_once_with([request.outcome.pin_id], epoch=server.server_epoch)
+    assert not a.reader._pin_waiters
+
+
 @pytest.mark.parametrize("attached", [{"timeout_s": 5}], indirect=True)
 def test_busy_sync_post_wakes_the_sender(attached, monkeypatch):
     """A sync read that finds an async STAGE queued is refused at once and
@@ -2845,8 +2878,10 @@ def test_busy_sync_post_wakes_the_sender(attached, monkeypatch):
     a.client.release_retrieved([read])
 
 
-def test_sent_read_keeps_its_page_when_tracking_fails(attached, monkeypatch):
-    """A sync STAGE went out but its answer cannot be tracked: the read
+def test_read_interrupted_after_its_stage_went_out_keeps_its_page(
+    attached, monkeypatch
+):
+    """A sync STAGE went out, then its caller was interrupted: the read
     misses and its page stays out of the free list while the service may
     still read into it."""
     a = attached
@@ -2857,20 +2892,15 @@ def test_sent_read_keeps_its_page_when_tracking_fails(attached, monkeypatch):
     post = transport.post
     offsets = []
 
-    def untracked(*args, **kwargs):
-        future = post(*args, **kwargs)
+    def interrupted(*args, **kwargs):
+        assert post(*args, **kwargs) is not None
         offsets.append(args[0][0].offset)
-
-        def refuse(_callback):
-            raise MemoryError("completion callback")
-
-        future.add_done_callback = refuse
-        return future
+        raise RuntimeError("interrupted after the send")
 
     held = []
     try:
         with monkeypatch.context() as m:
-            m.setattr(transport, "post", untracked)
+            m.setattr(transport, "post", interrupted)
             assert a.client.batch_retrieve(["k"]) == [None]
         assert entered.wait(2)
         wait_until(lambda: a.client.credits.unused_bytes >= PAGE)

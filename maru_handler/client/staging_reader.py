@@ -93,6 +93,8 @@ class StagingReader:
         self._joining = {}
         self._releases = deque()
         self._pin_waiters = deque()
+        self._pin_lock = threading.Lock()
+        self._pins_ended = False
         self._writing = set()
         self._write_pending = {}
         self._wake = threading.Event()
@@ -476,8 +478,7 @@ class StagingReader:
                 self.gate.release()
         if not self.stopped.is_set() and request.outcome.pin_id:
             if defer_pin:
-                self._pin_waiters.append(request)
-                self._wake.set()
+                self._defer_unpin(request)
             else:
                 try:
                     request.unpin([request.outcome.pin_id])
@@ -487,6 +488,18 @@ class StagingReader:
                         result.release()
                     raise
         return None if self.stopped.is_set() else result
+
+    def _defer_unpin(self, request):
+        with self._pin_lock:
+            if not self._pins_ended:
+                self._pin_waiters.append(request)
+                self._wake.set()
+                return
+        # Progress has ended after every read's answer: unpin a read that
+        # ended; one whose send failed keeps its pin
+        flight = request.flight
+        if flight is None or flight.pending is None or self._ended(flight):
+            request.unpin([request.outcome.pin_id])
 
     def release(self, read):
         if self.stopped.is_set() or read._released:

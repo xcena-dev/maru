@@ -56,8 +56,9 @@ class SsdStageSource:
         self.seq = 0
         self.thread = threading.Thread(target=self._run, name="ssd-sender", daemon=True)
 
-    def post(self, items, *, read=False, nowait=False):
-        future = Future()
+    def post(self, items, *, read=False, nowait=False, future=None):
+        if future is None:
+            future = Future()
         if not self.cv.acquire(blocking=not read):
             return None
         try:
@@ -355,7 +356,9 @@ class WorkerSsd(StagingReader):
             )
             for f in flights
         ]
+        # Every read end tracks the answer before the STAGE can go out
         ends = {f: ReadEnd() for f in flights}
+        future = Future()
 
         def answer(done):
             try:
@@ -377,10 +380,26 @@ class WorkerSsd(StagingReader):
             if all(r.reason or r.decided for f in flights for r in f.waiters):
                 self.transport.cancel_unsent(future)
 
-        future = self.transport.post(
-            items, read=True, nowait=not flights[0].waiters[0].offthread
-        )
-        if future is None:
+        for end in ends.values():
+            end.answer = future
+            end.cancel_unsent = cancel_unsent
+        future.add_done_callback(answer)
+        try:
+            posted = self.transport.post(
+                items,
+                read=True,
+                nowait=not flights[0].waiters[0].offthread,
+                future=future,
+            )
+            if posted is not None:
+                for flight in flights:
+                    for request in flight.waiters:
+                        request.deadline = future.deadline
+        except BaseException as exc:
+            # The STAGE may be out: its pages stay with this staging
+            exc.pending_transfer = ends
+            raise
+        if posted is None:
             for flight in flights:
                 for request in flight.waiters:
                     request.flight = None
@@ -389,17 +408,6 @@ class WorkerSsd(StagingReader):
                 flight.waiters.clear()
                 self._reclaim(flight)
             return None
-        try:
-            for flight, end in ends.items():
-                end.answer = future
-                end.cancel_unsent = cancel_unsent
-                for request in flight.waiters:
-                    request.deadline = future.deadline
-            future.add_done_callback(answer)
-        except BaseException as exc:
-            # The STAGE may be out: its pages stay with this staging
-            exc.pending_transfer = ends
-            raise
         return ends
 
     def _reclaim(self, flight):
@@ -511,7 +519,7 @@ class WorkerSsd(StagingReader):
                         name="ssd-closer",
                         daemon=True,
                     ).start()
-            if unmapping and not self._reads_settling():
+            if unmapping and not self._reads_settling() and self._end_pins():
                 return
             self._wake.wait(
                 UNMAP_RECHECK_S if self.closed else 0.001 if active else None
@@ -525,7 +533,7 @@ class WorkerSsd(StagingReader):
             return True
         try:
             ends = [f.pending for f in self._flights]
-            for request in self._pin_waiters:
+            for request in list(self._pin_waiters):
                 end = request.flight.pending if request.flight else None
                 if end is None or end.finished:
                     return True  # the next progress() unpins it
@@ -536,11 +544,19 @@ class WorkerSsd(StagingReader):
             if end is None or end.finished:
                 continue
             answer = end.answer
-            if answer is None:
-                continue
             if not answer.done() or answer.cancelled() or not answer.exception():
                 return True  # its answer is still to come or being taken
         return False
+
+    def _end_pins(self):
+        """Hand later deferred UNPINs to finish(): every read has its answer."""
+        with self._pin_lock:
+            for request in list(self._pin_waiters):
+                end = request.flight.pending if request.flight else None
+                if end is None or end.finished:
+                    return False  # the next progress() unpins it
+            self._pins_ended = True
+            return True
 
     def _close_mapping(self, addr):
         if self.stopped.is_set():
