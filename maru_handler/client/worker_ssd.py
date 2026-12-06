@@ -356,18 +356,6 @@ class WorkerSsd(StagingReader):
             for f in flights
         ]
         ends = {f: ReadEnd() for f in flights}
-        future = self.transport.post(
-            items, read=True, nowait=not flights[0].waiters[0].offthread
-        )
-        if future is None:
-            for flight in flights:
-                for request in flight.waiters:
-                    request.flight = None
-                    request.reason = "transport_busy"
-                    request.ready.set()
-                flight.waiters.clear()
-                self._reclaim(flight)
-            return None
 
         def answer(done):
             try:
@@ -389,12 +377,29 @@ class WorkerSsd(StagingReader):
             if all(r.reason or r.decided for f in flights for r in f.waiters):
                 self.transport.cancel_unsent(future)
 
-        for flight, end in ends.items():
-            for request in flight.waiters:
-                request.deadline = future.deadline
-            end.answer = future
-            end.cancel_unsent = cancel_unsent
-        future.add_done_callback(answer)
+        future = self.transport.post(
+            items, read=True, nowait=not flights[0].waiters[0].offthread
+        )
+        if future is None:
+            for flight in flights:
+                for request in flight.waiters:
+                    request.flight = None
+                    request.reason = "transport_busy"
+                    request.ready.set()
+                flight.waiters.clear()
+                self._reclaim(flight)
+            return None
+        try:
+            for flight, end in ends.items():
+                end.answer = future
+                end.cancel_unsent = cancel_unsent
+                for request in flight.waiters:
+                    request.deadline = future.deadline
+            future.add_done_callback(answer)
+        except BaseException as exc:
+            # The STAGE may be out: its pages stay with this staging
+            exc.pending_transfer = ends
+            raise
         return ends
 
     def _reclaim(self, flight):
@@ -531,6 +536,8 @@ class WorkerSsd(StagingReader):
             if end is None or end.finished:
                 continue
             answer = end.answer
+            if answer is None:
+                continue
             if not answer.done() or answer.cancelled() or not answer.exception():
                 return True  # its answer is still to come or being taken
         return False

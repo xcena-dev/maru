@@ -1180,7 +1180,7 @@ class MaruClient:
                 if ssd_page is None:
                     self.credits.put([credit], node_epoch)
                     raise CreditUnavailableError("no SSD staging page")
-                view = ssd_page.view
+                view = ssd_page.view[:size]
             elif self._rdma is not None and self._rdma.owns_credit(credit):
                 if node_epoch != self.node_epoch:
                     raise StaleRunError("credit run ended")

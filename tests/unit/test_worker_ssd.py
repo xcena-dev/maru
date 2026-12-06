@@ -806,15 +806,17 @@ def test_full_slot_padding_and_write_answer_ownership(attached, monkeypatch):
     a = attached
     wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
     h = a.client.alloc(3)
-    h.buf[:] = b"x" * PAGE
-    h.buf[:3] = b"abc"
+    assert len(h.buf) == 3
+    slot = h.ssd_page.view
+    slot[:] = b"x" * PAGE
+    h.buf[:] = b"abc"
     entered, resume = pause_call(monkeypatch, a.node.store, "commit_written")
     try:
         future = a.client.store_async(["pad"], [h])
         assert entered.wait(2)
         assert not future.done() and a.reader.capacity() == 3
         align = a.reader.desc.offset_align
-        assert bytes(h.buf[: align + 1]) == b"abc" + bytes(align - 3) + b"x"
+        assert bytes(slot[: align + 1]) == b"abc" + bytes(align - 3) + b"x"
         assert a.node.pools.bytes_in(PageState.PENDING) == PAGE
         assert a.client.batch_exists(["pad"]) == [False]
     finally:
@@ -2840,6 +2842,60 @@ def test_busy_sync_post_wakes_the_sender(attached, monkeypatch):
     monkeypatch.setattr(source, "post", post)
     (read,) = pending.result()
     assert read is not None and time.monotonic() - started < 2
+    a.client.release_retrieved([read])
+
+
+def test_sent_read_keeps_its_page_when_tracking_fails(attached, monkeypatch):
+    """A sync STAGE went out but its answer cannot be tracked: the read
+    misses and its page stays out of the free list while the service may
+    still read into it."""
+    a = attached
+    a.client.config.rdma_load_reserve = 0.0
+    a.store("k", b"hello")
+    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    transport = a.reader.transport
+    post = transport.post
+    offsets = []
+
+    def untracked(*args, **kwargs):
+        future = post(*args, **kwargs)
+        offsets.append(args[0][0].offset)
+
+        def refuse(_callback):
+            raise MemoryError("completion callback")
+
+        future.add_done_callback = refuse
+        return future
+
+    held = []
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(transport, "post", untracked)
+            assert a.client.batch_retrieve(["k"]) == [None]
+        assert entered.wait(2)
+        wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+        while True:
+            try:
+                held.append(a.client.alloc(5))
+            except CreditUnavailableError:
+                break
+        assert held
+        assert all(h.ssd_page.slot * PAGE != offsets[0] for h in held)
+    finally:
+        resume.set()
+        for h in held:
+            a.client.free(h)
+
+
+def test_ssd_write_buffer_has_the_requested_size(attached):
+    a = attached
+    wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
+    handle = a.client.alloc(5)
+    assert len(handle.buf) == 5
+    handle.buf[:] = b"hello"
+    assert a.client.batch_store(["k"], [handle]) == [True]
+    (read,) = a.client.batch_retrieve(["k"])
+    assert bytes(read.view) == b"hello"
     a.client.release_retrieved([read])
 
 
