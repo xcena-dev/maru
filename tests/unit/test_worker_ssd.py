@@ -2848,6 +2848,29 @@ def test_unpin_deferred_after_progress_ended_goes_at_once(attached, monkeypatch)
     assert not a.reader._pin_waiters
 
 
+def test_pin_handoff_loads_each_request_flight_once(attached):
+    """A loader may clear a waiting request's flight while progress checks
+    it: the check sees one value, not the flight and then None."""
+    from types import SimpleNamespace
+
+    loads = []
+
+    class Waiting:
+        outcome = SimpleNamespace(pin_id="pin")
+
+        @property
+        def flight(self):
+            loads.append(1)
+            return SimpleNamespace(pending=None) if len(loads) == 1 else None
+
+    reader = attached.reader
+    reader._pin_waiters.append(Waiting())
+    try:
+        assert reader._end_pins() is False  # progress unpins it next
+    finally:
+        reader._pin_waiters.clear()
+
+
 @pytest.mark.parametrize("attached", [{"timeout_s": 5}], indirect=True)
 def test_busy_sync_post_wakes_the_sender(attached, monkeypatch):
     """A sync read that finds an async STAGE queued is refused at once and

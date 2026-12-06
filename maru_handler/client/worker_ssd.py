@@ -537,7 +537,8 @@ class WorkerSsd(StagingReader):
         try:
             ends = [f.pending for f in self._flights]
             for request in list(self._pin_waiters):
-                end = request.flight.pending if request.flight else None
+                flight = request.flight  # another thread may clear it: load once
+                end = flight.pending if flight is not None else None
                 if end is None or end.finished:
                     return True  # the next progress() unpins it
                 ends.append(end)
@@ -555,7 +556,8 @@ class WorkerSsd(StagingReader):
         """Hand later deferred UNPINs to finish(): every read has its answer."""
         with self._pin_lock:
             for request in list(self._pin_waiters):
-                end = request.flight.pending if request.flight else None
+                flight = request.flight  # another thread may clear it: load once
+                end = flight.pending if flight is not None else None
                 if end is None or end.finished:
                     return False  # the next progress() unpins it
             self._pins_ended = True
