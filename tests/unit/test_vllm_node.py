@@ -64,6 +64,9 @@ from tests.unit.ms_node_helpers import (
     start_node,
     wait_until,
 )
+from tests.unit.ssd_harness import PAGE as SSD_PAGE
+from tests.unit.ssd_harness import attached as attached
+from tests.unit.ssd_harness import pool_file as pool_file
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
@@ -2392,11 +2395,13 @@ def async_loader(
 
     worker._load_packed = copy
     handler = worker._handler
+    handler.ssd_max_frame_items = 32
+    handler.ssd_staging_pages = 1 << 20
     handler.start_retrieve.side_effect = retrieve
     handler.release_retrieved.side_effect = lambda infos: log.append(
         f"release {[reads.index(info) for info in infos if info is not None]}"
     )
-    handler.retrieve_capacity.side_effect = lambda _wanted=None: (
+    handler.retrieve_capacity.side_effect = lambda _wanted=None, *, offthread=False: (
         None if slots is None else slots - len(reads) + len(released(worker))
     )
     return worker, stream, log, reads
@@ -3964,7 +3969,9 @@ class FakeCredit:
         self.waiting = threading.Event()
         self.pages = []
 
-    def alloc(self, nbytes, route_key=None, wait_s=0.0, retry_later=False):
+    def alloc(
+        self, nbytes, route_key=None, wait_s=0.0, retry_later=False, *, offthread=False
+    ):
         deadline = time.monotonic() + wait_s
         if wait_s > 0:
             self.waiting.set()
@@ -4712,3 +4719,401 @@ def test_aborting_a_queued_loader_prevents_late_store_skip_state(monkeypatch):
     assert not worker._loaded_request_keys
     worker._async_load_executor = None
     worker.shutdown()
+
+
+@pytest.mark.parametrize("window,slots", [(1, None), (0, 2), (0, 1)])
+def test_ssd_loader_misses_without_waiting_for_gpu(monkeypatch, window, slots):
+    worker, stream, log, reads = async_loader(monkeypatch, slots=slots, window=window)
+    worker._handler.ssd_load_timeout = 2.0
+    worker._handler.get_chunk_size.return_value = 4096
+    run_async_load(worker, "r1")
+    run_async_load(worker, "r2")
+    assert not any(entry.startswith("wait e") for entry in log)
+    assert reads and len(stream.events) == len(reads)
+    assert worker.take_failed_load_blocks()
+    for call in worker._handler.start_retrieve.call_args_list:
+        assert call.kwargs == {"offthread": True}
+    for event in stream.events:
+        event.ended = True
+    worker.get_finished_loading()
+    assert released(worker) == reads
+
+
+def test_ssd_mixed_batch_never_issues_copy(monkeypatch):
+    worker, stream, log, reads = async_loader(monkeypatch, pipeline=3)
+    worker._handler.ssd_load_timeout = 3
+    worker._handler.get_chunk_size.return_value = 4096
+
+    def partial(keys, **kwargs):
+        assert kwargs == {"offthread": True}
+        future = Future()
+        result = [lease("first"), None, lease("last")]
+        reads.extend([result[0], result[-1]])
+        future.set_result(result)
+        return future
+
+    worker._handler.start_retrieve.side_effect = partial
+    meta = async_meta("mix", chunks=3)
+    worker._async_load_job(meta, [("layer", torch.zeros(1), 0)], torch.device("cpu"))
+    assert not stream.events and not any(entry.startswith("copy") for entry in log)
+    assert (
+        worker.take_failed_load_blocks() and [r for r in released(worker) if r] == reads
+    )
+
+
+@pytest.mark.parametrize("prior_copy", [False, True])
+def test_ssd_read_window_recomputes_from_first_missed_batch(monkeypatch, prior_copy):
+    worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=2)
+    worker._handler.ssd_load_timeout = 2.0
+    worker._handler.get_chunk_size.return_value = 4096
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys, **kwargs):
+        fetch = start(keys, **kwargs)
+        if len(fetches) == 1 + int(prior_copy):
+            fetch.reads[-1] = None
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=6 if prior_copy else 4)
+    run(worker, meta)
+    assert len(fetches) == 2 + int(prior_copy)
+    assert log[-1] == f"cancel {fetches[-1].name}"
+    assert len(stream.events) == int(prior_copy)
+    if prior_copy:
+        assert not worker.take_failed_load_blocks()
+        assert not worker.get_finished_loading()
+        stream.events[0].ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_load_blocks() == set(
+        range(4, 12) if prior_copy else range(8)
+    )
+
+
+def test_real_ssd_attach_rejects_layerwise_and_overlap(attached):
+    from maru_vllm.connector import _check_node_modes
+
+    handler = SimpleNamespace(_cpu=attached.client)
+    for knob in ("maru_use_layerwise", "maru_overlap_load_with_compute"):
+        with pytest.raises(ValueError, match="SSD nodes do not support"):
+            _check_node_modes(handler, {knob: True})
+    _check_node_modes(handler, {})
+
+
+@pytest.mark.parametrize(
+    "attached",
+    [
+        {
+            "size": 128 * SSD_PAGE,
+            "staging_size": 32 * SSD_PAGE,
+            "staging_max_bytes": 32 * SSD_PAGE,
+            "io_threads": 1,
+        }
+    ],
+    indirect=True,
+)
+def test_ssd_async_connector_load_hits_all_stored_keys(attached, monkeypatch):
+    a = attached
+    worker, stream, _, _ = async_loader(monkeypatch, pipeline=None)
+    worker._handler = a.handler
+    assert worker._handler.ssd_staging_pages == 32
+    assert worker._load_read_depth == 2 and worker._handler.ssd_max_frame_items == 4
+    meta = async_meta("warm", chunks=16)
+    keys = worker._slice_chunk_keys(meta)
+    values = [bytes([i]) * SSD_PAGE for i in range(16)]
+    for key, value in zip(keys, values, strict=True):
+        a.store(key, value)
+    assert a.client.batch_exists(keys) == [True] * 16
+
+    copied = []
+
+    def copy(layers, entries, attn, stream, wait):
+        assert not wait
+        copied.extend(bytes(info.view) for info in entries[0][3])
+        return set()
+
+    worker._load_packed = copy
+    worker._num_layers = 1
+    worker._kv_caches = {LAYER_NAMES[0]: SimpleNamespace(device=torch.device("cuda"))}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    post = Mock(wraps=a.reader.transport.post)
+    monkeypatch.setattr(a.reader.transport, "post", post)
+    with ThreadPoolExecutor(1) as worker._async_load_executor:
+        worker.start_load_kv(
+            forward_of(sentinel_kv()), MaruConnectorMetadata(requests=[meta])
+        )
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"warm"}
+    assert not worker.take_failed_load_blocks()
+    assert copied == values and worker._loaded_request_keys["warm"][1] == set(keys)
+    assert [len(c.args[0]) for c in post.call_args_list] == [4] * 4
+
+
+def test_ssd_chunk_batches_leave_room_for_a_copying_batch(monkeypatch):
+    """Two READs in flight and one batch copying fit in staging, so a load
+    longer than staging never finds its own slots taken."""
+    worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=8)
+    monkeypatch.setattr(connector_module, "_LOAD_PIPELINE_CHUNKS", 8)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2.0
+    handler.ssd_staging_pages = 8
+    handler.get_chunk_size.return_value = 4096
+    # Copies end before the next READ is answered, as on a GPU
+    monkeypatch.setattr(Copies, "query", lambda self: True)
+    (meta,) = submit(worker, "r1", chunks=16)
+    run(worker, meta)
+    assert [len(f.reads) for f in fetches] == [2] * 8
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert not worker.take_failed_load_blocks()
+    assert released(worker) == reads
+
+
+def test_ssd_capacity_loss_recomputes_from_unanswered_batch(monkeypatch):
+    worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=2)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2
+    handler.ssd_max_frame_items = 4
+    handler.get_chunk_size.return_value = 4096
+    handler.retrieve_capacity.side_effect = lambda n, *, offthread: (
+        0 if len(fetches) == 2 else n
+    )
+    (meta,) = submit(worker, "r1", chunks=6)
+    run(worker, meta)
+    assert len(fetches) == 2 and "cancel f1" in log
+    (copy,) = stream.events
+    assert not copy.ended
+    assert not worker.get_finished_loading() and not worker.take_failed_load_blocks()
+    copy.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_load_blocks() == set(range(4, 12))
+
+
+@pytest.mark.parametrize("stall", ["read", "event"])
+def test_ssd_loader_never_waits_for_same_load_event_or_other_read(monkeypatch, stall):
+    """r1's copies keep four of six slots. r2's second batch finds no slot
+    and misses at once: no wait for a READ (r1's or its own) or a copy."""
+    worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=6)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2.0
+    handler.get_chunk_size.return_value = 4096
+    start = handler.start_retrieve.side_effect
+
+    def retrieve(keys, **kwargs):
+        assert kwargs == {"offthread": True}
+        fetch = start(keys, **kwargs)
+        # r2's first READ stays unanswered, or is answered and copying.
+        fetch.answered = stall == "event" and len(fetches) == 3
+        return fetch
+
+    handler.start_retrieve.side_effect = retrieve
+    r1, r2 = submit(worker, "r1", "r2", chunks=4)
+    run(worker, r1)
+    # r1 takes its own READs, so no READ of r1 is left in flight for r2.
+    assert log == ["read 0", "read 2", "wait f0", "copy r1", "wait f1", "copy r1"]
+    assert not worker._node_reads
+    mark = len(log)
+    run(worker, r2)
+    first = "cancel f2" if stall == "read" else "copy r2"
+    assert log[mark:] == ["read 4", first]
+    assert not any(event.ended for event in stream.events)
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1", "r2"}
+    missed = range(8) if stall == "read" else range(4, 8)
+    assert worker.take_failed_load_blocks() == set(missed)
+    assert released(worker) == (reads[:4] if stall == "read" else reads)
+
+
+def test_ssd_sync_capacity_loss_recomputes_only_the_uncopied_range(monkeypatch):
+    worker, _, log, _ = async_loader(monkeypatch)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2
+    handler.get_chunk_size.return_value = 4096
+    handler.retrieve_capacity.side_effect = [2, 0]
+    handler.release_retrieved.side_effect = None
+    handler.batch_retrieve.side_effect = lambda keys, **kwargs: [lease(k) for k in keys]
+    meta = dataclasses.replace(
+        async_meta("r1", chunks=6),
+        async_load=False,
+        load_start_token=CHUNK,
+        load_end_token=5 * CHUNK,
+    )
+    worker.start_load_kv(
+        forward_of(sentinel_kv()), MaruConnectorMetadata(requests=[meta])
+    )
+    assert log.count("copy r1") == 1
+    assert handler.batch_retrieve.call_count == 1
+    assert worker.take_failed_load_blocks() == set(range(6, 10))
+
+
+def test_ssd_write_behind_skips_gather_after_alloc_refusal(monkeypatch):
+    worker, kernel, _, published = wait_worker(monkeypatch)
+    worker._handler.ssd_load_timeout = 2.0
+    gather = MagicMock()
+    kernel[0].multi_layer_kv_transfer = gather
+    worker._store_packed_slabs_write_behind(kernel, behind_meta("r1", tokens=8))
+    drain_behind(worker)
+    worker._handler.alloc.assert_called_once()
+    assert not worker._handler.alloc.call_args.kwargs
+    gather.assert_not_called()
+    assert not published and worker._credit_wait_bytes == 0
+    assert worker.get_finished_saving({"r1"}) == {"r1"}
+    worker.shutdown()
+
+
+@pytest.mark.parametrize("offthread", [False, True])
+def test_node_layerwise_miss_recomputes_blocks(offthread):
+    worker = pinning_worker()
+    worker._use_layerwise = True
+    worker._handler.ssd_load_timeout = None
+    worker._handler.get_chunk_size.return_value = 1024
+    worker._handler.batch_retrieve.side_effect = lambda keys, **kw: [None] * len(keys)
+    meta = external_meta(offthread, layerwise_load=True)
+    dst = sentinel_kv()
+    if offthread:
+        layers = [
+            (name, layer, i)
+            for i, (name, layer) in enumerate(zip(LAYER_NAMES, dst, strict=True))
+        ]
+        worker._async_load_job(meta, layers, torch.device("cpu"))
+    else:
+        worker.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[1:])
+
+
+@pytest.mark.parametrize(
+    "offthread,missing", [(False, True), (True, True), (True, False)]
+)
+def test_ssd_group_offthread_and_copy_boundaries(monkeypatch, offthread, missing):
+    worker = pinning_worker()
+    handler = worker._handler
+    handler.ssd_load_timeout = 5
+    handler.ssd_staging_pages = 2
+    meta = dataclasses.replace(
+        group_meta(async_load=offthread),
+        group_block_ids=[[1, 2, 3], [4, 5, 6]],
+        load_start_token=BLOCK,
+        load_end_token=2 * BLOCK,
+    )
+    group = SimpleNamespace(object_bytes=lambda tokens: 512)
+    cache = SimpleNamespace(group=group)
+    monkeypatch.setattr(
+        worker, "_group_load_plan", lambda _: (1, [(cache, 0, None)] * 2, ["a", "b"])
+    )
+    monkeypatch.setattr(worker, "_slice_chunk_keys", lambda _: ["a"])
+    place = MagicMock()
+    monkeypatch.setattr(worker, "_place_group_objects", place)
+    handler.retrieve_capacity.return_value = 1
+    handler.batch_retrieve.side_effect = lambda keys, **kw: [
+        None if missing and keys == ["b"] else lease(keys[0])
+    ]
+    stream = LoaderStream([])
+    stream.synchronize = Mock(wraps=stream.synchronize)
+    if offthread:
+        worker._inflight_async_load_req_ids.add(meta.req_id)
+    result = worker._load_group_leased(
+        meta, torch.device("cpu"), stream, offthread=offthread
+    )
+    assert result == (None if missing else (1, 2))
+    assert place.call_count == (1 if missing else 2)
+    assert stream.synchronize.call_count == (0 if offthread else place.call_count)
+    assert handler.batch_retrieve.call_count == 2
+    for call in handler.batch_retrieve.call_args_list:
+        assert call.kwargs == {"offthread": offthread}
+    if offthread:
+        assert len(stream.events) == place.call_count
+        assert not worker.get_finished_loading()
+        assert not worker.take_failed_recv_req_ids({meta.req_id})
+        for event in stream.events:
+            event.ended = True
+        assert worker.get_finished_loading() == {meta.req_id}
+        assert worker.take_failed_recv_req_ids({meta.req_id}) == (
+            {meta.req_id} if missing else set()
+        )
+    else:
+        assert not stream.events
+    assert worker.take_failed_load_blocks() == (
+        {2, 5} if missing and not offthread else set()
+    )
+
+
+def ssd_group_loader(monkeypatch):
+    worker, stream, log, reads = async_loader(monkeypatch, slots=64)
+    handler = worker._handler
+    handler.ssd_staging_pages = 64
+    handler.ssd_load_timeout = 30
+    cache = SimpleNamespace(group=SimpleNamespace(object_bytes=lambda tokens: 4096))
+    monkeypatch.setattr(worker, "_place_group_objects", Mock())
+
+    def load(req_id, count, *, progress):
+        meta = dataclasses.replace(group_meta(async_load=True), req_id=req_id)
+        keys = [f"{req_id}-{i}" for i in range(count)]
+        plan = [(cache, i, None) for i in range(count)]
+        monkeypatch.setattr(worker, "_group_load_plan", lambda _: (1, plan, keys))
+
+        def retrieve(batch, **options):
+            if progress and stream.events:
+                stream.events[-1].ended = True
+            infos = [lease(key) for key in batch]
+            reads.extend(infos)
+            return infos
+
+        handler.batch_retrieve.side_effect = retrieve
+        return worker._load_group_leased(meta, torch.device("cpu"), stream, True)
+
+    return worker, stream, log, reads, load
+
+
+@pytest.mark.parametrize("progress", [False, True], ids=["stalled", "completed"])
+def test_ssd_group_batches_overlap_without_waiting(monkeypatch, caplog, progress):
+    worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
+    with caplog.at_level("WARNING", logger="maru_vllm.connector"):
+        result = load("r1", 129, progress=progress)
+    batches = [len(c.args[0]) for c in worker._handler.batch_retrieve.call_args_list]
+    if progress:
+        assert result == (1, 129)
+        assert batches == [32] * 4 + [1]
+    else:
+        assert result is None
+        assert batches == [32, 32]
+        assert "no staging slot free" in caplog.text
+        assert not released(worker)
+    assert not worker.get_finished_loading()
+    assert not worker.take_failed_recv_req_ids({"r1"})
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_recv_req_ids({"r1"}) == (set() if progress else {"r1"})
+    assert released(worker) == reads
+    assert not any(entry.startswith("wait ") for entry in log)
+
+
+def test_ssd_group_reclaims_previous_request_before_read(monkeypatch):
+    worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
+    assert load("r1", 64, progress=False) == (1, 64)
+    assert worker._handler.retrieve_capacity() == 0
+    for event in stream.events:
+        event.ended = True
+    assert load("r2", 129, progress=True) == (1, 129)
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1", "r2"}
+    assert not worker.take_failed_recv_req_ids({"r1", "r2"})
+    assert released(worker) == reads
+    assert not any(entry.startswith("wait ") for entry in log)
+
+
+@pytest.mark.parametrize("depth, batches", [(3, [21, 3]), (65, [1] * 24)])
+def test_ssd_group_batch_size_uses_read_depth(monkeypatch, depth, batches):
+    worker, stream, _, reads, load = ssd_group_loader(monkeypatch)
+    worker._load_read_depth = depth
+    assert load("r1", 24, progress=True) == (1, 24)
+    assert [
+        len(c.args[0]) for c in worker._handler.batch_retrieve.call_args_list
+    ] == batches
+    stream.events[-1].ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert released(worker) == reads

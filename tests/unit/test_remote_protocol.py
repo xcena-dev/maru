@@ -82,10 +82,9 @@ def _write_done(end: TransferEnd = TransferEnd.DONE) -> RemoteWriteDoneRequest:
 
 
 def test_codes_are_unique_and_below_the_response_bit():
-    assert len(set(CODES)) == len(CODES) == len(RemoteMessageType) == 9
+    assert len(set(CODES)) == len(CODES) == len(RemoteMessageType) == 12
     assert all(code & RESPONSE_BIT == 0 for code in CODES)
-    # reserved (DROP, STAGE, UNSTAGE): never reused
-    assert not {0x13, 0x18, 0x19} & set(CODES)
+    assert 0x13 not in CODES
     assert RemoteMessageType.FENCE_DOMAIN == 0x14
 
 

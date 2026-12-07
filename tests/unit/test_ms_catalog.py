@@ -464,3 +464,19 @@ class TestUnpin:
         assert a.retire((k, loc)).items[0].cause == KeptCause.PINNED
         w.unpin(pins[1])
         assert results(a.retire((k, loc))) == ["RETIRED"]
+
+
+@pytest.mark.parametrize("op", ["commit", "retire"])
+def test_ssd_location_rejects_whole_batch(env, op):
+    _, _, wire = env
+    node = open_node(wire, "a")
+    worker = FakeWorker(wire, node)
+    assert worker.open().status == Status.OK
+    k = key("ordinary")
+    dram = node.loc(node.dram(), 0)
+    if op == "retire":
+        assert results(node.commit((k, dram))) == ["ADDED"]
+    ssd = node.loc("ssd:a:/pool.data", 0)
+    response = getattr(node, op)((k, dram), (key("ssd"), ssd))
+    assert response.status == Status.REJECTED and not response.items
+    assert results(worker.lookup(k)) == ["HIT" if op == "retire" else "MISS"]

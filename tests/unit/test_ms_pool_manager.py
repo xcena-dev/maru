@@ -524,6 +524,66 @@ class TestServiceTransitions:
         )
 
 
+SSD = "ssd:n:/pool"
+
+
+def ssd_pool(pages: int = 4) -> PoolInfo:
+    return dataclasses.replace(
+        dram(SSD, pages), kind=PoolKind.SSD, path="/pool", device_id="file"
+    )
+
+
+class TestServiceIoPools:
+    def test_enable_pool_allows_service_io(self):
+        pm = PoolManager(budgets(), PS)
+        pm.add_pool(ssd_pool(), creditable=False, tier="ssd")
+        pm.set_epoch_seq(1)
+        assert pm.credit("w", PS) == [] and not pm.creditable(SSD)
+        pm.enable_pool(SSD)
+        (credit,) = pm.credit("w", PS)
+        assert pm.creditable(SSD)
+        assert (credit.pool_id, credit.kind) == (SSD, PoolKind.SSD)
+        pm.check()
+
+    def test_adopted_ssd_gives_credit_after_quarantine(self):
+        pm = PoolManager(budgets(), PS)
+        pm.add_pool(
+            ssd_pool(), creditable=False, state=PageState.QUARANTINED, tier="ssd"
+        )
+        pm.quarantine_pool(SSD)
+        pm.set_epoch_seq(2)
+        listed = Location(SSD, "a1", make_generation(1, 0), PS, 9, PoolKind.SSD)
+        (ref,) = pm.recovered(SSD, [(Key("ns", "k"), listed)])
+        assert pm.credit("w", PS) == [] and pm.credit_room("w") == 0
+        assert pm.end_pool_quarantine(SSD, creditable=True) == 3
+        credits = pm.credit("w", 4 * PS)
+        assert sorted(c.offset for c in credits) == [0, 2 * PS, 3 * PS]
+        assert {c.kind for c in credits} == {PoolKind.SSD}
+        assert pm.page(ref).state == PageState.READY
+        pm.check()
+
+    def test_transfer_counts_as_write_pending(self):
+        pm = PoolManager(budgets(commit_pending_max_bytes=2 * PS), PS)
+        pm.add_pool(ssd_pool(), tier="ssd")
+        pm.set_epoch_seq(1)
+        refs = []
+        for i, credit in enumerate(pm.credit("w", 2 * PS)):
+            key = Key("ns", f"k{i}")
+            with pm.io_lock:
+                ref = pm.check_ssd_slot("w", credit, key, write=True)
+                pm.acquire_io(ref, dataclasses.replace(credit, length=9), key)
+            refs.append(ref)
+            if i == 0:
+                assert len(pm.credit("x", PS)) == 1
+        assert pm.bytes_in(PageState.TRANSFER) == 2 * PS
+        assert not pm.bytes_in(PageState.PENDING)
+        assert pm.credit("x", PS) == [] and pm.credit_room("x") == 0
+        assert pm.credit_short["pending"] == 1
+        pm.finish_io(refs[0], write=True, success=False)
+        assert len(pm.credit("x", PS)) == 1
+        pm.check()
+
+
 class LedgerMachine(RuleBasedStateMachine):
     """Every transition in any order the service could ask for."""
 

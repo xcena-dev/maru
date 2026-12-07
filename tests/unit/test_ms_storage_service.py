@@ -1122,6 +1122,42 @@ def test_whole_request_rejected_commit_frees_the_pages(fake, raw):
     node.pools.check()
 
 
+def test_dram_commit_apply_error_rejects_only_the_write(raw, monkeypatch):
+    node, worker = raw
+
+    def fail(*args):
+        raise RuntimeError("cannot apply outcome")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(node.manager, "_apply_outcome", fail)
+        answer = worker.write_done(worker.credit(PAGE).credits, ["first"])
+    assert answer.items[0].result == ItemResult.REJECTED
+    assert node.manager.ended is None
+    assert node.pools.bytes_in(PageState.PENDING) == PAGE
+    assert (
+        worker.write_done(worker.credit(PAGE).credits, ["next"]).items[0].result
+        == ItemResult.ADDED
+    )
+
+
+def test_dram_write_done_stays_queued_on_stop(raw, monkeypatch):
+    node, worker = raw
+    store = node.manager
+    commit = store.commit_written
+    queued = []
+
+    def during_stop(*args):
+        with store._cv, monkeypatch.context() as patch:
+            patch.setattr(store, "_stopping", True)
+            commit(*args)
+            queued.append(len(store._tickets))
+
+    monkeypatch.setattr(store, "commit_written", during_stop)
+    reply = worker.write_done(worker.credit(PAGE).credits, ["key"])
+    assert queued == [1]
+    assert reply.items[0].result == ItemResult.ADDED
+
+
 @pytest.mark.parametrize("wrong_count", [False, True])
 def test_unknown_commit_results_end_the_run(fake, raw, wrong_count):
     node, worker = raw

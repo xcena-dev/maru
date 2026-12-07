@@ -42,6 +42,9 @@ HINT_CAPABILITY = "hint_v1"
 # RDMA; it is a memory node
 REMOTE_CAPABILITY = "remote_v1"
 MEMORY_CAPABILITY = "memory_v1"
+SSD_CAPABILITY = "ssd_v1"
+SSD_REMOTE_CAPABILITY = "ssd_remote_v1"
+SSD_STAGE_CAPABILITY = "ssd_stage_v1"
 WORKER_RDMA_CAPABILITY = "worker_rdma_v1"
 # Items in one multi-storage request
 MAX_BATCH = MAX_STORAGE_BATCH
@@ -73,6 +76,7 @@ class PoolKind(StrEnum):
 
     DRAM = "dram"
     CXL = "cxl"
+    SSD = "ssd"
 
     @classmethod
     def _missing_(cls, value):
@@ -92,11 +96,17 @@ class KindTraits:
     remote_rank: int
     run_scoped: bool
     rm_region: bool
+    service_io: bool = False
+
+    @property
+    def gives_credit(self) -> bool:
+        return self.mappable or self.service_io
 
 
 POOL_KINDS = {
     PoolKind.DRAM: KindTraits(True, 0, 2, True, False),
     PoolKind.CXL: KindTraits(True, 1, 2, False, True),
+    PoolKind.SSD: KindTraits(False, 3, 4, False, False, True),
 }
 
 
@@ -247,6 +257,7 @@ class PoolInfo:
     device_id: str | None = None
     # CXL only; fields that do not apply to a pool are None
     visibility: Visibility | None = None
+    path: str | None = None
 
 
 @dataclass(frozen=True)
@@ -311,6 +322,29 @@ class RemotePool:
 
 
 @dataclass
+class StagePeer:
+    staging: RemotePool
+    ssd_pool_id: str
+    ssd_registration: int
+    max_frame_items: int
+
+    def valid(self, page):
+        pool = self.staging
+        return (
+            page > 0
+            and bool(self.ssd_pool_id)
+            and self.ssd_registration > 0
+            and 0 < self.max_frame_items <= MAX_BATCH
+            and bool(pool.pool_id)
+            and pool.kind == PoolKind.DRAM
+            and pool.base > 0
+            and pool.pool_registration > 0
+            and pool.capacity >= self.max_frame_items * page
+            and pool.capacity % page == 0
+        )
+
+
+@dataclass
 class ReadPeer:
     """Read registrations of one memory node connection."""
 
@@ -322,6 +356,7 @@ class ReadPeer:
     boot: str
     conn_gen: int
     generation_known: bool = False
+    stage: StagePeer | None = None
 
 
 @dataclass(frozen=True)

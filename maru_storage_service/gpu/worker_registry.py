@@ -212,6 +212,8 @@ class WorkerRegistry:
     def connection_lost(self, rec: WorkerRecord, conn: WorkerEndpoint) -> None:
         """The UDS closed; the credit stays until the process exits. A probe
         is forgotten."""
+        if getattr(conn, "staging", None):
+            conn.staging.retire()
         with self._lock:
             if rec.role == SessionRole.PROBE:
                 self._forget_probe(rec, conn)
@@ -224,11 +226,17 @@ class WorkerRegistry:
         self, rec: WorkerRecord, conn=None, staging_released=False
     ) -> DetachResponse:
         with self._lock:
+            if conn is not None and rec.conn is not conn:
+                return DetachResponse(
+                    status=Status.REJECTED, error="connection replaced"
+                )
             if rec.role == SessionRole.PROBE:
-                self._forget_probe(rec, None)
+                self._forget_probe(rec, conn)
                 return DetachResponse(status=Status.OK)
             rec.detached = True
             held = self._pools.held_bytes(rec.incarnation)
+        if getattr(conn, "staging", None):
+            conn.staging.retire()
         if held:
             logger.warning(
                 "worker %s detached holding %d bytes of credit; they wait for its exit",
@@ -298,7 +306,8 @@ class WorkerRegistry:
             watch = self._processes.get(key)
             if watch is None:
                 return set()
-            incarnations = watch.incarnations.intersection(self._workers)
+            # The pidfd also covers incarnations forgotten after clean DETACH.
+            incarnations = watch.incarnations.copy()
         reported = {inc for inc in incarnations if self._worker_exited(inc, key)}
         with self._lock:
             self._processes.pop(key, None)
@@ -320,6 +329,8 @@ class WorkerRegistry:
             conn, rec.conn = rec.conn, None
             refs = self._pools.quarantine_holder(incarnation)
         if conn is not None:
+            if getattr(conn, "staging", None):
+                conn.staging.retire()
             conn.close()
         logger.info(
             "worker %s (pid %d) ended: %d credited pages quarantined for %.1f s",

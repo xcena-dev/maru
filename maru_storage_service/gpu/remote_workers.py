@@ -21,9 +21,12 @@ class RemoteWorker(WorkerRecord):
 
 
 class RemoteWorkers(WorkerRegistry):
-    def __init__(self, *, staging_limit, on_terminal, node_id, **kwargs):
+    def __init__(
+        self, *, staging_limit, on_terminal, node_id, on_reader_exit=None, **kwargs
+    ):
         super().__init__(**kwargs)
         self._staging_limit = staging_limit
+        self._on_reader_exit = on_reader_exit
         self._on_terminal = on_terminal
         self._node_id = node_id
         self._number = 0
@@ -146,6 +149,12 @@ class RemoteWorkers(WorkerRegistry):
             if rec.conn is conn:
                 self._terminal(rec)
                 rec.conn = None
+
+    def _worker_exited(self, incarnation, key=None):
+        exited = super()._worker_exited(incarnation, key)
+        if key is not None and self._on_reader_exit:
+            self._on_reader_exit(incarnation)
+        return exited
 
     def _mark_exited(self, rec):
         super()._mark_exited(rec)

@@ -41,6 +41,7 @@ class _WriteDone:
     finish: Callable[[list[ItemOutcome]], None]
     outcomes: list[ItemOutcome | None]
     remaining: int
+    report_unknown: bool = False
 
 
 @dataclass(eq=False)
@@ -76,6 +77,7 @@ class NodeStore:
         self.pools = pool_manager
         self.placement = placement
         self.local_pins = local_pins
+        self.ssd_staging = None
         self.metadata = metadata
         self.evict_interval_s = evict_interval_s
         self._on_end = on_end
@@ -116,7 +118,10 @@ class NodeStore:
         """Stop the threads; unresolved requests are given up."""
         with self._cv:
             self._stopping = True
+            abandoned = list(self._tickets)
+            self._tickets.clear()
             self._cv.notify_all()
+        self._abandon(abandoned)
         self._evict_wake.set()
         self.metadata.stop()
         for thread in self._threads:
@@ -145,6 +150,11 @@ class NodeStore:
     def stats(self) -> dict:
         with self._lock:
             return {
+                **(
+                    {"ssd_staging": self.ssd_staging.stats()}
+                    if self.ssd_staging
+                    else {}
+                ),
                 "ended": self._ended,
                 "pending_commits": len(self._tickets),
                 "retire_results": dict(self.retire_results),
@@ -156,12 +166,19 @@ class NodeStore:
         self,
         outcomes: list[ItemOutcome | None],
         pages: dict[int, tuple[PageRef, CommitItem]],
-        finish: Callable[[list[ItemOutcome]], None],
+        finish: Callable,
+        *,
+        report_unknown: bool = False,
     ) -> None:
         """COMMIT written PENDING pages, by item index, in the next batches;
         ``finish`` gets every item's outcome once all are known (``outcomes``
         holds those of the other items)."""
-        wd = _WriteDone(finish=finish, outcomes=list(outcomes), remaining=len(pages))
+        wd = _WriteDone(
+            finish=finish,
+            outcomes=list(outcomes),
+            remaining=len(pages),
+            report_unknown=report_unknown,
+        )
         tickets = [
             _Ticket(ref=ref, item=item, write_done=wd, index=i)
             for i, (ref, item) in pages.items()
@@ -170,14 +187,20 @@ class NodeStore:
             self._finish_write_done(wd)
             return
         with self._cv:
-            self._tickets.extend(tickets)
-            self._cv.notify_all()
+            if not report_unknown or (not self._stopping and self._ended is None):
+                self._tickets.extend(tickets)
+                self._cv.notify_all()
+                return
+        self._finish_write_done(wd)
 
     def _finish_write_done(self, wd: _WriteDone) -> None:
-        items = [o for o in wd.outcomes if o is not None]
-        assert len(items) == len(wd.outcomes)  # every item has its outcome
+        unknown = None in wd.outcomes
+        assert wd.report_unknown or not unknown
         try:
-            wd.finish(items)
+            if wd.report_unknown and (self._stopping or self._ended or unknown):
+                wd.finish(None)
+            else:
+                wd.finish(wd.outcomes)
         except Exception:
             logger.exception("finishing a WRITE_DONE failed")
 
@@ -207,13 +230,26 @@ class NodeStore:
             if self._stopping:
                 return
 
+    def _abandon(self, batch):
+        with self._cv:
+            self._tickets.extendleft(
+                t for t in reversed(batch) if not t.write_done.report_unknown
+            )
+        for ticket in batch:
+            wd = ticket.write_done
+            if wd.report_unknown:
+                with self._lock:
+                    wd.remaining -= 1
+                    finished = wd.remaining == 0
+                if finished:
+                    self._finish_write_done(wd)
+
     def _commit_batch(self, batch: list[_Ticket]) -> None:
         try:
             response = self.metadata.commit([t.item for t in batch])
         except (EpochChanged, ServerStopped) as e:
             # Not sent again: the run is over
-            with self._cv:
-                self._tickets.extendleft(reversed(batch))
+            self._abandon(batch)
             if isinstance(e, EpochChanged):
                 self.end_run(f"MaruServer no longer knows the session ({e})")
             return
@@ -224,7 +260,11 @@ class NodeStore:
         except Exception:
             logger.exception("COMMIT failed; the pages stay PENDING")
             with self._cv:
-                self._tickets.extendleft(reversed(batch))
+                retry = not self._stopping and not self._ended
+                if retry:
+                    self._tickets.extendleft(reversed(batch))
+            if not retry:
+                self._abandon(batch)
             time.sleep(0.1)
             return
         self._apply_commit(batch, response)
@@ -248,12 +288,19 @@ class NodeStore:
         finished = []
         for ticket, outcome in zip(batch, outcomes, strict=True):
             try:
-                answer, freshly_added = self._apply_outcome(ticket, outcome)
-                added = added or freshly_added
+                if ticket.write_done.report_unknown and (self._stopping or self._ended):
+                    answer = None
+                else:
+                    answer, freshly_added = self._apply_outcome(ticket, outcome)
+                    added = added or freshly_added
             except Exception:
                 logger.exception("applying the COMMIT result of %s failed", ticket.ref)
-                answer = ItemOutcome(ItemResult.REJECTED)
+                answer = None
+                if ticket.write_done.report_unknown:
+                    self.end_run("could not apply COMMIT result")
             wd = ticket.write_done
+            if answer is None and not wd.report_unknown:
+                answer = ItemOutcome(ItemResult.REJECTED)
             with self._lock:
                 wd.outcomes[ticket.index] = answer
                 wd.remaining -= 1
@@ -277,7 +324,7 @@ class NodeStore:
         # Unknown whether the location is in the Catalog: the page stays
         # PENDING and goes with the run
         self.end_run(f"COMMIT of page {ticket.ref} answered {result}")
-        return ItemOutcome(ItemResult.REJECTED), False
+        return None, False
 
     def _evict_loop(self) -> None:
         while True:

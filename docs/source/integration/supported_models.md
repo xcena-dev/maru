@@ -28,7 +28,7 @@ Pipeline parallelism and decode or prefill context parallelism are refused at st
 
 ## Storage backends
 
-The directly mapped `cxl` backend and local `dram` or `local_cxl` on the node backend (selected by `maru_node`) use the connector's mapped-pool transfer modes. Remote nodes use worker-owned registered staging and direct RDMA, and accept chunkwise storage only: layerwise format and overlapped loads are rejected. Qwen3.8-Flash-Next has run on `cxl` and on a GPU node's `dram` store, not on `local_cxl` or a remote node. The node namespace includes model and KV geometry; different TP sizes do not share node keys.
+The directly mapped `cxl` backend and local `dram` or `local_cxl` on the node backend (selected by `maru_node`) use the connector's mapped-pool transfer modes. Remote nodes use worker-owned registered staging and direct RDMA, and SSD nodes use worker staging filled by the GPU service. Both accept chunkwise storage only: layerwise format and overlapped loads are rejected. Qwen3.8-Flash-Next has run on `cxl` and on a GPU node's `dram` store, not on `local_cxl` or a remote node. The node namespace includes model and KV geometry; different TP sizes do not share node keys.
 
 TP > 1 or multiple KV groups require async loads. Requests containing multimodal inputs, LoRA adapters, cache salts or prompt embeddings are computed without Maru caching. These requests can still run in the engine. See {ref}`vllm-hybrid-models` for group and MLA format restrictions and {ref}`vllm-node-support` for store restrictions.
 

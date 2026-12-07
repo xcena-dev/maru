@@ -21,8 +21,10 @@ if TYPE_CHECKING:
 
 
 class Level(StrEnum):
-    L1 = "l1"  # workers map its pools and copy themselves
-    L2 = "l2"  # only the node moves its pages, by I/O
+    """Where a tier sits; who moves its bytes depends on the store."""
+
+    L1 = "l1"  # the node's memory: workers map its pools and copy themselves
+    L2 = "l2"  # below it: remote (workers use RDMA) or ssd (the service's I/O)
 
 
 @dataclass(frozen=True)

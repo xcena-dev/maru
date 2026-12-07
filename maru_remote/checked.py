@@ -14,8 +14,14 @@ class UncheckedTransportError(RuntimeError):
     """The transport does not guarantee registration revocation."""
 
 
-def require_checked_transport(environ: MutableMapping[str, str]) -> str:
+def require_checked_transport(
+    environ: MutableMapping[str, str], *, ordered_writes: bool = False
+) -> str:
     """Validate the transport and disable registration caching before NIXL starts."""
+    if ordered_writes:
+        ordering = environ.setdefault("UCX_IB_PCI_RELAXED_ORDERING", "no")
+        if ordering.strip().lower() != "no":
+            raise UncheckedTransportError("UCX PCI relaxed ordering must be off")
     cache = environ.get("UCX_RCACHE_ENABLE", "").strip().lower()
     if not cache:
         environ["UCX_RCACHE_ENABLE"] = "n"

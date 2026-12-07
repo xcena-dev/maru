@@ -46,6 +46,8 @@ from maru_common.remote_protocol import (
 from maru_common.storage_types import (
     MAX_BATCH,
     MEMORY_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     HintAction,
     ItemOutcome,
     ItemResult,
@@ -54,10 +56,12 @@ from maru_common.storage_types import (
 )
 from maru_handler.hints import MAX_HINT_RANGES, MemoryHints
 from maru_remote.auth import load_key
+from maru_remote.checked import require_checked_transport
 
 from ..op_ledger import LedgerEntry
 from ..ports import ServerStopped
 from ..remote_client import RemoteConnection
+from .remote_stage import StageRelay
 from .remote_workers import RemoteWorkers
 from .workers import WorkerOps
 
@@ -91,6 +95,7 @@ class RemoteControl:
             self.options["quarantine_max"],
         )
         self.origin = OpOrigin(peer_origin(run.config.node_id, run.node_epoch))
+        self.relay = None
         self.peers = []
         self.hint_actions = []
         self._wait_retry_at = 0.0
@@ -100,6 +105,7 @@ class RemoteControl:
         self.thread = None
 
     def open(self):
+        require_checked_transport(os.environ)
         run = self.run
         request = HelloRequest(
             REMOTE_WIRE_VERSION,
@@ -136,12 +142,26 @@ class RemoteControl:
             if hello.status == Status.BUSY:
                 raise MemoryNodeBusyError(reason)
             raise ConnectionError(reason)
+        stage = hello.stage
+        ssd = SSD_REMOTE_CAPABILITY in hello.capabilities
+        page = run.config.page_size
         if (
             hello.server_epoch != run.server.server_epoch
             or not hello.node_id
             or not hello.node_epoch
             or MEMORY_CAPABILITY not in hello.capabilities
-            or not hello.pools
+            or (not hello.pools and not ssd)
+            or ssd != (stage is not None)
+            or (
+                ssd
+                and (
+                    SSD_CAPABILITY not in hello.capabilities
+                    or hello.pools
+                    or not hello.agent_metadata
+                    or not hello.agent_name
+                    or not stage.valid(page)
+                )
+            )
             or not hello.boot
             or any(p.pool_registration <= 0 for p in hello.pools)
         ):
@@ -159,8 +179,14 @@ class RemoteControl:
                 hello.boot,
                 1,
                 True,
+                stage,
             )
         ]
+        if stage:
+            self.relay = StageRelay(conn, self.peers[0], page)
+            run.local.relay = self.relay
+            run.local.capabilities |= {SSD_REMOTE_CAPABILITY}
+            run.local.transfer_defaults.async_load = True
         run.server.memory_peer = (hello.node_id, hello.node_epoch)
         conn.on_close(self.lost)
         self.thread = threading.Thread(
@@ -245,6 +271,8 @@ class RemoteControl:
         self.stopping.set()
         if self.connection is not None:
             self.connection.close()
+        if self.relay is not None:
+            self.relay.close()
         if self.thread is not None:
             self.thread.join(timeout=self.options["timeout_s"] + 1)
 
@@ -260,6 +288,7 @@ class RemoteWorkerOps(WorkerOps):
                 // self.remote.staging.size,
                 node_id=run.config.node_id,
                 on_terminal=self._queue_cleanup,
+                on_reader_exit=self._reader_exit,
             ),
         )
         self._hints = MemoryHints(lambda keys: [], self._hint_send)
@@ -556,9 +585,9 @@ class RemoteWorkerOps(WorkerOps):
 
     def write_done(self, rec, decoded, reply, waiter=None):
         # COMMIT may block. The UDS reader remains available for DETACH.
-        self._control_tasks.submit(self._write_done, rec, decoded, reply)
+        self._control_tasks.submit(self._write_done, rec, decoded, reply, waiter)
 
-    def _write_done(self, rec, decoded, reply):
+    def _write_done(self, rec, decoded, reply, waiter):
         req = decoded.request
         entry = self._begin_sync(
             rec,
@@ -590,7 +619,10 @@ class RemoteWorkerOps(WorkerOps):
                     for domain, group in groups.items():
                         self._write_group(domain, group, outcomes)
         except (ConnectionError, TimeoutError):
-            pass
+            if self.remote.relay:
+                if waiter is not None:
+                    waiter.close()
+                return
         answer = WriteDoneResponse(Status.OK, items=outcomes)
         reply(self._finish_op(rec, entry, answer))
 
@@ -642,6 +674,19 @@ class RemoteWorkerOps(WorkerOps):
             if held_domain == domain:
                 del self._reserves[key]
 
+    def _reader_exit(self, incarnation):
+        if self.remote.relay:
+            self.remote.relay.reader_exit(incarnation)
+
+    def queue_control(self, conn, header, method, rec, request):
+        def run():
+            try:
+                conn.post_response(header, method(rec, request))
+            except Exception:
+                conn.close()
+
+        self._control_tasks.submit(run)
+
     def _queue_cleanup(self, rec, domains):
         self._control_tasks.submit(self._end_worker, rec, domains)
 
@@ -682,6 +727,8 @@ class RemoteWorkerOps(WorkerOps):
                 orphan_unknown=len(self.orphans.unknown),
                 orphan_watched=len(self.orphans.pending),
             )
+        if self.remote.relay:
+            result["remote_stage"] = dict(self.remote.relay.metrics)
         result["pending_exits"] = self.pending_exits()
         return result
 

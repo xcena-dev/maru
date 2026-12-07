@@ -12,7 +12,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from maru_common.remote_protocol import RemoteHintResponse
-from maru_common.storage_types import MEMORY_CAPABILITY, CloseMode, KeptCause
+from maru_common.storage_types import (
+    MEMORY_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
+    CloseMode,
+    KeptCause,
+    PoolInfo,
+    PoolKind,
+)
 
 from .. import region_extension
 from ..config import TierTraits
@@ -39,7 +47,8 @@ class MemoryNode:
     name = "memory"
     local = None
 
-    def __init__(self):
+    def __init__(self, ssd=False):
+        self.ssd = ssd
         self.parts = None
         self.ops = None
         self.run = None
@@ -56,7 +65,11 @@ class MemoryNode:
         self.remote_ops = RunOps()
 
     def capabilities(self) -> list[str]:
-        return [MEMORY_CAPABILITY]
+        return (
+            [MEMORY_CAPABILITY, SSD_CAPABILITY, SSD_REMOTE_CAPABILITY]
+            if self.ssd
+            else [MEMORY_CAPABILITY]
+        )
 
     def bind(self, run: NodeRun) -> None:
         self.run = run
@@ -173,7 +186,7 @@ class MemoryNode:
             info.capacity
             for info in (run.pools.pool_info(p) for p in run.pools.pool_ids())
         )
-        self.parts.pool_registrations = run.pool_registrations
+        self.parts.pool_registrations = dict(run.pool_registrations)
         self.ops = PeerOps(
             run.store,
             self.parts,
@@ -183,10 +196,65 @@ class MemoryNode:
             or max(run.config.page_size, capacity // 8),
             check_memory=self.check_generation,
         )
+        stage = None
+        if self.ssd:
+            from .ssd_remote import (
+                ReadLeases,
+                StagingRegions,
+                WriteStaging,
+                check_alignment,
+            )
+
+            tier = run.tier("ssd")
+            if tier.extents is None:
+                return
+            regions = run.staging_regions
+            if regions is None:
+                run.staging_regions = regions = StagingRegions(run.config)
+            check_alignment(regions, tier.file.alignment.memory)
+            registration = run.pool_registrations[tier.file.info.pool_id]
+            for label, region in (("rstage", regions.read), ("wstage", regions.write)):
+                info = PoolInfo(
+                    f"{label}:{run.config.node_id}@{run.node_epoch}",
+                    PoolKind.DRAM,
+                    run.config.node_id,
+                    run.opened.epoch_seq,
+                    len(region.mapping),
+                    regions.page,
+                )
+                self.parts.register(
+                    info,
+                    region.mapping,
+                    read=label == "rstage",
+                    write=label == "wstage",
+                )
+                self.parts.pool_registrations[info.pool_id] = registration
+            reads = ReadLeases(
+                regions,
+                tier.extents,
+                run.node_epoch,
+                registration,
+                self.parts.remote_pools()[0],
+                tier.config.options,
+            )
+            self.parts.server.reads = reads
+            self.ops.write_staging = WriteStaging(
+                regions,
+                tier.extents,
+                info.pool_id,
+                run.config,
+                enabled=rs.ssd_write_qualified and self.parts.server.write_pinned,
+            )
+            self.ops.pools = self.ops.write_staging
+            run.store.ssd_staging = regions
+            regions.metrics["writes_closed"] = int(not self.ops.write_staging.enabled)
+            stage = reads.peer
         self.remote_ops.target = self.ops
         self.ops.start()
         self.parts.server.boot = run.server.host_boot_id
-        self.parts.server.ready(run.server.server_epoch, self.parts.remote_pools())
+        self.parts.server.ready(
+            run.server.server_epoch, [] if stage else self.parts.remote_pools()
+        )
         if self.generation is not None:
             self.generation.start(run.config.region_extension.generation_poll_s)
 

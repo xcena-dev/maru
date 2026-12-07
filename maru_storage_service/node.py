@@ -11,6 +11,7 @@ from maru_common import gc_freeze
 from maru_common.storage_types import CloseMode
 
 from .config import NodeConfig
+from .drivers.ssd import SsdFile
 from .node_run import NodeRun, check_servable
 from .ownership import NodeOwnership
 from .ports import ServerStopped
@@ -47,6 +48,17 @@ class Node:
             config.node_id,
             config.socket if config.role == "gpu" else None,
         )
+        self.ssd_file = SsdFile(self._ownership)
+        self.staging_ledger = None
+        if config.role == "gpu" and config.top.store == "ssd":
+            from .gpu.ssd_staging import StagingLedger
+
+            self.staging_ledger = StagingLedger()
+        self.staging_regions = None
+        if config.role == "memory" and config.top.store == "ssd":
+            from .memory.ssd_remote import StagingRegions
+
+            self.staging_regions = StagingRegions(config)
         self.service: NodeRun | None = None
         self.runs = 0
         # Why the last run ended on its own
@@ -74,7 +86,12 @@ class Node:
             if service is None or (
                 service.wait_finished(0) and service.teardown_failed is None
             ):
-                self._ownership.close()
+                if self.ssd_file.close():
+                    if self.staging_ledger is not None:
+                        self.staging_ledger.close()
+                    if self.staging_regions is not None:
+                        self.staging_regions.close()
+                    self._ownership.close()
 
     def _run(self) -> bool:
         pause = self.pause_s
@@ -84,6 +101,9 @@ class Node:
             service = self._make_service(self.config)
             service._ownership = self._ownership
             service._owns_ownership = False
+            service.ssd_file = self.ssd_file
+            service.staging_regions = self.staging_regions
+            service.staging_ledger = self.staging_ledger
             service.later_run = self.runs > 0
             self.service = service
             self.runs += 1

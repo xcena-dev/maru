@@ -21,11 +21,13 @@ from maru_common.storage_types import (
     EPOCH_SEQ_MAX,
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     CloseMode,
     KeptCause,
     MissReason,
     OpRef,
+    PoolKind,
     PoolUsage,
     RmDomain,
     SessionRole,
@@ -82,14 +84,21 @@ class TestNodeOpen:
         node = FakeNode(wire, "n1")
         node.capabilities = [
             REMOTE_CAPABILITY,
+            SSD_CAPABILITY,
             "stage_v1",
             WORKER_RDMA_CAPABILITY,
             "finalizer_v1",
             MEMORY_CAPABILITY,
             REMOTE_CAPABILITY,
+            SSD_CAPABILITY,
         ]
         response = node.open(pid_ns=101)
-        accepted = [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, MEMORY_CAPABILITY]
+        accepted = [
+            REMOTE_CAPABILITY,
+            SSD_CAPABILITY,
+            WORKER_RDMA_CAPABILITY,
+            MEMORY_CAPABILITY,
+        ]
         assert response.status == Status.OK and response.capabilities == accepted
         assert service.registry.capabilities_of("n1") == tuple(accepted)
 
@@ -1632,3 +1641,73 @@ def test_pin_manager_keeps_departure_pins_apart():
     assert [p.pin_id for p in pins.held_by("v")] == [cxl]
     assert pins.unpin(cxl) is not None and not pins.holds("v")
     assert len(pins) == 0
+
+
+@pytest.mark.parametrize("change", ["next", "generation", "device", "boot", "path"])
+def test_ssd_restart_and_local_lookup(env, change):
+    clock, service, wire = env
+    node = FakeNode(wire, "n")
+    node.capabilities = [SSD_CAPABILITY]
+    pool = replace(
+        node.dram(),
+        kind=PoolKind.SSD,
+        pool_id="ssd:n:/pool",
+        path="/pool",
+        device_id="file",
+    )
+    assert node.open(pools=[pool]).status == Status.OK
+    k = key("local")
+    assert results(node.commit((k, node.loc(pool, 1)))) == ["ADDED"]
+    local = FakeWorker(wire, node)
+    local.open()
+    assert results(local.lookup(k)) == ["HIT"]
+    stale = replace(service.registry.known_worker(local.token), node_epoch="old")
+    assert not service.registry.can_read_ssd(
+        stale, service.catalog.pool(pool.pool_id), clock()
+    )
+    probe = FakeWorker(wire, node, role=SessionRole.PROBE)
+    probe.open()
+    assert results(probe.probe(k)) == ["HIT"]
+    other = FakeNode(wire, "other")
+    other.open()
+    foreign = FakeWorker(wire, other)
+    foreign.open()
+    assert results(foreign.lookup(k)) == ["MISS"]
+    node.restart(boot="different" if change == "boot" else None)
+    pool = replace(
+        pool,
+        pool_generation=3 if change == "generation" else 2,
+        device_id="replacement" if change == "device" else pool.device_id,
+    )
+    if change == "path":
+        pool = replace(pool, path="/other", pool_id="ssd:n:/other")
+    opened = node.open(pools=[pool])
+    assert opened.status == Status.OK
+    assert opened.adopted == ([pool] if change == "next" else [])
+    assert local.lookup(k).status == Status.EPOCH
+    local.open()
+    assert results(local.lookup(k)) == (["HIT"] if change == "next" else ["MISS"])
+
+
+@pytest.mark.parametrize("bad", ["capability", "path", "pool_id", "region", "identity"])
+def test_ssd_node_open_rejects_invalid_pool(env, bad):
+    _, _, wire = env
+    node = FakeNode(wire, "n")
+    node.capabilities = [] if bad == "capability" else [SSD_CAPABILITY]
+    pool = replace(
+        node.dram(),
+        kind=PoolKind.SSD,
+        pool_id="ssd:n:/pool",
+        path="/pool",
+        device_id="file",
+    )
+    invalid = {
+        "path": {"path": "relative"},
+        "pool_id": {"pool_id": "invalid"},
+        "region": {"region_id": 1},
+        "identity": {"device_id": ""},
+    }
+    assert (
+        node.open(pools=[replace(pool, **invalid.get(bad, {}))]).status
+        == Status.REJECTED
+    )

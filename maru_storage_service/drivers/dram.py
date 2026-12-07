@@ -14,6 +14,7 @@ import os
 import re
 from dataclasses import dataclass
 
+from maru_common.memfd import F_ADD_SEALS, SIZE_SEALS
 from maru_common.storage_types import PoolDescriptor, PoolInfo, PoolKind
 
 from ..config_fields import TierConfig, TierContext, TierSpec, _bool
@@ -21,14 +22,6 @@ from ..tiers import L1Pool, L1Tier, Level, TierEnv
 from . import PoolAccess
 
 _MEMINFO = "/proc/meminfo"
-# Linux UAPI (include/uapi/linux/fcntl.h). Some Python builds omit these
-# names even on kernels supporting memfd seals. Keep the actual kernel check.
-_F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
-_SIZE_SEALS = (
-    getattr(fcntl, "F_SEAL_SHRINK", 0x0002)
-    | getattr(fcntl, "F_SEAL_GROW", 0x0004)
-    | getattr(fcntl, "F_SEAL_SEAL", 0x0001)
-)
 
 
 class DramPoolError(RuntimeError):
@@ -160,7 +153,7 @@ def create_dram_pool(
         # No holder of the fd may resize it under the others' mappings
 
         try:
-            fcntl.fcntl(fd, _F_ADD_SEALS, _SIZE_SEALS)
+            fcntl.fcntl(fd, F_ADD_SEALS, SIZE_SEALS)
         except OSError as e:
             raise DramPoolError(
                 f"cannot seal the dram pool against resizing: {e}"

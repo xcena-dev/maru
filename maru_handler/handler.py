@@ -554,6 +554,8 @@ class MaruHandler:
         route_key: str | None = None,
         wait_s: float = 0.0,
         retry_later: bool = False,
+        *,
+        offthread: bool = False,
     ) -> AllocHandle | CreditHandle:
         """Allocate a page and return a handle with a writable memoryview.
 
@@ -568,6 +570,7 @@ class MaruHandler:
                 hand (never on the engine thread); others ignore it.
             retry_later: maru_node: the caller retries a miss later, so it
                 counts as deferred, not skipped; others ignore it.
+            offthread: Allow a background store to wait briefly for the SSD staging lock.
 
         Returns:
             A backend-specific handle with a writable buffer
@@ -580,7 +583,11 @@ class MaruHandler:
             return cast(
                 "AllocHandle | CreditHandle",
                 self._cpu.alloc(
-                    size, route_key=route_key, wait_s=wait_s, retry_later=retry_later
+                    size,
+                    route_key=route_key,
+                    wait_s=wait_s,
+                    retry_later=retry_later,
+                    offthread=offthread,
                 ),
             )
         if self._config.metadata_only:
@@ -1040,7 +1047,11 @@ class MaruHandler:
     # =========================================================================
 
     def batch_retrieve(
-        self, keys: list[str], route_key: str | None = None
+        self,
+        keys: list[str],
+        route_key: str | None = None,
+        *,
+        offthread=False,
     ) -> list[MemoryInfo | ReadLease | None]:
         """Retrieve mapped views or node read buffers in batch.
 
@@ -1065,6 +1076,10 @@ class MaruHandler:
         if self._config.metadata_only:
             raise RuntimeError("A metadata-only handler cannot access stored buffers")
         if self._cpu is not None:
+            if self.ssd_load_timeout is not None:
+                return self._cpu.batch_retrieve(
+                    keys, route_key=route_key, offthread=offthread
+                )
             return self._cpu.batch_retrieve(keys, route_key=route_key)
         self._ensure_connected()
         t0 = time.monotonic()
@@ -1780,24 +1795,58 @@ class MaruHandler:
             len(response.allocations),
         )
 
-    def retrieve_capacity(self, wanted: int | None = None) -> int | None:
+    def retrieve_capacity(
+        self, wanted: int | None = None, *, offthread=False
+    ) -> int | None:
         """How many keys the next ``batch_retrieve`` should ask for at most.
 
         Args:
             wanted: Keys the caller would read; a node worker reports its free staging slots (None: for all).
+            offthread: Allow a background load to wait briefly for the SSD staging lock.
 
         Returns:
             The read slots a load may use now (node direct reads), or None when retrieves are not bounded.
         """
         capacity = getattr(self._cpu, "retrieve_capacity", None)
-        return capacity(wanted) if capacity is not None else None
+        if capacity is None:
+            return None
+        if offthread:
+            return capacity(wanted, offthread=True)
+        return capacity(wanted)
 
-    def start_retrieve(self, keys: list[str], route_key: str | None = None):
+    @property
+    def ssd_staging_pages(self) -> int:
+        info = getattr(self._cpu, "attach_info", None)
+        staging = info.ssd_load_staging if info else None
+        return staging.size // info.page_size if staging else 0
+
+    @property
+    def ssd_max_frame_items(self) -> int:
+        info = getattr(self._cpu, "attach_info", None)
+        source = (info.ssd or info.remote_stage) if info else None
+        return source.max_frame_items if source else 1
+
+    @property
+    def ssd_load_timeout(self):
+        info = getattr(self._cpu, "attach_info", None)
+        if info and (staging := info.ssd_load_staging):
+            return staging.timeout_s
+        return 0.0 if getattr(self._cpu, "_ssd_drained", False) is True else None
+
+    def start_retrieve(
+        self,
+        keys: list[str],
+        route_key: str | None = None,
+        *,
+        offthread=False,
+    ):
         """Start a node retrieve; result() hands over its read ownership."""
         if self._config.metadata_only:
             raise RuntimeError("A metadata-only handler cannot access stored buffers")
         start = getattr(self._cpu, "start_retrieve", None)
         if start is not None:
+            if self.ssd_load_timeout is not None:
+                return start(keys, route_key=route_key, offthread=offthread)
             return start(keys, route_key=route_key)
         retrieved: Future = Future()
         retrieved.set_result(self.batch_retrieve(keys, route_key=route_key))

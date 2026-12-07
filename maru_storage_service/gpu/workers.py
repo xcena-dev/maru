@@ -127,17 +127,19 @@ class WorkerOps(NodeStore):
         else:
             self.orphans.on_process_exit(key)
 
+    def stats(self):
+        stats = super().stats()
+        if getattr(self, "staging_ledger", None) is not None:
+            stats.update(self.staging_ledger.stats())
+            extents = self.ssd_extents
+            stats["ssd_drain_pending"] = extents is None
+            stats["ssd_unpublished_refs"] = extents.unpublished_refs if extents else 0
+        return stats
+
     def stop(self) -> None:
         """Stop the threads; unresolved requests are given up."""
-        with self._cv:
-            self._stopping = True
-            self._cv.notify_all()
         self.workers.stop()
-        self._evict_wake.set()
-        self.metadata.stop()
-        for thread in self._threads:
-            thread.join(timeout=10.0)
-        self._threads.clear()
+        super().stop()
         self.watcher.stop()
 
     def local_pins_open(self) -> bool:
