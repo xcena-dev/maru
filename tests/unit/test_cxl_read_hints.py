@@ -96,6 +96,56 @@ def test_a_request_whose_first_key_misses_is_not_hinted(monkeypatch):
     assert plugin.messages == []  # no hint, so no end either
 
 
+def _hint_ranges(handler, plugin, keys):
+    handler.hint_read("r1", keys)
+    _drain(handler)
+    return [(r["offset"], r["length"]) for m in plugin.messages for r in m["ranges"]]
+
+
+@pytest.mark.parametrize(
+    "offset, length",
+    [
+        (GIB - (1 << 20), 1 << 21),  # ends past the region
+        (GIB, 1 << 21),  # starts at its end
+        (-(1 << 21), 1 << 21),
+        (0, -1),
+    ],
+)
+def test_a_read_hint_stops_at_a_range_outside_its_region(monkeypatch, offset, length):
+    """A plugin gets no device range that lies outside the region the
+    server's handle names (#59); the load gets no view of that key either."""
+    plugin = HintPlugin()
+    handler = _handler(monkeypatch, [plugin], metadata_only=True, read_hints=True)
+    handle = MaruHandle(region_id=7, offset=4 * GIB, length=GIB)
+    inside = LookupResult(found=True, handle=handle, kv_offset=0, kv_length=1 << 21)
+    outside = LookupResult(
+        found=True, handle=handle, kv_offset=offset, kv_length=length
+    )
+    handler._rpc.batch_lookup_kv = lambda keys: BatchLookupKVResponse(
+        entries=[inside, outside, inside]
+    )
+
+    assert _hint_ranges(handler, plugin, ["a", "b", "c"]) == [(0, 1 << 21)]
+
+
+def test_a_read_hint_is_checked_against_the_mapping_when_there_is_one(monkeypatch):
+    """A handler that maps the region checks the range as batch_retrieve
+    does: against the mapping too, not only the length the lookup's handle
+    names."""
+
+    class Mapper:
+        def get_region(self, region_id):
+            return type("Region", (), {"size": 4 << 21})() if region_id == 7 else None
+
+    plugin = HintPlugin()
+    handler = _handler(monkeypatch, [plugin], read_hints=True)
+    handler._mapper = Mapper()
+
+    # The Rpc stand-in's handle names 1 GiB; the mapping holds four ranges.
+    keys = [f"hit{i}" for i in range(6)]
+    assert _hint_ranges(handler, plugin, keys) == [(i << 21, 1 << 21) for i in range(4)]
+
+
 def test_the_worker_promotes_a_load_its_scheduler_hinted(monkeypatch):
     plugin = HintPlugin()
     handler = _handler(monkeypatch, [plugin], read_promotes=True)
