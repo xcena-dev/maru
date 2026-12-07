@@ -156,7 +156,7 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 - The RM relies on three guarantees from the plugin, specified in `allocator_plugin.h`:
   - A chunk's bytes stay valid, and go to no one else, while any fd or mapping of it exists, even after the plugin loses its connection to the backing allocator or the allocator restarts. A worker that has not unmapped yet keeps valid memory.
   - A chunk ID is never reused while the plugin's context is open, so a `release()` of a chunk granted over an ended connection never touches a chunk granted since.
-  - `allocate()`, `status()` and `max_chunks()` return within `MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS` (5 s), also when the allocator does not answer. The RM makes one call at a time per plugin, so a stuck `allocate()` would hold up the reaper's `release()` calls, and RM clients give up on a request after 10 s.
+  - `allocate()`, `status()` and `max_chunks()` return within `MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS` (5 s), also when the allocator does not answer. The RM makes one call at a time per plugin, so a stuck `allocate()` would hold up the reaper's `release()` calls, and `MaruShmClient`, which StorageService uses, waits 10 s for a reply before it sends the request once more. A chunk the allocator granted to a request the plugin gave up on must not stay charged.
 
 **Open files.** Each live chunk region, and each chunk waiting for release, keeps one open fd in the RM. At start the RM raises its soft open file limit to the hard one. It warns if that is below `max_chunks()` plus `--max-clients`; under systemd, raise `LimitNOFILE` then.
 
@@ -169,7 +169,7 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 
 **Status.** `maru-rm-ctl status` prints `allocator_plugin=PATH` and then the plugin's `status()` lines. `allocations` prints `device=plugin chunk=<id>` for each chunk region. The RM logs a warning for any `allocate()`, `status()` or `max_chunks()` call that takes longer than `MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS`.
 
-**Testing.** `maru_resource_manager/tests/memfd_allocator_plugin.cpp` is a plugin over memfd chunks, built with the tests. Its config sets the capacity, makes the release of a mapped chunk wait as a real allocator would, makes the allocator unreachable while a given file is absent, and delays `allocate()` (`delay_ms`).
+**Testing.** `maru_resource_manager/tests/memfd_allocator_plugin.cpp` is a plugin over memfd chunks, built with the tests. Its config sets the capacity, makes the release of a mapped chunk wait as a real allocator would, makes the allocator unreachable while a given file is absent, and delays `allocate()`, `status()` or `max_chunks()` (`delay_ms`, `slow`).
 
 ---
 

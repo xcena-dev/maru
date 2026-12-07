@@ -25,7 +25,10 @@ struct Grant {
 struct Plugin {
     uint64_t capacity{1};
     bool deferMappedRelease{false};
-    std::chrono::milliseconds allocateDelay{0};
+    std::chrono::milliseconds delay{0};
+    bool slowAllocate{true};
+    bool slowStatus{false};
+    bool slowMaxChunks{false};
     std::string backing;
     bool connected{false};
     uint64_t nextId{1};
@@ -54,7 +57,23 @@ int openPlugin(const char *config, void **ctx) {
             uint32_t delayMs = 0;
             const auto parsed = std::from_chars(value.data(), end, delayMs);
             if (parsed.ec != std::errc{} || parsed.ptr != end) return -EINVAL;
-            plugin->allocateDelay = std::chrono::milliseconds(delayMs);
+            plugin->delay = std::chrono::milliseconds(delayMs);
+        } else if (key == "slow") {
+            plugin->slowAllocate = plugin->slowStatus = plugin->slowMaxChunks = false;
+            for (std::string_view calls = value; !calls.empty();) {
+                const size_t plus = calls.find('+');
+                const auto call = calls.substr(0, plus);
+                calls = plus == calls.npos ? std::string_view{} : calls.substr(plus + 1);
+                if (call == "allocate") {
+                    plugin->slowAllocate = true;
+                } else if (call == "status") {
+                    plugin->slowStatus = true;
+                } else if (call == "max_chunks") {
+                    plugin->slowMaxChunks = true;
+                } else {
+                    return -EINVAL;
+                }
+            }
         } else if (key == "busy" && (value == "0" || value == "1")) {
             plugin->deferMappedRelease = value == "1";
         } else if (key == "backing" && !value.empty() && value.front() == '/') {
@@ -86,7 +105,7 @@ void collectRetired(Plugin &plugin) {
 
 int allocate(void *ctx, uint64_t size, maru_chunk *out) {
     auto &plugin = *static_cast<Plugin *>(ctx);
-    std::this_thread::sleep_for(plugin.allocateDelay);
+    if (plugin.slowAllocate) std::this_thread::sleep_for(plugin.delay);
     plugin.connected = plugin.backing.empty() || ::access(plugin.backing.c_str(), F_OK) == 0;
     if (!plugin.connected) return -EAGAIN;
     if (size == 0 || size > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return -EINVAL;
@@ -117,6 +136,7 @@ void release(void *ctx, uint64_t id) {
 
 size_t status(void *ctx, char *buf, size_t len) {
     auto &plugin = *static_cast<Plugin *>(ctx);
+    if (plugin.slowStatus) std::this_thread::sleep_for(plugin.delay);
     collectRetired(plugin);
     return std::snprintf(buf, len, "state=%s\ncapacity=%llu\nlive_chunks=%zu\nbusy_releases=%llu\n",
                          plugin.connected ? "up" : "down",
@@ -126,6 +146,7 @@ size_t status(void *ctx, char *buf, size_t len) {
 
 uint64_t maxChunks(void *ctx) {
     const auto &plugin = *static_cast<Plugin *>(ctx);
+    if (plugin.slowMaxChunks) std::this_thread::sleep_for(plugin.delay);
     return plugin.connected ? plugin.capacity : 0;
 }
 

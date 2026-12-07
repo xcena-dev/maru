@@ -13,8 +13,9 @@
  *
  * The RM makes one call at a time per context, so a plugin need not be
  * thread-safe. It calls without holding its own locks, but release(),
- * status() and max_chunks() wait while allocate() runs, and RM clients give
- * up on a request after 10 seconds. So each call that may reach the backing
+ * status() and max_chunks() wait while allocate() runs, and the client that
+ * StorageService uses (MaruShmClient) waits 10 seconds for a reply before it
+ * sends the request once more. So each call that may reach the backing
  * allocator returns within MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS, also when
  * the allocator does not answer.
  */
@@ -72,7 +73,9 @@ typedef struct maru_allocator_plugin_ops {
   /**
    * Grant one chunk of at least size bytes, connecting to the backing
    * allocator first if needed. Give up with -EAGAIN when the allocator does
-   * not answer within MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS.
+   * not answer within MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS. A chunk the
+   * allocator may have granted to a request given up must not stay charged:
+   * the plugin takes it back, for example by ending that connection.
    *
    * @return 0 with *out filled, or
    *  - -EAGAIN: nothing is ready now, or the backing allocator cannot be

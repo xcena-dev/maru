@@ -9,6 +9,7 @@ import fcntl
 import grp
 import mmap
 import os
+import re
 import resource
 import shutil
 import signal
@@ -810,15 +811,32 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.stop()
 
     def test_allocator_plugin_slow_allocate_is_logged(self):
-        self.install_test_plugin()
+        plugin = self.install_test_plugin()
         self.start(allocator_plugin_config="delay_ms=5200")
         code, output = self.ctl("status")
         self.assertEqual(code, 0, output)
         self.assertNotIn("over its 5 s limit", self.log.read_text())
         self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
         self.node_alloc(b"node-a", b"e1", 2, path=b"")
-        self.assertIn("allocate() took", self.log.read_text())
-        self.assertIn("over its 5 s limit", self.log.read_text())
+        self.assertRegex(
+            self.log.read_text(),
+            rf"allocator plugin {re.escape(str(plugin))}: allocate\(\) took "
+            r"[0-9.]+ s, over its 5 s limit",
+        )
+        self.stop()
+
+    def test_allocator_plugin_slow_status_and_max_chunks_are_logged(self):
+        plugin = self.install_test_plugin()
+        self.start(allocator_plugin_config="delay_ms=5200,slow=status+max_chunks")
+        prefix = f"allocator plugin {plugin}: "
+        self.assertIn(prefix + "max_chunks() took", self.log.read_text())
+        self.assertNotIn(prefix + "status() took", self.log.read_text())
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertIn(prefix + "status() took", self.log.read_text())
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc(b"node-a", b"e1", 2, path=b"")
+        self.assertNotIn(prefix + "allocate() took", self.log.read_text())
         self.stop()
 
     def test_allocator_plugin_hold_and_delayed_release(self):
