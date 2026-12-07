@@ -46,7 +46,7 @@ python -m tests.e2e.kv.run \
     --case 'qwen3-0.6b/dram/tp1' --gpus 0 --out /tmp/kv-verify
 ```
 
-`tests/e2e/kv/cases/` has one case file per model, and `--list` prints the case names. `site.yaml` holds the settings of the machine. `cxl` and `local_cxl` need `dax_path` and a running MaruResourceManager (`rm_address`, default `127.0.0.1:9850`); a `remote` store needs `rdma_addr`, the address of the RDMA NIC its memory node listens on, and `key_file`:
+`site.yaml` holds the settings of the machine. `cxl` and `local_cxl` need `dax_path` and a running MaruResourceManager (`rm_address`, default `127.0.0.1:9850`); a `remote` store needs `rdma_addr`, the address of the RDMA NIC its memory node listens on, and `key_file`:
 
 ```yaml
 site:
@@ -55,7 +55,24 @@ site:
   key_file: /path/to/maru.key
 ```
 
-Each case ends in PASS, FAIL, KNOWN or SETUP. `<out>/summary.md` lists them, and `<out>/<case>/` keeps `result.json`, `analysis.txt` and the process logs. To check another model, add a case file with its `model`, the vLLM flags it needs and node page sizes; the [README](https://github.com/xcena-dev/maru/blob/main/tests/e2e/kv/README.md) describes every field.
+Each case ends in PASS, FAIL, KNOWN or SETUP. `<out>/summary.md` lists them, and `<out>/<case>/` keeps `result.json`, `analysis.txt` and the process logs.
+
+`tests/e2e/kv/cases/` has one case file per model, and `--list` prints the case names. The harness passes a case's vLLM flags (`vllm_args`) and Maru settings (`kv_extra`, `gpu_storage`, `memory_storage`) through unread. `matrix` expands a case into one per store and TP size, named `<name>/<store>/tp<tp>`, and `cells` sets fields for the ones that match a pattern. This is `qwen3.yaml`, shortened:
+
+```yaml
+cases:
+  - name: qwen3-0.6b
+    model: Qwen/Qwen3-0.6B
+    batch_invariant: true
+    vllm_args: ["--max-model-len", "8192", "--gpu-memory-utilization", "0.85", "--max-num-seqs", "4"]
+    kv_extra: {maru_async_load: true}
+    matrix: {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1, 2]}
+    cells:
+      "*/tp1": {gpu_storage: {page_size: 32MiB}, memory_storage: {page_size: 32MiB}}
+      "*/tp2": {gpu_storage: {page_size: 16MiB}, memory_storage: {page_size: 16MiB}}
+```
+
+`batch_invariant: true` compares the output tokens too; set it only for a model whose every attention layer vLLM's batch invariant mode supports. `extends: <name>` starts a case from another one to change one setting, as the DeepSeek-V4.1-Flash variants in `deepseek_v4.yaml` do. To check another model, add a case file like this one; the [README](https://github.com/xcena-dev/maru/blob/main/tests/e2e/kv/README.md) describes every field.
 
 ## Reporting results
 
