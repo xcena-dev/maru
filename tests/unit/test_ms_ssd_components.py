@@ -1116,6 +1116,7 @@ def test_caps_count_items_and_page_bytes_across_old_connections(
 
 
 def test_hidden_cgroup_uses_memavailable(tmp_path, monkeypatch, caplog):
+    caplog.set_level("WARNING", logger="maru_storage_service.gpu.ssd_staging")
     pid, pm, ledger = os.getpid(), manager(), StagingLedger()
     owner = Owner("w", pid, process_start_time(pid))
     proc = tmp_path / "proc/self/cgroup"
@@ -1288,6 +1289,9 @@ class HeldLock:
 
     def _is_owned(self):
         return self._lock._is_owned()
+
+    def locked(self):  # read by threading.Condition from Python 3.14
+        return self._lock.locked()
 
     def _release_save(self):
         if threading.current_thread().name.startswith("ssd-io-"):
@@ -1573,6 +1577,7 @@ def test_stalled_write_stops_credit(service_ops, monkeypatch):
 
 
 def test_append_failure_keeps_refs_and_logs(service_ops, monkeypatch, caplog):
+    caplog.set_level("WARNING", logger="maru_storage_service.gpu.ssd_ops")
     svc, st = service_ops
 
     def append_failed(jobs, *, write, publishing):

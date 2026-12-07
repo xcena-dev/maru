@@ -5074,7 +5074,8 @@ def test_ssd_group_batches_overlap_without_waiting(
     monkeypatch, caplog, count, progress
 ):
     worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
-    result = load("r1", count, progress=progress)
+    with caplog.at_level("WARNING", logger="maru_vllm.connector"):
+        result = load("r1", count, progress=progress)
     batches = [len(c.args[0]) for c in worker._handler.batch_retrieve.call_args_list]
     if progress:
         assert result == (1, count)

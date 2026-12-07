@@ -721,8 +721,7 @@ def test_expired_at_send_skips_stage(attached, monkeypatch):
 
 @pytest.mark.parametrize("consumer", ["lease", "handle", "slice", "cycle"])
 def test_external_export_holds_mapping_and_budget(attached, consumer):
-    import torch
-
+    torch = pytest.importorskip("torch")
     a = attached
     a.store()
     if consumer == "handle":

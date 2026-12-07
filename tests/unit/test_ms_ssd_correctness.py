@@ -377,8 +377,8 @@ def test_reattach_preserves_original_mapping(service, peer, where):
 
 @pytest.mark.parametrize("kind", ["lease", "write_handle", "derived", "cycle"])
 def test_backing_lifetime_actual_views_and_gc(service, peer, kind):
-    import torch
-
+    if kind in ("lease", "write_handle"):
+        torch = pytest.importorskip("torch")
     m = peer.mapping
     # The calibration probe owns exactly one backing reference.
     local = m.backing
