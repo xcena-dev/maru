@@ -1046,11 +1046,7 @@ def test_a_write_hint_ends_after_the_writes_it_named(world):
         )
     assert read(c, ["k0"]) == [b"\x01" * PAGE]
     # Written pages are forgotten; credits still at hand stay hinted
-    kept = {
-        location
-        for hinted in w.env.node.role._write_hinted.values()
-        for location, _ in hinted.pages.values()
-    }
+    kept = {location for location, _ in w.env.node.role._write_hinted.pages.values()}
     assert not kept & {h.location for h in handles}
 
 
@@ -1076,7 +1072,7 @@ def test_a_cancel_ends_the_write_hint_of_the_pages_it_returns(extension_env):
     assert env.send(conn, RemoteMessageType.CANCEL, cancel).freed == 2
     wait_until(lambda: ("write_hint_end", token) in hint_names(ext))
     assert hint_names(ext).count(("write_hint_end", token)) == 1
-    assert not any(h.pages for h in env.node.role._write_hinted.values())
+    assert not env.node.role._write_hinted.pages
 
 
 def hint_names(ext):
@@ -1112,14 +1108,16 @@ def test_the_write_hinted_pages_a_connection_keeps_are_bounded(monkeypatch):
     node = write_end_node()
     a, b, c = page(0), page(1), page(2)
     write_hint(node, 1, [a, b, c])
-    assert list(node._write_hinted[7].pages) == [("p", 1), ("p", 2)]
+    assert list(node._write_hinted.pages) == [("p", 1), ("p", 2)]
     node.write_end(7, [a, b, c])
     assert hint_names(node.extension) == [
         ("write_hint", "o:1"),
         ("write_hint_end", "o:1"),
     ]
+    write_hint(node, 2, [a])
     node.connection_closed(7)
-    assert 7 not in node._write_hinted
+    assert not node._write_hinted.pages and not node._write_hinted.requests
+    assert hint_names(node.extension)[-1] == ("write_hint", "o:2")  # no end
 
 
 def test_a_page_credited_again_ends_the_write_hint_it_left():
@@ -1138,4 +1136,14 @@ def test_a_page_credited_again_ends_the_write_hint_it_left():
     assert hint_names(node.extension)[-1] == ("write_hint_end", "o:1")
     node.write_end(7, [page(0, generation=2)])
     assert hint_names(node.extension)[-1] == ("write_hint_end", "o:2")
-    assert set(node._write_hinted[7].requests) == {"o:3"}
+    assert set(node._write_hinted.requests) == {(7, "o:3")}
+
+
+def test_a_page_credited_on_another_connection_ends_the_write_hint_it_left():
+    node = write_end_node()
+    write_hint(node, 1, [page(0)], conn=7)
+    write_hint(node, 2, [page(0, generation=2)], conn=8)
+    ends = [(c, m["request"]) for c, m, _ in node.extension.hints]
+    assert ends[-1] == (7, "o:1")  # on the connection the write hint came on
+    assert node.extension.hints[-1][1]["action"] == "write_hint_end"
+    assert set(node._write_hinted.requests) == {(8, "o:2")}

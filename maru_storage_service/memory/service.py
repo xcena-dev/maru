@@ -32,26 +32,33 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 EXTENSION_DRAIN_S = 30.0
 MAX_HINT_RANGES = 4096
-#: Write-hinted pages kept per connection for their write hint end; past it
-#: the oldest are forgotten (their end is advice and never comes)
+#: Write-hinted pages the memory node keeps for their write hint end; past
+#: it the oldest are forgotten (their end is advice and never comes)
 MAX_WRITE_HINTED_PAGES = 1 << 16
+
+#: A write hint: the connection it came on and its request
+WriteHint = tuple[int, str]
 
 
 class _WriteHinted:
-    """One connection's credited pages whose write hint awaits its end.
+    """The credited pages whose write hint awaits its end, on every
+    connection.
 
-    A page is kept once, by pool and offset: a new credit for a page means
-    the old one came back (CANCEL, or a fence after the reserve TTL), so it
-    replaces the old entry, and a write hint left with no page then ends.
+    A page is kept once, by pool and offset: a new credit for a page, on any
+    connection, means the old one came back (CANCEL, or a fence after the
+    reserve TTL), so it replaces the old entry, and a write hint left with no
+    page then ends.
     """
 
     def __init__(self) -> None:
-        # (pool_id, offset) -> (credited location, write hint request)
-        self.pages: OrderedDict[tuple[str, int], tuple[object, str]] = OrderedDict()
-        # write hint request -> its pages still kept
-        self.requests: dict[str, set[tuple[str, int]]] = {}
+        # (pool_id, offset) -> (credited location, its write hint)
+        self.pages: OrderedDict[tuple[str, int], tuple[object, WriteHint]] = (
+            OrderedDict()
+        )
+        # write hint -> its pages still kept
+        self.requests: dict[WriteHint, set[tuple[str, int]]] = {}
 
-    def add(self, request: str, credits) -> list[str]:
+    def add(self, request: WriteHint, credits) -> list[WriteHint]:
         """Keep ``credits`` under ``request``; the requests this left with no
         page (their pages were credited again), to end."""
         ended = []
@@ -70,7 +77,7 @@ class _WriteHinted:
                 self.requests.pop(old, None)  # forgotten: no end
         return ended
 
-    def pop(self, locations, request: str | None = None) -> list[str]:
+    def pop(self, locations, request: WriteHint | None = None) -> list[WriteHint]:
         """Forget ``locations`` (exact credits) and every page of ``request``;
         the write hints that had one of them, in order."""
         found = []
@@ -89,7 +96,13 @@ class _WriteHinted:
                 self.requests.pop(name, None)
         return list(dict.fromkeys(found))
 
-    def _remove(self, page) -> str | None:
+    def drop_connection(self, conn: int) -> None:
+        """Forget the write hints of a closed connection, with no end."""
+        for request in [r for r in self.requests if r[0] == conn]:
+            for page in self.requests.pop(request):
+                self.pages.pop(page, None)
+
+    def _remove(self, page) -> WriteHint | None:
         kept = self.pages.pop(page, None)
         if kept is None:
             return None
@@ -116,8 +129,8 @@ class MemoryNode:
         self.write_ends = False
         self._regions = {}
         self._hint_requests = {}
-        # Connection -> its pages whose write hint awaits an end
-        self._write_hinted: dict[int, _WriteHinted] = {}
+        # Pages whose write hint awaits an end
+        self._write_hinted = _WriteHinted()
         self._extension_lock = threading.Lock()
         self._fence_failed = None
         self._extension_closed = False
@@ -338,7 +351,7 @@ class MemoryNode:
     def connection_closed(self, conn: int) -> None:
         with self._extension_lock:
             self._hint_requests.pop(conn, None)
-            self._write_hinted.pop(conn, None)
+            self._write_hinted.drop_connection(conn)
         callback = getattr(self.extension, "connection_closed", None)
         if callback is not None:
             try:
@@ -442,9 +455,8 @@ class MemoryNode:
             with self._extension_lock:
                 if is_closed():
                     return
-                hinted = self._write_hinted.setdefault(conn, _WriteHinted())
-                ended = hinted.add(token, credits)
-            self._send_write_ends(conn, ended)
+                ended = self._write_hinted.add((conn, token), credits)
+            self._send_write_ends(ended)
 
     def write_end(self, conn, locations, is_closed=lambda: False, reserve=None):
         """The WRITEs to ``locations`` are over, committed or not.
@@ -456,16 +468,13 @@ class MemoryNode:
         """
         if not self.write_ends or is_closed():
             return
-        request = f"{reserve[0]}:{reserve[1]}" if reserve is not None else None
+        request = (conn, f"{reserve[0]}:{reserve[1]}") if reserve is not None else None
         with self._extension_lock:
-            hinted = self._write_hinted.get(conn)
-            if hinted is None:
-                return
-            ended = hinted.pop(locations, request)
-        self._send_write_ends(conn, ended)
+            ended = self._write_hinted.pop(locations, request)
+        self._send_write_ends(ended)
 
-    def _send_write_ends(self, conn, requests) -> None:
-        for request in requests:
+    def _send_write_ends(self, write_hints: list[WriteHint]) -> None:
+        for conn, request in write_hints:
             try:
                 self.extension.hint(
                     conn,
