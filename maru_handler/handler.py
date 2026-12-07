@@ -1763,18 +1763,20 @@ class MaruHandler:
     @property
     def ssd_staging_pages(self) -> int:
         info = getattr(self._cpu, "attach_info", None)
-        return info.ssd.size // info.page_size if info and info.ssd else 0
+        staging = info.ssd_load_staging if info else None
+        return staging.size // info.page_size if staging else 0
 
     @property
     def ssd_max_frame_items(self) -> int:
         info = getattr(self._cpu, "attach_info", None)
-        return info.ssd.max_frame_items if info and info.ssd else 1
+        source = (info.ssd or info.remote_stage) if info else None
+        return source.max_frame_items if source else 1
 
     @property
     def ssd_load_timeout(self):
         info = getattr(self._cpu, "attach_info", None)
-        if info and getattr(info, "ssd", None):
-            return info.ssd.timeout_s
+        if info and (staging := info.ssd_load_staging):
+            return staging.timeout_s
         return 0.0 if getattr(self._cpu, "_ssd_drained", False) is True else None
 
     def start_retrieve(

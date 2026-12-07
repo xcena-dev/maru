@@ -45,6 +45,7 @@ from maru_common.storage_types import (
     Status,
     StorageUnavailableError,
 )
+from maru_handler import MaruHandler
 from maru_handler.client import AttachRefusedError
 from maru_handler.client.maru_client import MaruClient
 from maru_remote.auth import write_key
@@ -530,8 +531,20 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
     assert writer._rdma.staging.nbytes == pair.config.top.options["staging_size"]
     assert writer._rdma.kept_limit == 2
     staged = reader.attach_info.peers[0].stage is not None
+    handler = MaruHandler(reader.config)
+    handler._cpu = reader
     returned = threading.Event()
     if staged:
+        assert handler.ssd_load_timeout == pair.config.top.options["timeout_s"]
+        assert (
+            handler.ssd_staging_pages == pair.config.top.options["staging_size"] // PAGE
+        )
+        assert (
+            handler.ssd_max_frame_items
+            == reader.attach_info.peers[0].stage.max_frame_items
+        )
+        assert handler.batch_retrieve(["kv"]) == [None]
+        assert handler.last_retrieve_misses() == {"sync_unsupported": 1}
         regions = pair.memory.staging_regions
         unstage = regions.unstage
 
@@ -540,16 +553,16 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
             returned.set()
 
         monkeypatch.setattr(regions, "unstage", released)
-    first = reader.batch_retrieve(["kv"], offthread=staged)[0]
+    first = handler.start_retrieve(["kv"], offthread=staged).result()[0]
     assert first is not None and bytes(first.view) == b"a" * PAGE
     posts = len(reader._rdma.transport.agent.released)
-    reader.release_retrieved([first])
+    handler.release_retrieved([first])
     if staged:
         assert returned.wait(2)
-    second = reader.batch_retrieve(["kv"], offthread=staged)[0]
+    second = handler.batch_retrieve(["kv"], offthread=staged)[0]
     assert second is not None and bytes(second.view) == b"a" * PAGE
     assert len(reader._rdma.transport.agent.released) > posts
-    reader.release_retrieved([second])
+    handler.release_retrieved([second])
 
 
 def test_worker_reconnects_its_read_peer_while_control_stays_connected(pair):

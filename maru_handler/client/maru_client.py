@@ -1984,7 +1984,7 @@ class MaruClient:
         self._retrieve_local.misses = pending.misses
         ssd = self._ssd
         info = self.attach_info
-        staged = self._rdma is not None and info and any(p.stage for p in info.peers)
+        staged = self._rdma is not None and info and info.remote_stage
         if staged and not offthread:
             pending._chunks.append(_ChunkRead([None] * len(keys)))
             pending.misses["sync_unsupported"] += len(keys)

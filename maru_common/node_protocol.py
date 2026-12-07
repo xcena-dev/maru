@@ -34,6 +34,7 @@ from .storage_types import (
     PoolDescriptor,
     ReadPeer,
     SessionRole,
+    StagePeer,
     Status,
     WaitLevel,
     WriteAgent,
@@ -294,6 +295,14 @@ class AttachResponse:
     peers: list[ReadPeer] = field(default_factory=list)
     staging: WorkerStaging | None = None
     ssd: SsdStaging | None = None
+
+    @property
+    def remote_stage(self) -> StagePeer | None:
+        return next((p.stage for p in self.peers if p.stage), None)
+
+    @property
+    def ssd_load_staging(self) -> SsdStaging | WorkerStaging | None:
+        return self.ssd or (self.staging if self.remote_stage else None)
 
 
 @dataclass
