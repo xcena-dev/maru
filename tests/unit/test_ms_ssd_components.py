@@ -23,6 +23,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from maru_common.memfd import F_GET_SEALS, SIZE_SEALS
 from maru_common.node_protocol import Budgets, process_start_time
 from maru_common.storage_types import Key
 from maru_storage_service.drivers import ssd, ssd_alignment, ssd_fs, ssd_io
@@ -705,7 +706,7 @@ def test_staging_seals_owner_sequence_and_prior_bytes():
     try:
         first = attach(1, {"prior": STAGING})
         assert ledger.used == 2 * STAGING
-        assert fcntl.fcntl(first.fd, fcntl.F_GET_SEALS) & 7 == 7
+        assert fcntl.fcntl(first.fd, F_GET_SEALS) & SIZE_SEALS == SIZE_SEALS
         with pytest.raises(OSError):
             os.ftruncate(first.fd, 1)
         first.sent()

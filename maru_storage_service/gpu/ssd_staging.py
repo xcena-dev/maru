@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
+from maru_common.memfd import F_ADD_SEALS, SIZE_SEALS
 from maru_common.node_protocol import process_start_time
 
-from ..drivers.dram import _F_ADD_SEALS, _SIZE_SEALS, _meminfo
+from ..drivers.dram import _meminfo
 from ..drivers.ssd_alignment import buffer_address
 from ..pool_manager import PoolManager
 from .peer_watcher import PeerWatcher
@@ -291,7 +292,7 @@ class StagingLedger:
                     if available_memory() < size:
                         raise StagingBusyError("insufficient staging memory")
                     os.posix_fallocate(fd, 0, size)
-                fcntl.fcntl(fd, _F_ADD_SEALS, _SIZE_SEALS)
+                fcntl.fcntl(fd, F_ADD_SEALS, SIZE_SEALS)
                 mapping = mmap.mmap(fd, size, flags=mmap.MAP_SHARED | mmap.MAP_POPULATE)
                 try:
                     with memoryview(mapping) as view:

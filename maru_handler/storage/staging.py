@@ -12,6 +12,8 @@ import sys
 import threading
 from collections import deque
 
+from maru_common.memfd import F_GET_SEALS, SIZE_SEALS
+
 logger = logging.getLogger(__name__)
 
 
@@ -159,13 +161,12 @@ class SharedStaging:
         self.nbytes, self.slot_bytes = size, page
         self.cuda_registered = False
         try:
-            seals = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
             if (
                 page <= 0
                 or size < 2 * page
                 or size % page
                 or os.fstat(fd).st_size != size
-                or fcntl.fcntl(fd, fcntl.F_GET_SEALS) & seals != seals
+                or fcntl.fcntl(fd, F_GET_SEALS) & SIZE_SEALS != SIZE_SEALS
             ):
                 raise ValueError("invalid SSD staging descriptor")
             self.count = size // page
