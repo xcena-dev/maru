@@ -13,7 +13,8 @@ The table gives, for each structure, whether the connector stores it under tenso
 |---|---|---|---|---|---|---|
 | Full attention (MHA, GQA), one KV cache group | Llama 3.1, Qwen3 (dense and MoE) | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
 | Sliding window + full attention | gpt-oss | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
-| Gated DeltaNet (Mamba-type) + full attention | Qwen3.5, Qwen3.6, Qwen3.8 (except Flash-Next), Qwen3-Next | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Gated DeltaNet (Mamba-type) + full attention | Qwen3.5, Qwen3.6, Qwen3.8, Qwen3-Next | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
+| Gated DeltaNet (Mamba-type) + indexed attention: full attention with compressed indexer keys | Qwen3.8-Flash-Next | 🟢 | 🟢 | 🟢 | ⚪ | ⚪ |
 | Sliding-window MLA + compressed MLA latent and indexer cache | DeepSeek-V4.1-Flash | 🟢 | 🟢 | 🟢 | 🟢 | 🟢 |
 | Attention groups whose KV heads differ in count or size | Gemma 4, MiMo-V2 | ❌ | ❌ | ❌ | ❌ | ❌ |
 | DSA: MLA latent + indexer cache | DeepSeek-V3.2, GLM-5 | ❌ | ❌ | ❌ | ❌ | ❌ |
@@ -21,9 +22,9 @@ The table gives, for each structure, whether the connector stores it under tenso
 | Chunked local + full attention | Llama 4 | ❌ | ❌ | ❌ | ❌ | ❌ |
 ```
 
-🟢 means that Maru stores and loads the KV cache of such models, and ❌ that the connector refuses them at startup. Models with several KV cache groups also need the settings in {ref}`vllm-hybrid-models`; DeepSeek-V4.1-Flash has notes of its own in {ref}`vllm-deepseek-v41`.
+🟢 means that Maru stores and loads the KV cache of such models, ⚪ that the model has not been run on that store, and ❌ that the connector refuses them at startup. Each model family in a 🟢 row has been run with its own weights while Maru stored and loaded its KV cache (Qwen3.8-Flash-Next at TP=2 and TP=4; see {ref}`vllm-qwen38-flash-next`). Models with several KV cache groups also need the settings in {ref}`vllm-hybrid-models`; DeepSeek-V4.1-Flash has notes of its own in {ref}`vllm-deepseek-v41`.
 
-The storage columns are checked with [`tests/e2e/kv`](https://github.com/xcena-dev/maru/tree/main/tests/e2e/kv), which runs the listed models on each store and compares the KV cache and Mamba-type state that Maru loads with the bytes the model computed.
+The storage columns are checked with [`tests/e2e/kv`](https://github.com/xcena-dev/maru/tree/main/tests/e2e/kv), which runs the listed models on each store and compares the KV cache and Mamba-type state that Maru loads with the bytes the model computed. It has no case for Qwen3.8-Flash-Next yet: that row comes from the runs described in {ref}`vllm-qwen38-flash-next`.
 
 On vLLM 0.32.1 and later, run Gated DeltaNet models with `--gdn-prefill-backend triton`. These versions can pick FlashInfer's prefill kernel by default, and with that kernel Maru stores no Mamba-type state, so later requests load nothing ([#139](https://github.com/xcena-dev/maru/issues/139)).
 
