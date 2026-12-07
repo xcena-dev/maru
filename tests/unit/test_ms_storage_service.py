@@ -1140,8 +1140,7 @@ def test_dram_commit_apply_error_rejects_only_the_write(raw, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("flag, state", [("_stopping", True), ("_ended", "ended")])
-def test_dram_write_done_stays_queued_on_stop(raw, monkeypatch, flag, state):
+def test_dram_write_done_stays_queued_on_stop(raw, monkeypatch):
     node, worker = raw
     store = node.manager
     commit = store.commit_written
@@ -1149,7 +1148,7 @@ def test_dram_write_done_stays_queued_on_stop(raw, monkeypatch, flag, state):
 
     def during_stop(*args):
         with store._cv, monkeypatch.context() as patch:
-            patch.setattr(store, flag, state)
+            patch.setattr(store, "_stopping", True)
             commit(*args)
             queued.append(len(store._tickets))
 

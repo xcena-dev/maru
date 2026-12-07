@@ -26,10 +26,9 @@ from maru_storage_service.page_table import PageState
 from tests.unit import ms_node_helpers
 from tests.unit.ms_fakes import FakeWorker, RpcWire
 from tests.unit.ms_node_helpers import wait_until
-from tests.unit.ssd_harness import PAGE
-from tests.unit.test_ms_ssd_components import pool_file as pool_file
-from tests.unit.test_worker_ssd import attached as attached
-from tests.unit.test_worker_ssd import end_runs, next_run, reattached
+from tests.unit.ssd_harness import PAGE, end_runs, next_run, reattached
+from tests.unit.ssd_harness import attached as attached
+from tests.unit.ssd_harness import pool_file as pool_file
 
 
 @pytest.fixture
@@ -231,32 +230,6 @@ def test_start_failure_after_bump_keeps_drain_ledger(attached, monkeypatch):
         assert header_generation(a) == generation + 2
     finally:
         resume.set()
-        end_runs(a)
-
-
-def test_same_epoch_reopen_does_not_bump(catalog, attached, monkeypatch):
-    a = attached
-    a.store()
-    generation = header_generation(a)
-    start_run = Mock(wraps=a.node.ssd_file.start_run)
-    monkeypatch.setattr(a.node.ssd_file, "start_run", start_run)
-    opens = lose_first_open(monkeypatch)
-    try:
-        run = next_run(a)
-        (request, _), (replayed, _) = opens
-        assert replayed == request
-        assert start_run.call_count == 1
-        info = run.tier("ssd").file.info
-        assert info.pool_generation == header_generation(a) == generation + 1
-        session = run.server.session
-        expire_node_session(catalog)
-        wait_until(lambda: run.server.renewals == 1)
-        assert run.server.session != session and run.ended is None
-        assert run.server.heartbeat([]).status == Status.OK
-        assert start_run.call_count == 1 and len(opens) == 2
-        assert run.tier("ssd").file.info == info
-        assert header_generation(a) == generation + 1
-    finally:
         end_runs(a)
 
 

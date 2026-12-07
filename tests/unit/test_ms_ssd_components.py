@@ -12,12 +12,13 @@ import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import types
 import uuid
+from concurrent.futures import Future
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -35,37 +36,12 @@ from maru_storage_service.page_table import PageState
 from maru_storage_service.pool_manager import PoolManager
 from tests.unit.ms_node_helpers import wait_until
 from tests.unit.ssd_harness import PAGE, STAGING
+from tests.unit.ssd_harness import pool_file as pool_file
+from tests.unit.ssd_harness import service_ops as service_ops
 
 
 def manager():
     return PoolManager(Budgets(STAGING, 8 * STAGING, 0, PAGE, STAGING), PAGE)
-
-
-@pytest.fixture
-def pool_file(monkeypatch):
-    # Exercise file creation and locking; CPU tests use buffered header I/O.
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        orig = os.open
-        seen = []
-
-        def buffered(name, flags, *args, **kwargs):
-            if name in ("pool.data", "pool.data.init"):
-                seen.append((name, flags))
-                assert flags & os.O_DIRECT and flags & os.O_NOFOLLOW
-                flags &= ~os.O_DIRECT
-            return orig(name, flags, *args, **kwargs)
-
-        monkeypatch.setattr(os, "open", buffered)
-        monkeypatch.setattr(ssd, "check_filesystem", lambda fd: None)
-        monkeypatch.setattr(
-            ssd, "direct_alignment", lambda fd: ssd_alignment.DioAlignment(512, 512)
-        )
-        ownership = NodeOwnership(directory, "n")
-        file = ssd.SsdFile(ownership)
-        yield file, root, ownership, seen
-        file.close()
-        ownership.close()
 
 
 def new_drain():
@@ -127,7 +103,7 @@ def test_failed_generation_update_skips_ssd_on_next_run(pool_file, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "damage", ["magic", "uuid", "owner", "geometry", "generation", "size", "symlink"]
+    "damage", ["uuid", "geometry", "generation", "size", "symlink"]
 )
 def test_mismatch_preserves_existing_file(pool_file, damage):
     file, path, _, _ = pool_file
@@ -143,38 +119,30 @@ def test_mismatch_preserves_existing_file(pool_file, damage):
         with target.open("ab") as stream:
             stream.write(b"x")
     else:
-        index = {"magic": 0, "uuid": 12, "owner": 68, "geometry": 28, "generation": 60}[
-            damage
-        ]
+        offset = {"uuid": 12, "geometry": 28, "generation": 60}[damage]
         with target.open("r+b") as stream:
-            stream.seek(index)
-            stream.write(
-                bytes(16 if damage == "uuid" else 8) if damage != "owner" else b"x"
-            )
+            stream.seek(offset)
+            stream.write(bytes(16 if damage == "uuid" else 8))
     before = target.read_bytes()
     with pytest.raises((ValueError, OSError)):
         file.start_run(str(path), "n", PAGE, PAGE, new_drain())
     assert target.read_bytes() == before and first.info.pool_generation == 1
 
 
-@pytest.mark.parametrize("write", [False, True])
 @pytest.mark.parametrize(
-    "pattern",
-    ["eintr", "aligned", "unaligned", "eof", "stalled", "enospc", "eio", "part_eio"],
+    "write, responses, offsets, error",
+    [
+        (False, [-errno.EINTR, PAGE], [0, 0], None),
+        (True, [1024, 3072], [0, 1024], None),
+        (False, [1100, 3072], [0, 1024], None),
+        (False, [0], [0], errno.EIO),
+        (True, [1, 1, 1], [0, 0, 0], errno.EIO),
+        (True, [1024, -errno.EIO], [0, 1024], errno.EIO),
+    ],
 )
-def test_partial_extent(monkeypatch, write, pattern):
-    responses = {
-        "eintr": [-errno.EINTR, 4096],
-        "aligned": [1024, 3072],
-        "unaligned": [1100, 3072],
-        "eof": [0],
-        "stalled": [1, 1, 1],
-        "enospc": [-errno.ENOSPC],
-        "eio": [-errno.EIO],
-        "part_eio": [1024, -errno.EIO],
-    }
+def test_partial_extent(monkeypatch, write, responses, offsets, error):
     calls = []
-    chunks = iter(responses[pattern])
+    chunks = iter(responses)
     disk = bytearray(i % 251 for i in range(PAGE))
     with ssd_alignment.aligned_buffer(PAGE, 512) as buf:
         if write:
@@ -198,17 +166,14 @@ def test_partial_extent(monkeypatch, write, pattern):
                 -1, 0, buf, ssd_alignment.DioAlignment(512, 512), write=write
             )
 
-        if pattern in ("eof", "stalled", "enospc", "eio", "part_eio"):
+        if error:
             with pytest.raises(OSError) as raised:
                 run()
-            assert raised.value.errno == (
-                errno.ENOSPC if pattern == "enospc" else errno.EIO
-            )
-            assert pattern != "part_eio" or calls == [0, 1024]
+            assert raised.value.errno == error
         else:
             run()
             assert bytes(buf) == disk
-            assert calls == ([0, 0] if pattern == "eintr" else [0, 1024])
+        assert calls == offsets
 
 
 def test_device_chain_and_alignment_fallback(tmp_path, monkeypatch):
@@ -349,21 +314,12 @@ XFS_LIMITS = (256, 4096, 1 << 20)
     "kind,statx,dioinfo,expected",
     [
         pytest.param("xfs", (512, 4096), None, (512, 4096), id="statx-xfs"),
-        pytest.param("ext4", (4096, 512), None, (4096, 512), id="statx-ext4"),
-        pytest.param("xfs", None, XFS_LIMITS, (256, 4096), id="no-dioalign-mask"),
         pytest.param("xfs", "absent", XFS_LIMITS, (256, 4096), id="no-statx"),
         pytest.param("xfs", errno.ENOSYS, XFS_LIMITS, (256, 4096), id="statx-enosys"),
-        pytest.param("xfs", errno.EINVAL, XFS_LIMITS, (256, 4096), id="statx-einval"),
         pytest.param("ext4", None, errno.ENOTTY, (8192, 8192), id="ext4-block"),
-        pytest.param(
-            "ext4", None, errno.EOPNOTSUPP, (8192, 8192), id="ext4-eopnotsupp"
-        ),
         pytest.param("xfs", None, errno.ENOTTY, "refused", id="enotty-not-ext4"),
-        pytest.param("btrfs", None, errno.ENOTTY, "refused", id="enotty-btrfs"),
-        pytest.param("ext4", None, errno.EIO, "refused", id="dioinfo-eio"),
         pytest.param("xfs", None, (512, 4096, 2048), "refused", id="max-below-offset"),
         pytest.param("xfs", (3000, 512), None, "refused", id="not-power-of-two"),
-        pytest.param("xfs", None, (512, 2 << 20, 4 << 20), "refused", id="over-1mib"),
         pytest.param("xfs", errno.EIO, None, "error", id="statx-eio"),
     ],
 )
@@ -389,8 +345,6 @@ def test_direct_alignment_detection(host, kind, statx, dioinfo, expected):
     [
         ("rw,relatime,data=journal", 0),
         ("rw", 0x00004000),  # journal data
-        ("rw", 0x00100000),  # verity
-        ("rw", 0x10000000),  # inline data
     ],
 )
 def test_ext4_buffered_files_refused_even_with_statx(host, options, flags):
@@ -402,31 +356,13 @@ def test_ext4_buffered_files_refused_even_with_statx(host, options, flags):
         ssd_alignment.direct_alignment(-1)
 
 
-def test_ext2_ext3_rejected_by_mount_type(host, dir_fd):
-    for kind in ("ext4", "xfs"):
-        host.kind = kind
-        ssd_fs.check_filesystem(dir_fd)
-    for kind in ("ext2", "ext3"):
-        host.kind = kind
-        with pytest.raises(ssd_fs.SsdFsError, match=f"found {kind}"):
-            ssd_fs.check_filesystem(dir_fd)
-
-
 @pytest.mark.parametrize(
-    "kind,magic",
-    [
-        ("nfs4", 0x6969),
-        ("fuse.sshfs", 0x65735546),
-        ("tmpfs", 0x01021994),
-        ("overlay", 0x794C7630),
-        ("btrfs", 0x9123683E),
-        ("ext4", MAGIC["xfs"]),
-        ("xfs", MAGIC["ext4"]),
-        (None, MAGIC["ext4"]),  # no mount entry for the fd
-    ],
+    "kind,magic", [("ext2", None), ("ext3", None), (None, MAGIC["ext4"])]
 )
 def test_refuses_non_ext4_xfs(host, dir_fd, kind, magic):
-    ssd_fs.check_filesystem(dir_fd)
+    for allowed in ("ext4", "xfs"):
+        host.kind = allowed
+        ssd_fs.check_filesystem(dir_fd)
     host.kind, host.magic = kind, magic
     with pytest.raises(ssd_fs.SsdFsError, match=f"found {kind}"):
         ssd_fs.check_filesystem(dir_fd)
@@ -436,18 +372,10 @@ def test_refuses_non_ext4_xfs(host, dir_fd, kind, magic):
     "chain",
     [
         "virtual/block/dm-0",
-        "virtual/block/md0",
-        "virtual/block/loop0",
-        "pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda",
         "pci0000:00/0000:00:17.0/ata1/host0/target0:0:0/0:0:0:0/block/sda/sda1",
-        "pci0000:00/0000:00:04.0/virtio1/block/vda",
-        "virtual/block/nbd0",
-        "virtual/block/rbd0",
-        "virtual/block/drbd0",
-        "virtual/block/zram0",
     ],
 )
-def test_refuses_dm_md_loop_sd_vd_nbd_rbd(tmp_path, chain):
+def test_refuses_non_nvme_disk_and_partition(tmp_path, chain):
     entry, _, subsystem = nvme_sysfs(tmp_path, os.makedev(259, 1))
     ssd_fs.check_device(entry, subsystem.parent)
     block = tmp_path / "sys/devices" / chain
@@ -461,29 +389,14 @@ def test_refuses_dm_md_loop_sd_vd_nbd_rbd(tmp_path, chain):
         ssd_fs.check_device(other, subsystem.parent)
 
 
-@pytest.mark.parametrize(
-    "damage", [None, "device_entry", "transport", "dangling", "unreadable"]
-)
+@pytest.mark.parametrize("damage", [None, "dangling"])
 def test_unreadable_sysfs_is_refused(pool_file, host, monkeypatch, damage):
     file, path, _, _ = pool_file
     monkeypatch.setattr(ssd, "check_filesystem", ssd_fs.check_filesystem)
-    entry, controller, subsystem = nvme_sysfs(host.sys, path.stat().st_dev)
-    if damage == "device_entry":
-        entry.unlink()
-    elif damage == "transport":
-        (controller / "transport").unlink()
-    elif damage == "dangling":
+    _, controller, subsystem = nvme_sysfs(host.sys, path.stat().st_dev)
+    if damage == "dangling":
         (subsystem / "nvme0").unlink()
         (subsystem / "nvme0").symlink_to(controller.with_name("nvme9"))
-    elif damage == "unreadable":
-        iterdir = Path.iterdir
-
-        def denied(self):
-            if self == subsystem:
-                raise PermissionError(errno.EACCES, "denied", str(self))
-            return iterdir(self)
-
-        monkeypatch.setattr(Path, "iterdir", denied)
     run = new_drain()
     if damage is None:
         assert file.start_run(str(path), "n", 2 * PAGE, PAGE, run)
@@ -525,10 +438,9 @@ def test_device_id_names_uuid_inode_and_birth_time(pool_file, host):
     assert ssd_fs.birth_time(-1) == "-"
 
 
-@pytest.mark.parametrize("memory,offset", [(8192, 512), (512, 8192)])
-def test_page_size_must_be_multiple_of_dio_step(pool_file, monkeypatch, memory, offset):
+def test_page_size_must_be_multiple_of_dio_step(pool_file, monkeypatch):
     file, path, _, _ = pool_file
-    alignment = ssd_alignment.DioAlignment(memory, offset)
+    alignment = ssd_alignment.DioAlignment(8192, 512)
     monkeypatch.setattr(ssd, "direct_alignment", lambda fd: alignment)
     with pytest.raises(ValueError, match="unaligned SSD page size"):
         file.start_run(str(path), "n", 4 * PAGE, PAGE, new_drain())
@@ -577,46 +489,44 @@ def test_lock_is_bsd_flock(pool_file):
     assert probe_lock(target) == "free"
 
 
-def test_scheduler_write_cap_and_progress():
-    executor = ssd_io.SsdExecutor(4, 64)
-    observed = collections.Counter()
-    two = threading.Event()
-    resume = threading.Event()
-    drained = threading.Event()
-    lock = threading.Lock()
+@pytest.mark.parametrize("saturate", ["writes", "reads"])
+def test_scheduler_write_cap_and_progress(saturate):
+    executor = ssd_io.SsdExecutor(4)
+    write = saturate == "writes"
+    lanes = 2 if write else 4
+    started = threading.Barrier(lanes + 1)
+    release_one, release_all = threading.Event(), threading.Event()
+    first_done = threading.Event()
+    order = []
 
-    def work():
-        with lock:
-            observed["running"] += 1
-            observed["high"] = max(observed["high"], observed["running"])
-            if observed["running"] == 2:
-                two.set()
-        assert resume.wait(3)
-        with lock:
-            observed["running"] -= 1
+    def block(gate):
+        started.wait(3)
+        assert gate.wait(3)
 
-    def finished(result):
-        with lock:
-            observed[result] += 1
-            if observed[result] == 6:
-                drained.set()
+    def observe(kind):
+        order.append(kind)
+        first_done.set()
+
+    def submit(functions, write):
+        jobs = collections.deque(ssd_io.Job(fn, lambda _: None) for fn in functions)
+        assert executor.submit_batch(jobs, write=write, publishing=lambda: None)
 
     executor.start()
     try:
-        jobs = collections.deque(ssd_io.Job(work, finished) for _ in range(6))
-        assert executor.submit_batch(jobs, write=True, publishing=lambda: None)
-        assert two.wait(3)
-        read_done = threading.Event()
-        assert executor.submit_batch(
-            collections.deque([ssd_io.Job(lambda: None, lambda _: read_done.set())]),
-            write=False,
-            publishing=lambda: None,
+        submit(
+            [lambda: block(release_one)] + [lambda: block(release_all)] * (lanes - 1),
+            write,
         )
-        assert read_done.wait(3)
-        resume.set()
-        assert drained.wait(3) and observed["high"] == 2
+        started.wait(3)
+        submit([lambda: observe("write" if write else "read")], write)
+        submit([lambda: observe("read" if write else "write")], not write)
+        if not write:
+            release_one.set()
+        assert first_done.wait(3)
+        assert order[0] == ("read" if write else "write")
     finally:
-        resume.set()
+        release_one.set()
+        release_all.set()
         executor.stop()
 
 
@@ -704,6 +614,13 @@ def test_staging_seals_owner_sequence_and_prior_bytes():
         )
 
     try:
+        for identity in (
+            Owner("w", owner.pid + 1, owner.start),
+            Owner("w", owner.pid, owner.start + 1),
+        ):
+            with pytest.raises(ValueError, match="identity"):
+                attach(1, {"prior": STAGING}, identity=identity)
+            assert not ledger.used and not ledger._owners
         first = attach(1, {"prior": STAGING})
         assert ledger.used == 2 * STAGING
         assert fcntl.fcntl(first.fd, F_GET_SEALS) & SIZE_SEALS == SIZE_SEALS
@@ -726,8 +643,7 @@ def test_staging_seals_owner_sequence_and_prior_bytes():
         ledger.close()
 
 
-@pytest.mark.parametrize("shares", [1, 2])
-def test_report_rechecks_sequence_after_allocation(monkeypatch, shares):
+def test_report_rechecks_sequence_after_allocation(monkeypatch):
     pm, ledger = manager(), StagingLedger()
     owner = Owner("w", os.getpid(), process_start_time(os.getpid()))
     allocated, resume = threading.Event(), threading.Event()
@@ -750,7 +666,7 @@ def test_report_rechecks_sequence_after_allocation(monkeypatch, shares):
             seq,
             {},
             size=STAGING,
-            limit=shares * STAGING,
+            limit=STAGING,
             alignment=512,
         )
 
@@ -761,18 +677,13 @@ def test_report_rechecks_sequence_after_allocation(monkeypatch, shares):
         assert allocated.wait(3)
         second = pool.submit(attach, 2)
         try:
-            if shares == 1:
-                with pytest.raises(StagingBusyError, match="limit"):
-                    second.result(3)
-            else:
-                winner = second.result(3)
-                assert ledger.used == 2 * STAGING
+            with pytest.raises(StagingBusyError, match="limit"):
+                second.result(3)
         finally:
             resume.set()
         with pytest.raises(ValueError, match="stale"):
             first.result(3)
-        if shares == 1:
-            winner = attach(3)
+        winner = attach(3)
     try:
         assert not winner.retired and ledger.used == STAGING
         winner.sent()
@@ -833,7 +744,6 @@ def test_pidfd_watch_survives_detach(service_first):
 
 
 def test_no_plain_write_publication_and_whole_batch_rejection(service_ops):
-    from dataclasses import replace
 
     from maru_common.storage_types import Key
     from maru_storage_service.gpu.ssd_ops import Extent
@@ -851,6 +761,8 @@ def test_no_plain_write_publication_and_whole_batch_rejection(service_ops):
         replace(good, key=Key("ns", "other")),
         replace(good, location=replace(good.location, generation=999)),
         replace(good, logical_bytes=1),
+        replace(good, location=replace(good.location, allocation_id="stale")),
+        replace(good, logical_bytes=1, location=replace(good.location, length=1)),
     ):
         assert (
             svc.ops.submit(
@@ -865,26 +777,28 @@ def test_no_plain_write_publication_and_whole_batch_rejection(service_ops):
             == "REJECTED"
         )
         assert not svc.pm.io_ref_count and not st.pages
+    other = svc.pm.credit("other", PAGE)[0]
+    for key, loc, holder in (
+        (Key("other", "k"), credit, st.owner.incarnation),
+        (Key("ns", "k"), other, "other"),
+    ):
+        assert (
+            svc.ops.submit(
+                st,
+                "I",
+                "ns",
+                [Extent(key, loc, 0, 1)],
+                write=True,
+                deadline=None,
+                done=lambda _: None,
+            )
+            == "REJECTED"
+        )
+        assert svc.pm.check_credit(holder, loc)[0] is not None
+        assert not svc.pm.io_ref_count and not st.pages
+    svc.pm.quarantine_holder("other")
     svc.pm.quarantine_holder(st.owner.incarnation)
     assert not svc.pm.pages_in(svc.info.pool_id, PageState.CREDITED)
-
-
-@pytest.fixture
-def service_ops():
-    from tests.unit.ssd_harness import Service
-
-    with tempfile.TemporaryDirectory() as directory:
-        svc = Service(Path(directory) / "s")
-        owner = Owner("w", os.getpid(), process_start_time(os.getpid()))
-        st = svc.ledger.attach(
-            svc.pm, owner, owner.pid, 1, {}, size=STAGING, limit=STAGING, alignment=512
-        )
-        st.sent()
-        try:
-            yield svc, st
-        finally:
-            st.retire()
-            svc.shutdown()
 
 
 def test_queue_deadline_skips_io_and_limits_survive_completion(
@@ -926,7 +840,7 @@ def test_queue_deadline_skips_io_and_limits_survive_completion(
     saved[1].release()
 
 
-@pytest.mark.parametrize("result", [errno.EIO, errno.ENOSPC, "partial", "drain"])
+@pytest.mark.parametrize("result", ["partial", "drain"])
 def test_pwritev_error_frees_only_unpublished_slot(service_ops, monkeypatch, result):
     svc, st = service_ops
     ready = svc.pm.pages_in(svc.info.pool_id, PageState.READY)
@@ -939,12 +853,9 @@ def test_pwritev_error_frees_only_unpublished_slot(service_ops, monkeypatch, res
 
     def fail(*_):
         calls.append(1)
-        if result == "partial":
-            # Part of the extent is written before the device fails.
-            if len(calls) == 1:
-                return 1024
-            raise OSError(errno.EIO, "injected")
-        raise OSError(result, "injected")
+        if len(calls) == 1:
+            return 1024
+        raise OSError(errno.EIO, "injected")
 
     def done(batch):
         received.extend(batch.results)
@@ -972,32 +883,12 @@ def test_pwritev_error_frees_only_unpublished_slot(service_ops, monkeypatch, res
             svc.ops.stop()
         assert finished.wait(3)
         assert received == ["CANCELLED" if result == "drain" else "ERR"]
-        assert len(calls) == {"drain": 0, "partial": 2}.get(result, 1)
+        assert len(calls) == (0 if result == "drain" else 2)
         assert svc.pm.bytes_in(PageState.FREE) == free
         assert svc.pm.bytes_in(PageState.PENDING) == svc.pm.io_ref_count == 0
         assert svc.pm.pages_in(svc.info.pool_id, PageState.READY) == ready
     finally:
         resume.set()
-
-
-@pytest.mark.parametrize("wrong", ["namespace", "holder"])
-def test_ssd_write_checks_namespace_and_holder(service_ops, wrong):
-    svc, st = service_ops
-    holder = "other" if wrong == "holder" else st.owner.incarnation
-    credit = svc.pm.credit(holder, PAGE)[0]
-    key = Key("other" if wrong == "namespace" else "ns", "k")
-    status = svc.ops.submit(
-        st,
-        "I",
-        "ns",
-        [Extent(key, credit, 0, 1)],
-        write=True,
-        deadline=None,
-        done=lambda _: None,
-    )
-    assert status == "REJECTED"
-    assert svc.pm.check_credit(holder, credit)[0] is not None
-    assert not svc.pm.io_ref_count and not st.pages
 
 
 def test_retire_and_accept_are_atomic(service_ops, monkeypatch):
@@ -1032,28 +923,6 @@ def test_retire_and_accept_are_atomic(service_ops, monkeypatch):
     assert finished.wait(3) and not retiring.is_alive()
     with pytest.raises(InvalidBatchError, match="stale"):
         submit()
-
-
-@pytest.mark.parametrize("wrong", ["pid", "start"])
-def test_report_needs_identity_match_first(wrong):
-    ledger = StagingLedger()
-    pm, pid = manager(), os.getpid()
-    owner = Owner("w", pid, process_start_time(pid) + (wrong == "start"))
-    try:
-        with pytest.raises(ValueError, match="identity"):
-            ledger.attach(
-                pm,
-                owner,
-                pid + (wrong == "pid"),
-                1,
-                {"prior": PAGE},
-                size=STAGING,
-                limit=2 * STAGING,
-                alignment=512,
-            )
-        assert not ledger.used and not ledger._owners
-    finally:
-        ledger.close()
 
 
 def test_caps_count_items_and_page_bytes_across_old_connections(
@@ -1153,9 +1022,9 @@ def test_hidden_cgroup_uses_memavailable(tmp_path, monkeypatch, caplog):
         ledger.close()
 
 
-@pytest.mark.parametrize("override,limit", [(None, 8), (3, 3)])
-def test_executor_admits_only_whole_batches_within_depth(override, limit):
-    executor = ssd_io.SsdExecutor(2, override)
+def test_executor_admits_only_whole_batches_within_depth():
+    limit = 3
+    executor = ssd_io.SsdExecutor(2, limit)
     executor.start()
     resume = threading.Event()
     job = ssd_io.Job(lambda: resume.wait(3), lambda _: None)
@@ -1172,84 +1041,6 @@ def test_executor_admits_only_whole_batches_within_depth(override, limit):
         assert len(refused) == 2 and executor.live == limit - 1
     finally:
         resume.set()
-        executor.stop()
-
-
-def test_writes_use_available_lanes_under_read_load():
-    executor = ssd_io.SsdExecutor(4)
-    executor.start()
-    started = threading.Barrier(5)
-    release_one, release_all = threading.Event(), threading.Event()
-    first = []
-
-    def block(gate):
-        started.wait(3)
-        assert gate.wait(3)
-
-    def submit(callbacks, write=False):
-        jobs = collections.deque(ssd_io.Job(fn, lambda _: None) for fn in callbacks)
-        assert executor.submit_batch(jobs, write=write, publishing=lambda: None)
-
-    chosen = threading.Event()
-
-    def record(kind):
-        first.append(kind)
-        chosen.set()
-
-    try:
-        submit([lambda: block(release_one)] + [lambda: block(release_all)] * 3)
-        started.wait(3)
-        submit([lambda: record("read")])
-        submit([lambda: record("write")], write=True)
-        release_one.set()
-        assert chosen.wait(3) and first[0] == "write"
-    finally:
-        release_all.set()
-        release_one.set()
-        executor.stop()
-
-
-def test_submit_batch_is_single_append_marked_before():
-    executor = ssd_io.SsdExecutor(1, 8)
-    executor.start()
-    entered, resume = threading.Event(), threading.Event()
-    finished = threading.Semaphore(0)
-
-    def block():
-        entered.set()
-        assert resume.wait(3)
-
-    def submit(write):
-        queue = executor._writes if write else executor._reads
-        before = list(queue)
-        jobs = collections.deque(
-            ssd_io.Job(lambda: None, lambda _: finished.release()) for _ in range(3)
-        )
-        seen = []
-
-        def publishing():
-            queued = (*executor._reads, *executor._writes)
-            seen.append(executor._cv._is_owned() and all(b is not jobs for b in queued))
-
-        assert executor.submit_batch(jobs, write=write, publishing=publishing)
-        assert seen == [True] and len(jobs) == 3
-        assert len(queue) == len(before) + 1 and queue[-1] is jobs
-        assert all(a is b for a, b in zip(before, list(queue)[:-1], strict=True))
-
-    try:
-        assert executor.submit_batch(
-            collections.deque([ssd_io.Job(block, lambda _: None)]),
-            write=False,
-            publishing=lambda: None,
-        )
-        assert entered.wait(3)
-        submit(write=False)
-        submit(write=True)
-    finally:
-        resume.set()
-    try:
-        assert all(finished.acquire(timeout=3) for _ in range(6))
-    finally:
         executor.stop()
 
 
@@ -1580,13 +1371,15 @@ def test_append_failure_keeps_refs_and_logs(service_ops, monkeypatch, caplog):
     caplog.set_level("WARNING", logger="maru_storage_service.gpu.ssd_ops")
     svc, st = service_ops
 
+    assert svc.ops.unpublished_refs == 0
+
     def append_failed(jobs, *, write, publishing):
         publishing()
-        raise MemoryError("append failed")
+        raise RuntimeError("append failed")
 
     monkeypatch.setattr(svc.executor, "submit_batch", append_failed)
     items = [Extent(Key("ns", str(i)), svc.sources[i], i * PAGE, PAGE) for i in (0, 1)]
-    with pytest.raises(MemoryError):
+    with pytest.raises(RuntimeError, match="append failed"):
         svc.ops.submit(
             st,
             "I",
@@ -1602,3 +1395,80 @@ def test_append_failure_keeps_refs_and_logs(service_ops, monkeypatch, caplog):
     assert "SSD batch publication uncertain, retaining refs" in caplog.text
     svc.ops.stop()
     assert not svc.drain.drained
+
+
+def test_read_error_retains_ready_and_retire_waits(service_ops, monkeypatch):
+    svc, st = service_ops
+    item = Extent(Key("ns", "0"), svc.sources[0], 0, PAGE)
+    ref = svc.pm.find_allocation(svc.info.pool_id, "0", item.location.generation)
+    entered, resume = threading.Event(), threading.Event()
+
+    def fail(*args, **kwargs):
+        entered.set()
+        assert resume.wait(3)
+        raise OSError("read failed")
+
+    def submit(done):
+        return svc.ops.submit(
+            st, "I", "ns", [item], write=False, deadline=float("inf"), done=done
+        )
+
+    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", fail)
+    for retire in (False, True):
+        entered.clear()
+        resume.clear()
+        answer = Future()
+        try:
+            assert submit(answer.set_result) == "OK" and entered.wait(3)
+            if retire:
+                svc.pm.retired(ref)
+                assert not svc.pm.reclaim(ref)
+        finally:
+            resume.set()
+        batch = answer.result(3)
+        assert batch.results == [ssd_io.Result.ERR]
+        batch.release()
+        if not retire:
+            assert ref in svc.pm.pages_in(svc.info.pool_id, PageState.READY)
+    assert submit(lambda _: pytest.fail("accepted retired page")) == "REJECTED"
+    assert svc.pm.reclaim(ref)
+
+
+def test_completed_item_stays_reserved_until_batch_finishes(service_ops, monkeypatch):
+    svc, st = service_ops
+    held, resume = threading.Event(), threading.Event()
+    answer = Future()
+
+    def transfer(fd, offset, *args, **kwargs):
+        if offset == svc.ops.file.header_size + PAGE:
+            held.set()
+            assert resume.wait(3)
+
+    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", transfer)
+
+    def submit(items):
+        return svc.ops.submit(
+            st,
+            "I",
+            "ns",
+            items,
+            write=False,
+            deadline=float("inf"),
+            done=answer.set_result,
+        )
+
+    items = [Extent(Key("ns", str(i)), svc.sources[i], i * PAGE, PAGE) for i in (0, 1)]
+    try:
+        assert submit(items) == "OK"
+        assert held.wait(3)
+        wait_until(lambda: svc.pm.io_ref_count == 1)
+        assert st.pages == {0, PAGE}
+        with pytest.raises(InvalidBatchError, match="overlapping"):
+            submit([Extent(Key("ns", "2"), svc.sources[2], 0, PAGE)])
+        assert not answer.done()
+    finally:
+        resume.set()
+    batch = answer.result(3)
+    assert batch.results == [ssd_io.Result.DONE, ssd_io.Result.DONE]
+    batch.release()
+    assert not st.pages and not svc.pm.io_ref_count

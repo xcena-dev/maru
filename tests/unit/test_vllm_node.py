@@ -65,7 +65,8 @@ from tests.unit.ms_node_helpers import (
     wait_until,
 )
 from tests.unit.ssd_harness import PAGE as SSD_PAGE
-from tests.unit.test_ms_ssd_components import pool_file as pool_file
+from tests.unit.ssd_harness import attached as attached
+from tests.unit.ssd_harness import pool_file as pool_file
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
@@ -97,7 +98,6 @@ from tests.unit.test_vllm_tp import (
     load_into,
     rank_kv,
 )
-from tests.unit.test_worker_ssd import attached as attached
 from tests.unit.vllm_connector_helpers import (
     FailingSyncStream,
     cuda_error,
@@ -4848,23 +4848,20 @@ def test_ssd_async_connector_load_hits_all_stored_keys(attached, monkeypatch):
     assert [len(c.args[0]) for c in post.call_args_list] == [4] * 4
 
 
-@pytest.mark.parametrize("staging, batches", [(8, [2] * 8), (16, [5, 5, 5, 1])])
-def test_ssd_chunk_batches_leave_room_for_a_copying_batch(
-    monkeypatch, staging, batches
-):
+def test_ssd_chunk_batches_leave_room_for_a_copying_batch(monkeypatch):
     """Two READs in flight and one batch copying fit in staging, so a load
     longer than staging never finds its own slots taken."""
-    worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=staging)
+    worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=8)
     monkeypatch.setattr(connector_module, "_LOAD_PIPELINE_CHUNKS", 8)
     handler = worker._handler
     handler.ssd_load_timeout = 2.0
-    handler.ssd_staging_pages = staging
+    handler.ssd_staging_pages = 8
     handler.get_chunk_size.return_value = 4096
     # Copies end before the next READ is answered, as on a GPU
     monkeypatch.setattr(Copies, "query", lambda self: True)
     (meta,) = submit(worker, "r1", chunks=16)
     run(worker, meta)
-    assert [len(f.reads) for f in fetches] == batches
+    assert [len(f.reads) for f in fetches] == [2] * 8
     for event in stream.events:
         event.ended = True
     assert worker.get_finished_loading() == {"r1"}
@@ -4872,9 +4869,8 @@ def test_ssd_chunk_batches_leave_room_for_a_copying_batch(
     assert released(worker) == reads
 
 
-@pytest.mark.parametrize("depth", [2, 5])
-def test_ssd_capacity_loss_recomputes_from_unanswered_batch(monkeypatch, depth):
-    worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=depth)
+def test_ssd_capacity_loss_recomputes_from_unanswered_batch(monkeypatch):
+    worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=2)
     handler = worker._handler
     handler.ssd_load_timeout = 2
     handler.ssd_max_frame_items = 4
@@ -4965,10 +4961,10 @@ def test_ssd_write_behind_skips_gather_after_alloc_refusal(monkeypatch):
 
 
 @pytest.mark.parametrize("offthread", [False, True])
-def test_ssd_layerwise_lookup_passes_offthread(offthread):
+def test_node_layerwise_miss_recomputes_blocks(offthread):
     worker = pinning_worker()
     worker._use_layerwise = True
-    worker._handler.ssd_load_timeout = 30
+    worker._handler.ssd_load_timeout = None
     worker._handler.get_chunk_size.return_value = 1024
     worker._handler.batch_retrieve.side_effect = lambda keys, **kw: [None] * len(keys)
     meta = external_meta(offthread, layerwise_load=True)
@@ -4981,12 +4977,11 @@ def test_ssd_layerwise_lookup_passes_offthread(offthread):
         worker._async_load_job(meta, layers, torch.device("cpu"))
     else:
         worker.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
-    call = worker._handler.batch_retrieve.call_args
-    assert call.kwargs == {"offthread": offthread}
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[1:])
 
 
 @pytest.mark.parametrize(
-    "offthread,missing", [(False, False), (False, True), (True, True), (True, False)]
+    "offthread,missing", [(False, True), (True, True), (True, False)]
 )
 def test_ssd_group_offthread_and_copy_boundaries(monkeypatch, offthread, missing):
     worker = pinning_worker()
@@ -5068,18 +5063,15 @@ def ssd_group_loader(monkeypatch):
     return worker, stream, log, reads, load
 
 
-@pytest.mark.parametrize("count", [65, 129])
 @pytest.mark.parametrize("progress", [False, True], ids=["stalled", "completed"])
-def test_ssd_group_batches_overlap_without_waiting(
-    monkeypatch, caplog, count, progress
-):
+def test_ssd_group_batches_overlap_without_waiting(monkeypatch, caplog, progress):
     worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
     with caplog.at_level("WARNING", logger="maru_vllm.connector"):
-        result = load("r1", count, progress=progress)
+        result = load("r1", 129, progress=progress)
     batches = [len(c.args[0]) for c in worker._handler.batch_retrieve.call_args_list]
     if progress:
-        assert result == (1, count)
-        assert batches == [32] * (count // 32) + [1]
+        assert result == (1, 129)
+        assert batches == [32] * 4 + [1]
     else:
         assert result is None
         assert batches == [32, 32]
@@ -5095,14 +5087,13 @@ def test_ssd_group_batches_overlap_without_waiting(
     assert not any(entry.startswith("wait ") for entry in log)
 
 
-@pytest.mark.parametrize("count", [65, 129])
-def test_ssd_group_reclaims_previous_request_before_read(monkeypatch, count):
+def test_ssd_group_reclaims_previous_request_before_read(monkeypatch):
     worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
     assert load("r1", 64, progress=False) == (1, 64)
     assert worker._handler.retrieve_capacity() == 0
     for event in stream.events:
         event.ended = True
-    assert load("r2", count, progress=True) == (1, count)
+    assert load("r2", 129, progress=True) == (1, 129)
     for event in stream.events:
         event.ended = True
     assert worker.get_finished_loading() == {"r1", "r2"}

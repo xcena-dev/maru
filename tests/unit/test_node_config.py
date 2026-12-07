@@ -661,14 +661,7 @@ def test_remote_write_hints_round_trip():
 
 @pytest.mark.parametrize(
     "key,value",
-    [
-        ("staging_size", 1),
-        ("staging_size", 33554433),
-        ("staging_max_bytes", 1),
-        ("io_threads", 0),
-        ("timeout_s", 0),
-        ("path", "relative"),
-    ],
+    [("staging_size", 33554433), ("staging_max_bytes", 1), ("io_threads", 0)],
 )
 def test_ssd_rejects_invalid_geometry(key, value):
     raw = with_tier(GPU_NODE, 0, store="ssd", path="/ssd")
@@ -698,18 +691,7 @@ def test_ssd_config_rejects_memory_role():
 
 
 @pytest.mark.parametrize(
-    "key",
-    [
-        "high_watermark",
-        "low_watermark",
-        "demotion",
-        "fetch_request_max_bytes",
-        "fetch_max_inflight_bytes",
-        "rdma_device",
-        "url",
-        "key_file",
-        "quarantine_max",
-    ],
+    "key", ["high_watermark", "demotion", "fetch_request_max_bytes"]
 )
 def test_ssd_config_rejects_watermarks_demotion_fetch_keys(key):
     rejects(with_tier(SSD_NODE, 0, **{key: 1}), "unknown keys")

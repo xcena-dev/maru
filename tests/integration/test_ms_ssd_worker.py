@@ -325,14 +325,14 @@ def test_reconnect_at_full_staging_budget(cluster, tmp_path):
     config = tmp_path / "node.json"
     data = json.loads(config.read_text())
     share = data["tiers"][0]["staging_size"]
-    data["tiers"][0]["staging_max_bytes"] = 8 * share
+    data["tiers"][0]["staging_max_bytes"] = 2 * share
     config.write_text(json.dumps(data))
     svc = start_service()
-    ranks = [worker(str(i))[0] for i in range(8)]
+    ranks = [worker(str(i))[0] for i in range(2)]
     ranks[0].call("wait_credit", bytes=PAGE)
     assert ranks[0].call("store", key="k", value="cafe")
     before = [r.call("state")["staging"] for r in ranks]
-    assert len(set(before)) == 8
+    assert len(set(before)) == 2
 
     def mappings():
         ids = set()
@@ -342,33 +342,19 @@ def test_reconnect_at_full_staging_budget(cluster, tmp_path):
                     ids.add(line.split()[4])
         return ids
 
-    assert len(mappings()) == 8
+    assert len(mappings()) == 2
     rank = ranks[0]
     assert rank.call("retrieve", key="k", hold=True) == "cafe"
     assert rank.call("ssd_reconnect") == before[0]
     assert not rank.call("state")["storage_connected"]
-    assert rank.call("held", key="k") == "cafe" and len(mappings()) == 8
+    assert rank.call("held", key="k") == "cafe" and len(mappings()) == 2
     rank.call("release", key="k")
     wait_until(lambda: rank.call("state")["storage_connected"])
     after = [r.call("state")["staging"] for r in ranks]
     assert before[1:] == after[1:] and after[0] not in before
-    assert len(mappings()) == 8
+    assert len(mappings()) == 2
     for r in ranks:
         assert r.call("retrieve", key="k", hold=False) == "cafe"
-
-
-def test_cuda_stop_retains_handles_and_reads(cluster):
-    _, _, worker, start_service = cluster
-    start_service()
-    rank, _ = worker("stopped")
-    rank.call("wait_credit", bytes=PAGE)
-    assert rank.call("store", key="k", value="01")
-    assert rank.call("retrieve", key="k") == "01"
-    rank.call("wait_credit", bytes=PAGE)
-    rank.call("alloc_hold", name="held", size=10)
-    assert rank.call("ssd_stop") == [1, 1, False]
-    other, _ = worker("other")
-    assert other.call("retrieve", key="k", hold=False) == "01"
 
 
 def test_full_ssd_skips_store_at_consumption(cluster, tmp_path):

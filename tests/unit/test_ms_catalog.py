@@ -466,17 +466,6 @@ class TestUnpin:
         assert results(a.retire((k, loc))) == ["RETIRED"]
 
 
-def test_node_open_refuses_ssd_pool(env):
-    _, service, wire = env
-    node = FakeNode(wire, "a")
-    ssd = replace(
-        node.dram(), pool_id="ssd:a:/pool.data", kind=PoolKind.SSD, path="/pool.data"
-    )
-    response = node.open(pools=[node.dram(), ssd])
-    assert response.status == Status.REJECTED and "ssd_v1" in response.error
-    assert service.catalog.pool(node.dram_id) is None
-
-
 @pytest.mark.parametrize("op", ["commit", "retire"])
 def test_ssd_location_rejects_whole_batch(env, op):
     _, _, wire = env

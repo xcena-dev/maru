@@ -947,3 +947,87 @@ def test_slow_read_hint_keeps_control_and_the_run_alive(
     finally:
         release.set()
         drain(w, scheduler)
+
+
+@pytest.mark.parametrize("kind", ["dram", "remote"])
+def test_deadline_applies_only_on_ssd_nodes(request, monkeypatch, kind):
+    from contextlib import ExitStack
+    from unittest.mock import Mock
+
+    from maru_common.protocol import MessageType
+    from maru_handler.handler import MaruHandler
+    from tests.unit import ms_node_helpers
+    from tests.unit.ms_node_helpers import MetadataServer, start_node
+
+    page = ms_node_helpers.PAGE
+    with ExitStack() as stack:
+        if kind == "dram":
+            catalog = MetadataServer()
+            stack.callback(catalog.close)
+            sockdir = ms_node_helpers.short_tmpdir()
+            stack.callback(ms_node_helpers.remove_tree, sockdir)
+            node = start_node(
+                ms_node_helpers.node_config(catalog.address, f"{sockdir}/node.sock")
+            )
+            stack.callback(node.stop)
+            handler = MaruHandler(
+                MaruConfig(
+                    maru_node=node.config.socket,
+                    engine_id="worker",
+                    cache_namespace="ns",
+                    chunk_size_bytes=page,
+                    auto_connect=False,
+                )
+            )
+            handler.connect()
+            stack.callback(handler.close)
+            client = handler._cpu
+        else:
+            client = request.getfixturevalue("world")().client()
+            handler = MaruHandler(client.config)
+            handler._cpu = client
+        keys = ["a", "b"]
+        for i, key in enumerate(keys):
+            wait_until(lambda: client.credits.unused_bytes >= page)
+            handle = client.alloc(page)
+            handle.buf[:] = bytes([i + 1]) * page
+            assert client.batch_store([key], [handle]) == [True]
+        server = client.server_conn
+        retrieve = Mock(wraps=client.batch_retrieve)
+        monkeypatch.setattr(client, "batch_retrieve", retrieve)
+        lookup = Mock(wraps=server.lookup_and_pin)
+        monkeypatch.setattr(server, "lookup_and_pin", lookup)
+        rpc = Mock(wraps=server._rpc.call)
+        monkeypatch.setattr(server._rpc, "call", rpc)
+        starts = []
+        if kind == "remote":
+            start = client._rdma.start
+
+            def remote_start(*args, **kwargs):
+                starts.append(start(*args, **kwargs))
+                return starts[-1]
+
+            monkeypatch.setattr(client._rdma, "start", remote_start)
+        assert handler.ssd_load_timeout is None and client._ssd is None
+        for offthread in (True, False):
+            begin = time.monotonic()
+            reads = handler.batch_retrieve(keys, offthread=offthread)
+            try:
+                assert [bytes(r.view) for r in reads] == [
+                    bytes([i + 1]) * page for i in range(len(keys))
+                ]
+            finally:
+                handler.release_retrieved(reads)
+            # Remote reads use the remote tier's timeout.
+            timeout = client.config.rdma_timeout_s
+            for r in starts:
+                assert begin + timeout <= r.deadline <= time.monotonic() + timeout
+            starts.clear()
+        assert [c.kwargs for c in retrieve.call_args_list] == [{"route_key": None}] * 2
+        assert [c.kwargs for c in lookup.call_args_list] == [{}] * 2
+        lookups = [
+            c for c in rpc.call_args_list if c.args[0] == MessageType.LOOKUP_AND_PIN
+        ]
+        assert [c.kwargs["timeout_s"] for c in lookups] == [
+            server._lookup_timeout_s
+        ] * 2
