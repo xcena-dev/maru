@@ -113,6 +113,12 @@ class MaruHandlerPlugin(Protocol):
         ``kv_length`` bytes (mirror ``get_buffer_view``). The region is already
         mapped, so a plugin may issue hints (prefetch/pin) against live memory.
 
+        A found entry is one ``batch_retrieve`` returned a view for: its range
+        lies inside the mapped region. An entry MaruServer reported but
+        ``batch_retrieve`` returned ``None`` for (the region could not be
+        mapped, or ``kv_offset``/``kv_length`` fall outside it) arrives here as
+        not found, so a plugin needs no range check of its own.
+
         Runs on the retrieval hot path — keep it cheap and non-blocking.
         **Not serialized against** :meth:`on_close`: ``batch_retrieve`` takes
         no lock, so this hook can still be in flight while another thread's
@@ -161,8 +167,10 @@ class MaruHandlerPlugin(Protocol):
         - ``ranges``: for ``read_hint``, the leading hit keys' bytes, each a
           ``{"handle": {"region_id", "offset", "length"}, "offset",
           "length"}`` map: ``length`` bytes at ``offset`` in the region whose
-          mmap offset in the DAX device is ``handle["offset"]``. Empty for
-          the other actions.
+          mmap offset in the DAX device is ``handle["offset"]``. Each range
+          lies inside its region (``0 <= offset`` and ``offset + length <=
+          handle["length"]``); the hint stops before a key whose range does
+          not. Empty for the other actions.
 
         Called on the handler's hint thread, in the order the hints were
         given, never on the caller's path. When the handler closes, every
