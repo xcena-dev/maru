@@ -167,9 +167,9 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 - A StorageService restart keeps the regions, as for DAX regions.
 - The ABI keeps room (`reserved`) for re-attaching chunks after an RM restart.
 
-**Status.** `maru-rm-ctl status` prints `allocator_plugin=PATH` and then the plugin's `status()` lines. `allocations` prints `device=plugin chunk=<id>` for each chunk region.
+**Status.** `maru-rm-ctl status` prints `allocator_plugin=PATH` and then the plugin's `status()` lines. `allocations` prints `device=plugin chunk=<id>` for each chunk region. The RM logs a warning for any `allocate()`, `status()` or `max_chunks()` call that takes longer than `MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS`.
 
-**Testing.** `maru_resource_manager/tests/memfd_allocator_plugin.cpp` is a plugin over memfd chunks, built with the tests. Its config sets the capacity, makes the release of a mapped chunk wait as a real allocator would, and makes the allocator unreachable while a given file is absent.
+**Testing.** `maru_resource_manager/tests/memfd_allocator_plugin.cpp` is a plugin over memfd chunks, built with the tests. Its config sets the capacity, makes the release of a mapped chunk wait as a real allocator would, makes the allocator unreachable while a given file is absent, and delays `allocate()` (`delay_ms`).
 
 ---
 

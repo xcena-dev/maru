@@ -809,6 +809,18 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertIn("device=plugin chunk=1 ", output)
         self.stop()
 
+    def test_allocator_plugin_slow_allocate_is_logged(self):
+        self.install_test_plugin()
+        self.start(allocator_plugin_config="delay_ms=5200")
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("over its 5 s limit", self.log.read_text())
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc(b"node-a", b"e1", 2, path=b"")
+        self.assertIn("allocate() took", self.log.read_text())
+        self.assertIn("over its 5 s limit", self.log.read_text())
+        self.stop()
+
     def test_allocator_plugin_hold_and_delayed_release(self):
         self.install_test_plugin()
         self.start(allocator_plugin_config="capacity=1,busy=1")

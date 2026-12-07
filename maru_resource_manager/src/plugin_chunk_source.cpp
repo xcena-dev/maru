@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <iterator>
 #include <string_view>
@@ -22,6 +23,14 @@ static bool trustedOwner(const struct stat &st) {
 
 static bool writableByOthers(const struct stat &st) {
     return (st.st_mode & (S_IWGRP | S_IWOTH)) != 0;
+}
+
+static void warnIfSlow(const std::string &path, const char *call,
+                       std::chrono::steady_clock::time_point start) {
+    const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
+    if (took <= std::chrono::seconds(MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS)) return;
+    logf(LogLevel::Warn, "allocator plugin %s: %s took %.1f s, over its %u s limit", path.c_str(),
+         call, took.count(), MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS);
 }
 
 static std::string pluginPath(const std::string &root, std::string_view path) {
@@ -214,7 +223,9 @@ PluginChunkSource::~PluginChunkSource() {
 int PluginChunkSource::allocate(uint64_t size, Chunk &out) {
     std::lock_guard<std::mutex> lock(mutex_);
     maru_chunk chunk{0, 0, -1};
+    const auto start = std::chrono::steady_clock::now();
     const int rc = ops_->allocate(context_, size, &chunk);
+    warnIfSlow(path_, "allocate()", start);
     if (rc != 0) return rc;
     UniqueFd fd(chunk.fd);
     if (!fd.valid() || ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC) < 0) {
@@ -236,7 +247,9 @@ std::string PluginChunkSource::status() {
     std::lock_guard<std::mutex> lock(mutex_);
     std::string text(256, '\0');
     for (int attempt = 0; attempt < 2; ++attempt) {
+        const auto start = std::chrono::steady_clock::now();
         const size_t bytes = ops_->status(context_, text.data(), text.size());
+        warnIfSlow(path_, "status()", start);
         if (bytes < text.size()) {
             text.resize(bytes);
             return text;
@@ -249,7 +262,10 @@ std::string PluginChunkSource::status() {
 
 uint64_t PluginChunkSource::maxChunks() {
     std::lock_guard<std::mutex> lock(mutex_);
-    return ops_->max_chunks(context_);
+    const auto start = std::chrono::steady_clock::now();
+    const uint64_t chunks = ops_->max_chunks(context_);
+    warnIfSlow(path_, "max_chunks()", start);
+    return chunks;
 }
 
 }  // namespace maru

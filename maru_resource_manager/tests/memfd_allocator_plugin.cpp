@@ -3,12 +3,14 @@
 
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cstdio>
 #include <limits>
 #include <map>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include "maru/allocator_plugin.h"
 #include "unique_fd.h"
@@ -23,6 +25,7 @@ struct Grant {
 struct Plugin {
     uint64_t capacity{1};
     bool deferMappedRelease{false};
+    std::chrono::milliseconds allocateDelay{0};
     std::string backing;
     bool connected{false};
     uint64_t nextId{1};
@@ -46,6 +49,12 @@ int openPlugin(const char *config, void **ctx) {
             const auto parsed = std::from_chars(value.data(), end, plugin->capacity);
             if (parsed.ec != std::errc{} || parsed.ptr != end || plugin->capacity == 0)
                 return -EINVAL;
+        } else if (key == "delay_ms") {
+            const char *end = value.data() + value.size();
+            uint32_t delayMs = 0;
+            const auto parsed = std::from_chars(value.data(), end, delayMs);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) return -EINVAL;
+            plugin->allocateDelay = std::chrono::milliseconds(delayMs);
         } else if (key == "busy" && (value == "0" || value == "1")) {
             plugin->deferMappedRelease = value == "1";
         } else if (key == "backing" && !value.empty() && value.front() == '/') {
@@ -77,6 +86,7 @@ void collectRetired(Plugin &plugin) {
 
 int allocate(void *ctx, uint64_t size, maru_chunk *out) {
     auto &plugin = *static_cast<Plugin *>(ctx);
+    std::this_thread::sleep_for(plugin.allocateDelay);
     plugin.connected = plugin.backing.empty() || ::access(plugin.backing.c_str(), F_OK) == 0;
     if (!plugin.connected) return -EAGAIN;
     if (size == 0 || size > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return -EINVAL;
