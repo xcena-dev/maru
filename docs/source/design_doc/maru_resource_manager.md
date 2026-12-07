@@ -120,6 +120,8 @@ All allocation sizes are rounded up to the pool's alignment boundary. For DEV_DA
 
 On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects an allocator plugin, it skips DAX discovery and gets its node regions from the plugin. It opens `<state-dir>/rm.sock` by default for FD mapping, or the path set by `--socket`.
 
+The *backing allocator* is the allocator outside Maru that owns the memory. An *allocator plugin* is the `.so` the RM loads to get chunks from it. The RM stays the broker for Maru processes: node runs, holds and the cleanup after dead processes stay in the RM, and the plugin only grants chunks and takes them back.
+
 **Loading.**
 - At startup the RM looks for `.so` files in `<libdir>/maru/allocator-plugins/`. CMake sets `<libdir>` from the install prefix and library directory at build time. For a custom install location, set `CMAKE_INSTALL_PREFIX` or `CMAKE_INSTALL_LIBDIR` when configuring the build.
 - The plugin runs inside the RM with the RM's privileges. The RM opens each directory in the path and each candidate relative to a checked directory fd, with `O_NOFOLLOW`. It checks ownership with `fstat` and accepts root or the RM's user. The plugin directory and regular files must have group and other write permission disabled. A writable ancestor must have the sticky bit set and the next directory must exist and pass the checks. The RM loads the checked file through `/proc/self/fd/N`.
@@ -132,6 +134,7 @@ On some hosts another allocator already keeps the ledger of who owns which bytes
 - FD regions require FD mapping support in both StorageService and the worker, delivered in the follow-up worker PR. Deploy in this order: Unix socket support (PR1) → RM plugin support (PR2) → StorageService and worker FD support (worker PR) → plugin package.
 - Before installing the plugin on a `local_cxl` host, set `local_cxl.rm` to the RM's `unix:/path` endpoint and remove any `dax_path` settings from the tier. StorageService advertises that RM address to the worker with each pool. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
 - The plugin package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
+- On a host where another allocator owns the CXL memory, name the plugin with `--allocator-plugin=NAME`. If the plugin package is missing, the RM then stops at startup. Automatic discovery would use DAX instead, and the RM writes its header to a DAX device that has none, over bytes the other allocator may have given away.
 - On hosts where the RM owns the DAX devices, use `--allocator-plugin=none` to skip the plugin path checks and keep serving path-backed clients. Automatic discovery can also use DAX when the path checks pass and there is no plugin match. Configure `<libdir>` with a path that has no symlink components when using automatic discovery.
 
 **Device commands.** In plugin mode, the plugin manages the devices. The RM refuses `exclude`, `include`, `discard`, and `wipe` with `EOPNOTSUPP` before touching the devices or the excluded device list, and `maru-rm-ctl` prints the refusal and exits with status 1. `status` and `allocations` remain available.
@@ -149,7 +152,11 @@ On some hosts another allocator already keeps the ledger of who owns which bytes
   | `-EIO` | any other failure |
 
 - The RM keeps each chunk's fd for as long as the region lives and hands a copy to each `NODE_HOLD` on the Unix socket.
-- Once a region is freed and its last hold dropped, the RM closes its fd and the reaper calls `release()`. The plugin must not give a chunk's bytes to anyone else while any fd or mapping of it exists, so a worker that has not unmapped yet keeps valid memory.
+- Once a region is freed and its last hold dropped, the RM closes its fd and the reaper calls `release()`.
+- The RM relies on three guarantees from the plugin, specified in `allocator_plugin.h`:
+  - A chunk's bytes stay valid, and go to no one else, while any fd or mapping of it exists, even after the plugin loses its connection to the backing allocator or the allocator restarts. A worker that has not unmapped yet keeps valid memory.
+  - A chunk ID is never reused while the plugin's context is open, so a `release()` of a chunk granted over an ended connection never touches a chunk granted since.
+  - `allocate()`, `status()` and `max_chunks()` return within `MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS` (5 s), also when the allocator does not answer. The RM makes one call at a time per plugin, so a stuck `allocate()` would hold up the reaper's `release()` calls, and RM clients give up on a request after 10 s.
 
 **Open files.** Each live chunk region, and each chunk waiting for release, keeps one open fd in the RM. At start the RM raises its soft open file limit to the hard one. It warns if that is below `max_chunks()` plus `--max-clients`; under systemd, raise `LimitNOFILE` then.
 

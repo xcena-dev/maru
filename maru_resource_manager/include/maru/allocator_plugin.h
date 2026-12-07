@@ -12,8 +12,11 @@
  * the fd that NODE_HOLD returns on the RM's Unix socket.
  *
  * The RM makes one call at a time per context, so a plugin need not be
- * thread-safe. allocate() may block; the RM calls it without holding its own
- * locks.
+ * thread-safe. It calls without holding its own locks, but release(),
+ * status() and max_chunks() wait while allocate() runs, and RM clients give
+ * up on a request after 10 seconds. So each call that may reach the backing
+ * allocator returns within MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS, also when
+ * the allocator does not answer.
  */
 #ifndef MARU_ALLOCATOR_PLUGIN_H
 #define MARU_ALLOCATOR_PLUGIN_H
@@ -27,15 +30,21 @@ extern "C" {
 
 #define MARU_ALLOCATOR_PLUGIN_ABI_VERSION 1u
 
+/** The longest allocate(), status() and max_chunks() may take. */
+#define MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS 5u
+
 /** A chunk the plugin granted. */
 typedef struct maru_chunk {
-  /** The plugin's ID for release(); unique among the context's live chunks.
-   */
+  /** The plugin's ID for release(). Never reused while the context is open,
+   *  across reconnections to the backing allocator too. */
   uint64_t id;
   /** Bytes; at least the size asked for. */
   uint64_t size;
   /** Maps the chunk with mmap(MAP_SHARED) at offset 0 for size bytes.
-   *  The caller owns it. */
+   *  The caller owns it. The chunk's bytes stay valid while this fd, a copy
+   *  of it or a mapping exists, even after the plugin loses its connection
+   *  to the backing allocator or the allocator restarts. The RM hands out
+   *  copies of it until it calls release(). */
   int fd;
 } maru_chunk;
 
@@ -62,7 +71,8 @@ typedef struct maru_allocator_plugin_ops {
 
   /**
    * Grant one chunk of at least size bytes, connecting to the backing
-   * allocator first if needed.
+   * allocator first if needed. Give up with -EAGAIN when the allocator does
+   * not answer within MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS.
    *
    * @return 0 with *out filled, or
    *  - -EAGAIN: nothing is ready now, or the backing allocator cannot be
@@ -80,6 +90,10 @@ typedef struct maru_allocator_plugin_ops {
    * While any other fd or mapping of the chunk exists, its bytes must not
    * be given to anyone else. Finishing the return later is the plugin's
    * job.
+   *
+   * id may come from a connection to the backing allocator that has since
+   * ended. Then release() drops only what the plugin still holds for that
+   * chunk, never a chunk granted since.
    */
   void (*release)(void *ctx, uint64_t id);
 
@@ -88,14 +102,15 @@ typedef struct maru_allocator_plugin_ops {
    *
    * Writes at most len bytes, NUL-terminated when len > 0, and returns the
    * length the whole text needs without the NUL, as snprintf() does.
-   * Before the first connection to the backing allocator it reports
-   * `state=down`.
+   * Before the first connection to the backing allocator, or when the
+   * allocator does not answer in time, it reports `state=down`.
    */
   size_t (*status)(void *ctx, char *buf, size_t len);
 
   /**
    * The most chunks it could grant, which the RM checks against its open
-   * file limit; 0 when not known yet (e.g. never connected).
+   * file limit; 0 when not known (e.g. never connected, or no answer in
+   * time).
    */
   uint64_t (*max_chunks)(void *ctx);
 
