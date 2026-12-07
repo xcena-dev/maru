@@ -1895,7 +1895,13 @@ def test_adopted_ssd_frees_unlisted_pages_at_once(attached):
         reattached(a, reader)
         # The worker session moves to the new run after the re-ATTACH.
         wait_until(lambda: a.client.server_conn.session_node_epoch == a.node.node_epoch)
-        reads = a.read().result()
+
+        def served():
+            # A read right after a run change may miss until the run serves it.
+            reads = a.read().result()
+            return reads if reads[0] is not None else None
+
+        reads = wait_until(served, what="k served")
         try:
             assert [bytes(r.view) for r in reads] == [b"kept"]
         finally:
