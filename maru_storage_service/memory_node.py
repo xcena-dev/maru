@@ -409,7 +409,7 @@ def make_remote_parts(run) -> RemoteParts:
     assert rs is not None
     key = load_key(rs.key_file)
     if run.make_transport is None:
-        require_checked_transport(os.environ)
+        require_checked_transport(os.environ, ordered_writes=run.role.ssd)
 
     netdev = ssd_netdev(rs.listen, rs.rdma_device) if run.role.ssd else None
     device = rs.rdma_device if not run.role.ssd or netdev else ""
@@ -424,7 +424,7 @@ def make_remote_parts(run) -> RemoteParts:
     def make(name):
         if run.make_transport is not None:
             return run.make_transport(name, device)
-        require_checked_transport(os.environ)
+        require_checked_transport(os.environ, ordered_writes=run.role.ssd)
         return NixlTransport(name, ucx_device=device)
 
     parts = RemoteParts(

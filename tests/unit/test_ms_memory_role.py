@@ -3,6 +3,7 @@
 
 import dataclasses
 import errno
+import os
 import socket
 import time
 from contextlib import ExitStack, closing
@@ -409,15 +410,42 @@ def test_workers_write_and_read_through_separate_registrations(memory):
     source.close()
 
 
-def test_unchecked_transport_is_refused_before_an_agent_is_created(memory, monkeypatch):
+@pytest.mark.parametrize(
+    "memory, tls, ordering, expected",
+    [
+        ("dram", "tcp", None, None),
+        ("dram", "rc", "yes", "yes"),
+        ("ssd_default", "rc", "yes", None),
+        ("ssd_default", "rc", None, "no"),
+    ],
+    indirect=["memory"],
+)
+def test_memory_transport_settings_at_startup(
+    memory, monkeypatch, tls, ordering, expected
+):
     from maru_remote.checked import UncheckedTransportError
 
     memory.node.stop()
-    monkeypatch.setenv("UCX_TLS", "tcp")
+    setting = "UCX_IB_PCI_RELAXED_ORDERING"
+    monkeypatch.setenv("UCX_TLS", tls)
+    if ordering is None:
+        monkeypatch.delenv(setting, raising=False)
+    else:
+        monkeypatch.setenv(setting, ordering)
+
+    def transport(name, **kwargs):
+        assert expected is not None and os.environ.get(setting) == expected
+        return FakeTransport(name, **kwargs)
+
+    monkeypatch.setattr("maru_storage_service.memory_node.NixlTransport", transport)
     node = StorageService(memory.config)
-    with pytest.raises(UncheckedTransportError):
+    memory.nodes.append(node)
+    if expected is None:
+        with pytest.raises(UncheckedTransportError):
+            node.start()
+        assert node.wait_finished(0) and node.teardown_failed is None
+    else:
         node.start()
-    assert node.wait_finished(0) and node.teardown_failed is None
 
 
 def test_listener_failure_does_not_open_a_catalog_session(memory):

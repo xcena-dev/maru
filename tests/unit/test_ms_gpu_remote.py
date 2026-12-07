@@ -504,27 +504,19 @@ def test_a_page_size_refusal_reaches_the_start_error(pair, capsys):
 
 
 @pytest.mark.parametrize(
-    "mismatch, reason",
-    [
-        ("key", "key proof failed"),
-        ("version", "version"),
-        ("relaxed_order", "relaxed ordering"),
-    ],
+    "mismatch, reason", [("key", "key proof failed"), ("version", "version")]
 )
 def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, reason):
-    from maru_remote.checked import UncheckedTransportError
     from maru_storage_service.gpu import remote
 
     pair.gpu.stop()
     if mismatch == "key":
         monkeypatch.setattr(remote, "load_key", lambda path: b"wrong key")
-    elif mismatch == "relaxed_order":
-        monkeypatch.setenv("UCX_IB_PCI_RELAXED_ORDERING", "yes")
     else:
         monkeypatch.setattr(
             remote, "REMOTE_WIRE_VERSION", remote.REMOTE_WIRE_VERSION + 1
         )
-    with pytest.raises((ConnectionError, UncheckedTransportError), match=reason):
+    with pytest.raises(ConnectionError, match=reason):
         pair.start_gpu()
     failed = pair.nodes[-1]
     assert failed.wait_finished(5) and not failed.new_run
