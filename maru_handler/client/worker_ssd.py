@@ -491,9 +491,12 @@ class WorkerSsd(StagingReader):
         with self.gate:
             return bool(self._writing or self._flights or self.unknown_read.is_set())
 
-    def has_copies(self):
+    def check_reattach(self):
         with self.gate:
-            return bool(self._writing or any(f.consumers for f in self._flights))
+            if self._writing or any(f.consumers for f in self._flights):
+                raise StorageUnavailableError("SSD staging has active copies")
+            if self.closed and not self.staging.has_exports():
+                raise StorageUnavailableError("SSD staging is unmapping")
 
     def retire(self):
         with self.gate:

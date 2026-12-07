@@ -718,33 +718,33 @@ def test_external_export_holds_mapping_and_budget(attached, consumer):
     assert a.reader.desc.staging_id != a.client._ssd.desc.staging_id
 
 
-def test_old_unmap_does_not_block_or_invalidate_new_reads(attached, monkeypatch):
+@pytest.mark.parametrize("attached", [{"staging_max_bytes": 8 * PAGE}], indirect=True)
+def test_reattach_after_unmap_uses_one_staging_share(attached, monkeypatch):
     a = attached
     a.store()
     reader = a.reader
-    # A spare share allows a new mapping while the old closer is paused.
-    a.node.local.ssd.config = replace(
-        a.config.top, options={**a.config.top.options, "staging_max_bytes": 8 * PAGE}
-    )
+    attempted = threading.Event()
+    make = a.client._attach_request
+
+    def attach_request():
+        try:
+            return make()
+        finally:
+            attempted.set()
+
+    monkeypatch.setattr(a.client, "_attach_request", attach_request)
     entered, resume = pause_call(monkeypatch, reader.staging, "unmap")
     try:
         a.break_connection()
-        assert entered.wait(2)
-        assert not reader.staging.address
-        reader.retire()
-        wait_until(lambda: a.client.storage_connected and a.client._ssd is not reader)
-        (lease,) = a.read().result()
-        assert bytes(lease.view) == b"hello"
-        lease.release()
-        pending = a.read(offthread=True)
-        wait_until(pending.done)
-        resume.set()
-        assert reader.unmapped.wait(2)
-        (lease,) = pending.result()
-        assert bytes(lease.view) == b"hello"
-        lease.release()
+        assert entered.wait(2) and attempted.wait(2)
     finally:
         resume.set()
+    assert reader.unmapped.wait(2)
+    reattached(a, reader)
+    assert a.node.staging_ledger.used == a.reader.desc.size
+    (lease,) = a.read().result()
+    assert bytes(lease.view) == b"hello"
+    lease.release()
 
 
 def test_full_slot_padding_and_write_answer_ownership(attached, monkeypatch):

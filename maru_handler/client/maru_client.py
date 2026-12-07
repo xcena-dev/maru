@@ -621,8 +621,8 @@ class MaruClient:
         if self._ssd and self._ssd.conn.closed:
             self._ssd.retire()
         self._ssd_mappings = [s for s in self._ssd_mappings if not s.unmapped.is_set()]
-        if any(s.has_copies() for s in self._ssd_mappings):
-            raise StorageUnavailableError("SSD staging has active copies")
+        for ssd in self._ssd_mappings:
+            ssd.check_reattach()
         self._report_seq += 1
         return AttachRequest(
             engine_id=self.identity.engine_id,

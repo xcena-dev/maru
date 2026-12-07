@@ -191,6 +191,9 @@ class SharedStaging:
     def references(self):
         return sys.getrefcount(self.backing)
 
+    def has_exports(self):
+        return bool(self.address) and self.references() > _BASE_REFS
+
     def view(self, slot):
         if not self.address:
             raise ValueError("SSD staging retired")
