@@ -29,15 +29,19 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 |---|---|---|
 | Common | `node_id`, `server`, `page_size`, exactly one `tiers` entry | `state_dir` (`/run/maru`), `budgets` |
 | GPU service | Store `dram`, `local_cxl`, `remote` or `ssd` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
-| Memory service | Store `dram` or `local_cxl` | `remote_server`, `region_extension` |
+| Memory service | Store `dram`, `local_cxl` or `ssd` | `remote_server`, `region_extension` |
 | `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
 | `local_cxl` | `size` to serve | `region_size` (`max(1GiB, ceil(size / 1024))`, rounded up to a multiple of `page_size`), `rm` (`127.0.0.1:9850`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
-| `ssd` | Absolute directory `path`, capacity `size` (two or more pages) | `staging_size` (larger of 1 GiB and 64 pages, rounded up to whole pages), `staging_max_bytes` (8 staging buffers), `hugepage` (false), `io_threads` (8), `instance_inflight_max_bytes` (staging cap), `io_inflight_max_bytes` (4 pages per I/O thread), `timeout_s` (30) |
+| `ssd` (both roles) | Absolute `path` and file `size` of at least two pages | `hugepage` (false), `io_threads` (8), `io_inflight_max_bytes` (4 pages per I/O thread), `timeout_s` (30) |
+| GPU `ssd` | Worker staging | `staging_size` (larger of 1 GiB and 64 pages, rounded up to whole pages), `staging_max_bytes` (8 staging buffers), `instance_inflight_max_bytes` (staging cap) |
+| Memory `ssd` | `remote_server` | `read_staging_size` (twice the I/O budget, rounded up to whole pages), `peer_read_max_bytes` (the I/O budget), `write_staging_size` (four times the larger of 16 pages and 512 MiB rounded up to whole pages) |
 | `remote` | One `url`, `key_file` | `rdma_device` (empty), `timeout_s` (`30`), `staging_size`, `staging_max_bytes`, `quarantine_max`, `write_hints` (`false`), `write_wait_ms` (`50`) |
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
 
 `high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only. Remote `staging_size` defaults to `max(1GiB, 64 * page_size)`, rounded up to a multiple of `page_size`, per worker; `staging_max_bytes` defaults to that same amount for the whole GPU node. For several workers, set `staging_max_bytes` to that per-worker size times the number of workers.
+
+For a memory-node SSD, `credit_total_max_bytes` defaults to and is bounded by `write_staging_size`. The global `remote_server.quarantine_max` defaults to that same size. SSD writes require a qualified RC path, relaxed ordering off and a listener bound to the physical netdev of the configured `rdma_device` port. With writes closed, read staging remains available and RESERVE grants zero credits.
 
 See {doc}`../design_doc/node_storage_service` for every store and budget validation rule, derived defaults and complete JSON examples. See {doc}`../design_doc/read_hints` for extension hooks and memory generations.
 
@@ -84,7 +88,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | Remote credentials and write hints | `maru_remote_cxl_agent_key_file`, `maru_write_hints`, `maru_write_wait_ms` |
 | Remote staging and RDMA | `maru_rdma_device`, `maru_rdma_staging_size`, `maru_rdma_timeout_s` |
 
-An SSD read frame misses if it does not complete within the GPU node SSD tier's `timeout_s` (30 s by default) from when the worker queues it. An SSD node advises async loads.
+A GPU-local SSD read frame misses if it does not complete within the GPU node SSD tier's `timeout_s` (30 s by default) from when the worker queues it. Both SSD paths advise async loads. A remote SSD synchronous load returns MISS before LOOKUP. The async worker bounds each STAGE with the GPU remote timeout and the memory node caps its I/O deadline with its SSD timeout.
 
 Configure remote staging size, RDMA device and timeout on the GPU StorageService. ATTACH supplies the effective values to the worker.
 
