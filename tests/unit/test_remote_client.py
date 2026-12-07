@@ -403,7 +403,10 @@ def test_send_failure_closes_and_fails_the_registered_callback(
     assert conn.closed
 
 
-def test_close_racing_a_failed_send_calls_callback_once(make_server, monkeypatch):
+@pytest.mark.parametrize("nowait", [False, True])
+def test_close_racing_a_failed_send_calls_callback_once(
+    make_server, monkeypatch, nowait
+):
     h = make_server()
     conn, _ = h.open()
     sending = threading.Event()
@@ -412,16 +415,24 @@ def test_close_racing_a_failed_send_calls_callback_once(make_server, monkeypatch
     def fail(*args):
         sending.set()
         assert release.wait(WAIT)
+        if nowait:
+            return 0
         raise OSError("closed during send")
 
-    monkeypatch.setattr(remote_client, "send_frame", fail)
+    monkeypatch.setattr(
+        remote_client, "send_frame_nowait" if nowait else "send_frame", fail
+    )
     answer = Answer()
     thread = threading.Thread(
-        target=conn.submit, args=(Code.PING, PingRequest(), answer), daemon=True
+        target=conn.try_submit if nowait else conn.submit,
+        args=(Code.PING, PingRequest if nowait else PingRequest(), answer),
+        daemon=True,
     )
     thread.start()
     try:
         assert sending.wait(WAIT)
+        if nowait:
+            assert conn.try_submit(Code.PING, PingRequest, answer) == Status.BUSY
         conn.close()
         assert isinstance(answer.get(), ConnectionError)
     finally:

@@ -46,9 +46,12 @@ from maru_common.remote_protocol import (
 from maru_common.storage_types import (
     MAX_BATCH,
     MEMORY_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     HintAction,
     ItemOutcome,
     ItemResult,
+    PoolKind,
     ReadPeer,
     Status,
 )
@@ -58,6 +61,7 @@ from maru_remote.auth import load_key
 from ..op_ledger import LedgerEntry
 from ..ports import ServerStopped
 from ..remote_client import RemoteConnection
+from .remote_stage import StageRelay
 from .remote_workers import RemoteWorkers
 from .workers import WorkerOps
 
@@ -91,6 +95,7 @@ class RemoteControl:
             self.options["quarantine_max"],
         )
         self.origin = OpOrigin(peer_origin(run.config.node_id, run.node_epoch))
+        self.relay = None
         self.peers = []
         self.hint_actions = []
         self._wait_retry_at = 0.0
@@ -136,12 +141,34 @@ class RemoteControl:
             if hello.status == Status.BUSY:
                 raise MemoryNodeBusyError(reason)
             raise ConnectionError(reason)
+        stage = hello.stage
+        ssd = SSD_REMOTE_CAPABILITY in hello.capabilities
+        page = run.config.page_size
         if (
             hello.server_epoch != run.server.server_epoch
             or not hello.node_id
             or not hello.node_epoch
             or MEMORY_CAPABILITY not in hello.capabilities
-            or not hello.pools
+            or (not hello.pools and not ssd)
+            or ssd != (stage is not None)
+            or (
+                ssd
+                and (
+                    SSD_CAPABILITY not in hello.capabilities
+                    or hello.pools
+                    or not hello.agent_metadata
+                    or not hello.agent_name
+                    or not stage.ssd_pool_id
+                    or stage.ssd_registration <= 0
+                    or not 0 < stage.max_frame_items <= MAX_BATCH
+                    or stage.staging.base <= 0
+                    or stage.staging.capacity < stage.max_frame_items * page
+                    or stage.staging.capacity % page
+                    or stage.staging.kind != PoolKind.DRAM
+                    or not stage.staging.pool_id
+                    or stage.staging.pool_registration <= 0
+                )
+            )
             or not hello.boot
             or any(p.pool_registration <= 0 for p in hello.pools)
         ):
@@ -159,8 +186,14 @@ class RemoteControl:
                 hello.boot,
                 1,
                 True,
+                stage,
             )
         ]
+        if stage:
+            self.relay = StageRelay(conn, self.peers[0], page)
+            run.local.relay = self.relay
+            run.local.capabilities |= {SSD_REMOTE_CAPABILITY}
+            run.local.transfer_defaults.async_load = True
         run.server.memory_peer = (hello.node_id, hello.node_epoch)
         conn.on_close(self.lost)
         self.thread = threading.Thread(
@@ -245,6 +278,8 @@ class RemoteControl:
         self.stopping.set()
         if self.connection is not None:
             self.connection.close()
+        if self.relay is not None:
+            self.relay.close()
         if self.thread is not None:
             self.thread.join(timeout=self.options["timeout_s"] + 1)
 
@@ -260,6 +295,7 @@ class RemoteWorkerOps(WorkerOps):
                 // self.remote.staging.size,
                 node_id=run.config.node_id,
                 on_terminal=self._queue_cleanup,
+                on_reader_exit=self._reader_exit,
             ),
         )
         self._hints = MemoryHints(lambda keys: [], self._hint_send)
@@ -590,7 +626,10 @@ class RemoteWorkerOps(WorkerOps):
                     for domain, group in groups.items():
                         self._write_group(domain, group, outcomes)
         except (ConnectionError, TimeoutError):
-            pass
+            if self.remote.relay:
+                if rec.conn is not None:
+                    rec.conn.close()
+                return
         answer = WriteDoneResponse(Status.OK, items=outcomes)
         reply(self._finish_op(rec, entry, answer))
 
@@ -641,6 +680,19 @@ class RemoteWorkerOps(WorkerOps):
         for key, (_, held_domain, _) in list(self._reserves.items()):
             if held_domain == domain:
                 del self._reserves[key]
+
+    def _reader_exit(self, incarnation):
+        if self.remote.relay:
+            self.remote.relay.reader_exit(incarnation)
+
+    def queue_control(self, conn, header, method, rec, request):
+        def run():
+            try:
+                conn.post_response(header, method(rec, request))
+            except Exception:
+                conn.close()
+
+        self._control_tasks.submit(run)
 
     def _queue_cleanup(self, rec, domains):
         self._control_tasks.submit(self._end_worker, rec, domains)

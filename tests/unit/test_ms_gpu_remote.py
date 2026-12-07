@@ -67,6 +67,7 @@ from tests.unit.ms_node_helpers import (
 )
 from tests.unit.remote_fakes import reset_fake_agents
 from tests.unit.remote_transport_fakes import FakeTransport, mapped
+from tests.unit.ssd_harness import pool_file as pool_file
 
 
 @pytest.fixture
@@ -95,6 +96,34 @@ def pair(monkeypatch, request):
         remote_server=RemoteServerConfig(f"127.0.0.1:{free_port()}", key, 8 * PAGE),
     )
     options = {}
+    if profile == "ssd":
+        root = request.getfixturevalue("pool_file")[1]
+        memory_config = parse_node_config(
+            {
+                "node_id": "memory",
+                "state_dir": directory,
+                "page_size": PAGE,
+                "server": catalog.address,
+                "remote_server": {
+                    "listen": memory_config.remote_server.listen,
+                    "key_file": key,
+                },
+                "tiers": [
+                    {
+                        "store": "ssd",
+                        "path": str(root),
+                        "size": 16 * PAGE,
+                        "read_staging_size": 4 * PAGE,
+                        "peer_read_max_bytes": 2 * PAGE,
+                        "write_staging_size": 8 * PAGE,
+                    }
+                ],
+            },
+            role="memory",
+        )
+        monkeypatch.setattr(
+            "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
+        )
     if profile == "local_cxl":
         memory_config = dataclasses.replace(
             memory_config,
@@ -196,10 +225,13 @@ def pair(monkeypatch, request):
     def raw(**overrides):
         worker = RawWorker(gpu_config.socket)
         clients.append(worker)
+        caps = [WORKER_RDMA_CAPABILITY]
+        if profile == "ssd":
+            from maru_common.storage_types import SSD_REMOTE_CAPABILITY
+
+            caps.append(SSD_REMOTE_CAPABILITY)
         assert (
-            worker.attach(
-                capabilities=[WORKER_RDMA_CAPABILITY], instance="instance", **overrides
-            ).status
+            worker.attach(capabilities=caps, instance="instance", **overrides).status
             == Status.OK
         )
         agent = FakeTransport(worker.incarnation)
@@ -681,6 +713,7 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
     assert pair.gpu.ended is None and other.ended is None
 
 
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
 def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch):
     writer = pair.client()
     wait_until(lambda: writer.credits.unused_bytes >= PAGE)
@@ -723,6 +756,7 @@ def test_credit_replay_and_return_use_the_same_reservation(pair):
     assert pair.memory.pools.bytes_in(PageState.CREDITED) == 0
 
 
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
 def test_rejected_catalog_commits_release_the_worker_credit_budget(pair, monkeypatch):
     monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
     writer = pair.client()
@@ -2222,3 +2256,31 @@ client.connect()
     later = pair.client("next")
     assert later.credits.unused_bytes == 4 * PAGE
     assert later.batch_store(["next"], [later.alloc(PAGE)]) == [True]
+
+
+@pytest.mark.parametrize("pair", ["ssd"], indirect=True)
+def test_stage_relay_accepts_reads_while_credit_is_blocked(pair, monkeypatch):
+    from maru_common.node_protocol import RemoteStageRequest
+    from maru_common.remote_protocol import StageEnd, StageItem
+    from tests.unit.ssd_harness import pause_call
+
+    store(pair)
+    raw, _ = pair.raw()
+    stage = raw.response.peers[0].stage
+    assert raw.response.transfer_defaults.async_load
+    key = Key("ns", "kv")
+    location = pair.catalog.server.ms_service.catalog.locations(key)[0].location
+    req = RemoteStageRequest(
+        1, [StageItem(key, location)], stage.ssd_registration, 5000
+    )
+    entered, resume = pause_call(monkeypatch, pair.memory.role.ops, "reserve")
+    credit = raw.conn.submit(
+        NodeMessageType.CREDIT, raw.stamp(CreditRequest(PLACEHOLDER_OP, "s", PAGE))
+    )
+    try:
+        assert entered.wait(2)
+        ready = raw.request(NodeMessageType.REMOTE_STAGE, req, 2)
+        assert ready.known and ready.items[0].end == StageEnd.READY
+    finally:
+        resume.set()
+    assert credit.result(3).status == Status.OK

@@ -21,6 +21,7 @@ from maru_common.node_protocol import (
     PeerClosedError,
     recv_frame,
     send_frame,
+    send_frame_nowait,
     send_frame_until,
 )
 from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
@@ -32,6 +33,7 @@ from maru_common.remote_protocol import (
     RemoteMessageType,
 )
 from maru_common.serializer import RESPONSE_BIT, Serializer
+from maru_common.storage_types import Status
 from maru_remote.auth import NONCE_BYTES, prove, set_keepalive
 from maru_remote.framing import parse_address
 from maru_remote.framing import recv_frame as recv_proof
@@ -269,6 +271,39 @@ class RemoteConnection:
             if acquired:
                 self._send_lock.release()
         return seq
+
+    def try_submit(self, msg_type, make_request, callback):
+        """Return an unsent status, or None when the pending callback owns the reply."""
+        if not self._send_lock.acquire(False):
+            return Status.BUSY
+        try:
+            if self.closed:
+                return Status.REJECTED
+            request = make_request()
+            if request is None:
+                return Status.BUSY
+            frame = self._serializer.encode(msg_type, request)
+            seq = MessageHeader.unpack(frame).sequence
+            with self._lock:
+                if self.closed:
+                    return Status.REJECTED
+                self._pending[seq] = msg_type | RESPONSE_BIT, callback
+            try:
+                sent = send_frame_nowait(self._sock, frame)
+                if sent == 0:
+                    with self._lock:
+                        return Status.BUSY if self._pending.pop(seq, None) else None
+                if sent == len(frame):
+                    return None
+            except OSError:
+                pass
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return None
+        finally:
+            self._send_lock.release()
 
     def call(self, msg_type: int, request: Any, timeout_s: float) -> Any:
         """Wait for one seq-matched response; raise on timeout or connection failure."""

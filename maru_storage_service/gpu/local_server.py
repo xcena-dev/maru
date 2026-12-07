@@ -37,6 +37,7 @@ from maru_common.node_protocol import (
     send_frame_nowait,
 )
 from maru_common.protocol import MessageHeader
+from maru_common.remote_protocol import UnstageResponse
 from maru_common.serializer import DecodedRequest, MessageDecodeError, Serializer
 from maru_common.storage_types import (
     HINT_CAPABILITY,
@@ -51,6 +52,7 @@ from maru_common.storage_types import (
 )
 
 from ..ownership import FileLock, LocalServerError, NodeOwnership
+from .remote_stage import StageRelay
 from .ssd_staging import Owner, StagingBusyError
 from .worker_registry import AttachIdentity, WorkerRecord
 from .workers import WorkerOps
@@ -73,6 +75,7 @@ class Connection:
         self.server = server
         self.sock = sock
         self.send_lock = threading.Lock()
+        self.stage_seq = 0
         self.staging = None
         self.worker: WorkerRecord | None = None
         self.peer_pid, self.peer_uid, _ = peer_credentials(sock)
@@ -113,7 +116,9 @@ class Connection:
             return False
 
     def respond(self, header: MessageHeader, response, fds=()) -> bool:
-        if self.server.ssd and header.msg_type != NodeMessageType.ATTACH:
+        if (
+            self.server.ssd or self.server.relay
+        ) and header.msg_type != NodeMessageType.ATTACH:
             self.post_response(header, response)
             return not self.closed
         return self.send(self.server.serializer.encode_response(header, response), fds)
@@ -139,11 +144,9 @@ class Connection:
         with self._outbox_cv:
             if self.closed:
                 return
-            if (
-                self.server.ssd
-                and len(self._outbox) + int(self._sending or self._rest is not None)
-                >= OUTBOX_MAX_FRAMES
-            ):
+            if (self.server.ssd or self.server.relay) and len(self._outbox) + int(
+                self._sending or self._rest is not None
+            ) >= OUTBOX_MAX_FRAMES:
                 self.close()
                 return
             if self._outbox or self._sending or self._rest is not None:
@@ -253,7 +256,10 @@ class Connection:
                     if e.header is None:
                         logger.warning("undecodable message from pid %d", self.peer_pid)
                         break
-                    if e.header.msg_type in _SSD_REQUESTS:
+                    if e.header.msg_type in _SSD_REQUESTS | {
+                        NodeMessageType.REMOTE_STAGE,
+                        NodeMessageType.UNSTAGE,
+                    }:
                         break
                     self.respond(
                         e.header, {"status": Status.REJECTED.value, "error": str(e)}
@@ -263,7 +269,10 @@ class Connection:
                     self.server.dispatch(self, decoded)
                 except Exception as e:
                     logger.exception("request 0x%02X failed", decoded.header.msg_type)
-                    if decoded.header.msg_type in _SSD_REQUESTS:
+                    if decoded.header.msg_type in _SSD_REQUESTS | {
+                        NodeMessageType.REMOTE_STAGE,
+                        NodeMessageType.UNSTAGE,
+                    }:
                         break
                     self.respond(
                         decoded.header,
@@ -299,6 +308,7 @@ class LocalServer:
         ownership: NodeOwnership | None = None,
     ):
         self.path = path
+        self.relay = None
         self.ssd_ops = None
         self.ssd = None
         self.staging_ledger = None
@@ -497,6 +507,33 @@ class LocalServer:
             conn.respond(
                 header,
                 response_cls(status=Status.REJECTED, error="a probe only detaches"),
+            )
+            return
+        if code == NodeMessageType.REMOTE_STAGE:
+            if self.relay:
+                self.relay.stage(conn, header, request)
+            else:
+                StageRelay.refuse(conn, header, request, Status.REJECTED, "no_peer")
+            return
+        if code == NodeMessageType.UNSTAGE:
+            if not 0 < len(request.items) <= MAX_BATCH:
+                conn.close()
+                return
+            if self.relay:
+                self.relay.unstage(rec.incarnation, request.items)
+            conn.post_response(header, UnstageResponse(Status.OK))
+            return
+        if self.relay and code in (
+            NodeMessageType.CREDIT,
+            NodeMessageType.CREDIT_RETURN,
+            NodeMessageType.ABORT,
+        ):
+            manager.queue_control(
+                conn,
+                header,
+                getattr(manager, code.name.lower()),
+                rec,
+                request if code == NodeMessageType.CREDIT_RETURN else decoded,
             )
             return
         if code == NodeMessageType.HINT:
