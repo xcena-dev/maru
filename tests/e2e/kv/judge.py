@@ -12,6 +12,7 @@ every byte it stored.
 
 from __future__ import annotations
 
+import collections
 from dataclasses import asdict, dataclass, field
 from typing import Literal
 
@@ -122,6 +123,28 @@ def load_proof(
     return not reasons, reasons
 
 
+def witnessed_loads(case: Case, runs: list[PromptRun], kv: dict) -> list[str]:
+    """Every rank's witness must have recorded loads of exactly R3's Maru hits.
+
+    The analysis compares every entry of the loads the witness recorded; this
+    ties those loads to the hits vLLM counted, so a load the witness recorded
+    in part, or not at all, fails.
+    """
+    hits = sorted(run.hits["R3"].maru for run in runs)
+    reasons: list[str] = []
+    for rank in range(case.tp):
+        tokens: collections.Counter = collections.Counter()
+        for load in kv.get("loads") or []:
+            if load["rank"] == rank:
+                tokens[load["req"]] += load["hi"] - load["lo"]
+        if sorted(tokens.values()) != hits:
+            reasons.append(
+                f"rank {rank}: the witness recorded loads of "
+                f"{sorted(tokens.values())} tokens, R3 hit {hits} tokens in Maru"
+            )
+    return reasons
+
+
 def output_diffs(runs: list[PromptRun]) -> list[dict]:
     """R3 against R1 and R2 for every prompt, for the record."""
     return [
@@ -172,14 +195,15 @@ def judge(
 
     proof, proof_reasons = load_proof(case, runs, kv.get("chunk_tokens"))
     output, output_reasons = output_check(case, runs)
-    kv_ok = bool(kv.get("ok"))
-    reasons = proof_reasons + output_reasons
-    if not kv_ok:
-        reasons += kv.get("reasons") or ["KV byte comparison failed"]
+    kv_reasons = (
+        [] if kv.get("ok") else list(kv.get("reasons") or ["KV byte comparison failed"])
+    )
     if "ranks" in kv and kv["ranks"] != list(range(case.tp)):
         # every rank of the case must have witnessed its KV
-        kv_ok = False
-        reasons.append(f"witness ranks {kv['ranks']}, expected 0..{case.tp - 1}")
+        kv_reasons.append(f"witness ranks {kv['ranks']}, expected 0..{case.tp - 1}")
+    kv_reasons += witnessed_loads(case, runs, kv)
+    kv_ok = not kv_reasons
+    reasons = proof_reasons + output_reasons + kv_reasons
 
     if corrupt is not None:
         target, mode = corrupt
@@ -241,7 +265,7 @@ def judge(
         if missed:
             reasons.append(f"{key}: detected {detected}, expected {expected}")
             if not kv_ok:
-                reasons += kv.get("reasons") or []
+                reasons += kv_reasons
         return Verdict("PASS" if ok else "FAIL", proof, kv_ok, output, info, reasons)
 
     passed = proof and kv_ok and output is not False

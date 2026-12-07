@@ -16,7 +16,12 @@ from tests.e2e.kv.judge import (
 
 CASE = Case(name="c", model="m", store="dram")
 BI = dataclasses.replace(CASE, batch_invariant=True)
-KV_OK = {"ok": True, "reasons": [], "chunk_tokens": 256}
+KV_OK = {
+    "ok": True,
+    "reasons": [],
+    "chunk_tokens": 256,
+    "loads": [{"rank": 0, "req": "r3", "lo": 0, "hi": 3840}],
+}
 
 
 def _out(tokens=("a", "b", "c"), lps=(-0.1, -0.2, -0.3), top=None) -> Output:
@@ -99,6 +104,15 @@ def test_judge_partial_load_fails():
     assert v.status == "FAIL"
     assert any("expected 3840" in r for r in v.reasons)
     assert judge(CASE, [_run()], KV_OK, None, None).status == "PASS"
+
+
+def test_judge_witnessed_load_short_of_the_hit_fails():
+    # R3 hit 3,840 tokens in Maru, but the witness recorded a load of the
+    # first chunk: the blocks it left out were never compared.
+    short = {**KV_OK, "loads": [{"rank": 0, "req": "r3", "lo": 0, "hi": 256}]}
+    v = judge(CASE, [_run()], short, None, None)
+    assert v.status == "FAIL"
+    assert v.kv_bytes is False
 
 
 def _corrupt_case(expect):

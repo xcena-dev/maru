@@ -14,6 +14,11 @@ is then compared with what the storing rank computed ("equal_other"). A
 Mamba-type state is every rank's own part, so it is compared on its own rank
 only.
 
+Every entry a recorded load filled must have been compared: each block of
+the tokens [lo, hi) it loaded (for a sliding window, only the blocks of the
+window before hi, the ones vLLM keeps) and a Mamba-type state at hi.
+``tests.e2e.kv.judge`` ties these loads to R3's hits.
+
 A negative-control run records the entries it corrupted after the load; it
 passes when the comparison reports exactly those entries.
 
@@ -45,6 +50,26 @@ def _spans(idx) -> str:
     if start is not None:
         out.append(f"{start}-{prev}" if prev != start else f"{start}")
     return ",".join(out) or "-"
+
+
+def _filled(group: dict, lo: int, hi: int) -> set[int] | None:
+    """Positions of the entries a load of tokens [lo, hi) fills in a group.
+
+    Every block of those tokens; for a sliding window (or an MLA group of
+    sliding-window layers) only the blocks of the window's other
+    ``sliding_window - 1`` tokens before ``hi``, the ones vLLM keeps; for a
+    Mamba-type group the state at ``hi``. None for a sliding-window group
+    whose window the witness did not record.
+    """
+    bs = group["block_size"]
+    if group["kind"] == "mamba":
+        return {hi // bs - 1} if hi >= bs else set()
+    window = group.get("sliding_window")
+    if window is None:
+        if group["kind"] == "sliding_window":
+            return None
+        return set(range(lo // bs, hi // bs))
+    return set(range(max(lo, hi - window + 1) // bs, hi // bs))
 
 
 def _records(witness_dir: Path) -> list[dict]:
@@ -85,6 +110,9 @@ def analyze(witness_dir: Path) -> dict:
         for g in r["groups"]
     }
     compared: collections.Counter = collections.Counter()  # (rank, group) -> L
+    # (rank, req, layer) -> positions compared in that request's loads
+    covered: dict[tuple, set[int]] = {}
+    loads: list[dict] = []
 
     errors = [r for r in recs if r["ev"] == "error"]
     for e in errors:
@@ -148,6 +176,7 @@ def analyze(witness_dir: Path) -> dict:
                     verdict = "differ"
                 if r["ev"] == "L":
                     compared[(r["rank"], w.get("group"))] += 1
+                    covered.setdefault((r["rank"], r["req"], layer), set()).add(block)
                 nbytes += per_block
                 if not state and w["nonzero"][i] == 0:
                     c["zero"] += 1
@@ -171,6 +200,9 @@ def analyze(witness_dir: Path) -> dict:
         )
         if r["ev"] == "L":
             seen_load.add(r["rank"])
+            loads.append(
+                {"rank": r["rank"], "req": r["req"], "lo": r["lo"], "hi": r["hi"]}
+            )
             for k in (
                 "equal",
                 "equal_other",
@@ -207,6 +239,35 @@ def analyze(witness_dir: Path) -> dict:
                 f"rank {rank} group {group} ({kinds[(rank, group)]}): nothing "
                 "loaded was compared with a computed reference"
             )
+    # The counts above cover what the witness recorded; every entry each
+    # recorded load filled must be among them, on every registered layer.
+    groups_of = {r["rank"]: r["groups"] for r in recs if r["ev"] == "register"}
+    partial: list[str] = []
+    unsized: set[tuple] = set()
+    for r in recs:
+        if r["ev"] != "L":
+            continue
+        for g in groups_of.get(r["rank"], []):
+            want = _filled(g, r["lo"], r["hi"])
+            if want is None:
+                unsized.add((r["rank"], g["group"]))
+                continue
+            for layer in g["layers"]:
+                got = covered.get((r["rank"], r["req"], layer["name"]), set())
+                if not want <= got:
+                    partial.append(
+                        f"rank {r['rank']} {names[r['req']]} {layer['name']}, "
+                        f"{len(want & got)} of {len(want)} entries"
+                    )
+    for rank, group in sorted(unsized):
+        reasons.append(
+            f"rank {rank} group {group}: a sliding window whose size the witness "
+            "did not record"
+        )
+    if partial:
+        reasons.append(
+            f"loaded layers not compared in full: {len(partial)}, first {partial[0]}"
+        )
     if total["equal"] + total["equal_other"] == 0:
         reasons.append("no loaded KV block had a computed reference to compare with")
     if total["noref"]:
@@ -264,6 +325,7 @@ def analyze(witness_dir: Path) -> dict:
         "groups": groups,
         "layers": layers,
         "chunk_tokens": chunk_tokens,
+        "loads": loads,
         "equal": total["equal"],
         "equal_other": total["equal_other"],
         "differ": total["differ"],

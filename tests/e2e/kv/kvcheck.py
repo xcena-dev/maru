@@ -105,6 +105,7 @@ class CheckedMaruKVConnector(MaruKVConnector):
                         "kind": g.kind,
                         "block_size": g.block_size,
                         "state_bytes": getattr(g, "state_bytes", 0),
+                        "sliding_window": getattr(g, "sliding_window", None),
                         "layers": [
                             {"name": n, "shape": s}
                             for n, s in zip(names, shapes, strict=True)

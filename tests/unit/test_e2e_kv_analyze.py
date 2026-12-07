@@ -19,8 +19,8 @@ def _register(rank: int, kinds=("full",)) -> dict:
     return {"ev": "register", "rank": rank, "chunk_tokens": 256, "groups": groups}
 
 
-def _rec(ev: str, rank: int, req: str, layers: dict, zero=()) -> dict:
-    """layers: name -> (kind, prefixes, digests)."""
+def _rec(ev: str, rank: int, req: str, layers: dict, zero=(), hi=0) -> dict:
+    """layers: name -> (kind, prefixes, digests); hi: end of the tokens loaded."""
     out = {}
     for name, (kind, prefixes, digests) in layers.items():
         out[name] = {
@@ -32,7 +32,7 @@ def _rec(ev: str, rank: int, req: str, layers: dict, zero=()) -> dict:
             "nonzero": [0 if p in zero else 1 for p in prefixes],
             "bytes": 100,  # of one entry, as the witness writes it
         }
-    return {"ev": ev, "rank": rank, "req": req, "lo": 0, "hi": 0, "layers": out}
+    return {"ev": ev, "rank": rank, "req": req, "lo": 0, "hi": hi, "layers": out}
 
 
 def _write(d: Path, records: list[dict]) -> Path:
@@ -82,6 +82,20 @@ def test_analyze_zero_block_fails(tmp_path):
     res = analyze(_write(tmp_path, recs))
     assert not res["ok"]
     assert res["zero"] == 1
+
+
+def test_analyze_load_compared_in_part_fails(tmp_path):
+    # The load filled tokens [0, 32), two 16-token blocks; a witness that
+    # recorded one of them must not pass on that block alone.
+    full = [_register(0), _rec("S", 0, "r1", KV), _rec("L", 0, "r3", KV, hi=32)]
+    res = analyze(_write(tmp_path / "full", full))
+    assert res["ok"], res["reasons"]
+    assert res["loads"] == [{"rank": 0, "req": "r3", "lo": 0, "hi": 32}]
+    one = {"g0.l0": ("kv", ["p1"], ["d1"])}
+    part = [_register(0), _rec("S", 0, "r1", KV), _rec("L", 0, "r3", one, hi=32)]
+    res = analyze(_write(tmp_path / "part", part))
+    assert not res["ok"]
+    assert any("1 of 2" in r for r in res["reasons"])
 
 
 def test_analyze_noref_fails(tmp_path):

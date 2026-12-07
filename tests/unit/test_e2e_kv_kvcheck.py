@@ -41,9 +41,14 @@ def test_request_metadata_has_the_fields_kvcheck_reads():
 
 
 def test_kv_groups_have_the_fields_kvcheck_reads():
-    assert {"group_id", "kind", "layer_names", "block_size", "state_bytes"} <= _fields(
-        kv_groups.KVGroup
-    )
+    assert {
+        "group_id",
+        "kind",
+        "layer_names",
+        "block_size",
+        "state_bytes",
+        "sliding_window",
+    } <= _fields(kv_groups.KVGroup)
     assert {"group", "tensors"} <= _fields(kv_groups.GroupCache)
 
 

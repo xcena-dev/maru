@@ -16,7 +16,7 @@ Every request is greedy, ignores EOS, generates `probe.max_tokens` tokens and re
 | Check | Passes when | Cases |
 |---|---|---|
 | Load proof | R1 and R2 hit nothing in Maru, R2 hits vLLM's prefix cache, R3 hits nothing in vLLM's prefix cache and hits Maru for every whole chunk before the prompt's last token, and vLLM's `external_kv_transfer` token count equals R3's Maru hit | all |
-| KV bytes | every block (and Mamba-type state) Maru loaded in R3 has the bytes the model computed for the same rank, layer and token prefix in R1; every rank loaded; no loaded KV block is all zero | all |
+| KV bytes | on every rank `kvcheck.py` recorded loads of exactly R3's Maru hit, and every block they filled (for a sliding window, the window's blocks; for a Mamba-type group, the state at the hit's end) has the bytes the model computed for the same rank, layer and token prefix in R1; no loaded KV block is all zero | all |
 | Output | R3's tokens, sampled logprobs and top-5 logprobs equal R1's and R2's bit for bit | `batch_invariant: true` |
 
 Without vLLM's batch invariant mode a full prefill and a prefill after a cache hit can round differently even when Maru returns every byte, so cases with `batch_invariant: false` record their outputs without judging them and rely on the byte comparison. The connector subclass (`kvcheck.py`) records a digest of the GPU blocks after the prefill forward and after Maru's load; it synchronizes the device at each record, so it does not show timing races between copies and the forward.
