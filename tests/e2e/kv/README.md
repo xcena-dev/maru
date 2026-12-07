@@ -36,7 +36,7 @@ python -m tests.e2e.kv.run \
 - `--cases` takes one or more files; `--case` takes fnmatch patterns (default: every case). `--list` prints the case names.
 - `--gpus` is the `CUDA_VISIBLE_DEVICES` value for the GPU node and vLLM; a TP case needs as many GPUs.
 - `--python` is the interpreter for the Maru processes (default: the one running the harness), and `vllm` is looked up next to it unless `--vllm` names it.
-- Overrides without editing a file: `--set FIELD=VALUE` (`--set store=cxl`, `--set probe.chunks=10`), `--vllm-arg=--enforce-eager`, `--kv-extra KEY=VALUE`, `--env NAME=VALUE`, `--server-arg ARG`, `--site KEY=VALUE`. Values parse as JSON when they can.
+- Overrides without editing a file: `--set FIELD=VALUE` (`--set store=cxl`, `--set probe.chunks=10`, `--set model=/path/to/checkpoint`), `--vllm-arg=--enforce-eager`, `--kv-extra KEY=VALUE`, `--env NAME=VALUE`, `--server-arg ARG`, `--site KEY=VALUE`. Values parse as JSON when they can.
 - The exit status is 0 when every case is PASS.
 
 Results go to `<out>/<case>/` (`result.json`, the process logs, `kvcheck/` and `analysis.txt`) and to `<out>/summary.md`. `result.json` keeps the hit counts, both output comparisons, the byte comparison, the verdict and its reasons, and every process's command line and the environment the case and the harness set, with the Maru commit and the vLLM version.
@@ -47,7 +47,7 @@ A YAML file holds an optional `site:` mapping and a `cases:` list.
 
 | Field | Meaning |
 |---|---|
-| `name`, `model` | case name; model passed to `vllm serve` |
+| `name`, `model` | case name; model passed to `vllm serve` unchanged: a Hugging Face id, found in or downloaded to the cache that `HF_HOME` names, or a local checkpoint directory |
 | `store` | `cxl`, `dram`, `local_cxl`, `remote_dram` or `remote_local_cxl` (remote: a memory node with that store, on this host) |
 | `tp` | tensor parallel size |
 | `batch_invariant` | run with `VLLM_BATCH_INVARIANT=1` and judge the outputs |

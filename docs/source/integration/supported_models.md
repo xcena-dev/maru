@@ -57,7 +57,7 @@ site:
 
 Each case ends in PASS, FAIL or SETUP. `<out>/summary.md` lists them, and `<out>/<case>/` keeps `result.json`, `analysis.txt` and the process logs.
 
-`tests/e2e/kv/cases/` has one case file per model, and `--list` prints the case names. The harness passes a case's vLLM flags (`vllm_args`) and Maru settings (`kv_extra`, `gpu_storage`, `memory_storage`) through unread. `matrix` expands a case into one per store and TP size, named `<name>/<store>/tp<tp>`, and `cells` sets fields for the ones that match a pattern. This is `qwen3.yaml`, shortened:
+`tests/e2e/kv/cases/` has one case file per model, and `--list` prints the case names. The harness passes a case's vLLM flags (`vllm_args`) and Maru settings (`kv_extra`, `gpu_storage`, `memory_storage`) through unread. `model` goes to `vllm serve` unchanged: a Hugging Face id, found in or downloaded to the cache that `HF_HOME` names, or a local checkpoint directory; `--set model=<path>` changes it for one run. `matrix` expands a case into one per store and TP size, named `<name>/<store>/tp<tp>`, and `cells` sets fields for the ones that match a pattern. This is `qwen3.yaml`, shortened:
 
 ```yaml
 cases:
