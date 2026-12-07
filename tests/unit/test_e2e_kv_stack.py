@@ -3,6 +3,7 @@
 """Process plan and lifecycle of a KV verification case."""
 
 import dataclasses
+import glob
 import json
 import os
 import socket
@@ -248,14 +249,30 @@ def test_stack_ready_timeout_raises_with_log_tail(tmp_path):
 
 
 def _group_gone(pgid: int) -> bool:
-    # an orphaned child stays a zombie until its new parent reaps it
+    # A killed child whose parent died stays a zombie until its new parent
+    # reaps it, which the PID 1 of a CI container never does: only live
+    # members of the group count.
     for _ in range(100):
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
+        if not _live_members(pgid):
             return True
         time.sleep(0.05)
     return False
+
+
+def _live_members(pgid: int) -> list[int]:
+    """PIDs in process group ``pgid`` that are not zombies, read from /proc."""
+    live = []
+    for path in glob.glob("/proc/[0-9]*/stat"):
+        try:
+            with open(path) as f:
+                stat = f.read()
+        except OSError:  # the process exited meanwhile
+            continue
+        # "pid (comm) state ppid pgrp ...", where comm may hold spaces
+        state, _ppid, pgrp = stat[stat.rindex(")") + 2 :].split()[:3]
+        if int(pgrp) == pgid and state != "Z":
+            live.append(int(path.split("/")[2]))
+    return live
 
 
 def test_stack_precheck_failure_raises(tmp_path):
