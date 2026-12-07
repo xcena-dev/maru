@@ -43,7 +43,23 @@ Results go to `<out>/<case>/` (`result.json`, the process logs, `kvcheck/` and `
 
 ## Case files
 
-A YAML file holds an optional `site:` mapping and a `cases:` list.
+A YAML file holds an optional `site:` mapping and a `cases:` list. Each file in `cases/` describes one model; this is `qwen3.yaml`, shortened:
+
+```yaml
+cases:
+  - name: qwen3-0.6b
+    model: Qwen/Qwen3-0.6B
+    batch_invariant: true
+    min_hit: 3840
+    vllm_args: ["--max-model-len", "8192", "--gpu-memory-utilization", "0.85", "--max-num-seqs", "4"]
+    kv_extra: {maru_async_load: true}
+    matrix: {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1, 2]}
+    cells:
+      "*/tp1": {gpu_storage: {page_size: 32MiB}, memory_storage: {page_size: 32MiB}}
+      "*/tp2": {gpu_storage: {page_size: 16MiB}, memory_storage: {page_size: 16MiB}}
+```
+
+`matrix` expands it into ten cases, `qwen3-0.6b/<store>/tp<tp>`, and `cells` sets fields for the ones that match a pattern. `extends` starts a case from another one to change one setting, as the DeepSeek-V4.1-Flash variants in `deepseek_v4.yaml` do.
 
 | Field | Meaning |
 |---|---|
@@ -65,7 +81,16 @@ A YAML file holds an optional `site:` mapping and a `cases:` list.
 
 The harness owns `--host`, `--port`, `--tensor-parallel-size`, `--served-model-name` and `--kv-transfer-config` of `vllm serve`, prefix caching, and the `VLLM_SERVER_DEV_MODE`, `VLLM_BATCH_INVARIANT`, `CUDA_VISIBLE_DEVICES`, `PYTHONPATH` and `MARU_E2E_*` variables; a case that sets one is refused. `extends` names a case as written in a file; a case that extends a matrix base inherits neither its `matrix` nor its `cells`.
 
-`site:` holds the machine's settings, kept in a file outside the repository: `dax_path` (`local_cxl`, `cxl`), `rm_address` (default `127.0.0.1:9850`), and for remote stores `rdma_addr` (the RDMA NIC address the memory node listens on) and `key_file`. Settings a machine needs for every case, such as NCCL variables, go on the command line with `--env` and `--vllm-arg`.
+`site:` holds the machine's settings, kept in a file outside the repository: `dax_path` for `cxl` and `local_cxl`, which also need a running MaruResourceManager at `rm_address` (default `127.0.0.1:9850`), and for remote stores `rdma_addr` (the RDMA NIC address the memory node listens on) and `key_file`:
+
+```yaml
+site:
+  dax_path: /dev/dax0.0
+  rdma_addr: 192.0.2.10
+  key_file: /path/to/maru.key
+```
+
+The example addresses are placeholders. Settings a machine needs for every case, such as NCCL variables, go on the command line with `--env` and `--vllm-arg`.
 
 ## Adding a model
 
