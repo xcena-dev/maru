@@ -2041,9 +2041,11 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         tp_size, total_kv_heads = _tp_geometry(vllm_config)
         if tp_size > 1:
             extra = _tensor_parallel_defaults(extra, tp_size)
-        # Above TP=1 the scheduler runs in another process than the model, and
-        # can compute another namespace (take_worker_namespace).
-        self._namespace_handshake = tp_size > 1
+        # The scheduler can compute another namespace than the workers above
+        # TP=1, where it loads no model, and on maru_node with several KV
+        # cache groups, which vLLM describes to it differently and only the
+        # node namespace names (take_worker_namespace).
+        self._namespace_handshake = tp_size > 1 or (node and len(self._kv_groups) > 1)
         attention_by_rank = _names_attention_by_rank(
             self._kv_groups, tp_size, total_kv_heads
         )
@@ -2075,6 +2077,9 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                 use_layerwise=bool(extra.get("maru_use_layerwise", False)),
                 speculative_method=_speculative_method(vllm_config),
                 sync_loads=not _get_knob(extra, "maru_async_load"),
+                # vLLM hands the scheduler a group whose layers keep different
+                # specs as its first member alone.
+                sees_members=role == KVConnectorRole.WORKER,
             )
 
         # Ensure chunk_tokens is a multiple of block_size, and with several
@@ -2457,7 +2462,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
         """The worker's namespace and transfer modes, for the scheduler,
-        above TP=1; None at TP=1.
+        above TP=1 or on maru_node with several KV cache groups; None elsewhere.
 
         vLLM collects it from every worker after their KV caches are
         registered and hands it to ``set_xfer_handshake_metadata`` before the
@@ -2474,7 +2479,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
         """Look keys up in the namespace the workers store in, and check
-        their transfer modes (above TP=1)."""
+        their transfer modes (above TP=1, or on maru_node with several groups)."""
         if self._scheduler is not None and self._namespace_handshake:
             self._scheduler.take_worker_namespace(metadata)
 
@@ -2779,7 +2784,10 @@ class MaruSchedulerConnector:
         Every process computes the namespace from its own config, and a
         model can change its hf_config where a worker loads it. At TP=1 the
         scheduler shares that process; under TP it loads no model and can
-        compute another namespace, where every lookup would miss.
+        compute another namespace, where every lookup would miss. With
+        several KV cache groups the node namespace names them, and vLLM
+        describes a group to the scheduler by its first layer's spec alone but
+        to the worker with every layer's (DeepSeek-V4.1, Qwen3.8-Flash-Next).
 
         Args:
             metadata: ``MaruHandshakeMetadata`` by TP rank, from vLLM.

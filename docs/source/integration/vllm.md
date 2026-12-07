@@ -536,7 +536,7 @@ Each worker process connects its own MaruHandler:
 - A configured `maru_instance_id` becomes `<id>-tp<rank>`, so that MaruServer sees each rank as its own owner. With data parallelism, replica `d` > 0 adds its index, as `<id>-dp<d>-tp<rank>` (`<id>-dp<d>` at TP=1). Leaving the id unset already gives every process its own UUID.
 - On the node backend, ranks share `maru_engine_id` and attach with their TP rank and DP index. Remote workers each have dedicated staging. Only ranks of the same vLLM instance attached to the same GPU-node run share a memory-node write domain; another GPU node or run has a separate domain.
 
-Under TP the scheduler's process loads no model, and a model can change its config where a worker loads it, as vLLM's Transformers backend does with the dtype. On the node backend the scheduler looks keys up in the cache namespace that the workers report through vLLM's KV connector handshake. vLLM's `MultiConnector` passes the first handshake that any sub-connector returns to all of them, and `NixlConnector` refuses any but its own: above TP=1, list `MaruKVConnector` after `NixlConnector`. The scheduler then keeps the namespace it computes itself, and a model that changes its config where the workers load it misses every lookup.
+Under TP the scheduler's process loads no model, and a model can change its config where a worker loads it, as vLLM's Transformers backend does with the dtype. On the node backend the scheduler looks keys up in the cache namespace that the workers report through vLLM's KV connector handshake. vLLM's `MultiConnector` passes the first handshake that any sub-connector returns to all of them, and `NixlConnector` refuses any but its own: above TP=1, list `MaruKVConnector` after `NixlConnector`. The scheduler then keeps the namespace it computes itself, and a model that changes its config where the workers load it misses every lookup. The node backend uses the same handshake at TP=1 for a model with several KV cache groups: the namespace names the groups, and vLLM describes a group whose layers are packed side by side in each block (DeepSeek-V4.1, Qwen3.8-Flash-Next) to the scheduler by its first layer alone. A scheduler that keeps its own namespace misses every lookup for such a model, so do not combine it with `NixlConnector` in a `MultiConnector` on the node backend.
 
 Pipeline parallelism and decode or prefill context parallelism are refused at startup: a pipeline stage would have to address its layers locally in the slab and the placement kernel, which index them globally.
 
@@ -558,7 +558,7 @@ The connector refuses to start a model with several groups unless:
 - `maru_use_layerwise` is `false` (the default), unless every group the connector stores is an MLA group, as DeepSeek-V4.1's are (see {ref}`vllm-deepseek-v41`).
 - Speculative decoding is off, or is DSpark (`"method": "dspark"`) on a model without a Mamba-type group, as on DeepSeek-V4.1-Flash (see {ref}`vllm-deepseek-v41`). The connector refuses every other method. It refuses DSpark too with a Mamba-type group: in `align` mode vLLM moves a Mamba state block among the request's last blocks without telling the connector.
 - Mamba-type groups use vLLM's `align` Mamba cache mode. vLLM picks it when prefix caching is on, which is the default. Keep prefix caching on: with `--no-enable-prefix-caching`, vLLM sets the mode to `none` even if `--mamba-cache-mode align` is given, and the connector refuses the model. Do not pass `--mamba-cache-mode all`.
-- The model does not have both Mamba-type groups and MLA groups, as GLM-5.3-Flash does.
+- The model does not have both Mamba-type groups and MLA groups, as GLM-5.3-Flash does. Qwen3.8-Flash-Next is the exception: its MLA group is of full-attention layers that each keep an MLA cache, on vLLM's `block_size` (see {ref}`vllm-qwen38-flash-next`).
 - Every group uses vLLM's one `block_size`, except MLA groups, which may use other block sizes, as DeepSeek-V4.1's do; `maru_kv_chunk_tokens` is then rounded to a multiple of every group's block size. vLLM normally sets the groups up this way.
 - Every attention group has the same KV heads per rank and head size. vLLM gives groups whose heads differ different block sizes, and the connector stores every group in one shape.
 - On `cxl`, `maru_chunk_size`, if set, holds the largest (chunk, group) object. On node stores, service `page_size` must hold it.
@@ -605,6 +605,41 @@ Both formats work on `cxl` and node-local stores; remote stores use chunkwise fo
 ```bash
 vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1017 \
     --tensor-parallel-size 4 --enable-expert-parallel --language-model-only \
+    --kv-transfer-config '{
+        "kv_connector": "MaruKVConnector",
+        "kv_connector_module_path": "maru_vllm",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+            "maru_server_url": "tcp://localhost:5555",
+            "maru_pool_size": "32G"
+        }
+    }'
+```
+
+(vllm-qwen38-flash-next)=
+### Qwen3.8-Flash-Next
+
+Use vLLM 0.32.0, the version it was tested with. vLLM splits the model's KV cache into several groups, and the connector handles them as follows:
+
+- **The Gated DeltaNet groups and the PLE layer's group** are Mamba-type. Maru stores each layer's state at the chunks where a prefill step ended, as for Qwen3.5 (see "What differs from a model with one group" above).
+- **The indexed-attention group** holds each attention layer's KV and the compressed keys of its indexer, one key per four tokens. vLLM gives the two one block table, so they are one group. Maru copies it block by block, keeping the layout vLLM gives each block, as it copies DeepSeek-V4.1's MLA group: the object key names the block size, and a load of an object of another size, such as one stored with another KV cache dtype, fails and vLLM recomputes the request. Keep vLLM's default KV cache layout for the model (BLNHC): with `VLLM_KV_CACHE_LAYOUT=BLHNC` a block holds the KV of its heads in another order under the same key, and the connector refuses to start at TP=1, where a rank holds both KV heads.
+- **The indexer's raw-key ring**, which holds the keys of the four tokens being compressed, is not stored, since vLLM does not prefix-cache it. A hit ends at a block end, where no group of four is open.
+
+With a Mamba-type group a chunk is one vLLM block: 1,568 tokens at TP=1 and TP=2 and 784 at TP=4, with `maru_kv_chunk_tokens` overridden. Each chunk takes one page for the indexed-attention group, 3,311,616 bytes per attention layer at TP=1, and a chunk where a prefill step ended also takes one page per Mamba-type group. The settings in "Required settings" apply: the chunkwise format only, and no speculative decoding, the MTP head in the model's checkpoint included.
+
+vLLM's attention backend for the model declares that it does not support KV connectors (`supports_kv_connector()` returns false), but vLLM 0.32.0 does not act on it for this model, and the tests below found nothing wrong. A later vLLM may refuse the connector.
+
+The model was tested with its own weights, all 48 layers, at TP=4 on four 96 GB GPUs. vLLM keeps the PLE embedding tables, 95 GiB of the checkpoint's 335 GiB, in pinned CPU memory by default, so each GPU held 60 GiB of weights. After a load, every block and state of the hit held, on every rank, the bytes the storing request had held there. The ranks held different Gated DeltaNet states, and of the two ranks that hold each KV head, one stored the head's blocks and the other loaded them. The next chunk computed on the loaded blocks matched a computation from scratch as closely as two computations from scratch match each other. vLLM's computation of this model is not bitwise repeatable: the same request with `temperature` 0, computed twice from scratch, can give different tokens after the first few. The output was therefore compared against that spread, over 54 prompts: the first generated token was that of a computation from scratch in 45 prompts with the prefix loaded, in 46 with the prefix computed again, and in 32 with another prefix.
+
+It was also tested with its own weights at TP=2 on two 140 GiB GPUs (H200), with `--gpu-memory-utilization 0.95`: each GPU held 119 GiB of weights, which left 13 GiB per GPU for the KV cache, 379,562 tokens. Over 8 prompts every block and state of the hit was restored byte for byte on both ranks, and the first generated token was that of a computation from scratch in 6 prompts with the prefix loaded, in 6 with the prefix computed again, and in 3 with another prefix. The requests were computed one block per step (`--max-num-batched-tokens 1568`), like the TP=4 requests: the model's result also varies with the number of tokens a step computes, so a request that loads its prefix and one that computes the whole prompt in one step differ by more than two identical requests do.
+
+The same TP=2 run was repeated on the node backend (`maru_node`) with a `dram` store on the GPU node, with the same result: 8 of 8 hits restored byte for byte on both ranks, and the first generated token that of a computation from scratch in 8 prompts with the prefix loaded, in 8 with the prefix computed again, and in none with another prefix. A `local_cxl` store and a remote memory node were not run. At TP=1 the node backend was run with the 8-layer model with randomly initialized weights described below: both prompts hit, and the restored blocks and states held the bytes that were stored.
+
+It was also run at TP=1 and TP=2 with randomly initialized weights (`--load-format dummy`) and 8 of its 48 layers, which keep the model's pattern of three Gated DeltaNet layers and one indexed-attention layer, with the same check of the KV cache on the GPU.
+
+```bash
+vllm serve Qwen/Qwen3.8-Flash-Next \
     --kv-transfer-config '{
         "kv_connector": "MaruKVConnector",
         "kv_connector_module_path": "maru_vllm",
