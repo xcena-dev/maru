@@ -34,20 +34,21 @@ from tests.unit.vllm_connector_helpers import (
 BLOCK = 4
 CHUNK = 8
 TOKENS = 32
-LAYER = "model.layers.0.self_attn"
+LAYERS = ["model.layers.0.self_attn", "model.layers.1.self_attn"]
+LAYER = LAYERS[0]
 # A hit on every chunk: vLLM must compute at least one token, and a hit ends
 # on a block boundary.
 FULL_HIT = TOKENS - BLOCK
 
 
-def _engine(layerwise=False):
+def _engine(layerwise=False, num_layers=1):
     """A scheduler and a worker over one in-memory store, sync stores."""
     extra = {"maru_async_store": False, "maru_use_layerwise": layerwise}
     scheduler = make_scheduler(BLOCK, CHUNK, extra)
     worker = make_worker(BLOCK, CHUNK, extra)
     kv = torch.arange(2 * 12 * BLOCK, dtype=torch.float32).reshape(2, 12, BLOCK, 1)
-    worker._kv_caches = {LAYER: kv}
-    worker._num_layers = 1
+    worker._kv_caches = dict.fromkeys(LAYERS[:num_layers], kv)
+    worker._num_layers = num_layers
     worker._kv_layout = worker._resolve_kv_layout(worker._kv_caches)
     stored = attach_capturing_handler(worker, capture=bytearray)
     worker._handler.batch_exists.side_effect = lambda keys, strict=False: [
@@ -86,7 +87,8 @@ def _compute(scheduler, worker, kv, rid, also=()):
     meta = scheduler.build_connector_meta(
         fake_scheduler_output(new, None, dict.fromkeys(rids, TOKENS))
     )
-    worker.save_kv_layer(LAYER, kv, make_flash_attn_metadata(), meta)
+    for layer in worker._kv_caches:
+        worker.save_kv_layer(layer, kv, make_flash_attn_metadata(), meta)
     worker.confirm_skipped_stores()  # As get_finished() does after each step.
     return matched
 
@@ -146,10 +148,11 @@ def test_skipped_keys_are_kept_when_the_server_cannot_be_asked():
     worker.shutdown()
 
 
-def _layerwise_keys():
-    """Each chunk's layer object key and marker key (one layer)."""
+def _layerwise_keys(num_layers=1):
+    """The layer object keys, chunk by chunk, and each chunk's marker key."""
     bases = cxl_object_keys(list(range(TOKENS)), CHUNK)
-    return [f"{b}_L0" for b in bases], [f"{b}_DONE" for b in bases]
+    layers = [f"{b}_L{i}" for b in bases for i in range(num_layers)]
+    return layers, [f"{b}_DONE" for b in bases]
 
 
 def test_a_layerwise_chunk_gets_back_a_marker_that_alone_was_deleted():
@@ -222,5 +225,51 @@ def test_requests_sharing_a_layerwise_chunk_in_a_step_mark_it_once():
 
     assert set(stored) == set(layers) | set(markers)
     assert worker._handler.store.call_count == len(markers)
+    assert worker._chunk_layer_progress == {}
+    worker.shutdown()
+
+
+def test_a_two_layer_chunk_gets_back_a_marker_that_alone_was_deleted():
+    scheduler, worker, kv, stored = _engine(layerwise=True, num_layers=2)
+    layers, markers = _layerwise_keys(num_layers=2)
+    assert _compute(scheduler, worker, kv, "r1") == 0
+    assert set(stored) == set(layers) | set(markers)
+    layer_objects = {key: stored[key] for key in layers}
+
+    del stored[markers[0]]
+    _compute(scheduler, worker, kv, "r2")  # Skipped; the delete is learned.
+    assert markers[0] not in stored
+
+    # Both layers are skipped, and the second completes the count.
+    assert _compute(scheduler, worker, kv, "r3") == 0
+    assert set(stored) == set(layers) | set(markers)
+    assert all(stored[key] is layer_objects[key] for key in layers)
+    assert worker._handler.batch_store.call_count == 2  # r1: one per layer.
+    assert worker._handler.store.call_count == len(markers) + 1
+
+    assert _compute(scheduler, worker, kv, "r4") == FULL_HIT
+    assert worker._chunk_layer_progress == {}
+    worker.shutdown()
+
+
+def test_a_two_layer_chunk_that_lost_its_marker_and_a_layer_gets_both_back():
+    scheduler, worker, kv, stored = _engine(layerwise=True, num_layers=2)
+    layers, markers = _layerwise_keys(num_layers=2)
+    _compute(scheduler, worker, kv, "r1")
+    kept, lost = layers[0], layers[1]  # The first chunk's two layers.
+    kept_object = stored[kept]
+
+    del stored[markers[0]], stored[lost]
+    _compute(scheduler, worker, kv, "r2")  # Skipped; the deletes are learned.
+    assert markers[0] not in stored and lost not in stored
+
+    # One layer is skipped and the other stored: together they are the chunk.
+    assert _compute(scheduler, worker, kv, "r3") == 0
+    assert set(stored) == set(layers) | set(markers)
+    assert stored[kept] is kept_object
+    assert worker._handler.batch_store.call_count == 3  # r1's two, and `lost`.
+    assert worker._handler.store.call_count == len(markers) + 1
+
+    assert _compute(scheduler, worker, kv, "r4") == FULL_HIT
     assert worker._chunk_layer_progress == {}
     worker.shutdown()
