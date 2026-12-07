@@ -360,7 +360,6 @@ class MaruClient:
         self._attach_attempt = threading.Lock()
         self._ssd_mappings = []
         self._uninstalled_ssd = {}
-        self._unknown_ssd_read = threading.Event()
         self._report_seq = 0
         self._staging_id = uuid.uuid4().hex
         self._rdma: WorkerRdma | None = None
@@ -833,7 +832,6 @@ class MaruClient:
                     response.node_epoch,
                     self.identity.incarnation,
                     self._stopped,
-                    self._unknown_ssd_read,
                 )
             close_fds(fds)  # those of pools still mapped
             if self._rdma is not None:
@@ -982,10 +980,10 @@ class MaruClient:
         # node reports once this process ends. A DETACH makes the node forget
         # us, so it goes only once MaruServer holds nothing of ours.
         staging_released = self._rdma is not None and self._rdma.close()
-        ssd_owned = self._unknown_ssd_read.is_set()
+        ssd_owned = False
         for ssd in self._ssd_mappings:
             ssd.retire()
-            ssd_owned |= ssd.has_copies() or bool(ssd._flights)
+            ssd_owned |= ssd.has_owners()
         owned = (
             ssd_owned
             or handles
@@ -2434,8 +2432,7 @@ class MaruClient:
                 or self._reads
                 or self._stopped.is_set()
                 or (self._rdma is not None and self._rdma.has_owners())
-                or self._unknown_ssd_read.is_set()
-                or any(s.has_copies() or s._flights for s in self._ssd_mappings)
+                or any(s.has_owners() for s in self._ssd_mappings)
                 or any(h.state == "writing" for h in self._handles)
             ):
                 return

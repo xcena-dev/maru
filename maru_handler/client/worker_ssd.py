@@ -217,7 +217,7 @@ class SsdStageSource:
 class WorkerSsd(StagingReader):
     """One immutable mapping, connection and free list per ATTACH."""
 
-    def __init__(self, config, staging, conn, desc, run, origin, stopped, unknown_read):
+    def __init__(self, config, staging, conn, desc, run, origin, stopped):
         self._pid = os.getpid()
         self._init_reader(config, staging)
         self.stopped = stopped
@@ -225,7 +225,7 @@ class WorkerSsd(StagingReader):
         self.kept_limit = max(1, staging.count // 2)
         self.transport = SsdStageSource(self)
         self.unmapped = threading.Event()
-        self.unknown_read = unknown_read
+        self.unknown_read = threading.Event()
         self._thread = threading.Thread(
             target=self._run, name="ssd-progress", daemon=True
         )
@@ -486,6 +486,10 @@ class WorkerSsd(StagingReader):
         if self._pid != os.getpid():
             raise StorageUnavailableError("create a fresh client after fork")
         super().release(read)
+
+    def has_owners(self):
+        with self.gate:
+            return bool(self._writing or self._flights or self.unknown_read.is_set())
 
     def has_copies(self):
         with self.gate:

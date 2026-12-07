@@ -1424,7 +1424,6 @@ def test_queued_and_submitted_page_stays_with_old_connection(attached, monkeypat
         a.break_connection()
         assert pending.result() == [None]
         assert slot not in a.reader._free
-        assert a.client._unknown_ssd_read.is_set()
         assert flights[0].waiters[0].outcome.pin_id
     finally:
         resume.set()
@@ -1616,7 +1615,7 @@ def test_inline_async_short_send_closes_connection(attached, monkeypatch):
     wait_until(lambda: reader.closed and not source.thread.is_alive())
     # Only the prefix went out, from the loader; the op is UNKNOWN, not queued.
     assert out == [(threading.get_ident(), NodeMessageType.STAGE)]
-    assert not source.reads and a.client._unknown_ssd_read.is_set()
+    assert not source.reads
     assert flight in reader._flights and flight.slot not in reader._free
 
 
@@ -2127,7 +2126,7 @@ def test_unsent_write_returns_credit_to_cache(attached, monkeypatch, retired):
     assert a.client.batch_exists(["first", "second"]) == [False, False]
 
 
-@pytest.mark.parametrize("end", ["err", "unknown"])
+@pytest.mark.parametrize("end", ["err", "unknown_close", "unknown_off"])
 def test_unpin_after_final_answer_only(attached, monkeypatch, end):
     a = attached
     a.store()
@@ -2163,16 +2162,33 @@ def test_unpin_after_final_answer_only(attached, monkeypatch, end):
         a.reader.progress()
         unpin.assert_not_called()
         assert request.decided and request in a.reader._pin_waiters
-        if end == "unknown":
+        if end != "err":
             a.break_connection()
     finally:
         resume.set()
-    if end == "unknown":
-        # Progress ends with the old mapping; the pin is never sent.
-        assert a.reader.unmapped.wait(2) and a.client._unknown_ssd_read.is_set()
+    if end != "err":
+        assert a.reader.unmapped.wait(2)
         wait_until(lambda: not a.reader._thread.is_alive())
         unpin.assert_not_called()
         assert not unpinned(pin) and request in a.reader._pin_waiters
+        reattached(a, a.reader)
+        if end == "unknown_close":
+            detach = Mock(wraps=a.conn.request)
+            monkeypatch.setattr(a.conn, "request", detach)
+            a.client.close()
+            assert NodeMessageType.DETACH in [c.args[0] for c in detach.call_args_list]
+        else:
+            make = a.client._attach_request
+            monkeypatch.setattr(
+                a.client, "_attach_request", lambda: replace(make(), capabilities=[])
+            )
+            a.break_connection()
+            wait_until(lambda: a.client.off is not None)
+        wait_until(
+            lambda: any(
+                c.args[0] == MessageType.WORKER_CLOSE for c in rpc.call_args_list
+            )
+        )
         return
     wait_until(lambda: unpin.call_count)
     a.reader.progress()
