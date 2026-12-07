@@ -134,6 +134,6 @@ Running `maru-server` without `--backend` selects `cxl`. MaruServer accepts thes
 | `--rm-address` | `127.0.0.1:9850` | Resource Manager address |
 | `--dax-path` | Any pool | Repeat for multiple DAX pools |
 
-The native vLLM `cxl` configuration uses `maru_server_url` (`tcp://localhost:5555`), `maru_pool_size` (`1G`), `maru_chunk_size` (`4M` unless sized from the model), `maru_instance_id` (generated) and `maru_eager_map` (`true`). These are separate from service JSON.
+The native vLLM `cxl` configuration uses `maru_server_url` (`tcp://localhost:5555`), `maru_pool_size` (`1G`), `maru_chunk_size` (`4M` unless sized from the model), `maru_instance_id` (generated) and `maru_eager_map` (`true`). These are separate from service JSON. `maru_cache_namespace` names the weights in every `cxl` object key; it defaults to the served model name and is required when vLLM loads the weights from a local path outside the Hugging Face cache (see {ref}`vllm-chunk-keys`).
 
 For LMCache YAML settings, see {doc}`../integration/lmcache`.

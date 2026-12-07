@@ -250,6 +250,9 @@ def make_vllm_scheduler(
             kv_load_failure_policy=kv_load_failure_policy,
             kv_connector_extra_config={
                 "maru_kv_chunk_tokens": kv_chunk_tokens,
+                # The tiny model is a local path, which the cxl backend
+                # takes only with the weights named
+                "maru_cache_namespace": "tiny-model",
                 **(extra_config or {}),
             },
         ),
