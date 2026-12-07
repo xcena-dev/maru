@@ -94,6 +94,7 @@ class SsdExecutor:
         self._finishing = 0
         self._closed = False
         self._started = False
+        self.on_drained: Callable[[], None] | None = None
 
     def start(self) -> None:
         with self._cv:
@@ -118,6 +119,10 @@ class SsdExecutor:
     def drained(self) -> bool:
         with self._cv:
             return self._closed and self._live == 0 and self._finishing == 0
+
+    def _notify_drained(self):
+        if self.on_drained is not None and self.drained:
+            self.on_drained()
 
     def has_room(self, count: int) -> bool:
         with self._cv:
@@ -160,6 +165,7 @@ class SsdExecutor:
             for batch in queue:
                 for job in batch:
                     self._finish(job, Result.CANCELLED, None)
+        self._notify_drained()
 
     def _worker(self) -> None:
         while True:
@@ -215,3 +221,5 @@ class SsdExecutor:
             with self._cv:
                 self._finishing -= 1
                 self._cv.notify_all()
+            if self._closed:
+                self._notify_drained()

@@ -954,44 +954,51 @@ def test_read_reattach_keeps_origin(attached, monkeypatch, where):
     assert a.client._ssd.desc.staging_id != a.reader.desc.staging_id
 
 
-def test_two_runs_skip_undrained_file(attached, monkeypatch):
-    from maru_storage_service.service import StorageService
+@pytest.mark.parametrize("stop", [False, True], ids=["drain", "stop"])
+def test_run_start_with_pending_ssd_io(attached, monkeypatch, stop):
+    from maru_storage_service.drivers.ssd import SsdDrain
+    from maru_storage_service.ports import ServerStopped
 
     a = attached
-    initial = a.node
     a.store()
+    info = a.node.tier("ssd").file.info
     entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
-    initial._owns_ownership = False
+    checked = threading.Event()
+    drained = SsdDrain.drained.fget
+
+    def check(drain):
+        result = drained(drain)
+        if not result:
+            checked.set()
+        return result
+
     try:
         pending = a.read(offthread=True)
         assert entered.wait(2)
-        info = initial.tier("ssd").file.info
-        initial.stop()
-        assert pending.result() == [None]
-        for index in range(3):
-            if index == 2:
-                resume.set()
-                wait_until(lambda: initial.ssd_file._drain.drained)
-            run = StorageService(a.config)
-            run._ownership = initial._ownership
-            run._owns_ownership = False
-            run.ssd_file = initial.ssd_file
-            run.staging_ledger = initial.staging_ledger
+        monkeypatch.setattr(SsdDrain, "drained", property(check))
+        with ThreadPoolExecutor(1) as starter:
+            started = starter.submit(next_run, a)
             try:
-                run.start()
-                file = run.tier("ssd").file
-                if index < 2:
-                    assert file is None and not run.pool_registrations
-                    assert run.ssd_file._file.info == info
-                else:
-                    assert file.info.pool_generation == info.pool_generation + 1
+                assert checked.wait(2)
+                if stop:
+                    a.node.interrupt()
+                    with pytest.raises(ServerStopped):
+                        started.result(2)
+                    return
+                resume.set()
+                run = started.result(2)
             finally:
-                run.stop()
+                resume.set()
+        assert pending.result() == [None]
+        assert run.tier("ssd").file.info.pool_generation == info.pool_generation + 1
+        assert info.pool_id in run.adopted
+        wait_until(lambda: a.client.server_conn.session_node_epoch == run.node_epoch)
+        (lease,) = a.read(offthread=True).result()
+        assert bytes(lease.view) == b"hello"
+        lease.release()
     finally:
         resume.set()
-        initial.ssd_file.close()
-        initial.staging_ledger.close()
-        initial._ownership.close()
+        end_runs(a)
 
 
 def test_location_and_range_match(attached):

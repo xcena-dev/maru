@@ -196,6 +196,7 @@ def test_teardown_closes_admission_cancels_queue_and_commit_submission(
         run._ownership.close()
 
 
+@pytest.mark.parametrize("attached", [{"timeout_s": 0.05}], indirect=True)
 def test_start_failure_after_bump_keeps_drain_ledger(attached, monkeypatch):
     a = attached
     generation = header_generation(a)

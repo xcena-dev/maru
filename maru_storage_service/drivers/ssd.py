@@ -18,6 +18,7 @@ from maru_common.storage_types import PoolInfo, PoolKind
 from ..config_fields import NodeConfigError, TierSpec, _bool, _number, _str, parse_size
 from ..ownership import NodeOwnership
 from ..pool_manager import PoolManager
+from ..ports import ServerStopped
 from ..tiers import Level, Tier
 from .dram import default_huge_page_size
 from .ssd_alignment import DioAlignment, aligned_buffer, direct_alignment, round_up
@@ -55,19 +56,42 @@ class SsdFile:
     def __init__(self, ownership: NodeOwnership):
         self._ownership = ownership
         self._lock = threading.Lock()
+        self._drain_changed = threading.Condition()
         self._file: SsdRunFile | None = None
         self._drain: SsdDrain | None = None
         self._failed = False
 
+    def wake_drain_waiters(self) -> None:
+        with self._drain_changed:
+            self._drain_changed.notify_all()
+
     def start_run(
-        self, directory: str, node_id: str, size: int, page_size: int, drain: SsdDrain
+        self,
+        directory: str,
+        node_id: str,
+        size: int,
+        page_size: int,
+        drain: SsdDrain,
+        *,
+        timeout_s: float = 0,
+        interrupted: threading.Event | None = None,
     ) -> SsdRunFile | None:
-        """Return a borrowed file for this run. A pending drain skips SSD."""
+        """Borrow the file once the previous run has drained."""
         with self._lock:
             if self._failed:
                 return None
-            if self._drain is not None and not self._drain.drained:
-                return None
+            previous = self._drain
+            with self._drain_changed:
+                if previous and not self._drain_changed.wait_for(
+                    lambda: (
+                        (interrupted is not None and interrupted.is_set())
+                        or previous.drained
+                    ),
+                    timeout=timeout_s,
+                ):
+                    return None
+                if interrupted is not None and interrupted.is_set():
+                    raise ServerStopped()
             self._ownership.claim()
             if not os.path.isabs(directory) or page_size <= 0 or size < page_size:
                 raise ValueError("invalid SSD path or geometry")
@@ -91,6 +115,7 @@ class SsdFile:
                 self._failed = True
                 self._file = _advance(current)
                 self._failed = False
+            drain.executor.on_drained = self.wake_drain_waiters
             self._drain = drain
             return self._file
 
@@ -250,7 +275,13 @@ class SsdTier(Tier):
         opts = self.config.options
         drain = SsdDrain(pools, self.executor)
         self.file = owner.start_run(
-            opts["path"], self.env.node_id, self.config.size, self.env.page_size, drain
+            opts["path"],
+            self.env.node_id,
+            self.config.size,
+            self.env.page_size,
+            drain,
+            timeout_s=opts["timeout_s"],
+            interrupted=self.env.interrupted,
         )
         if self.file:
             self.ops = SsdOps(self.file, drain, opts["instance_inflight_max_bytes"])

@@ -429,8 +429,10 @@ class NodeRun:
         )
 
     def interrupt(self) -> None:
-        """Stop a start still waiting for the RM or MaruServer."""
+        """Interrupt startup waits for storage or MaruServer."""
         self._interrupted.set()
+        if self.config.top.store == "ssd":
+            self.ssd_file.wake_drain_waiters()
         if self.server is not None:
             self.server.stop()
 

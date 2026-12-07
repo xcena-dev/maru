@@ -190,7 +190,7 @@ Set `staging_max_bytes` for the number of simultaneous workers, including TP and
 | `io_threads` | `8` | Positive integer; service threads issuing direct reads and writes |
 | `instance_inflight_max_bytes` | `staging_max_bytes` | At least one page; admitted SSD read and write bytes per vLLM instance, across its TP and DP workers. Each worker is also limited to its `staging_size`. |
 | `io_inflight_max_bytes` | `4 * io_threads * page_size` | At least one page; SSD bytes queued or running on the I/O threads |
-| `timeout_s` | `30` | Positive read deadline in seconds. While an SSD write has been outstanding this long, the service grants no new credit. |
+| `timeout_s` | `30` | Read deadline and maximum startup drain wait, in seconds. While an SSD write has been outstanding this long, the service grants no new credit. |
 
 `remote_server` accepts `listen` and `key_file` (both required), `rdma_device` (empty by default), `reserve_ttl_s` (positive, default `60`; how long a GPU node run may send no control request before its open write domains are fenced), `peer_quarantine_max` (positive bytes, default twice the **memory node's** derived `credit_max_bytes`) and `quarantine_max` (positive bytes, default `max(page_size, registered capacity / 8)`). Configure it on a memory node to serve remote workers.
 
@@ -288,7 +288,7 @@ Use matching page sizes for the stores and workers. Run the same software releas
 
 The GPU service registers a local SSD pool with `ssd_v1`. Each worker negotiates `ssd_stage_v1` and receives a new size-sealed staging memfd on each attachment. The service owns the only file descriptor for `pool.data`. It issues aligned direct reads and writes between the file and staging. A write becomes visible after the Catalog commits it. A read holds its staging page through the final service answer and any GPU copy.
 
-Configure one GPU tier, for example `{"store":"ssd","path":"/mnt/nvme/maru","size":"1TiB","staging_size":"2GiB"}`. The service creates and preallocates `pool.data` and locks it for its lifetime. Keep this file in place while serving. To reinitialize, stop the service and retire its Catalog entries before replacing the file. A restart on the same boot and Catalog can adopt the same file at the next generation. An outstanding write holds its slot and prevents a new run from opening that file until I/O drains.
+Configure one GPU tier, for example `{"store":"ssd","path":"/mnt/nvme/maru","size":"1TiB","staging_size":"2GiB"}`. The service creates and preallocates `pool.data` and locks it for its lifetime. Keep this file in place while serving. To reinitialize, stop the service and retire its Catalog entries before replacing the file. A restart on the same boot and Catalog can adopt the same file at the next generation. Before registering its pools, a new run waits up to the SSD tier's `timeout_s` for the previous run's I/O to drain. If the deadline expires, the run serves without SSD and the Catalog drops the old SSD entries.
 
 (ssd-requirements)=
 
