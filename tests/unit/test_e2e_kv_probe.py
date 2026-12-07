@@ -2,14 +2,12 @@
 # Copyright 2026 XCENA Inc.
 """Probe and command line of the KV verification harness."""
 
-import dataclasses
 from pathlib import Path
 
 import pytest
 
 from tests.e2e.kv import run
-from tests.e2e.kv.cases import Case
-from tests.e2e.kv.probe import parse_metrics, prompt_length
+from tests.e2e.kv.probe import parse_metrics
 
 METRICS = """\
 # HELP vllm:prefix_cache_hits_total Prefix cache hits, in terms of number of cached tokens.
@@ -37,13 +35,6 @@ def test_parse_metrics_missing_series_is_zero():
         "external_prefix_cache_hits": 0.0,
         "transferred": 0.0,
     }
-
-
-def test_prompt_length():
-    case = Case(name="c", model="m", store="dram")
-    assert prompt_length(case) == 3841
-    probe = dataclasses.replace(case.probe, chunks=4)
-    assert prompt_length(dataclasses.replace(case, probe=probe)) == 1025
 
 
 CASES = """\

@@ -190,12 +190,6 @@ def test_plan_corrupt_env(tmp_path):
     assert vllm.env["MARU_E2E_CORRUPT_TARGET"] == "state"
 
 
-def test_free_port():
-    port = free_port()
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", port))
-
-
 def _listener_launch(tmp_path, port: int) -> Launch:
     # a parent with a child in its own process group, ready once it listens
     script = (

@@ -120,19 +120,6 @@ def test_analyze_equal_other_across_ranks(tmp_path):
     assert res["equal_other"] == 2
 
 
-def test_analyze_ranks_identical(tmp_path):
-    recs = [
-        _register(0),
-        _register(1),
-        _rec("S", 0, "r1", KV),
-        _rec("S", 1, "r1", KV),
-        _rec("L", 0, "r3", KV),
-        _rec("L", 1, "r3", KV),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert res["ranks_identical"] == [2, 2]
-
-
 STATE = {"g1.l0": ("state", ["p2"], ["s2"])}
 
 

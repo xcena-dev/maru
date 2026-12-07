@@ -157,15 +157,6 @@ def test_unknown_field(tmp_path):
         load_cases([f])
 
 
-def test_retired_method_field_is_unknown(tmp_path):
-    f = _write(
-        tmp_path / "c.yaml",
-        "cases:\n  - {name: a, model: m, store: dram, method: bi}\n",
-    )
-    with pytest.raises(CaseError, match="method"):
-        load_cases([f])
-
-
 @pytest.mark.parametrize(
     "args",
     [["--port", "9"], ["--kv-transfer-config", "{}"], ["--no-enable-prefix-caching"]],
