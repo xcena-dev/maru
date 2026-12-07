@@ -26,15 +26,18 @@ class OrphanWatch:
         with self.lock:
             self.pending = {o.incarnation: o for o in orphans}
             for key, orphan in self.pending.copy().items():
-                if not self.pid_ns or not orphan.pid_ns:
-                    self.unwatchable.add(key)
-                elif (
+                if (
                     self.boot
                     and orphan.host_boot_id
                     and orphan.host_boot_id != self.boot
                 ):
                     self._report_exit(self.pending.pop(key))
-                elif orphan.host_boot_id != self.boot or orphan.pid_ns != self.pid_ns:
+                elif (
+                    not self.pid_ns
+                    or not orphan.pid_ns
+                    or orphan.host_boot_id != self.boot
+                    or orphan.pid_ns != self.pid_ns
+                ):
                     self.unwatchable.add(key)
                     logger.error("orphan %s has no comparable process identity", key)
                 else:
