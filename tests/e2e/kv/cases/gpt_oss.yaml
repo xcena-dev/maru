@@ -6,6 +6,7 @@ cases:
     model: openai/gpt-oss-20b
     store: dram
     batch_invariant: true
+    min_hit: 3840
     vllm_args: ["--max-model-len", "8192", "--gpu-memory-utilization", "0.85", "--max-num-seqs", "4"]
     kv_extra: {maru_async_load: true}
     matrix: {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1, 2]}

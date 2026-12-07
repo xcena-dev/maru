@@ -100,6 +100,10 @@ def load_proof(case: Case, runs: list[PromptRun]) -> tuple[bool, list[str]]:
             )
         if r3.maru <= 0:
             reasons.append(f"{p}: R3 hit nothing in Maru")
+        if case.min_hit is not None and r3.maru < case.min_hit:
+            reasons.append(
+                f"{p}: R3 hit {r3.maru} tokens in Maru, expected at least {case.min_hit}"
+            )
         if r3.transferred != r3.maru:
             reasons.append(
                 f"{p}: R3 transferred {r3.transferred} tokens but hit {r3.maru} in Maru"

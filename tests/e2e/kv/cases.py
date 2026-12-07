@@ -69,11 +69,13 @@ _SCALAR_FIELDS = (
     "store",
     "tp",
     "batch_invariant",
+    "min_hit",
 )
 _META_FIELDS = ("extends", "matrix", "cells")
 # what a matrix cell override may change
 _CELL_FIELDS = (
     "batch_invariant",
+    "min_hit",
     *_LIST_FIELDS,
     *_DICT_FIELDS,
 )
@@ -98,6 +100,8 @@ class Case:
     store: str
     tp: int = 1
     batch_invariant: bool = False
+    # the fewest prompt tokens R3 must take from Maru; None skips the check
+    min_hit: int | None = None
     expect_corrupt_detected: dict[str, tuple[str, ...]] = field(default_factory=dict)
     probe: Probe = field(default_factory=Probe)
     vllm_args: tuple[str, ...] = ()
@@ -304,6 +308,11 @@ def _build(entry: dict, source: str) -> Case:
     bi = entry.get("batch_invariant", False)
     if not isinstance(bi, bool):
         raise CaseError(f"case {name!r}: batch_invariant must be true or false")
+    min_hit = entry.get("min_hit")
+    if min_hit is not None and (
+        not isinstance(min_hit, int) or isinstance(min_hit, bool) or min_hit < 1
+    ):
+        raise CaseError(f"case {name!r}: min_hit must be a positive integer")
 
     vllm_args = _strings(name, "vllm_args", entry.get("vllm_args") or [])
     for arg in vllm_args:
@@ -354,6 +363,7 @@ def _build(entry: dict, source: str) -> Case:
         store=store,
         tp=tp,
         batch_invariant=bi,
+        min_hit=min_hit,
         expect_corrupt_detected=expect,
         probe=Probe(**probe_raw),
         vllm_args=vllm_args,

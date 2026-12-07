@@ -15,7 +15,7 @@ Every request is greedy, ignores EOS, generates `probe.max_tokens` tokens and re
 
 | Check | Passes when | Cases |
 |---|---|---|
-| Load proof | R1 and R2 hit nothing in Maru, R2 hits vLLM's prefix cache, R3 hits nothing in vLLM's prefix cache and hits Maru, and vLLM's `external_kv_transfer` token count equals R3's Maru hit | all |
+| Load proof | R1 and R2 hit nothing in Maru, R2 hits vLLM's prefix cache, R3 hits nothing in vLLM's prefix cache and hits Maru for at least the case's `min_hit` tokens, and vLLM's `external_kv_transfer` token count equals R3's Maru hit | all |
 | KV bytes | every block (and Mamba-type state) Maru loaded in R3 has the bytes the model computed for the same rank, layer and token prefix in R1; every rank loaded; no loaded KV block is all zero | all |
 | Output | R3's tokens, sampled logprobs and top-5 logprobs equal R1's and R2's bit for bit | `batch_invariant: true` |
 
@@ -51,6 +51,7 @@ A YAML file holds an optional `site:` mapping and a `cases:` list.
 | `store` | `cxl`, `dram`, `local_cxl`, `remote_dram` or `remote_local_cxl` (remote: a memory node with that store, on this host) |
 | `tp` | tensor parallel size |
 | `batch_invariant` | run with `VLLM_BATCH_INVARIANT=1` and judge the outputs |
+| `min_hit` | the fewest prompt tokens R3 must take from Maru: with the default probe, the R3 Maru hit of a passing run. A lower hit means Maru loaded only part of the prefix |
 | `probe` | `prompts` (3), `max_tokens` (32), `chunks` (15) |
 | `expect_corrupt_detected` | `<kv\|state>:<mode>` → checks that must catch it (`bytes`, `output`) |
 | `vllm_args` | appended to `vllm serve` |
@@ -68,4 +69,4 @@ The harness owns `--host`, `--port`, `--tensor-parallel-size`, `--served-model-n
 
 ## Adding a model
 
-Add `cases/<model>.yaml` with a `matrix` over the stores and TP sizes, the vLLM flags the model needs in `vllm_args`, and node page sizes in `cells` large enough for one chunk's largest object. Set `batch_invariant: true` only if vLLM's batch invariant mode supports every attention layer of the model; run one cell first and check that R3 equals R1 exactly.
+Add `cases/<model>.yaml` with a `matrix` over the stores and TP sizes, the vLLM flags the model needs in `vllm_args`, and node page sizes in `cells` large enough for one chunk's largest object. Set `batch_invariant: true` only if vLLM's batch invariant mode supports every attention layer of the model; run one cell first and check that R3 equals R1 exactly. Set `min_hit` to the R3 Maru hit that `summary.md` reports for a passing run.

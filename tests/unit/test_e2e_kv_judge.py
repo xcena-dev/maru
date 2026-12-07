@@ -146,6 +146,16 @@ def test_load_proof_r2_needs_local_hit():
     assert any("R2" in r for r in reasons)
 
 
+def test_judge_min_hit_fails_a_partial_load():
+    # A load of the first chunk alone still has equal bytes and outputs.
+    case = dataclasses.replace(CASE, min_hit=3840)
+    partial = _run(hits=_hits(maru=256, transferred=256))
+    v = judge(case, [partial], KV_OK, None, None)
+    assert v.status == "FAIL"
+    assert any("at least 3840" in r for r in v.reasons)
+    assert judge(case, [_run()], KV_OK, None, None).status == "PASS"
+
+
 def test_judge_transfer_mismatch_fails():
     v = judge(CASE, [_run(hits=_hits(transferred=3584))], KV_OK, None, None)
     assert v.status == "FAIL"
