@@ -2,9 +2,11 @@
 """Memory-node lifetime, registration and worker-direct data access."""
 
 import dataclasses
+import errno
 import socket
 import time
 from contextlib import ExitStack, closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -219,6 +221,46 @@ class MemoryEnv:
         remove_tree(self.directory)
 
 
+def fake_rdma_port(root, monkeypatch, gids, *, same_pci):
+    from maru_storage_service import memory_node
+
+    sysfs = root / "sys"
+    ib = sysfs / "class/infiniband/rdma0"
+    ndevs = ib / "ports/1/gid_attrs/ndevs"
+    ndevs.mkdir(parents=True)
+    errors = {}
+    for index, value in enumerate(gids):
+        entry = ndevs / str(index)
+        if isinstance(value, int):
+            entry.touch()
+            errors[entry] = value
+        else:
+            entry.write_text(value)
+    read_text = Path.read_text
+
+    def read_entry(path, *args, **kwargs):
+        if path in errors:
+            raise OSError(errors[path], "cannot read GID netdev")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_entry)
+    pci = sysfs / "bus/pci"
+    pci.mkdir(parents=True)
+    first = sysfs / "devices/first"
+    second = sysfs / "devices/second"
+    for fn in (first, second):
+        fn.mkdir(parents=True)
+        (fn / "subsystem").symlink_to(pci)
+    (ib / "device").symlink_to(first)
+    net = sysfs / "class/net/lo"
+    net.mkdir(parents=True)
+    (net / "device").symlink_to(first if same_pci else second)
+    monkeypatch.setattr(
+        memory_node, "Path", lambda path: sysfs / Path(path).relative_to("/sys")
+    )
+    return "rdma0:1"
+
+
 @pytest.fixture
 def memory(request, monkeypatch):
     reset_fake_agents()
@@ -231,34 +273,16 @@ def memory(request, monkeypatch):
             monkeypatch.setattr(
                 "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
             )
-        elif profile == "ssd_mismatch":
-            from pathlib import Path
-
-            from maru_storage_service import memory_node
-
-            device = "rdma0:1"
-            sysfs = root / "sys"
-            ib = sysfs / "class/infiniband/rdma0"
-            gid = ib / "ports/1/gid_attrs/ndevs"
-            gid.mkdir(parents=True)
-            (gid / "0").write_text("lo")
-            pci = sysfs / "bus/pci"
-            pci.mkdir(parents=True)
-            first = sysfs / "devices/first"
-            second = sysfs / "devices/second"
-            for fn in (first, second):
-                fn.mkdir(parents=True)
-                (fn / "subsystem").symlink_to(pci)
-            (ib / "device").symlink_to(first)
-            net = sysfs / "class/net/lo"
-            net.mkdir(parents=True)
-            (net / "device").symlink_to(first)
-            monkeypatch.setattr(
-                memory_node, "Path", lambda path: sysfs / Path(path).relative_to("/sys")
+        elif profile != "ssd_readonly":
+            gids = {
+                "ssd_mismatch": ["lo"],
+                "ssd_sparse": [errno.EINVAL] * 6 + ["lo", "\n", "lo"],
+                "ssd_ambiguous": ["lo", "other0"],
+                "ssd_gid_error": ["lo", errno.EIO],
+            }[profile]
+            device = fake_rdma_port(
+                root, monkeypatch, gids, same_pci=profile != "ssd_mismatch"
             )
-            assert memory_node.ssd_netdev("127.0.0.1:1234", device) == "lo"
-            (net / "device").unlink()
-            (net / "device").symlink_to(second)
     env = MemoryEnv(
         root,
         device,
@@ -271,11 +295,22 @@ def memory(request, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "memory",
-    ["dram", "ssd_default", "ssd_optout", "ssd_readonly", "ssd_mismatch"],
-    indirect=True,
+    "memory, expected_credits",
+    [
+        ("dram", None),
+        ("ssd_default", 0),
+        ("ssd_optout", 0),
+        ("ssd_readonly", 0),
+        ("ssd_mismatch", 0),
+        ("ssd_sparse", 1),
+        ("ssd_ambiguous", 0),
+        ("ssd_gid_error", 0),
+    ],
+    indirect=["memory"],
 )
-def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
+def test_memory_run_exports_before_serving_and_uses_no_data_mover(
+    memory, expected_credits
+):
     node, parts = memory.node, memory.parts
     assert node.local is None
     conn, hello = memory.connect()
@@ -289,7 +324,7 @@ def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
         grant = memory.send(
             conn, Code.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
         )
-        assert grant.status == Status.OK and grant.credits == []
+        assert grant.status == Status.OK and len(grant.credits) == expected_credits
         return
     assert hello.capabilities == [MEMORY_CAPABILITY]
     assert hello.boot == node.server.host_boot_id

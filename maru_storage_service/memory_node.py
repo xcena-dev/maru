@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import mmap
 import os
@@ -379,25 +380,25 @@ def ssd_netdev(listen, device):
         if (function / "subsystem").resolve().name != "pci":
             return None
         port = device_dir / "ports" / match[2]
-        ndevs = {p.read_text().strip() for p in (port / "gid_attrs/ndevs").glob("*")}
+        ndevs = set()
+        for entry in (port / "gid_attrs/ndevs").iterdir():
+            try:
+                name = entry.read_text().strip()
+            except OSError as exc:
+                if exc.errno == errno.EINVAL:
+                    continue
+                raise
+            if name:
+                ndevs.add(name)
+        if len(ndevs) != 1:
+            return None
+        name = ndevs.pop()
+        if (Path("/sys/class/net") / name / "device").resolve() != function:
+            return None
         addr = socket.gethostbyname(listen.rpartition(":")[0])
-        matches = []
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            for name in ndevs:
-                if (
-                    not name
-                    or (Path("/sys/class/net") / name / "device").resolve() != function
-                ):
-                    continue
-                try:
-                    info = fcntl.ioctl(
-                        probe, 0x8915, struct.pack("256s", name.encode())
-                    )
-                except OSError:
-                    continue
-                if socket.inet_ntoa(info[20:24]) == addr:
-                    matches.append(name)
-        return matches[0] if len(matches) == 1 else None
+            info = fcntl.ioctl(probe, 0x8915, struct.pack("256s", name.encode()))
+        return name if socket.inet_ntoa(info[20:24]) == addr else None
     except (OSError, ValueError):
         return None
 
