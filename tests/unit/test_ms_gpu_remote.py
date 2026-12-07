@@ -2396,24 +2396,33 @@ def test_stage_relay_accepts_reads_while_credit_is_blocked(pair, monkeypatch):
         assert entered.wait(2)
         ready = raw.request(NodeMessageType.REMOTE_STAGE, req, 2)
         assert ready.known and ready.items[0].end == StageEnd.READY
-        with pair.gpu.store.remote.connection._send_lock:
-            busy = raw.request(
-                NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=2), 2
-            )
-            assert (
-                busy.known
-                and busy.status == Status.BUSY
-                and busy.items[0].end == StageEnd.CANCELLED
-            )
-        with pair.memory.pools.io_lock:
-            busy = raw.request(
-                NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=3), 2
-            )
-            assert (
-                busy.known
-                and busy.status == Status.BUSY
-                and busy.items[0].end == StageEnd.CANCELLED
-            )
+        pools = pair.memory.pools
+        staging_lock = pair.memory.staging_regions.lock
+        for seq, lock in enumerate(
+            (pair.gpu.store.remote.connection._send_lock, pools.io_lock, staging_lock),
+            2,
+        ):
+            with lock:
+                busy = raw.request(
+                    NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=seq), 2
+                )
+                assert busy.known and busy.status == Status.BUSY
+                assert busy.items[0].end == StageEnd.CANCELLED
+
+        acquiring, proceed = pause_call(monkeypatch, pools, "acquire_io")
+        answer = raw.conn.submit(
+            NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=5)
+        )
+        try:
+            assert acquiring.wait(2)
+            with staging_lock:
+                proceed.set()
+                busy = answer.result(2)
+            assert busy.known and busy.status == Status.BUSY
+            assert busy.items[0].end == StageEnd.CANCELLED
+            assert pools.io_ref_count == 0
+        finally:
+            proceed.set()
     finally:
         resume.set()
     assert credit.result(3).status == Status.OK

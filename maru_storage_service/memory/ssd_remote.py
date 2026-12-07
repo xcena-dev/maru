@@ -52,11 +52,8 @@ class Region:
 
 @dataclass
 class Lease:
-    node: str
-    worker: str
     offset: int
     reading: bool = True
-    ended: bool = False
 
 
 class StagingRegions:
@@ -88,35 +85,32 @@ class StagingRegions:
         self.read.mapping.close()
         self.write.mapping.close()
 
-    def _release(self, ident, lease):
-        del self.leases[ident]
-        self.read.free.append(lease.offset)
-        self.read_held[lease.node] -= 1
+    def _release(self, owner, ident):
+        leases = self.leases[owner]
+        self.read.free.append(leases.pop(ident).offset)
+        self.read_held[owner[0]] -= 1
+        if not leases:
+            del self.leases[owner]
 
     def unstage(self, node, request):
+        owner = node, request.worker
         with self.lock:
+            leases = self.leases.get(owner, {})
             for item in request.items:
                 ident = item.epoch, item.lease
-                lease = self.leases.get(ident)
-                if (
-                    lease
-                    and not lease.reading
-                    and not lease.ended
-                    and (node, request.worker, item.offset)
-                    == (lease.node, lease.worker, lease.offset)
-                ):
-                    self._release(ident, lease)
+                lease = leases.get(ident)
+                if lease and not lease.reading and lease.offset == item.offset:
+                    self._release(owner, ident)
                 else:
                     self.metrics["unstage_ignored"] += 1
 
     def reader_exit(self, node, worker):
+        owner = node, worker
         with self.lock:
-            self.exited.add((node, worker))
-            for ident, lease in list(self.leases.items()):
-                if (node, worker) == (lease.node, lease.worker):
-                    lease.ended = True
-                    if not lease.reading:
-                        self._release(ident, lease)
+            self.exited.add(owner)
+            for ident, lease in list(self.leases.get(owner, {}).items()):
+                if not lease.reading:
+                    self._release(owner, ident)
 
 
 class ReadLeases:
@@ -169,8 +163,11 @@ class ReadLeases:
         r = self.regions
         count = len(req.items)
         deadline = time.monotonic() + min(self.timeout, req.budget_ms / 1000)
-        with r.lock:
-            if (node, req.worker) in r.exited:
+        owner = node, req.worker
+        if not r.lock.acquire(False):
+            return refuse(Status.BUSY, "staging_lock")
+        try:
+            if owner in r.exited:
                 return refuse(Status.REJECTED, "reader_exited")
             if (
                 r.read_held[node] + count > self.limit
@@ -179,6 +176,8 @@ class ReadLeases:
             ):
                 return refuse(Status.BUSY, "read_budget")
             offsets = list(itertools.islice(r.read.free, count))
+        finally:
+            r.lock.release()
         batch = ExtentBatch(
             tuple(
                 Extent(i.key, i.location, off, i.location.length)
@@ -192,16 +191,23 @@ class ReadLeases:
                 return refuse(
                     Status.BUSY if status == "BUSY" else Status.REJECTED, status
                 )
-            with r.lock:
-                if (node, req.worker) in r.exited:
+            if not r.lock.acquire(False):
+                return refuse(Status.BUSY, "staging_lock")
+            try:
+                if owner in r.exited:
                     return refuse(Status.REJECTED, "reader_exited")
                 ids = []
-                for _ in req.items:
+                leases = r.leases.setdefault(owner, {})
+                for expected in offsets:
                     self.number += 1
                     ident = self.epoch, self.number
                     ids.append(ident)
-                    r.leases[ident] = Lease(node, req.worker, r.read.free.popleft())
+                    offset = r.read.free.popleft()
+                    assert offset == expected
+                    leases[ident] = Lease(offset)
                 r.read_held[node] += count
+            finally:
+                r.lock.release()
             answers = [None] * count
             remaining = count
 
@@ -209,9 +215,9 @@ class ReadLeases:
                 nonlocal remaining
                 with r.lock:
                     ident = ids[index]
-                    lease = r.leases[ident]
+                    lease = leases[ident]
                     lease.reading = False
-                    if result == Result.DONE and not lease.ended:
+                    if result == Result.DONE and owner not in r.exited:
                         answers[index] = StageAnswer(
                             StageEnd.READY, ident[1], lease.offset
                         )
@@ -219,7 +225,7 @@ class ReadLeases:
                         answers[index] = StageAnswer(
                             StageEnd.ERR if result == Result.ERR else StageEnd.CANCELLED
                         )
-                        r._release(ident, lease)
+                        r._release(owner, ident)
                     remaining -= 1
                     last = remaining == 0
                 if last:
