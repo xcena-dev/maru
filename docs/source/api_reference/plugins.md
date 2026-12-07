@@ -44,7 +44,7 @@ With `read_hints` (a vLLM scheduler's handler; `maru_read_hints` in the vLLM con
 
 | `message["action"]` | Sent when | `message["ranges"]` |
 |------|------|------|
-| `read_hint` | the scheduler expects the request to load soon (on arrival, or at its first lookup) | the bytes of the leading stored objects the workers will load (every TP slice and, in layerwise format, every layer of a chunk), chunk by chunk: `{"handle": {"region_id", "offset", "length"}, "offset", "length"}`; the bytes are at `handle["offset"] + offset` in the DAX device, and every range lies inside its region (`offset + length <= handle["length"]`; the hint stops before a key whose range does not) |
+| `read_hint` | the scheduler expects the request to load soon (on arrival, or at its first lookup) | the bytes of the leading stored objects the workers will load (every TP slice and, in layerwise format, every layer of a chunk), chunk by chunk: `{"handle": {"region_id", "offset", "length"}, "offset", "length"}`; the bytes are at `handle["offset"] + offset` in the DAX device, and every range lies inside its region (`offset >= 0`, `length >= 0` and `offset + length <= handle["length"]`; the hint stops before a key whose range does not) |
 | `read_hint_end` | the load ended, or the request finished first | empty |
 | `read_promote` | the worker starts the load of a request its scheduler hinted | empty |
 
