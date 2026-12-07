@@ -331,7 +331,11 @@ class WorkerRdma(StagingReader):
                 super(WorkerRdma, self).post_reads(frame, offthread=offthread)
 
             self.post_frames(
-                batch, batch[0].peer.stage.max_frame_items, post, offthread
+                batch,
+                batch[0].peer.stage.max_frame_items,
+                post,
+                offthread,
+                self._connection,
             )
         else:
             super().post_reads(batch, offthread=offthread)

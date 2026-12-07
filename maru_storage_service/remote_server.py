@@ -711,6 +711,8 @@ class TcpRemoteServer(RemoteServer):
 
     def _ssd_control(self, conn, decoded):
         code, header, req = decoded.header.msg_type, decoded.header, decoded.request
+        if code == RemoteMessageType.RESERVE and conn.closed.is_set():
+            return
         done = partial(conn.post_response, header)
         if code in LEDGER_CODES:
             invoke = self._op(conn, decoded)

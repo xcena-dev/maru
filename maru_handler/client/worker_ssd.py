@@ -313,7 +313,7 @@ class WorkerSsd(StagingReader):
                     # Outside the reader gate: skip the sender thread handoff.
                     self.transport.send_queued()
 
-        self.post_frames(batch, limit, post, offthread)
+        self.post_frames(batch, limit, post, offthread, self.conn)
 
     def _submit_reads(self, flights):
         items = [

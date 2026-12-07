@@ -686,6 +686,9 @@ def test_ssd_peer_control_preserves_reader_progress_and_cleanup_order(
         adding = threads.submit(conn.call, Code.AGENTS, AgentsRequest(), 3)
         try:
             assert entered.wait(2)
+            reserve = ReserveRequest(memory.op(), 1, domain=DOMAIN)
+            reserve.op = dataclasses.replace(reserve.op, digest=op_digest(reserve))
+            conn.submit(Code.RESERVE, reserve, lambda _: None)
             assert conn.call(Code.PING, PingRequest(), 2).status == Status.OK
             refused = conn.call(Code.STAGE, dataclasses.replace(req, seq=2), 2)
             assert refused.status == Status.BUSY
@@ -700,6 +703,7 @@ def test_ssd_peer_control_preserves_reader_progress_and_cleanup_order(
         with pytest.raises(ConnectionError):
             adding.result(3)
     assert drained.wait(2)
+    assert not memory.node.staging_regions.stats()["write_kept_bytes"]
     successor, greeting = memory.connect(node_epoch="next")
     assert greeting.status == Status.OK
     assert successor.call(Code.STAGE, req, 2).status == Status.BUSY

@@ -305,7 +305,7 @@ class StagingReader:
         self._wake.set()
 
     @staticmethod
-    def post_frames(batch, limit, post, offthread):
+    def post_frames(batch, limit, post, offthread, conn):
         if len(batch) <= limit:
             post(batch)
             return
@@ -321,7 +321,7 @@ class StagingReader:
                     return
                 # Only the preceding frame of this lookup can delay the next.
                 flight = next((f for f in frame if f.pending), None)
-                if flight is None:
+                if flight is None or (conn is not None and conn.closed):
                     continue
                 sent = flight.pending.answer
                 if sent.done():
