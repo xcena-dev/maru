@@ -147,6 +147,8 @@ class Connection:
             if (self.server.ssd or self.server.relay) and len(self._outbox) + int(
                 self._sending or self._rest is not None
             ) >= OUTBOX_MAX_FRAMES:
+                if self.server.relay:
+                    self.server.relay.metrics["outbox_overflow"] += 1
                 self.close()
                 return
             if self._outbox or self._sending or self._rest is not None:
@@ -519,9 +521,10 @@ class LocalServer:
             if not 0 < len(request.items) <= MAX_BATCH:
                 conn.close()
                 return
-            if self.relay:
-                self.relay.unstage(rec.incarnation, request.items)
-            conn.post_response(header, UnstageResponse(Status.OK))
+            accepted = self.relay and self.relay.unstage(rec.incarnation, request.items)
+            conn.post_response(
+                header, UnstageResponse(Status.OK if accepted else Status.BUSY)
+            )
             return
         if self.relay and code in (
             NodeMessageType.CREDIT,

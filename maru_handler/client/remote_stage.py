@@ -14,7 +14,7 @@ from maru_common.node_protocol import (
     RemoteStageRequest,
     UnstageRequest,
 )
-from maru_common.storage_types import MAX_BATCH
+from maru_common.storage_types import MAX_BATCH, Status
 
 UNSTAGE_QUEUE_MAX = 4096
 
@@ -168,6 +168,8 @@ class StageFrame:
                 end.completed = end.safe and not self.post_unknown
                 if end.safe:
                     self._notice(end, peer.UnstageEnd.DONE)
+                else:
+                    self.reader.stats["stage_read_failed"] += 1
             self.transfer = None
 
 
@@ -193,9 +195,11 @@ class RemoteStages:
 
     def release(self, item):
         with self._cv:
-            if self._closed or self.reader.stopped.is_set():
-                return
-            if len(self._notices) == UNSTAGE_QUEUE_MAX:
+            if (
+                self._closed
+                or self.reader.stopped.is_set()
+                or len(self._notices) >= UNSTAGE_QUEUE_MAX
+            ):
                 self.reader.stats["unstage_dropped"] += 1
                 return
             self._notices.append(item)
@@ -214,25 +218,32 @@ class RemoteStages:
                         )
                     )
                 )
-                if self._closed:
-                    return
                 conn = self._connection
+                if self._closed and (
+                    not self._notices or conn is None or self.reader.stopped.is_set()
+                ):
+                    self.reader.stats["unstage_dropped"] += len(self._notices)
+                    self._notices.clear()
+                    return
                 items = list(itertools.islice(self._notices, MAX_BATCH))
             timeout = self.reader.config.rdma_timeout_s
             try:
-                conn.submit(
+                reply = conn.submit(
                     NodeMessageType.UNSTAGE,
                     UnstageRequest(items),
                     deadline=time.monotonic() + timeout,
                 ).result(timeout)
+                accepted = reply.status == Status.OK
             except Exception:
                 if conn.closed:
                     with self._cv:
                         if self._connection is conn:
                             self._connection = None
                     continue
-                self.reader.stats["unstage_dropped"] += len(items)
+                accepted = False
             with self._cv:
+                if not accepted:
+                    self.reader.stats["unstage_dropped"] += len(items)
                 for _ in items:
                     self._notices.popleft()
 
@@ -240,3 +251,5 @@ class RemoteStages:
         with self._cv:
             self._closed = True
             self._cv.notify()
+        if self._thread is not None:
+            self._thread.join()

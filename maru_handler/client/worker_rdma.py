@@ -151,6 +151,13 @@ class WorkerRdma(StagingReader):
         self._ready_peers = {}
         self._advance()
 
+    def snapshot(self):
+        return {
+            **super().snapshot(),
+            "unstage_dropped": self.stats["unstage_dropped"],
+            "stage_read_failed": self.stats["stage_read_failed"],
+        }
+
     def has_owners(self):
         if not self.gate.acquire(False):
             return True

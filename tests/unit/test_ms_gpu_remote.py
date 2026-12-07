@@ -545,6 +545,30 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
         )
         assert handler.batch_retrieve(["kv"]) == [None]
         assert handler.last_retrieve_misses() == {"sync_unsupported": 1}
+        closing = threading.Event()
+        close = reader._rdma.stages.close
+        submit = reader._storage.submit
+
+        def drain():
+            closing.set()
+            close()
+
+        def hold_first_ack(code, req, **kwargs):
+            future = submit(code, req, **kwargs)
+            if code == NodeMessageType.UNSTAGE:
+                monkeypatch.setattr(reader._storage, "submit", submit)
+                result = future.result
+
+                def after_close_starts(timeout):
+                    ack = result(timeout)
+                    assert closing.wait(5)
+                    return ack
+
+                future.result = after_close_starts
+            return future
+
+        monkeypatch.setattr(reader._rdma.stages, "close", drain)
+        monkeypatch.setattr(reader._storage, "submit", hold_first_ack)
         regions = pair.memory.staging_regions
         unstage = regions.unstage
 
@@ -559,10 +583,15 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
     handler.release_retrieved([first])
     if staged:
         assert returned.wait(2)
+        returned.clear()
     second = handler.batch_retrieve(["kv"], offthread=staged)[0]
     assert second is not None and bytes(second.view) == b"a" * PAGE
     assert len(reader._rdma.transport.agent.released) > posts
     handler.release_retrieved([second])
+    if staged:
+        reader.close()
+        assert returned.wait(2)
+        assert regions.stats()["read_held_bytes"]["gpu"] == 0
 
 
 def test_worker_reconnects_its_read_peer_while_control_stays_connected(pair):
@@ -1202,6 +1231,7 @@ def test_read_agent_metadata_covers_every_memory_pool(pair):
     "after,pair",
     [
         ("connected", "ssd"),
+        ("detach", "ssd"),
         ("connected", "dram"),
         ("restart", "dram"),
         ("reattach", "dram"),
@@ -1218,7 +1248,7 @@ def test_pidfd_exit_releases_credit_and_pins_across_gpu_runs(pair, monkeypatch, 
 import json, sys
 sys.path.insert(0, sys.argv[3])
 from ms_node_helpers import RawWorker, PAGE
-from maru_common.node_protocol import NodeMessageType, ReadJoinRequest, RemoteStageRequest
+from maru_common.node_protocol import DetachRequest, NodeMessageType, ReadJoinRequest, RemoteStageRequest
 from maru_common.remote_protocol import StageItem, StageEnd
 from maru_common.storage_types import SSD_REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, Key
 from maru_handler.client.server_conn import ServerConn, WorkerIdentity
@@ -1237,7 +1267,12 @@ if stage := a.peers[0].stage:
     assert w.request(NodeMessageType.REMOTE_STAGE, req).items[0].end == StageEnd.READY
 print(json.dumps({"pin": hit.pin_id, "incarnation": w.incarnation}), flush=True)
 command = sys.stdin.readline().strip()
-if command == "disconnect":
+if command == "detach":
+    s.close()
+    assert w.request(NodeMessageType.DETACH, DetachRequest(True)).status.value == "OK"
+    print("detached", flush=True)
+    sys.stdin.read()
+elif command == "disconnect":
     w.close()
     sys.stdin.read()
 elif command == "reattach":
@@ -1296,6 +1331,12 @@ elif command == "reattach":
             pair.gpu = pair.start_gpu()
             assert info["incarnation"] in pair.gpu.role.orphans.pending
             assert service.pins.get(info["pin"]) is not None
+        if after == "detach":
+            child.stdin.write("detach\n")
+            child.stdin.flush()
+            assert child.stdout.readline().strip() == "detached"
+            wait_until(lambda: pair.gpu.store.workers.get(info["incarnation"]) is None)
+            assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
         if after == "disconnect":
             child.stdin.write("disconnect\n")
             child.stdin.flush()
@@ -2401,9 +2442,13 @@ def test_proxy_releases_only_ready_undeliverable_before_post(
 
     monkeypatch.setattr(regions, "unstage", release)
 
+    post_response = endpoint.post_response
+
     def post(header, answer):
         assert answer.items[0].end == wire.StageEnd.READY
-        endpoint.close()
+        with monkeypatch.context() as patch:
+            patch.setattr("maru_storage_service.gpu.local_server.OUTBOX_MAX_FRAMES", 0)
+            post_response(header, answer)
         posted.set()
 
     monkeypatch.setattr(endpoint, "post_response", post)
@@ -2421,6 +2466,7 @@ def test_proxy_releases_only_ready_undeliverable_before_post(
         assert regions.stats()["read_held_bytes"]["gpu"] == 0
     else:
         assert posted.wait(2)
+        assert pair.gpu.manager.stats()["remote_stage"]["outbox_overflow"] > 0
         control = pair.gpu.manager.remote
         control.connection.call(wire.RemoteMessageType.PING, wire.PingRequest(), 2)
         # A marker on the notice lane follows all releases from this reply.

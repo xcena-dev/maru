@@ -152,7 +152,7 @@ class RemoteWorkers(WorkerRegistry):
 
     def _worker_exited(self, incarnation, key=None):
         exited = super()._worker_exited(incarnation, key)
-        if exited and key is not None and self._on_reader_exit:
+        if key is not None and self._on_reader_exit:
             self._on_reader_exit(incarnation)
         return exited
 

@@ -124,7 +124,7 @@ class StageRelay:
             self.refuse(conn, header, req, status, "unsent")
 
     def unstage(self, worker, items):
-        self._enqueue(
+        return self._enqueue(
             peer.RemoteMessageType.UNSTAGE, peer.UnstageRequest(worker, items)
         )
 
@@ -137,9 +137,14 @@ class StageRelay:
         with self._cv:
             if self._closed or len(self._notices) >= RELAY_MAX_FRAMES:
                 self.metrics["notice_dropped"] += 1
-                return
+                return False
             self._notices.append((code, req))
             self._cv.notify()
+            return True
+
+    def _notice_result(self, reply):
+        if isinstance(reply, ConnectionError) or reply.status != Status.OK:
+            self.metrics["notice_failed"] += 1
 
     def _send_notices(self):
         while True:
@@ -148,7 +153,7 @@ class StageRelay:
                 if self._closed:
                     return
                 code, req = self._notices.popleft()
-            self.connection.submit(code, req, lambda _: None)
+            self.connection.submit(code, req, self._notice_result)
 
     def close(self):
         with self._cv:

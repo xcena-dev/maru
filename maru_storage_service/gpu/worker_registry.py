@@ -306,7 +306,8 @@ class WorkerRegistry:
             watch = self._processes.get(key)
             if watch is None:
                 return set()
-            incarnations = watch.incarnations.intersection(self._workers)
+            # The pidfd also covers incarnations forgotten after clean DETACH.
+            incarnations = watch.incarnations.copy()
         reported = {inc for inc in incarnations if self._worker_exited(inc, key)}
         with self._lock:
             self._processes.pop(key, None)
