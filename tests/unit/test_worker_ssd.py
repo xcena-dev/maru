@@ -705,13 +705,13 @@ def test_split_unanswered_stage_expires_unsent_frames(
     if not offthread:
         from concurrent.futures import wait
 
-        from maru_handler.client import worker_ssd
+        from maru_handler.client import staging_reader
 
         def expire_wait(futures, timeout):
             expire()
             return wait(futures, timeout=0)
 
-        monkeypatch.setattr(worker_ssd, "wait", expire_wait)
+        monkeypatch.setattr(staging_reader, "wait", expire_wait)
     try:
         pending = a.client.start_retrieve(keys, offthread=offthread)
         if offthread:

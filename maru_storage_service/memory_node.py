@@ -411,17 +411,20 @@ def make_remote_parts(run) -> RemoteParts:
         require_checked_transport(os.environ)
 
     netdev = ssd_netdev(rs.listen, rs.rdma_device) if run.role.ssd else None
+    device = rs.rdma_device if not run.role.ssd or netdev else ""
     if netdev and run.make_transport is None:
         # SSD write visibility is qualified on RC.
-        tls = os.environ["UCX_TLS"].split(",")
-        if any(t.strip().startswith("dc") for t in tls):
+        tls = [t.strip().split(":")[0] for t in os.environ["UCX_TLS"].split(",")]
+        if not any(t.startswith("rc") for t in tls) or any(
+            t.startswith("dc") for t in tls
+        ):
             netdev = None
 
     def make(name):
         if run.make_transport is not None:
-            return run.make_transport(name, rs.rdma_device)
+            return run.make_transport(name, device)
         require_checked_transport(os.environ)
-        return NixlTransport(name, ucx_device=rs.rdma_device)
+        return NixlTransport(name, ucx_device=device)
 
     parts = RemoteParts(
         agent_name(config.node_id, run.node_epoch),

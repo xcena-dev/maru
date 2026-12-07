@@ -706,6 +706,24 @@ class MaruClient:
             with _attach_fd_lock:
                 response, fds = conn.connect(self._attach_request(), timeout_s)
                 try:
+                    staged = [p for p in response.peers if p.stage]
+                    if (
+                        bool(staged) != (SSD_REMOTE_CAPABILITY in response.capabilities)
+                        and self.role == SessionRole.WORKER
+                    ):
+                        raise AttachRefusedError("invalid remote SSD capability")
+                    if staged and (
+                        len(response.peers) != 1
+                        or response.ssd
+                        or response.pools
+                        or staged[0].pools
+                        or not staged[0].node_epoch
+                        or not staged[0].boot
+                        or not staged[0].generation_known
+                        or not staged[0].agent_metadata
+                        or not staged[0].stage.valid(response.page_size)
+                    ):
+                        raise AttachRefusedError("invalid remote SSD ATTACH")
                     desc = response.ssd
                     if desc:
                         if (
@@ -1965,6 +1983,14 @@ class MaruClient:
         pending = PendingRetrieve(self)
         self._retrieve_local.misses = pending.misses
         ssd = self._ssd
+        info = self.attach_info
+        staged = self._rdma is not None and info and any(p.stage for p in info.peers)
+        if staged and not offthread:
+            pending._chunks.append(_ChunkRead([None] * len(keys)))
+            pending.misses["sync_unsupported"] += len(keys)
+            return pending
+        if staged:
+            ssd = self._rdma
         rdma = ssd or self._rdma
         server = self._server
         generation = None
@@ -2330,6 +2356,12 @@ class MaruClient:
         reader = self._ssd
         if reader:
             reader.invalidate_reads()
+        if (
+            self._rdma
+            and self.attach_info
+            and any(p.stage for p in self.attach_info.peers)
+        ):
+            self._rdma.invalidate_reads()
 
     def _server_epoch_changed(self, old: str, new: str) -> None:
         with self._lock:

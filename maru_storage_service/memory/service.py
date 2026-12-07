@@ -246,6 +246,8 @@ class MemoryNode:
                 enabled=self.parts.server.write_pinned,
             )
             self.ops.pools = self.ops.write_staging
+            run.store.ssd_staging = regions
+            regions.metrics["writes_closed"] = int(not self.parts.server.write_pinned)
             stage = reads.peer
         self.remote_ops.target = self.ops
         self.ops.start()

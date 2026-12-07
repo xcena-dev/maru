@@ -328,6 +328,21 @@ class StagePeer:
     ssd_registration: int
     max_frame_items: int
 
+    def valid(self, page):
+        pool = self.staging
+        return (
+            page > 0
+            and bool(self.ssd_pool_id)
+            and self.ssd_registration > 0
+            and 0 < self.max_frame_items <= MAX_BATCH
+            and bool(pool.pool_id)
+            and pool.kind == PoolKind.DRAM
+            and pool.base > 0
+            and pool.pool_registration > 0
+            and pool.capacity >= self.max_frame_items * page
+            and pool.capacity % page == 0
+        )
+
 
 @dataclass
 class ReadPeer:

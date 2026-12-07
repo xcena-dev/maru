@@ -18,6 +18,8 @@ from maru_vllm.connector import (
     _node_transfer_defaults,
 )
 from tests.unit.ms_node_helpers import PAGE, wait_until
+from tests.unit.ssd_harness import pool_file as pool_file
+from tests.unit.test_ms_gpu_remote import pair as pair
 from tests.unit.test_ms_region_extension import extension_env  # noqa: F401
 from tests.unit.test_ms_remote_hints import world  # noqa: F401
 from tests.unit.test_vllm_node import node_extra
@@ -85,6 +87,18 @@ def request(sync_load, chunks=2):
         },
     )
     return meta, kv, context, values
+
+
+@pytest.mark.parametrize("pair", ["ssd"], indirect=True)
+def test_sync_remote_ssd_misses_before_lookup(pair, monkeypatch):
+    client = pair.client(load_only=True)
+    monkeypatch.setattr(
+        client.server_conn,
+        "lookup_and_pin",
+        lambda *args, **kw: pytest.fail("sync SSD lookup"),
+    )
+    read = client.start_retrieve(["kv"])
+    assert read.result() == [None] and read.misses == {"sync_unsupported": 1}
 
 
 def test_sync_remote_load_reads_on_the_engine_thread_and_reuses_no_copy(

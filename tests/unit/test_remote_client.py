@@ -442,8 +442,9 @@ def test_close_racing_a_failed_send_calls_callback_once(
     assert len(answer.values) == 1
 
 
+@pytest.mark.parametrize("send", ["failure", "partial", "would_block"])
 def test_a_failed_send_is_answered_on_the_reader_after_the_close_hooks(
-    make_server, monkeypatch
+    make_server, monkeypatch, send
 ):
     h = make_server()
     conn, _ = h.open()
@@ -453,14 +454,27 @@ def test_a_failed_send_is_answered_on_the_reader_after_the_close_hooks(
     def fail(*args):
         raise OSError("injected send failure")
 
-    monkeypatch.setattr(remote_client, "send_frame", fail)
     answer = Answer()
 
     def callback(response):
         seen.append(("callback", threading.current_thread()))
         answer(response)
 
-    conn.submit(Code.PING, PingRequest(), callback)
+    if send == "failure":
+        monkeypatch.setattr(remote_client, "send_frame", fail)
+        conn.submit(Code.PING, PingRequest(), callback)
+    else:
+
+        def send_once(sock, frame):
+            return sock.send(frame[:1]) if send == "partial" else 0
+
+        monkeypatch.setattr(remote_client, "send_frame_nowait", send_once)
+        status = conn.try_submit(Code.PING, PingRequest, callback)
+        if send == "would_block":
+            assert status == Status.BUSY and not seen
+            assert conn.call(Code.PING, PingRequest(), WAIT).status == Status.OK
+            return
+        assert status is None
     assert isinstance(answer.get(), ConnectionError)
     # Not on the submitting thread, which may hold locks the callbacks take
     assert [what for what, _ in seen] == ["hook", "callback"]

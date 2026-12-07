@@ -77,6 +77,7 @@ class NodeStore:
         self.pools = pool_manager
         self.placement = placement
         self.local_pins = local_pins
+        self.ssd_staging = None
         self.metadata = metadata
         self.evict_interval_s = evict_interval_s
         self._on_end = on_end
@@ -149,6 +150,11 @@ class NodeStore:
     def stats(self) -> dict:
         with self._lock:
             return {
+                **(
+                    {"ssd_staging": self.ssd_staging.stats()}
+                    if self.ssd_staging
+                    else {}
+                ),
                 "ended": self._ended,
                 "pending_commits": len(self._tickets),
                 "retire_results": dict(self.retire_results),

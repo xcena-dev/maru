@@ -16,12 +16,14 @@ from maru_common.storage_types import (
     Location,
     PoolKind,
     ReadPeer,
+    StagePeer,
     WriteAgent,
 )
 from maru_handler.storage.lease import RELEASED_VIEW
 from maru_handler.storage.staging import StagingBuffer
 from maru_remote.transport import NixlTransport
 
+from .remote_stage import RemoteStages, StageFrame, StageRead
 from .staging_reader import _GATE_WAIT_S as _GATE_WAIT_S
 from .staging_reader import StagingReader
 from .storage_conn import RECONNECT_S
@@ -46,6 +48,7 @@ class PeerAccess:
     capacity: int
     kind: PoolKind
     metadata: bytes
+    stage: StagePeer | None = None
 
 
 @dataclass(eq=False)
@@ -95,6 +98,7 @@ class WorkerRdma(StagingReader):
                 // page_size,
             ),
         )
+        self.stages = RemoteStages(self)
         self._peers: dict[str, PeerAccess] = {}
         self._ready_peers: dict[str, PeerAccess] = {}
         self._connection = _STANDALONE
@@ -142,6 +146,7 @@ class WorkerRdma(StagingReader):
 
     def _set_connection(self, conn):
         self._connection = conn
+        self.stages.connection(None)
         self._peers = {}
         self._ready_peers = {}
         self._advance()
@@ -162,7 +167,8 @@ class WorkerRdma(StagingReader):
     def reading_source(self):
         with self.gate:
             return any(
-                f.pending is not None and not f.pending.completed for f in self._flights
+                not f.peer.stage and f.pending is not None and not f.pending.completed
+                for f in self._flights
             )
 
     def _load(self, name, metadata, *, read=False):
@@ -193,7 +199,9 @@ class WorkerRdma(StagingReader):
                 return
             entries = {}
             for peer in peers:
-                for pool in peer.pools:
+                pools = [peer.stage.staging] if peer.stage else peer.pools
+                for pool in pools:
+                    pool_id = peer.stage.ssd_pool_id if peer.stage else pool.pool_id
                     access = PeerAccess(
                         peer.node_id,
                         peer.node_epoch,
@@ -201,24 +209,30 @@ class WorkerRdma(StagingReader):
                         peer.boot,
                         peer.conn_gen,
                         peer.generation_known,
-                        pool.pool_registration,
+                        peer.stage.ssd_registration
+                        if peer.stage
+                        else pool.pool_registration,
                         pool.pool_generation,
                         pool.base,
                         pool.capacity,
-                        pool.kind,
+                        PoolKind.SSD if peer.stage else pool.kind,
                         peer.agent_metadata,
+                        peer.stage,
                     )
-                    old = self._peers.get(pool.pool_id)
+                    old = self._peers.get(pool_id)
                     if (
                         old is not None
                         and old.node_id == access.node_id
                         and old.node_epoch == access.node_epoch
                         and access.conn_gen < old.conn_gen
                     ):
-                        entries[pool.pool_id] = old
+                        entries[pool_id] = old
                     else:
-                        entries[pool.pool_id] = old if old == access else access
+                        entries[pool_id] = old if old == access else access
             self._peers = entries
+            self.stages.connection(
+                conn if any(p.stage for p in entries.values()) else None
+            )
             for flight in self._flights:
                 if entries.get(flight.location.pool_id) is flight.peer:
                     continue
@@ -260,11 +274,17 @@ class WorkerRdma(StagingReader):
             not self.stopped.is_set()
             and not self.closed
             and self._connection is not None
+            and (not flight.peer.stage or not self._connection.closed)
             and flight.generation == self.generation
             and flight.current()
             and self._peers.get(flight.location.pool_id) is flight.peer
             and self._ready_peers.get(flight.location.pool_id) is flight.peer
         )
+
+    def start(self, outcome, generation, unpin, **kwargs):
+        if outcome.location and outcome.location.kind == PoolKind.SSD:
+            kwargs.setdefault("deadline", float("inf"))
+        return super().start(outcome, generation, unpin, **kwargs)
 
     def _read_peer(self, outcome, generation, current):
         loc = outcome.location
@@ -274,6 +294,7 @@ class WorkerRdma(StagingReader):
             self.closed
             or self.stopped.is_set()
             or self._connection is None
+            or (peer and peer.stage and self._connection.closed)
             or generation != self.generation
             or not current()
         ):
@@ -286,7 +307,8 @@ class WorkerRdma(StagingReader):
             loc.kind != peer.kind
             or loc.offset < 0
             or loc.length <= 0
-            or loc.offset + loc.length > peer.capacity
+            or (not peer.stage and loc.offset + loc.length > peer.capacity)
+            or (peer.stage and loc.offset % self.staging.slot_bytes)
             or loc.length > self.staging.slot_bytes
         ):
             reason = "bad_location"
@@ -295,7 +317,53 @@ class WorkerRdma(StagingReader):
     def _post_group(self, flight):
         return flight.peer.agent_name
 
+    def post_reads(self, batch, *, offthread=True):
+        if batch and batch[0].peer.stage:
+
+            def post(frame):
+                super(WorkerRdma, self).post_reads(frame, offthread=offthread)
+
+            self.post_frames(
+                batch, batch[0].peer.stage.max_frame_items, post, offthread
+            )
+        else:
+            super().post_reads(batch, offthread=offthread)
+
+    def _joined(self, flight, request):
+        if isinstance(flight.pending, StageRead) and flight.pending.frame.decided:
+            self.release_pin(request)
+
+    def _defer_unpin(self, request):
+        if request.flight and isinstance(request.flight.pending, StageRead):
+            return
+        super()._defer_unpin(request)
+
+    def _item_pending(self, pending, flight):
+        return pending[flight] if isinstance(pending, dict) else pending
+
+    def _poll_read(self, pending):
+        if isinstance(pending, StageRead):
+            pending.frame.poll()
+        else:
+            super()._poll_read(pending)
+
+    def _ended(self, flight):
+        if isinstance(flight.pending, StageRead):
+            return flight.pending.safe
+        return super()._ended(flight)
+
+    def _confirm_read(self, request):
+        super()._confirm_read(request)
+        flight = request.flight
+        if not request.reason and flight and flight.peer.stage:
+            if not self._valid(flight):
+                request.reason = "generation"
+            elif time.monotonic() >= request.deadline:
+                request.reason = "timeout"
+
     def _submit_reads(self, valid):
+        if valid[0].peer.stage:
+            return StageFrame(self.stages, valid).submit()
         return self.transport.post_nowait(
             "READ",
             valid[0].peer.agent_name,
@@ -480,6 +548,7 @@ class WorkerRdma(StagingReader):
                 or self._writing
                 or self._write_pending
             )
+        self.stages.close()
         self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=1)

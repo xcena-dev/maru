@@ -385,6 +385,7 @@ class _Peer:
     epoch: str
     origin: str
     connection: _Connection | None
+    retire_after_loss: bool = False
 
 
 class TcpRemoteServer(RemoteServer):
@@ -569,7 +570,10 @@ class TcpRemoteServer(RemoteServer):
                         def lost():
                             self.ops.peer_lost(peer.origin)
                             with self._cv:
-                                self._cleaning.discard(node)
+                                if not peer.retire_after_loss:
+                                    self._cleaning.discard(node)
+                                    return
+                            self._retire_ssd(node, peer)
 
                         conn.enqueue_control(lost, cleanup=True)
                     else:
@@ -581,6 +585,15 @@ class TcpRemoteServer(RemoteServer):
                     self._connections.discard(conn)
         if conn.auth.proved and self.connection_closed is not None:
             self.connection_closed(conn.extension_id)
+
+    def _retire_ssd(self, node, peer):
+        self.ops.peer_retired(peer.origin)
+        self.ledger.drop(peer.origin)
+        with self._cv:
+            self._retired.add((node, peer.epoch))
+            self._peers.pop(node, None)
+            self._rooms.pop(peer.origin, None)
+            self._cleaning.discard(node)
 
     def _retire(self, node_id: str, peer: _Peer, *, goodbye: bool = False) -> None:
         self._retired.add((node_id, peer.epoch))
@@ -603,9 +616,7 @@ class TcpRemoteServer(RemoteServer):
         status, error = Status.REJECTED, ""
         if req.version != REMOTE_WIRE_VERSION:
             refusal = HelloRefusal.VERSION
-        elif self._server_epoch is None or (
-            self.ssd and (self.reads is None or req.node_id in self._cleaning)
-        ):
+        elif self._server_epoch is None or (self.ssd and self.reads is None):
             status, refusal = Status.BUSY, HelloRefusal.NOT_READY
         elif req.server_epoch != self._server_epoch:
             status, refusal = Status.BUSY, HelloRefusal.SERVER_EPOCH
@@ -629,22 +640,21 @@ class TcpRemoteServer(RemoteServer):
             if (
                 self.ssd
                 and old
-                and (old.connection is not None or old.epoch != req.node_epoch)
+                and (
+                    req.node_id in self._cleaning
+                    or old.connection is not None
+                    or old.epoch != req.node_epoch
+                )
             ):
+                if old.epoch != req.node_epoch:
+                    old.retire_after_loss = True
                 if old.connection is not None:
                     old.connection.close()
-                elif old.epoch != req.node_epoch:
+                elif req.node_id not in self._cleaning:
                     self._cleaning.add(req.node_id)
-
-                    def retire():
-                        self.ops.peer_retired(old.origin)
-                        self.ledger.drop(old.origin)
-                        with self._cv:
-                            self._retired.add((req.node_id, old.epoch))
-                            self._peers.pop(req.node_id, None)
-                            self._cleaning.discard(req.node_id)
-
-                    conn.enqueue_control(retire, cleanup=True)
+                    conn.enqueue_control(
+                        partial(self._retire_ssd, req.node_id, old), cleanup=True
+                    )
                 conn.post_response(
                     decoded.header,
                     HelloResponse(Status.BUSY, refusal=HelloRefusal.NOT_READY),

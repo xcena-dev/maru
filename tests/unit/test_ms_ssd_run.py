@@ -28,6 +28,7 @@ from tests.unit.ms_node_helpers import wait_until
 from tests.unit.ssd_harness import PAGE, end_runs, next_run, reattached
 from tests.unit.ssd_harness import attached as attached
 from tests.unit.ssd_harness import pool_file as pool_file
+from tests.unit.test_ms_memory_role import memory as memory
 
 
 @pytest.fixture
@@ -340,3 +341,77 @@ def test_first_open_replay_returns_same_epoch_pool_adopted_and_pins(
     finally:
         wire.close()
         end_runs(a)
+
+
+@pytest.mark.parametrize("memory", ["ssd"], indirect=True)
+def test_memory_restart_waits_for_io_and_keeps_exposed_read_leases(memory, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from maru_common import remote_protocol as wire
+    from maru_storage_service.service import StorageService
+    from tests.unit.ssd_harness import pause_call
+
+    code = wire.RemoteMessageType
+    conn, hello = memory.connect()
+    key = Key("ns", "k0")
+    assert memory.write(memory.reserve().credits).items[0].result == ItemResult.ADDED
+
+    def stage(conn, desc, seq):
+        loc = memory.fake.server.ms_service.catalog.locations(key)[0].location
+        req = wire.StageRequest(
+            seq, "reader", desc.ssd_registration, [wire.StageItem(key, loc)], 5000
+        )
+        return conn.call(code.STAGE, req, 3)
+
+    ready = stage(conn, hello.stage, 1).items[0]
+    assert ready.end == wire.StageEnd.READY
+    other, _ = memory.connect(node_id="other")
+    old = memory.node
+    new = StorageService(memory.config, make_transport=old.make_transport)
+    new._ownership, new.ssd_file, new.staging_regions = (
+        old._ownership,
+        old.ssd_file,
+        old.staging_regions,
+    )
+    memory.nodes.append(new)
+    old._owns_ownership = False
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
+    starting = threading.Event()
+    start_file = old.ssd_file.start_run
+
+    def open_file(*args, **kwargs):
+        starting.set()
+        return start_file(*args, **kwargs)
+
+    monkeypatch.setattr(old.ssd_file, "start_run", open_file)
+    with ThreadPoolExecutor() as threads:
+        pending = threads.submit(stage, other, hello.stage, 1)
+        try:
+            assert entered.wait(2)
+            old.stop()
+            restarting = threads.submit(new.start)
+            assert starting.wait(2)
+            memory.parts = new.role.parts
+            _, busy = memory.connect()
+            assert (busy.status, busy.refusal) == (
+                Status.BUSY,
+                wire.HelloRefusal.NOT_READY,
+            )
+        finally:
+            resume.set()
+        restarting.result(4)
+        with pytest.raises(ConnectionError):
+            pending.result(3)
+
+    memory.node = new
+    conn, current = memory.connect(node_epoch="next-gpu-run")
+    assert current.status == Status.OK and current.node_epoch != hello.node_epoch
+    assert stage(conn, current.stage, 1).status == Status.BUSY
+    notice = wire.Unstaged(
+        hello.node_epoch, ready.lease, ready.offset, wire.UnstageEnd.DONE
+    )
+    release = wire.UnstageRequest("reader", [notice])
+    conn.call(code.UNSTAGE, release, 3)
+    assert stage(conn, current.stage, 2).items[0].end == wire.StageEnd.READY
+    conn.call(code.UNSTAGE, release, 3)
+    assert stage(conn, current.stage, 3).status == Status.BUSY

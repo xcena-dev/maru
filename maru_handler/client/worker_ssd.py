@@ -7,9 +7,8 @@ import os
 import threading
 import time
 from collections import deque
-from concurrent.futures import CancelledError, Future, wait
+from concurrent.futures import CancelledError, Future
 from dataclasses import dataclass
-from itertools import batched
 
 from maru_common.node_protocol import (
     NodeMessageType,
@@ -314,42 +313,7 @@ class WorkerSsd(StagingReader):
                     # Outside the reader gate: skip the sender thread handoff.
                     self.transport.send_queued()
 
-        if len(batch) <= limit:
-            post(batch)
-            return
-        frames = batched(batch, limit)
-        posted = 0
-
-        def post_frames(_=None):
-            nonlocal posted
-            for frame in frames:
-                posted += len(frame)
-                post(frame)
-                if frame[-1] is batch[-1]:
-                    return
-                # Only the preceding frame of this lookup can delay the next.
-                flight = next((f for f in frame if f.pending), None)
-                if flight is None or self.conn.closed:
-                    continue
-                sent = flight.pending.answer
-                if sent.done():
-                    continue
-                deadline = sent.deadline
-                if offthread:
-                    # Unsent frames can wait only for this outstanding answer.
-                    for later in batch[posted:]:
-                        for request in later.waiters:
-                            request.deadline = deadline
-                    sent.add_done_callback(post_frames)
-                    return
-                if not wait([sent], timeout=max(0, deadline - time.monotonic())).done:
-                    for later in batch[posted:]:
-                        for request in later.waiters:
-                            request.reason = "timeout"
-                            request.ready.set()
-                    return
-
-        post_frames()
+        self.post_frames(batch, limit, post, offthread)
 
     def _submit_reads(self, flights):
         items = [
@@ -422,18 +386,6 @@ class WorkerSsd(StagingReader):
         if flight.pending and not flight.pending.finished:
             flight.pending.cancel_unsent()
         super()._reclaim(flight)
-
-    def invalidate_reads(self):
-        if self.gate.acquire(False):
-            try:
-                for flight in self._flights:
-                    if not self._valid(flight):
-                        for request in flight.waiters:
-                            request._decision.setdefault("reason", "generation")
-                            request.ready.set()
-            finally:
-                self.gate.release()
-        self._wake.set()
 
     def _item_pending(self, pending, flight):
         # A STAGE posted before an exception keeps the end set on its flight

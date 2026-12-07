@@ -494,35 +494,59 @@ def test_a_page_size_refusal_reaches_the_start_error(pair, capsys):
 
 
 @pytest.mark.parametrize(
-    "mismatch, reason", [("key", "key proof failed"), ("version", "version")]
+    "mismatch, reason",
+    [
+        ("key", "key proof failed"),
+        ("version", "version"),
+        ("relaxed_order", "relaxed ordering"),
+    ],
 )
 def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, reason):
+    from maru_remote.checked import UncheckedTransportError
     from maru_storage_service.gpu import remote
 
     pair.gpu.stop()
     if mismatch == "key":
         monkeypatch.setattr(remote, "load_key", lambda path: b"wrong key")
+    elif mismatch == "relaxed_order":
+        monkeypatch.setenv("UCX_IB_PCI_RELAXED_ORDERING", "yes")
     else:
         monkeypatch.setattr(
             remote, "REMOTE_WIRE_VERSION", remote.REMOTE_WIRE_VERSION + 1
         )
-    with pytest.raises(ConnectionError, match=reason):
+    with pytest.raises((ConnectionError, UncheckedTransportError), match=reason):
         pair.start_gpu()
     failed = pair.nodes[-1]
     assert failed.wait_finished(5) and not failed.new_run
 
 
-def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(pair):
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
+    pair, monkeypatch
+):
     writer = store(pair)
     reader = pair.client("reader", load_only=True)
     assert writer.attach_info.pools == []
     assert writer._rdma.staging.nbytes == pair.config.top.options["staging_size"]
     assert writer._rdma.kept_limit == 2
-    first = reader.batch_retrieve(["kv"])[0]
+    staged = reader.attach_info.peers[0].stage is not None
+    returned = threading.Event()
+    if staged:
+        regions = pair.memory.staging_regions
+        unstage = regions.unstage
+
+        def released(node, request):
+            unstage(node, request)
+            returned.set()
+
+        monkeypatch.setattr(regions, "unstage", released)
+    first = reader.batch_retrieve(["kv"], offthread=staged)[0]
     assert first is not None and bytes(first.view) == b"a" * PAGE
     posts = len(reader._rdma.transport.agent.released)
     reader.release_retrieved([first])
-    second = reader.batch_retrieve(["kv"])[0]
+    if staged:
+        assert returned.wait(2)
+    second = reader.batch_retrieve(["kv"], offthread=staged)[0]
     assert second is not None and bytes(second.view) == b"a" * PAGE
     assert len(reader._rdma.transport.agent.released) > posts
     reader.release_retrieved([second])
@@ -1161,7 +1185,17 @@ def test_read_agent_metadata_covers_every_memory_pool(pair):
     reader.release_retrieved(reads)
 
 
-@pytest.mark.parametrize("after", ["connected", "restart", "reattach", "disconnect"])
+@pytest.mark.parametrize(
+    "after,pair",
+    [
+        ("connected", "ssd"),
+        ("connected", "dram"),
+        ("restart", "dram"),
+        ("reattach", "dram"),
+        ("disconnect", "dram"),
+    ],
+    indirect=["pair"],
+)
 def test_pidfd_exit_releases_credit_and_pins_across_gpu_runs(pair, monkeypatch, after):
     store(pair)
     # The fake NIC lives in this process; the UDS and pidfd identify the child.
@@ -1171,11 +1205,12 @@ def test_pidfd_exit_releases_credit_and_pins_across_gpu_runs(pair, monkeypatch, 
 import json, sys
 sys.path.insert(0, sys.argv[3])
 from ms_node_helpers import RawWorker, PAGE
-from maru_common.node_protocol import NodeMessageType, ReadJoinRequest
-from maru_common.storage_types import WORKER_RDMA_CAPABILITY, Key
+from maru_common.node_protocol import NodeMessageType, ReadJoinRequest, RemoteStageRequest
+from maru_common.remote_protocol import StageItem, StageEnd
+from maru_common.storage_types import SSD_REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, Key
 from maru_handler.client.server_conn import ServerConn, WorkerIdentity
 w = RawWorker(sys.argv[1])
-a = w.attach(capabilities=[WORKER_RDMA_CAPABILITY], instance="child-instance")
+a = w.attach(capabilities=[WORKER_RDMA_CAPABILITY, SSD_REMOTE_CAPABILITY], instance="child-instance")
 assert a.status.value == "OK"
 assert w.request(NodeMessageType.READ_JOIN, ReadJoinRequest("child-reader", bytes.fromhex(sys.argv[2]))).status.value == "OK"
 s = ServerConn(a.server, WorkerIdentity("raw", 0, 0, w.incarnation, "ns"), node_id=a.node_id, node_epoch=a.node_epoch, pid=a.pid, pid_start=a.pid_start, timeout_s=1)
@@ -1184,6 +1219,9 @@ credit = w.credit(PAGE, s.session)
 assert credit.status.value == "OK" and credit.credits
 hit = s.lookup_and_pin([Key("ns", "kv")])[0][0]
 assert hit.result.value == "HIT"
+if stage := a.peers[0].stage:
+    req = RemoteStageRequest(1, [StageItem(Key("ns", "kv"), hit.location)], stage.ssd_registration, 2000)
+    assert w.request(NodeMessageType.REMOTE_STAGE, req).items[0].end == StageEnd.READY
 print(json.dumps({"pin": hit.pin_id, "incarnation": w.incarnation}), flush=True)
 command = sys.stdin.readline().strip()
 if command == "disconnect":
@@ -1191,7 +1229,7 @@ if command == "disconnect":
     sys.stdin.read()
 elif command == "reattach":
     again = RawWorker(sys.argv[1], w.incarnation)
-    assert again.attach(capabilities=[WORKER_RDMA_CAPABILITY], instance="child-instance").status.value == "OK"
+    assert again.attach(capabilities=[WORKER_RDMA_CAPABILITY, SSD_REMOTE_CAPABILITY], instance="child-instance").status.value == "OK"
     print("attached", flush=True)
     sys.stdin.read()
 """
@@ -1213,6 +1251,18 @@ elif command == "reattach":
         service = pair.catalog.server.ms_service
         assert service.pins.get(info["pin"]) is not None
         domain = pair.gpu.store.workers.domains["child-instance"]
+        regions = pair.memory.staging_regions
+        if regions:
+            assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
+            exited = threading.Event()
+            reader_exit = regions.reader_exit
+
+            def verify_exit(node, worker):
+                reader_exit(node, worker)
+                if worker == info["incarnation"]:
+                    exited.set()
+
+            monkeypatch.setattr(regions, "reader_exit", verify_exit)
         if after == "restart":
             pin = service.pins.get(info["pin"])
             item = KeyLocation(pin.key, pin.location)
@@ -1287,6 +1337,9 @@ elif command == "reattach":
         else:
             child.kill()
             child.wait(5)
+        if regions:
+            assert exited.wait(3)
+            assert regions.stats()["read_held_bytes"]["gpu"] == 0
         wait_until(lambda: service.pins.get(info["pin"]) is None)
         if after == "restart":
             assert (
@@ -2281,6 +2334,91 @@ def test_stage_relay_accepts_reads_while_credit_is_blocked(pair, monkeypatch):
         assert entered.wait(2)
         ready = raw.request(NodeMessageType.REMOTE_STAGE, req, 2)
         assert ready.known and ready.items[0].end == StageEnd.READY
+        with pair.gpu.store.remote.connection._send_lock:
+            busy = raw.request(
+                NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=2), 2
+            )
+            assert (
+                busy.known
+                and busy.status == Status.BUSY
+                and busy.items[0].end == StageEnd.CANCELLED
+            )
+        with pair.memory.pools.io_lock:
+            busy = raw.request(
+                NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=3), 2
+            )
+            assert (
+                busy.known
+                and busy.status == Status.BUSY
+                and busy.items[0].end == StageEnd.CANCELLED
+            )
     finally:
         resume.set()
     assert credit.result(3).status == Status.OK
+
+
+@pytest.mark.parametrize("pair", ["ssd"], indirect=True)
+@pytest.mark.parametrize("closed_before_post", [True, False])
+def test_proxy_releases_only_ready_undeliverable_before_post(
+    pair, monkeypatch, closed_before_post
+):
+    from maru_common import remote_protocol as wire
+    from maru_common.node_protocol import RemoteStageRequest
+    from maru_storage_service.drivers import ssd_extents
+    from tests.unit.ssd_harness import pause_call
+
+    store(pair)
+    raw, _ = pair.raw()
+    key = Key("ns", "kv")
+    loc = pair.catalog.server.ms_service.catalog.locations(key)[0].location
+    peer = raw.response.peers[0]
+    request = RemoteStageRequest(
+        1, [wire.StageItem(key, loc)], peer.stage.ssd_registration, 5000
+    )
+    endpoint = pair.gpu.manager.workers.endpoint(raw.incarnation)
+    regions = pair.memory.staging_regions
+    posted, released = threading.Event(), threading.Event()
+    unstage = regions.unstage
+
+    def release(node, req):
+        unstage(node, req)
+        if req.worker == raw.incarnation:
+            assert all(i.end == wire.UnstageEnd.NOT_POSTED for i in req.items)
+            released.set()
+
+    monkeypatch.setattr(regions, "unstage", release)
+
+    def post(header, answer):
+        assert answer.items[0].end == wire.StageEnd.READY
+        endpoint.close()
+        posted.set()
+
+    monkeypatch.setattr(endpoint, "post_response", post)
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
+    raw.conn.submit(NodeMessageType.REMOTE_STAGE, request)
+    try:
+        assert entered.wait(2)
+        if closed_before_post:
+            endpoint.close()
+    finally:
+        resume.set()
+    if closed_before_post:
+        assert released.wait(2)
+        assert not posted.is_set()
+        assert regions.stats()["read_held_bytes"]["gpu"] == 0
+    else:
+        assert posted.wait(2)
+        control = pair.gpu.manager.remote
+        control.connection.call(wire.RemoteMessageType.PING, wire.PingRequest(), 2)
+        # A marker on the notice lane follows all releases from this reply.
+        barrier = threading.Event()
+
+        def marker(node, req):
+            release(node, req)
+            if req.worker == "marker":
+                barrier.set()
+
+        monkeypatch.setattr(regions, "unstage", marker)
+        control.relay.unstage("marker", [])
+        assert barrier.wait(2)
+        assert regions.stats()["read_held_bytes"]["gpu"] == PAGE

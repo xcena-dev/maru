@@ -72,6 +72,7 @@ class StageRelay:
             self.refuse(conn, header, req, Status.REJECTED, "bad_location")
             return
         if not self.inflight.acquire(False):
+            self.metrics["busy_inflight"] += 1
             self.refuse(conn, header, req, Status.BUSY, "inflight")
             return
 
@@ -117,6 +118,8 @@ class StageRelay:
 
         status = self.connection.try_submit(peer.RemoteMessageType.STAGE, make, answer)
         if status is not None:
+            if status == Status.BUSY:
+                self.metrics["busy_send"] += 1
             self.inflight.release()
             self.refuse(conn, header, req, status, "unsent")
 

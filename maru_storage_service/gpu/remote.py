@@ -51,12 +51,12 @@ from maru_common.storage_types import (
     HintAction,
     ItemOutcome,
     ItemResult,
-    PoolKind,
     ReadPeer,
     Status,
 )
 from maru_handler.hints import MAX_HINT_RANGES, MemoryHints
 from maru_remote.auth import load_key
+from maru_remote.checked import require_checked_transport
 
 from ..op_ledger import LedgerEntry
 from ..ports import ServerStopped
@@ -105,6 +105,7 @@ class RemoteControl:
         self.thread = None
 
     def open(self):
+        require_checked_transport(os.environ)
         run = self.run
         request = HelloRequest(
             REMOTE_WIRE_VERSION,
@@ -158,15 +159,7 @@ class RemoteControl:
                     or hello.pools
                     or not hello.agent_metadata
                     or not hello.agent_name
-                    or not stage.ssd_pool_id
-                    or stage.ssd_registration <= 0
-                    or not 0 < stage.max_frame_items <= MAX_BATCH
-                    or stage.staging.base <= 0
-                    or stage.staging.capacity < stage.max_frame_items * page
-                    or stage.staging.capacity % page
-                    or stage.staging.kind != PoolKind.DRAM
-                    or not stage.staging.pool_id
-                    or stage.staging.pool_registration <= 0
+                    or not stage.valid(page)
                 )
             )
             or not hello.boot
@@ -592,9 +585,9 @@ class RemoteWorkerOps(WorkerOps):
 
     def write_done(self, rec, decoded, reply, waiter=None):
         # COMMIT may block. The UDS reader remains available for DETACH.
-        self._control_tasks.submit(self._write_done, rec, decoded, reply)
+        self._control_tasks.submit(self._write_done, rec, decoded, reply, waiter)
 
-    def _write_done(self, rec, decoded, reply):
+    def _write_done(self, rec, decoded, reply, waiter):
         req = decoded.request
         entry = self._begin_sync(
             rec,
@@ -627,8 +620,8 @@ class RemoteWorkerOps(WorkerOps):
                         self._write_group(domain, group, outcomes)
         except (ConnectionError, TimeoutError):
             if self.remote.relay:
-                if rec.conn is not None:
-                    rec.conn.close()
+                if waiter is not None:
+                    waiter.close()
                 return
         answer = WriteDoneResponse(Status.OK, items=outcomes)
         reply(self._finish_op(rec, entry, answer))
@@ -734,6 +727,8 @@ class RemoteWorkerOps(WorkerOps):
                 orphan_unknown=len(self.orphans.unknown),
                 orphan_watched=len(self.orphans.pending),
             )
+        if self.remote.relay:
+            result["remote_stage"] = dict(self.remote.relay.metrics)
         result["pending_exits"] = self.pending_exits()
         return result
 

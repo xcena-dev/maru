@@ -73,6 +73,16 @@ class StagingRegions:
         self.write_kept = collections.Counter()
         self.metrics = collections.Counter()
 
+    def stats(self):
+        with self.lock:
+            return {
+                "read_held_bytes": {
+                    node: n * self.page for node, n in self.read_held.items()
+                },
+                "write_kept_bytes": dict(self.write_kept),
+                "stage_results": dict(self.metrics),
+            }
+
     def close(self):
         self.read.mapping.close()
         self.write.mapping.close()

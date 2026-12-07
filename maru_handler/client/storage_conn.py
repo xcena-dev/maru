@@ -19,6 +19,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any
 
+from maru_common import remote_protocol as peer
 from maru_common.ms_rpc import OpOrigin
 from maru_common.node_protocol import (
     MAX_NODE_FDS,
@@ -375,7 +376,9 @@ class StorageConn:
                 try:
                     _, response = self._serializer.decode_response(frame)
                     if hasattr(future, "ssd_request"):
-                        _check_answer(future.ssd_request, response, code)
+                        _check_answer(
+                            future.ssd_request, response, code, self.attach_response
+                        )
                 except (MessageDecodeError, ValueError) as e:
                     reason = f"bad response: {e}"
                     break
@@ -436,7 +439,28 @@ class StorageConn:
             self._on_lost(self)
 
 
-def _check_answer(request, response, code):
+def _check_answer(request, response, code, attach=None):
+    if code == NodeMessageType.REMOTE_STAGE:
+        if response.op != request.seq or not peer.valid_stage_answer(
+            response.status, response.known, response.items, len(request.items)
+        ):
+            raise ValueError("invalid remote STAGE reply")
+        ready = [i for i in response.items if i.end == peer.StageEnd.READY]
+        stage = next((p.stage for p in attach.peers if p.stage), None)
+        if (
+            not stage
+            or len({i.lease for i in ready}) != len(ready)
+            or len({i.offset for i in ready}) != len(ready)
+            or any(
+                i.lease <= 0
+                or i.offset < 0
+                or i.offset % attach.page_size
+                or i.offset > stage.staging.capacity - attach.page_size
+                for i in ready
+            )
+        ):
+            raise ValueError("invalid READY lease")
+        return
     if response.op != request.op or len(response.items) != len(request.items):
         raise ValueError("mismatched SSD answer")
     refused = response.status in (Status.REJECTED, Status.BUSY)

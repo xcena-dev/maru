@@ -75,7 +75,7 @@ def call(fn, origin, req):
 
 
 class MemoryEnv:
-    def __init__(self, ssd_directory=None):
+    def __init__(self, ssd_directory=None, rdma_device=""):
         self.directory = short_tmpdir()
         self.fake = MetadataServer() if ssd_directory else FakeMaruServer()
         self.key_path = f"{self.directory}/maru.key"
@@ -112,6 +112,7 @@ class MemoryEnv:
                         "listen": self.config.remote_server.listen,
                         "key_file": self.key_path,
                         "peer_quarantine_max": PAGE,
+                        "rdma_device": rdma_device,
                     },
                 },
                 role="memory",
@@ -203,22 +204,68 @@ class MemoryEnv:
 def memory(request, monkeypatch):
     reset_fake_agents()
     root = None
-    if getattr(request, "param", "") == "ssd":
+    profile = getattr(request, "param", "")
+    device = ""
+    if profile in ("ssd", "ssd_readonly", "ssd_mismatch"):
         root = request.getfixturevalue("pool_file")[1]
-        monkeypatch.setattr(
-            "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
-        )
-    env = MemoryEnv(root)
+        if profile == "ssd":
+            monkeypatch.setattr(
+                "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
+            )
+        elif profile == "ssd_mismatch":
+            from pathlib import Path
+
+            from maru_storage_service import memory_node
+
+            device = "rdma0:1"
+            sysfs = root / "sys"
+            ib = sysfs / "class/infiniband/rdma0"
+            gid = ib / "ports/1/gid_attrs/ndevs"
+            gid.mkdir(parents=True)
+            (gid / "0").write_text("lo")
+            pci = sysfs / "bus/pci"
+            pci.mkdir(parents=True)
+            first = sysfs / "devices/first"
+            second = sysfs / "devices/second"
+            for fn in (first, second):
+                fn.mkdir(parents=True)
+                (fn / "subsystem").symlink_to(pci)
+            (ib / "device").symlink_to(first)
+            net = sysfs / "class/net/lo"
+            net.mkdir(parents=True)
+            (net / "device").symlink_to(first)
+            monkeypatch.setattr(
+                memory_node, "Path", lambda path: sysfs / Path(path).relative_to("/sys")
+            )
+            assert memory_node.ssd_netdev("127.0.0.1:1234", device) == "lo"
+            (net / "device").unlink()
+            (net / "device").symlink_to(second)
+    env = MemoryEnv(root, device)
     yield env
     env.close()
     reset_fake_agents()
 
 
+@pytest.mark.parametrize(
+    "memory", ["dram", "ssd_readonly", "ssd_mismatch"], indirect=True
+)
 def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
     node, parts = memory.node, memory.parts
     assert node.local is None
     conn, hello = memory.connect()
-    assert hello.status == Status.OK and hello.capabilities == [MEMORY_CAPABILITY]
+    assert hello.status == Status.OK
+    if memory.config.top.store == "ssd":
+        assert (
+            SSD_REMOTE_CAPABILITY in hello.capabilities
+            and hello.stage
+            and not hello.pools
+        )
+        grant = memory.send(
+            conn, Code.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
+        )
+        assert grant.status == Status.OK and grant.credits == []
+        return
+    assert hello.capabilities == [MEMORY_CAPABILITY]
     assert hello.boot == node.server.host_boot_id
     assert hello.hint_actions == []
     assert hello.agent_name == parts.name
@@ -576,21 +623,46 @@ def test_ssd_peer_control_preserves_reader_progress_and_cleanup_order(
     memory, monkeypatch
 ):
     from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
 
-    from maru_common.remote_protocol import HelloRefusal, PingRequest
+    from maru_common.remote_protocol import (
+        HelloRefusal,
+        PingRequest,
+        Unstaged,
+        UnstageEnd,
+        UnstageRequest,
+    )
+    from maru_storage_service.remote_server import _Connection
     from tests.unit.ssd_harness import pause_call
 
+    drained = Event()
+    control_loop = _Connection._control_loop
+
+    def run_lane(conn):
+        try:
+            control_loop(conn)
+        finally:
+            if conn.origin == A:
+                drained.set()
+
+    monkeypatch.setattr(_Connection, "_control_loop", run_lane)
     conn, hello = memory.connect()
+    key = Key("ns", "k0")
+    assert memory.write(memory.reserve().credits).items[0].result == "ADDED"
+    loc = memory.fake.server.ms_service.catalog.locations(key)[0].location
+    req = StageRequest(
+        1, "w", hello.stage.ssd_registration, [StageItem(key, loc)], 2000
+    )
+    ready = conn.call(Code.STAGE, req, 2).items[0]
+    assert ready.end == StageEnd.READY
     entered, resume = pause_call(monkeypatch, memory.parts, "agents")
     with ThreadPoolExecutor() as threads:
         adding = threads.submit(conn.call, Code.AGENTS, AgentsRequest(), 3)
         try:
             assert entered.wait(2)
             assert conn.call(Code.PING, PingRequest(), 2).status == Status.OK
-            refused = conn.call(
-                Code.STAGE, StageRequest(1, "w", hello.stage.ssd_registration, [], 1), 2
-            )
-            assert refused.status == Status.REJECTED
+            refused = conn.call(Code.STAGE, dataclasses.replace(req, seq=2), 2)
+            assert refused.status == Status.BUSY
             conn.close()
             _, blocked = memory.connect(node_epoch="next")
             assert (blocked.status, blocked.refusal) == (
@@ -601,3 +673,13 @@ def test_ssd_peer_control_preserves_reader_progress_and_cleanup_order(
             resume.set()
         with pytest.raises(ConnectionError):
             adding.result(3)
+    assert drained.wait(2)
+    successor, greeting = memory.connect(node_epoch="next")
+    assert greeting.status == Status.OK
+    assert successor.call(Code.STAGE, req, 2).status == Status.BUSY
+    ended = Unstaged(hello.node_epoch, ready.lease, ready.offset, UnstageEnd.DONE)
+    successor.call(Code.UNSTAGE, UnstageRequest("w", [ended]), 2)
+    assert (
+        successor.call(Code.STAGE, dataclasses.replace(req, seq=2), 2).items[0].end
+        == StageEnd.READY
+    )
