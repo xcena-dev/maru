@@ -58,9 +58,12 @@ def expire_node_session(catalog) -> None:
 
 
 def read_value(a, key):
-    """Read ``key`` once the worker session is on the current run."""
+    """Read ``key`` once the current run serves it: a read right after a run
+    change may miss until the worker and the Catalog see the new run."""
     wait_until(lambda: a.client.server_conn.session_node_epoch == a.node.node_epoch)
-    (lease,) = a.client.start_retrieve([key]).result()
+    lease = wait_until(
+        lambda: a.client.start_retrieve([key]).result()[0], what=f"{key} served"
+    )
     try:
         return bytes(lease.view)
     finally:
