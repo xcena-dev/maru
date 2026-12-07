@@ -20,6 +20,15 @@ logger = logging.getLogger(__name__)
 _GATE_WAIT_S = 0.002
 
 
+def acquire_gate(lock, deadline=None, *, wait=True):
+    if not wait:
+        return lock.acquire(False)
+    timeout = _GATE_WAIT_S
+    if deadline is not None:
+        timeout = min(timeout, max(0, deadline - time.monotonic()))
+    return lock.acquire(timeout=timeout)
+
+
 @dataclass(eq=False)
 class ReadRequest:
     owner: StagingReader
@@ -118,14 +127,11 @@ class StagingReader:
     def slot_count(self):
         return self.staging.count
 
-    def _acquire_gate(self, deadline=None):
-        timeout = _GATE_WAIT_S
-        if deadline is not None:
-            timeout = min(timeout, max(0, deadline - time.monotonic()))
-        return self.gate.acquire(timeout=timeout)
+    def _acquire_gate(self, deadline=None, *, offthread=True):
+        return acquire_gate(self.gate, deadline)
 
-    def capacity(self):
-        if not self._acquire_gate():
+    def capacity(self, *, offthread=False):
+        if not self._acquire_gate(offthread=offthread):
             return 0
         try:
             if self.stopped.is_set() or self.closed:
@@ -152,8 +158,8 @@ class StagingReader:
         finally:
             self.gate.release()
 
-    def capture(self):
-        if not self._acquire_gate():
+    def capture(self, *, offthread=False):
+        if not self._acquire_gate(offthread=offthread):
             return None
         try:
             return None if self.closed or self.stopped.is_set() else self.generation
@@ -197,7 +203,7 @@ class StagingReader:
             deadline if deadline is not None else self._reservation_deadline(),
         )
         request.offthread = offthread
-        if not self._acquire_gate(request.deadline):
+        if not self._acquire_gate(request.deadline, offthread=offthread):
             request.reason = "gate_busy"
             request.ready.set()
             return request
@@ -258,12 +264,12 @@ class StagingReader:
         self._wake.set()
         return request
 
-    def post_reads(self, batch):
+    def post_reads(self, batch, *, offthread=True):
         """Post reserved reads by peer, with ownership and checks under the gate."""
         if not batch:
             return
         deadline = min(r.deadline for flight in batch for r in flight.waiters)
-        if not self._acquire_gate(deadline):
+        if not self._acquire_gate(deadline, offthread=offthread):
             for flight in batch:
                 for request in flight.waiters:
                     request.reason = "gate_busy"

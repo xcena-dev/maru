@@ -6847,7 +6847,7 @@ class MaruWorkerConnector:
         wanted = len(chunk_keys)
         if pipelined:
             wanted = min(wanted, _LOAD_PIPELINE_CHUNKS)
-        step = self._leased_batch_size(handler, wanted, pipelined)
+        step = self._leased_batch_size(handler, wanted, offthread)
         if step <= 0:
             logger.warning(
                 "Maru: no staging slot free for req %s (recompute)", req_meta.req_id
@@ -6881,7 +6881,7 @@ class MaruWorkerConnector:
                     return
                 n = min(step, len(chunk_keys) - b)
                 if load.window:
-                    capacity = handler.retrieve_capacity(n)
+                    capacity = handler.retrieve_capacity(n, **options)
                     if (
                         capacity is not None
                         and capacity < n
@@ -6901,7 +6901,7 @@ class MaruWorkerConnector:
                         self._fail_leased(load, unconfirmed)
                         return
                 if b > 0:
-                    capacity = handler.retrieve_capacity(n)
+                    capacity = handler.retrieve_capacity(n, **options)
                     if capacity == 0 and pipelined and not options:
                         capacity = self._leased_batch_size(handler, n, True)
                     elif capacity == 0:
@@ -7394,7 +7394,9 @@ class MaruWorkerConnector:
 
     def _leased_batch_size(self, handler: Any, chunks: int, offthread: bool) -> int:
         """Chunks the next leased batch may hold without waiting."""
-        capacity = handler.retrieve_capacity(chunks)
+        capacity = handler.retrieve_capacity(
+            chunks, **self._ssd_read_options(offthread)
+        )
         return chunks if capacity is None else int(capacity)
 
     def _drain_load_stream(
@@ -10616,6 +10618,7 @@ class MaruWorkerConnector:
             try:
                 handle = handler.alloc(
                     nbytes,
+                    offthread=True,
                     wait_s=0.0 if hurry else max(0.0, deadline - time.monotonic()),
                 )
                 page = torch.frombuffer(handle.buf[:nbytes], dtype=slab.dtype)

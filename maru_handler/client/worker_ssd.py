@@ -22,7 +22,7 @@ from maru_common.node_protocol import (
 )
 from maru_common.storage_types import PoolKind, StorageUnavailableError
 
-from .staging_reader import StagingReader
+from .staging_reader import StagingReader, acquire_gate
 from .storage_conn import SSD_BUSY
 
 logger = logging.getLogger(__name__)
@@ -56,13 +56,18 @@ class SsdStageSource:
         self.seq = 0
         self.thread = threading.Thread(target=self._run, name="ssd-sender", daemon=True)
 
-    def post(self, items, *, read=False, nowait=False, future=None):
+    def post(self, items, *, read=False, nowait=False, future=None, deadline=None):
         if future is None:
             future = Future()
-        if not self.cv.acquire(blocking=not read):
-            return None
+        if read:
+            if not acquire_gate(self.cv, deadline, wait=not nowait):
+                return None
+        else:
+            self.cv.acquire()
         try:
             if self.reader.closed or self.reader.conn.closed:
+                return None
+            if deadline is not None and time.monotonic() >= deadline:
                 return None
             if nowait and (self.sending or self.reads or self.writes):
                 self.cv.notify()  # a send_queued() that found the lock busy relies on it
@@ -240,8 +245,8 @@ class WorkerSsd(StagingReader):
         # A reserved page has no STAGE yet.
         return math.inf
 
-    def _acquire_gate(self, deadline=None):
-        return self.gate.acquire(False)
+    def _acquire_gate(self, deadline=None, *, offthread=True):
+        return acquire_gate(self.gate, deadline, wait=offthread)
 
     def _finish_gate(self, request):
         if request.offthread and math.isfinite(request.deadline):
@@ -303,7 +308,7 @@ class WorkerSsd(StagingReader):
 
         def post(frame):
             try:
-                super(WorkerSsd, self).post_reads(frame)
+                super(WorkerSsd, self).post_reads(frame, offthread=offthread)
             finally:
                 if offthread:
                     # Outside the reader gate: skip the sender thread handoff.
@@ -391,6 +396,7 @@ class WorkerSsd(StagingReader):
                 read=True,
                 nowait=not flights[0].waiters[0].offthread,
                 future=future,
+                deadline=min(r.deadline for f in flights for r in f.waiters),
             )
             if posted is not None:
                 for flight in flights:
@@ -433,8 +439,8 @@ class WorkerSsd(StagingReader):
         # A STAGE posted before an exception keeps the end set on its flight
         return pending[flight] if pending else flight.pending
 
-    def alloc_write(self, credit, run):
-        if not self.gate.acquire(False):
+    def alloc_write(self, credit, run, *, offthread=False):
+        if not self._acquire_gate(offthread=offthread):
             return None
         try:
             reserve = int(self.slot_count * self.config.rdma_load_reserve)

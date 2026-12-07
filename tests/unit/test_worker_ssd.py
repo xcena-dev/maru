@@ -310,7 +310,7 @@ def test_sync_unsent_releases_page_without_progress(attached, monkeypatch, cause
             )
         else:
             monkeypatch.setattr(storage_conn, "send_frame_nowait", lambda *args: 0)
-        pending = a.read(offthread=cause == "sender_busy")
+        pending = a.read()
         assert pending._chunks[0].remote[0].ready.is_set()
         assert a.reader.capacity() == 4
         assert pending.result() == [None]
@@ -511,19 +511,56 @@ def refuse_blocking(blocking=True):
     return False
 
 
-@pytest.mark.parametrize("gate", ["start", "post_reads", "finish", "invalidate_reads"])
-def test_sync_gate_never_waits(attached, monkeypatch, gate):
+@pytest.mark.parametrize(
+    "gate, offthread",
+    [
+        (gate, offthread)
+        for gate in ("capacity", "capture", "start", "post_reads", "alloc_write")
+        for offthread in (False, True)
+    ]
+    + [("post", True), ("finish", False), ("invalidate_reads", False)],
+)
+def test_contended_ssd_gate(attached, monkeypatch, gate, offthread):
     a = attached
     a.store()
     reader = a.reader
-    original = getattr(reader, gate)
+    target = reader.transport if gate == "post" else reader
+    original = getattr(target, gate)
+
+    # Model a gate that becomes available within the bounded wait.
+    def acquire(blocking=True, timeout=-1):
+        if not offthread:
+            return refuse_blocking(blocking)
+        assert not blocking or 0 <= timeout <= 0.002
+        return blocking and timeout > 0
 
     def busy(*args, **kw):
+        if gate == "post":
+            cv = reader.transport.cv
+            with monkeypatch.context() as m:
+                take = cv.acquire
+                m.setattr(
+                    cv, "acquire", lambda **opts: acquire(**opts) and take(**opts)
+                )
+                return original(*args, **kw)
         with reader.gate, monkeypatch.context() as m:
-            m.setattr(reader, "gate", Mock(acquire=refuse_blocking))
+            m.setattr(reader, "gate", Mock(acquire=acquire))
             return original(*args, **kw)
 
-    monkeypatch.setattr(reader, gate, busy)
+    monkeypatch.setattr(target, gate, busy)
+    if gate == "capacity":
+        assert a.handler.retrieve_capacity(offthread=offthread) == (
+            reader.slot_count if offthread else 0
+        )
+        return
+    if gate == "alloc_write":
+        if offthread:
+            handle = a.handler.alloc(1, offthread=True)
+            a.handler.free(handle)
+        else:
+            with pytest.raises(CreditUnavailableError):
+                a.handler.alloc(1)
+        return
     if gate == "invalidate_reads":
         pending = a.read(offthread=True)
         wait_until(pending.done)
@@ -536,8 +573,13 @@ def test_sync_gate_never_waits(attached, monkeypatch, gate):
             )
             assert server.lookup_and_pin([Key("ns", "other")]) is None
     else:
-        pending = a.read()
-    assert pending.result() == [None]
+        pending = a.read(offthread=offthread)
+    (lease,) = pending.result()
+    if offthread:
+        assert lease and bytes(lease.view) == b"hello"
+        lease.release()
+    else:
+        assert lease is None
 
 
 def test_sync_does_not_join_or_wait_behind_sender(attached, monkeypatch):
@@ -2298,13 +2340,13 @@ def test_busy_sync_post_wakes_the_sender(attached, monkeypatch):
 
     busy = []
 
-    def engine_post(items, *, read=False, nowait=False, future=None):
+    def engine_post(items, *, nowait=False, **kwargs):
         with source.cv:  # the loader's send_queued() finds the lock held
             loader = threading.Thread(target=send_queued)
             loader.start()
             loader.join()
             busy.append(nowait and bool(source.reads))
-            return post(items, read=read, nowait=nowait, future=future)
+            return post(items, nowait=nowait, **kwargs)
 
     monkeypatch.setattr(source, "post", engine_post)
     assert a.client.start_retrieve(["k2"], offthread=False).result() == [None]

@@ -2401,7 +2401,7 @@ def async_loader(
     handler.release_retrieved.side_effect = lambda infos: log.append(
         f"release {[reads.index(info) for info in infos if info is not None]}"
     )
-    handler.retrieve_capacity.side_effect = lambda _wanted=None: (
+    handler.retrieve_capacity.side_effect = lambda _wanted=None, *, offthread=False: (
         None if slots is None else slots - len(reads) + len(released(worker))
     )
     return worker, stream, log, reads
@@ -3969,7 +3969,9 @@ class FakeCredit:
         self.waiting = threading.Event()
         self.pages = []
 
-    def alloc(self, nbytes, route_key=None, wait_s=0.0, retry_later=False):
+    def alloc(
+        self, nbytes, route_key=None, wait_s=0.0, retry_later=False, *, offthread=False
+    ):
         deadline = time.monotonic() + wait_s
         if wait_s > 0:
             self.waiting.set()
@@ -4875,7 +4877,9 @@ def test_ssd_capacity_loss_recomputes_from_unanswered_batch(monkeypatch):
     handler.ssd_load_timeout = 2
     handler.ssd_max_frame_items = 4
     handler.get_chunk_size.return_value = 4096
-    handler.retrieve_capacity.side_effect = lambda n: 0 if len(fetches) == 2 else n
+    handler.retrieve_capacity.side_effect = lambda n, *, offthread: (
+        0 if len(fetches) == 2 else n
+    )
     (meta,) = submit(worker, "r1", chunks=6)
     run(worker, meta)
     assert len(fetches) == 2 and "cancel f1" in log

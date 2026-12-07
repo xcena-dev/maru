@@ -1132,6 +1132,8 @@ class MaruClient:
         route_key: str | None = None,
         wait_s: float = 0.0,
         retry_later: bool = False,
+        *,
+        offthread: bool = False,
     ) -> CreditHandle:
         """A credit page for ``size`` bytes, without an RPC; with ``wait_s``
         it waits that long for the refill when no credit is at hand.
@@ -1174,7 +1176,10 @@ class MaruClient:
         try:
             if credit.kind == PoolKind.SSD:
                 reader = self._ssd
-                ssd_page = reader.alloc_write(credit, node_epoch) if reader else None
+                if reader:
+                    ssd_page = reader.alloc_write(
+                        credit, node_epoch, offthread=offthread
+                    )
                 if ssd_page is None:
                     self.credits.put([credit], node_epoch)
                     raise CreditUnavailableError("no SSD staging page")
@@ -1945,10 +1950,10 @@ class MaruClient:
         if server is not None:
             server.prepare_read_thread()
 
-    def retrieve_capacity(self, wanted=None):
+    def retrieve_capacity(self, wanted=None, *, offthread=False):
         self._check_process()
         reader = self._ssd or self._rdma
-        return reader.capacity() if reader is not None else None
+        return reader.capacity(offthread=offthread) if reader is not None else None
 
     def batch_retrieve(self, keys, route_key=None, *, offthread=False):
         return self.start_retrieve(keys, route_key, offthread=offthread).result()
@@ -1966,7 +1971,10 @@ class MaruClient:
             or self._stopped.is_set()
             or self._ssd_drained
             or (server is not None and server.session_node_epoch != self.node_epoch)
-            or (rdma is not None and (generation := rdma.capture()) is None)
+            or (
+                rdma is not None
+                and (generation := rdma.capture(offthread=offthread)) is None
+            )
         ):
             self._count(
                 "retrieve_off" if self.off is not None else "retrieve_unavailable",

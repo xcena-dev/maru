@@ -554,6 +554,8 @@ class MaruHandler:
         route_key: str | None = None,
         wait_s: float = 0.0,
         retry_later: bool = False,
+        *,
+        offthread: bool = False,
     ) -> AllocHandle | CreditHandle:
         """Allocate a page and return a handle with a writable memoryview.
 
@@ -568,6 +570,7 @@ class MaruHandler:
                 hand (never on the engine thread); others ignore it.
             retry_later: maru_node: the caller retries a miss later, so it
                 counts as deferred, not skipped; others ignore it.
+            offthread: Allow a background store to wait briefly for the SSD staging lock.
 
         Returns:
             A backend-specific handle with a writable buffer
@@ -580,7 +583,11 @@ class MaruHandler:
             return cast(
                 "AllocHandle | CreditHandle",
                 self._cpu.alloc(
-                    size, route_key=route_key, wait_s=wait_s, retry_later=retry_later
+                    size,
+                    route_key=route_key,
+                    wait_s=wait_s,
+                    retry_later=retry_later,
+                    offthread=offthread,
                 ),
             )
         if self._config.metadata_only:
@@ -1734,17 +1741,24 @@ class MaruHandler:
             len(response.allocations),
         )
 
-    def retrieve_capacity(self, wanted: int | None = None) -> int | None:
+    def retrieve_capacity(
+        self, wanted: int | None = None, *, offthread=False
+    ) -> int | None:
         """How many keys the next ``batch_retrieve`` should ask for at most.
 
         Args:
             wanted: Keys the caller would read; a node worker reports its free staging slots (None: for all).
+            offthread: Allow a background load to wait briefly for the SSD staging lock.
 
         Returns:
             The read slots a load may use now (node direct reads), or None when retrieves are not bounded.
         """
         capacity = getattr(self._cpu, "retrieve_capacity", None)
-        return capacity(wanted) if capacity is not None else None
+        if capacity is None:
+            return None
+        if offthread:
+            return capacity(wanted, offthread=True)
+        return capacity(wanted)
 
     @property
     def ssd_staging_pages(self) -> int:
