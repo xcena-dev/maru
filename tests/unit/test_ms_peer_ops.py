@@ -439,7 +439,37 @@ def test_writer_setup_starts_credit_ttl_at_completion(memory, monkeypatch, setup
     assert not answer.credits or memory.reserve().domain_fenced
 
 
-def test_grant_rechecks_global_quarantine_after_setup(memory, monkeypatch):
+@pytest.mark.parametrize("memory", ["dram", "ssd_two_kept"], indirect=True)
+def test_grant_rechecks_quarantine_after_setup(memory, monkeypatch):
+    if memory.config.top.store == "ssd":
+        assert memory.reserve().credits
+        successor = memory.successor()
+        memory.node.stop()
+        successor.start()
+        memory.node, memory.parts, memory.ops = (
+            successor,
+            successor.role.parts,
+            successor.role.ops,
+        )
+        other = dataclasses.replace(DOMAIN, instance="other")
+        assert memory.reserve(domain=other).credits
+        writer = memory.parts.writer
+
+        def fence_during_setup(domain, deadline):
+            agent = writer(domain, deadline)
+            assert fence(memory, other).result == FenceResult.SUCCESS
+            return agent
+
+        monkeypatch.setattr(memory.parts, "writer", fence_during_setup)
+        for _ in range(2):
+            reply = memory.reserve(2)
+            assert reply.limit == RoomLimit.QUARANTINE and not reply.credits
+        assert memory.node.staging_regions.stats()["write_kept_bytes"] == {
+            DOMAIN.node_id: 2 * PAGE
+        }
+        assert memory.node.pools.bytes_in(PageState.FREE) == 16 * PAGE
+        return
+
     old = dataclasses.replace(DOMAIN, instance="old")
     (issued,) = memory.reserve(domain=old).credits
     other = dataclasses.replace(DOMAIN, node_id="gpu-b")
@@ -977,3 +1007,8 @@ def test_ssd_persist_failure_reports_only_known_outcomes(memory, monkeypatch, fa
         assert memory.node.wait_finished(3)
         held = PageState.PENDING if fault == "commit" else PageState.TRANSFER
         assert memory.node.pools.bytes_in(held) == PAGE
+        if fault == "publish":
+            assert (
+                memory.node.staging_regions.stats()["write_kept_bytes"][DOMAIN.node_id]
+                == PAGE
+            )

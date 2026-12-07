@@ -348,7 +348,6 @@ def test_memory_restart_waits_for_io_and_keeps_exposed_read_leases(memory, monke
     from concurrent.futures import ThreadPoolExecutor
 
     from maru_common import remote_protocol as wire
-    from maru_storage_service.service import StorageService
     from tests.unit.ssd_harness import pause_call
 
     code = wire.RemoteMessageType
@@ -367,14 +366,7 @@ def test_memory_restart_waits_for_io_and_keeps_exposed_read_leases(memory, monke
     assert ready.end == wire.StageEnd.READY
     other, _ = memory.connect(node_id="other")
     old = memory.node
-    new = StorageService(memory.config, make_transport=old.make_transport)
-    new._ownership, new.ssd_file, new.staging_regions = (
-        old._ownership,
-        old.ssd_file,
-        old.staging_regions,
-    )
-    memory.nodes.append(new)
-    old._owns_ownership = False
+    new = memory.successor()
     entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     starting = threading.Event()
     start_file = old.ssd_file.start_run

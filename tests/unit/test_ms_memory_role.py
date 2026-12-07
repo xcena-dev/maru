@@ -75,7 +75,7 @@ def call(fn, origin, req):
 
 
 class MemoryEnv:
-    def __init__(self, ssd_directory=None, rdma_device=""):
+    def __init__(self, ssd_directory=None, rdma_device="", peer_limit=PAGE):
         self.directory = short_tmpdir()
         self.fake = MetadataServer() if ssd_directory else FakeMaruServer()
         self.key_path = f"{self.directory}/maru.key"
@@ -111,7 +111,7 @@ class MemoryEnv:
                     "remote_server": {
                         "listen": self.config.remote_server.listen,
                         "key_file": self.key_path,
-                        "peer_quarantine_max": PAGE,
+                        "peer_quarantine_max": peer_limit,
                         "rdma_device": rdma_device,
                     },
                 },
@@ -134,6 +134,18 @@ class MemoryEnv:
         self.nodes.append(node)
         node.start()
         return node
+
+    def successor(self):
+        old = self.node
+        new = StorageService(self.config, make_transport=old.make_transport)
+        new._ownership, new.ssd_file, new.staging_regions = (
+            old._ownership,
+            old.ssd_file,
+            old.staging_regions,
+        )
+        self.nodes.append(new)
+        old._owns_ownership = False
+        return new
 
     def op(self, origin=A):
         self.seq += 1
@@ -206,9 +218,9 @@ def memory(request, monkeypatch):
     root = None
     profile = getattr(request, "param", "")
     device = ""
-    if profile in ("ssd", "ssd_readonly", "ssd_mismatch"):
+    if profile.startswith("ssd"):
         root = request.getfixturevalue("pool_file")[1]
-        if profile == "ssd":
+        if profile in ("ssd", "ssd_two_kept"):
             monkeypatch.setattr(
                 "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
             )
@@ -240,7 +252,7 @@ def memory(request, monkeypatch):
             assert memory_node.ssd_netdev("127.0.0.1:1234", device) == "lo"
             (net / "device").unlink()
             (net / "device").symlink_to(second)
-    env = MemoryEnv(root, device)
+    env = MemoryEnv(root, device, 2 * PAGE if profile == "ssd_two_kept" else PAGE)
     yield env
     env.close()
     reset_fake_agents()

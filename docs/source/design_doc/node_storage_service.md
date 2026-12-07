@@ -121,7 +121,7 @@ Each vLLM instance has a separate write domain within a GPU-node run. Ranks of t
 
 A worker exit, stopped worker, uncertain write, lost control connection or `reserve_ttl_s` without a control request triggers revocation. While a write domain is being prepared, the memory node skips idle expiry for that GPU-node run. FENCE_DOMAIN revokes only the affected domain. Pages awaiting COMMIT stay with their tickets. A successful WRITE_DONE response follows the Catalog COMMIT result.
 
-Elapsed time supplies no proof of transfer completion. At `peer_quarantine_max` the memory node stops granting credit to that GPU node. The limit counts quarantined pages across all its runs. Failed service teardown retains mappings and prevents another run in that process.
+Elapsed time supplies no proof of transfer completion. At `peer_quarantine_max` the memory node stops granting credit to that GPU node. For SSD, both reservation and grant count retained staging bytes across memory-node runs, against the per-GPU-node and global limits. Failed service teardown retains mappings and prevents another run in that process.
 
 A memory node accepts up to 64 worker NIXL agents per GPU node, with at most 1 MiB of metadata each, and up to 64 outstanding write registrations per GPU node, including registrations whose revocation failed.
 

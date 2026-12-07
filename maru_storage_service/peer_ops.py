@@ -182,10 +182,12 @@ class PeerOps:
             return self._room(origin)
 
     def _room(self, origin: str) -> tuple[int, RoomLimit | None]:
-        if self._capped(peer_node(origin)):
+        if self.write_staging is None and self._capped(peer_node(origin)):
             return 0, RoomLimit.QUARANTINE
         if origin in self._retired or self._stop.is_set():
             return 0, None
+        if self.write_staging is not None:
+            return self.write_staging.room(origin)
         return self.pools.credit_room(origin), None
 
     def reserve(
@@ -560,7 +562,8 @@ class PeerOps:
             for credit in entry.credits.values():
                 self.pools.abort(origin, credit)
         freed = self.pools.release_quarantine(entry.tag)
-        self.quarantined[domain.node_id] -= freed * self.page_size
+        if freed:
+            self.quarantined[domain.node_id] -= freed * self.page_size
         entry.credits.clear()
         entry.state = "fenced"
         return FenceResult.SUCCESS
@@ -568,7 +571,8 @@ class PeerOps:
     def _quarantine(self, domain: WriteDomain, entry: _Domain) -> None:
         origin = peer_origin(domain.node_id, domain.node_epoch)
         for location in entry.credits.values():
-            if self.pools.quarantine_credit(origin, location, entry.tag) is not None:
+            held = self.pools.quarantine_credit(origin, location, entry.tag)
+            if held is not None and self.write_staging is None:
                 self.quarantined[domain.node_id] += self.page_size
 
     def fence_domain(

@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 
 from maru_common.remote_protocol import (
     RemoteWriteDoneResponse,
+    RoomLimit,
     StageAnswer,
     StageEnd,
     StageResponse,
@@ -238,22 +239,23 @@ class WriteStaging:
         self.pairs = {}
         self.sequence = itertools.count(1)
 
-    def credit_room(self, origin):
+    def room(self, origin):
         r = self.regions
         with r.lock:
             if (
-                not self.enabled
-                or r.write_kept[peer_node(origin)] >= self.peer_limit
+                r.write_kept[peer_node(origin)] >= self.peer_limit
                 or r.write_kept.total() >= self.total_limit
             ):
-                return 0
+                return 0, RoomLimit.QUARANTINE
+            if not self.enabled:
+                return 0, None
             available = len(r.write.free) * self.page_size
-        return min(available, self.pools.credit_room(origin))
+        return min(available, self.pools.credit_room(origin)), None
 
     def credit(self, origin, nbytes):
         with self.pools.io_lock:
-            room = min(self.credit_room(origin), nbytes)
-            slots = self.pools.credit(origin, room)
+            room, _ = self.room(origin)
+            slots = self.pools.credit(origin, min(room, nbytes))
             credits = []
             with self.regions.lock:
                 for slot in slots:
@@ -327,16 +329,19 @@ class WriteStaging:
             )
             with self.extents.check_and_acquire(batch, origin) as status:
                 if status != "OK":
+                    consumed = []
                     for index in indexes if status != "REJECTED" else ():
                         credit = items[index].location
-                        self.abort(origin, credit)
+                        if not self._return(origin, credit, False):
+                            continue
+                        consumed.append(index)
                         del entry.credits[
                             (credit.pool_id, credit.offset, credit.generation)
                         ]
                     return RemoteWriteDoneResponse(
                         Status.OK,
                         items=outcomes,
-                        consumed=indexes if status != "REJECTED" else [],
+                        consumed=consumed,
                     )
                 for index in indexes:
                     credit = items[index].location
@@ -373,6 +378,10 @@ class WriteStaging:
                     self.extents.post(batch, deadline=None, done=finished)
                 except Exception:
                     batch.published = batch.abandoned = True
+                    with self.regions.lock:
+                        self.regions.write_kept[peer_node(origin)] += (
+                            remaining * self.page_size
+                        )
                     return "uncertain"
 
 
