@@ -8,7 +8,7 @@
 Each case starts its own MaruServer, StorageService(s) and vLLM server,
 sends the probe, compares the KV bytes, judges the run and stops every
 process. Results go to <out>/<case>/result.json and <out>/summary.md. The
-exit status is 0 when every case passes or fails only with a known issue.
+exit status is 0 when every case passes.
 See tests/e2e/kv/README.md.
 """
 
