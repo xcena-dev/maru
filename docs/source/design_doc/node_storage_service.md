@@ -104,6 +104,7 @@ A timed-out remote read immediately misses. A running worker continues tracking 
 | Resource | Release or reuse condition |
 |---|---|
 | Worker WRITE source slot | After D2H finishes, the worker releases the slot once it knows the WRITE was never posted or the transfer handle has finished, including a finished failure. An unfinished handle keeps its slot even after `UNKNOWN`. |
+| Page awaiting COMMIT | Readers see it only after MaruServer reports it added. A rejected or duplicate result frees it. If MaruServer cannot confirm the outcome, the page stays pending and the node run ends. |
 | Memory-node write credit | A completed write passes to its COMMIT ticket. Unused credit can be safely cancelled. `UNKNOWN` retires the write domain. Its unconfirmed pages stay quarantined until registration revocation succeeds or a memory-node restart is verified. |
 | Catalog pin on the remote READ source | The worker unpins if no READ was posted or once it confirms a successful READ, including a late success after a MISS. A posted READ whose success remains unconfirmed keeps the pin. |
 | Worker READ destination slot | A posted READ must succeed, all waiters must have taken or discarded their results, and all GPU consumers must finish. A late success permits release. If success remains unconfirmed, the slot stays held until process exit. |
@@ -124,7 +125,7 @@ A remote worker attaches once per GPU service run. If its connection ends during
 
 ## Restarts and memory generations
 
-At startup the StorageService reads the server epoch and the last node epoch for its node ID. MaruServer checks both when applying the initial `NODE_OPEN` (`ms2`). If MaruServer restarts during setup, the service repeats the handshake and retries the initial open only while the new server has no run registered for that node ID. An identical initial request returns the live session with its pool registrations and memory peer. Renewal carries the original pool and RM registrations and the expired session's epochs. The session negotiates its capabilities again. It preserves the run's pools, committed keys and pins. A closed or superseded run cannot renew.
+At startup the StorageService reads the server epoch and the last node epoch for its node ID. MaruServer checks both when applying the initial `NODE_OPEN` (`ms3`). If MaruServer restarts during setup, the service repeats the handshake and retries the initial open only while the new server has no run registered for that node ID. An identical initial request returns the live session with its pool registrations and memory peer. Renewal carries the original pool and RM registrations and the expired session's epochs. The session negotiates its capabilities again. It preserves the run's pools, committed keys and pins. A closed or superseded run cannot renew.
 
 A MaruServer restart loses the Catalog. Services and workers need new sessions, and engines recompute misses. A DRAM pool ends with its service run. After a conditional OPEN succeeds on the same MaruServer and host boot, the Catalog can adopt a listed `local_cxl` region with the same RM domain, region ID, capacity and page size. Earlier holds still govern page reuse.
 

@@ -480,10 +480,8 @@ class ServerClient:
     def _call_op(
         self, msg_type: MessageType, request, count: int, *, tracked: bool = True
     ):
-        """Stamp a new op and send it until a result (OK, REJECTED, DISABLED);
-        unknown results and BUSY are resent with the same op while the
-        session lasts (it never moves to another MaruServer run).
-        UNPIN resends pin ids without an op."""
+        """Resend unanswered requests and BUSY in the same MaruServer run.
+        UNKNOWN resolves the op with a ReplyError. UNPIN resends pin ids."""
         if not 1 <= count <= MAX_BATCH:
             raise ValueError(f"{count} items; a request carries 1..{MAX_BATCH}")
         if self.epoch_lost:
@@ -540,6 +538,8 @@ class ServerClient:
                 continue
             if tracked:
                 self._origin.resolved(seq)
+            if response.status == Status.UNKNOWN:
+                raise ReplyError(response.error or f"{msg_type.name} outcome unknown")
             if response.status == Status.OK and len(response.items) != count:
                 logger.error(
                     "%s op %s: %d results for %d items",
