@@ -135,7 +135,7 @@ Prompt: [tok0..tok255 | tok256..tok511 | tok512..tok767 | tok768..tok900]
 
 The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_m<namespace>_c<chunk_tokens>` with DSpark off and `kv_<hash>_m<namespace>_dspark_<digest>_c<chunk_tokens>` with DSpark on. Layerwise storage appends `_L<layer>` to that key.
 
-MaruServer keeps one key space for every engine on the `cxl` backend, so `_m<namespace>` names what makes an engine compute its KV: the weights, their revision, the model config, the dtype, the KV cache dtype and the quantization vLLM runs. The weights are named by `maru_cache_namespace` when it is set, else by the model vLLM serves (its name or path). Engines that differ in any of these miss each other's KV instead of loading it. The TP size, the block size and the chunk length are left out: engines of different TP sizes still share the slices that hold the same heads, and keys name the chunk length. Engines that load the same weights from different paths share KV only with the same `maru_cache_namespace`. Above TP=1 the scheduler, which loads no model, takes the namespace the workers computed, since a model can change its config where a worker loads it.
+MaruServer keeps one key space for every engine on the `cxl` backend, so `_m<namespace>` names what makes an engine compute its KV: the weights, their revision, the model config, the dtype, the KV cache dtype and the quantization vLLM runs. The weights are named by `maru_cache_namespace` when it is set, else by the model vLLM serves (its name or path). Engines that differ in any of these miss each other's KV instead of loading it. The TP size, the block size and the chunk length are left out: engines of different TP sizes still share the slices that hold the same heads, and keys name the chunk length. The default follows the name or path rather than the weights, so set `maru_cache_namespace` to an immutable weights revision: engines loading the same weights from different paths then share KV, and new weights under an old name or path do not load the old weights' KV. Above TP=1 the scheduler, which loads no model, takes the namespace the workers computed, since a model can change its config where a worker loads it.
 
 ### Partial Prefix Reuse
 
@@ -312,7 +312,7 @@ Settings in `kv_connector_extra_config`:
 | `maru_pool_size` | str/int | `1G` | `cxl` allocation size; node stores set `size` in service JSON |
 | `maru_chunk_size` | str/int | `4M` | Maru page size (CXL allocation unit) |
 | `maru_instance_id` | str | auto | Unique instance ID (default: auto-generated UUID) |
-| `maru_cache_namespace` | str | model name or path | `cxl`: names the weights in the namespace that keys carry, so engines loading the same weights from different paths can share KV (see {ref}`vllm-chunk-keys`); required on node stores |
+| `maru_cache_namespace` | str | model name or path | `cxl`: names the weights in the namespace that keys carry; set an immutable weights revision (see {ref}`vllm-chunk-keys`); required on node stores |
 | `maru_eager_map` | bool | `true` | Pre-map other instances' CXL regions on connect |
 | `maru_kv_chunk_tokens` | int | `256` | KV cache chunk granularity (in tokens) |
 
@@ -400,7 +400,7 @@ and draft quantization settings. For example, changing only draft quantization
 from unquantized to FP8 can change the KV values while leaving both the object
 keys and the node namespace unchanged. When either checkpoint revision or the
 draft quantization settings differ, use distinct `maru_cache_namespace` values
-on the node backend or separate CXL pools.
+on either backend.
 
 **Upgrading an existing deployment.** On the node backend, DSpark engines that
 predate layout-specific keys can read or write the same keys as an upgraded
@@ -489,7 +489,7 @@ Controls how many tokens per chunk when storing KV cache:
 - **Default 256**: Good balance for most use cases
 - **Auto-aligned**: Automatically adjusted to a multiple of vLLM `block_size`
 
-Single-group `cxl` keys include the chunk length. Upgraded engines miss objects stored under older keys. If MaruServer keeps running, those objects still occupy CXL pages, and new stores can fail when the pool fills. Stop all engines that share the MaruServer, restart it or switch to a fresh pool, then start the upgraded engines.
+`cxl` keys include the engine namespace (see {ref}`vllm-chunk-keys`), and single-group ones the chunk length. Engines upgraded from a version whose keys lack either miss the objects stored under the older keys. If MaruServer keeps running, those objects still occupy CXL pages, and new stores can fail when the pool fills. Stop all engines that share the MaruServer, restart it or switch to a fresh pool, then start the upgraded engines.
 
 ### maru_pool_size
 
@@ -536,7 +536,7 @@ Each worker process connects its own MaruHandler:
 - A configured `maru_instance_id` becomes `<id>-tp<rank>`, so that MaruServer sees each rank as its own owner. With data parallelism, replica `d` > 0 adds its index, as `<id>-dp<d>-tp<rank>` (`<id>-dp<d>` at TP=1). Leaving the id unset already gives every process its own UUID.
 - On the node backend, ranks share `maru_engine_id` and attach with their TP rank and DP index. Remote workers each have dedicated staging. Only ranks of the same vLLM instance attached to the same GPU-node run share a memory-node write domain; another GPU node or run has a separate domain.
 
-Under TP the scheduler's process loads no model, and a model can change its config where a worker loads it, as vLLM's Transformers backend does with the dtype. On the node backend the scheduler looks keys up in the cache namespace that the workers report through vLLM's KV connector handshake. vLLM's `MultiConnector` passes the first handshake that any sub-connector returns to all of them, and `NixlConnector` refuses any but its own: above TP=1, list `MaruKVConnector` after `NixlConnector`. The scheduler then keeps the namespace it computes itself, and a model that changes its config where the workers load it misses every lookup. The node backend uses the same handshake at TP=1 for a model with several KV cache groups: the namespace names the groups, and vLLM describes a group whose layers are packed side by side in each block (DeepSeek-V4.1, Qwen3.8-Flash-Next) to the scheduler by its first layer alone. A scheduler that keeps its own namespace misses every lookup for such a model, so do not combine it with `NixlConnector` in a `MultiConnector` on the node backend.
+Under TP the scheduler's process loads no model, and a model can change its config where a worker loads it, as vLLM's Transformers backend does with the dtype. On both backends the scheduler looks keys up in the cache namespace that the workers report through vLLM's KV connector handshake. vLLM's `MultiConnector` passes the first handshake that any sub-connector returns to all of them, and `NixlConnector` refuses any but its own: above TP=1, list `MaruKVConnector` after `NixlConnector`. The scheduler then keeps the namespace it computes itself, and a model that changes its config where the workers load it misses every lookup. The node backend uses the same handshake at TP=1 for a model with several KV cache groups: its namespace, unlike the `cxl` one, names the groups, and vLLM describes a group whose layers are packed side by side in each block (DeepSeek-V4.1, Qwen3.8-Flash-Next) to the scheduler by its first layer alone. A scheduler that keeps its own namespace misses every lookup for such a model, so do not combine it with `NixlConnector` in a `MultiConnector` on the node backend.
 
 Pipeline parallelism and decode or prefill context parallelism are refused at startup: a pipeline stage would have to address its layers locally in the slab and the placement kernel, which index them globally.
 

@@ -22,6 +22,10 @@ from maru_vllm.connector import (  # noqa: E402
     _cxl_namespace,
     _namespace_digest,
 )
+from tests.unit.test_vllm_kv_groups import (  # noqa: E402
+    TINY_BLOCK,
+    flash_next_config,
+)
 from tests.unit.test_vllm_tp import fake_vllm_config  # noqa: E402
 from tests.unit.vllm_connector_helpers import (  # noqa: E402
     FirstWinsServer,
@@ -181,6 +185,27 @@ def test_a_worker_sends_its_namespace_only_above_tp1(monkeypatch, tp_size):
         assert sent is None
     else:
         assert sent.cache_namespace == _namespace(config)
+
+
+def test_several_kv_cache_groups_need_no_handshake_at_tp1(monkeypatch):
+    """vLLM describes a group to the scheduler by its first layer alone. The
+    node namespace names the groups and needs the workers' at TP=1 too; the
+    cxl one names none, so the scheduler already computes the workers'."""
+    monkeypatch.setattr(connector_module, "_tp_rank", lambda: 0)
+    config = _engine(block_size=TINY_BLOCK)
+    worker = MaruKVConnector(
+        config, KVConnectorRole.WORKER, flash_next_config(side="worker")
+    )
+    scheduler = MaruKVConnector(
+        config, KVConnectorRole.SCHEDULER, flash_next_config(side="scheduler")
+    )
+    assert len(worker._kv_groups) > 1
+    assert worker.get_handshake_metadata() is None
+    assert (
+        scheduler._scheduler._extra_config["maru_cache_namespace"]
+        == worker._worker._extra_config["maru_cache_namespace"]
+        == _namespace(config)
+    )
 
 
 def test_the_node_namespace_is_unchanged():
