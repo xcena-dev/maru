@@ -110,7 +110,7 @@ A timed-out remote read immediately misses. A running worker continues tracking 
 | Worker WRITE source slot | After D2H finishes, the worker releases the slot once it knows the WRITE was never posted or the transfer handle has finished, including a finished failure. An unfinished handle keeps its slot even after `UNKNOWN`. |
 | Memory-node DRAM/CXL write credit | A completed write passes to its COMMIT ticket. Unused credit can be safely cancelled. `UNKNOWN` retires the write domain. Its unconfirmed pages stay quarantined until registration revocation succeeds or a memory-node restart is verified. |
 | Catalog pin on a direct DRAM/CXL READ source | The worker unpins if no READ was posted or once it confirms a successful READ, including a late success after a MISS. A posted READ whose success remains unconfirmed keeps the pin. |
-| SSD write credit and paired file slot | A credit reserves a write staging page through the domain's registration and one file slot. Known cancellation or admission refusal returns both. Persist completion releases staging. A successful write hands the file slot to COMMIT. An uncertain or fenced credit keeps its staging page until memory process restart and returns the paired file slot. |
+| SSD write credit and paired file slot | A credit reserves a write staging page through the domain's registration and one file slot. Known cancellation returns both. For a valid WRITE_DONE, insufficient capacity, a closed executor, or a definite persist failure returns both and lists the item index in `consumed`. Rejection for invalid fields, repeated credits in one request, or an ownership mismatch preserves the original ownership and omits those items from `consumed`. Persist completion releases staging. A successful write hands the file slot to COMMIT. An uncertain or fenced credit keeps its staging page until memory process restart and returns the paired file slot. |
 | Catalog pin on a staged SSD read | The worker queues one UNPIN for the lookup epoch when STAGE ends, including a refusal or lost answer. |
 | Memory-node SSD read staging | One shared read registration. The node reuses an exposed page after matching DONE or NOT_POSTED, verified reader exit, or memory process restart. A page still in file I/O stays charged until that I/O ends. |
 | Worker READ destination slot | A posted READ must succeed, all waiters must have taken or discarded their results, and all GPU consumers must finish. A late success permits release. If success remains unconfirmed, the slot stays held until process exit. |
@@ -200,7 +200,7 @@ Set `staging_max_bytes` for the number of simultaneous workers, including TP and
 | `peer_read_max_bytes` | Memory | `io_inflight_max_bytes`. Between one page and `read_staging_size`. Caps all read leases of one GPU node across its runs. |
 | `write_staging_size` | Memory | Four times the larger of 16 pages and 512 MiB rounded up to whole pages. Must be a positive multiple of the page size. |
 
-`remote_server` accepts `listen` and `key_file` (both required), `rdma_device` (empty by default), `reserve_ttl_s` (positive, default `60`; how long a GPU node run may send no control request before its open write domains are fenced), `peer_quarantine_max` (positive bytes, default twice the **memory node's** derived `credit_max_bytes`) and `quarantine_max` (positive bytes, default `write_staging_size` for SSD or `max(page_size, registered capacity / 8)` for DRAM/CXL). A memory-node SSD requires this section.
+`remote_server` accepts `listen` and `key_file` (both required), `rdma_device` (empty by default), `reserve_ttl_s` (positive, default `60`; how long a GPU node run may send no control request before its open write domains are fenced), `peer_quarantine_max` (positive bytes, default twice the **memory node's** derived `credit_max_bytes`) and `quarantine_max` (positive bytes, default `write_staging_size` for SSD or `max(page_size, registered capacity / 8)` for DRAM/CXL). A memory-node SSD requires this section. Its boolean `ssd_write_qualified` defaults to `false`.
 
 `region_extension` requires a memory-node `local_cxl` store. Its keys are `name` (required), `config` (empty string), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`) and `hint_requests_max` (`4096`). Both intervals and the integer request limit must be positive.
 
@@ -304,7 +304,7 @@ For reads, ATTACH supplies the shared staging registration and a frame limit in 
 
 A GPU service restart or fenced write domain leaves its outstanding write-credit pages held until the memory **process** restarts. At the per-peer quarantine threshold, RESERVE grants that GPU node zero new credits. At the global threshold, it grants zero to every GPU node. Credits already issued can take retained bytes above the per-peer threshold. The physical limit is `write_staging_size`. Live read leases also survive run replacement. A worker can return an old lease through a new GPU run using the original memory epoch, lease number and offset. Memory process restart creates fresh staging and can adopt committed file locations on the same boot and Catalog.
 
-Enable SSD writes only on a qualified single RC path where subsequent SSD I/O sees the acknowledged RDMA WRITE bytes. Use `UCX_TLS=rc,cuda_copy` for the remote processes. On the memory node, set `remote_server.rdma_device` to one physical device and port whose PCI function owns the IPv4 `listen` address. The service pins the TCP listener to that netdev with `SO_BINDTODEVICE` and uses the matching RDMA port. Leave `rdma_device` empty on an unqualified path. An unpinned path, failed socket binding or transport configuration allowing DC closes writes. RESERVE grants zero credits and staged reads remain available.
+Set `remote_server.ssd_write_qualified` to `true` only after D1(w) verifies that subsequent SSD I/O sees the acknowledged RDMA WRITE bytes on this hardware and single RC path. Use `UCX_TLS=rc,cuda_copy` for the remote processes. On the memory node, set `remote_server.rdma_device` to one physical device and port whose PCI function owns the IPv4 `listen` address. The service pins the TCP listener to that netdev with `SO_BINDTODEVICE` and uses the matching RDMA port. With the qualification key absent or `false`, RESERVE grants zero credits even on a pinned RC path. An unpinned path, failed socket binding or transport configuration allowing DC closes writes. RESERVE grants zero credits and staged reads remain available.
 
 This configuration serves a qualified memory node with 32 MiB pages.
 
@@ -324,7 +324,8 @@ This configuration serves a qualified memory node with 32 MiB pages.
   "remote_server": {
     "listen": "192.0.2.10:9871",
     "key_file": "/etc/maru/maru.key",
-    "rdma_device": "mlx5_0:1"
+    "rdma_device": "mlx5_0:1",
+    "ssd_write_qualified": true
   }
 }
 ```

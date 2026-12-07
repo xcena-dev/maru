@@ -76,6 +76,7 @@ _REMOTE_SERVER_KEYS = {
     "listen",
     "key_file",
     "rdma_device",
+    "ssd_write_qualified",
     "reserve_ttl_s",
     "peer_quarantine_max",
     "quarantine_max",
@@ -108,6 +109,7 @@ class RemoteServerConfig:
     rdma_device: str = ""  # UCX device of the NIC; empty for UCX's choice
     # A GPU-node run silent this long has its open write domains revoked.
     reserve_ttl_s: float = DEFAULT_RESERVE_TTL_S
+    ssd_write_qualified: bool = False
 
 
 @dataclass(frozen=True)
@@ -370,6 +372,7 @@ def _parse_remote_server(
         listen=f"{host}:{port}",
         key_file=os.path.expanduser(_str(rs, "key_file", what)),
         rdma_device=device,
+        ssd_write_qualified=_bool(rs, "ssd_write_qualified", what, False),
         reserve_ttl_s=float(ttl),
         peer_quarantine_max=peer_max,
         quarantine_max=cap("quarantine_max", quarantine_max),

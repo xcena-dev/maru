@@ -115,6 +115,7 @@ def _gpu_memory_pair(monkeypatch, request, profile):
                 "server": catalog.address,
                 "remote_server": {
                     "listen": memory_config.remote_server.listen,
+                    "ssd_write_qualified": True,
                     "key_file": key,
                 },
                 "tiers": [

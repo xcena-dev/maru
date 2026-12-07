@@ -75,7 +75,9 @@ def call(fn, origin, req):
 
 
 class MemoryEnv:
-    def __init__(self, ssd_directory=None, rdma_device="", peer_limit=PAGE):
+    def __init__(
+        self, ssd_directory=None, rdma_device="", peer_limit=PAGE, qualified=True
+    ):
         self.directory = short_tmpdir()
         self.fake = MetadataServer() if ssd_directory else FakeMaruServer()
         self.key_path = f"{self.directory}/maru.key"
@@ -113,6 +115,11 @@ class MemoryEnv:
                         "key_file": self.key_path,
                         "peer_quarantine_max": peer_limit,
                         "rdma_device": rdma_device,
+                        **(
+                            {"ssd_write_qualified": qualified}
+                            if qualified is not None
+                            else {}
+                        ),
                     },
                 },
                 role="memory",
@@ -220,7 +227,7 @@ def memory(request, monkeypatch):
     device = ""
     if profile.startswith("ssd"):
         root = request.getfixturevalue("pool_file")[1]
-        if profile in ("ssd", "ssd_two_kept"):
+        if profile in ("ssd", "ssd_two_kept", "ssd_default", "ssd_optout"):
             monkeypatch.setattr(
                 "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
             )
@@ -252,14 +259,21 @@ def memory(request, monkeypatch):
             assert memory_node.ssd_netdev("127.0.0.1:1234", device) == "lo"
             (net / "device").unlink()
             (net / "device").symlink_to(second)
-    env = MemoryEnv(root, device, 2 * PAGE if profile == "ssd_two_kept" else PAGE)
+    env = MemoryEnv(
+        root,
+        device,
+        2 * PAGE if profile == "ssd_two_kept" else PAGE,
+        qualified=None if profile == "ssd_default" else profile != "ssd_optout",
+    )
     yield env
     env.close()
     reset_fake_agents()
 
 
 @pytest.mark.parametrize(
-    "memory", ["dram", "ssd_readonly", "ssd_mismatch"], indirect=True
+    "memory",
+    ["dram", "ssd_default", "ssd_optout", "ssd_readonly", "ssd_mismatch"],
+    indirect=True,
 )
 def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
     node, parts = memory.node, memory.parts
