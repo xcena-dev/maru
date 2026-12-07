@@ -306,46 +306,67 @@ def _parse(raw, ctx):
     path = _str(raw, "path", ctx.what)
     if not os.path.isabs(path) or ctx.size < 2 * page:
         raise NodeConfigError("SSD requires an absolute path and at least two pages")
-    size = parse_size(
-        raw.get("staging_size", max(round_up(1 << 30, page), 64 * page)), "staging_size"
-    )
-    total = parse_size(raw.get("staging_max_bytes", 8 * size), "staging_max_bytes")
     threads = raw.get("io_threads", 8)
     if type(threads) is not int or threads < 1:
         raise NodeConfigError("io_threads must be a positive integer")
-    instance = parse_size(
-        raw.get("instance_inflight_max_bytes", total), "instance_inflight_max_bytes"
-    )
     io = parse_size(
         raw.get("io_inflight_max_bytes", 4 * threads * page), "io_inflight_max_bytes"
     )
     timeout = _number(raw, "timeout_s", ctx.what, 30)
     huge = _bool(raw, "hugepage", ctx.what, False)
+    if io < page or timeout <= 0:
+        raise NodeConfigError("invalid SSD timeout or I/O budget")
+    opts = {
+        "path": path,
+        "io_threads": threads,
+        "io_inflight_max_bytes": io,
+        "timeout_s": timeout,
+    }
+    if ctx.role == "memory":
+        forbidden = {"staging_size", "staging_max_bytes", "instance_inflight_max_bytes"}
+        read = parse_size(
+            raw.get("read_staging_size", round_up(2 * io, page)), "read_staging_size"
+        )
+        peer = parse_size(raw.get("peer_read_max_bytes", io), "peer_read_max_bytes")
+        write = parse_size(
+            raw.get(
+                "write_staging_size", 4 * max(16 * page, round_up(512 << 20, page))
+            ),
+            "write_staging_size",
+        )
+        if read % page or write % page or write < page or not page <= peer <= read:
+            raise NodeConfigError("invalid SSD staging size or peer budget")
+        sizes = [read, write]
+        opts.update(
+            read_staging_size=read, peer_read_max_bytes=peer, write_staging_size=write
+        )
+    else:
+        forbidden = {"read_staging_size", "peer_read_max_bytes", "write_staging_size"}
+        size = parse_size(
+            raw.get("staging_size", max(round_up(1 << 30, page), 64 * page)),
+            "staging_size",
+        )
+        total = parse_size(raw.get("staging_max_bytes", 8 * size), "staging_max_bytes")
+        instance = parse_size(
+            raw.get("instance_inflight_max_bytes", total), "instance_inflight_max_bytes"
+        )
+        if size % page or size < 2 * page or total < size or instance < page:
+            raise NodeConfigError("invalid SSD staging size or I/O budget")
+        sizes = [size]
+        opts.update(
+            staging_size=size,
+            staging_max_bytes=total,
+            instance_inflight_max_bytes=instance,
+        )
+    if forbidden.intersection(raw):
+        raise NodeConfigError(
+            f"{ctx.what}: unknown keys {sorted(forbidden.intersection(raw))}"
+        )
     if huge:
         alignment = default_huge_page_size()
-        if not alignment or size % alignment:
+        if not alignment or any(size % alignment for size in sizes):
             raise NodeConfigError("staging_size must contain whole huge pages")
-    if (
-        size % page
-        or size < 2 * page
-        or total < size
-        or min(instance, io) < page
-        or timeout <= 0
-    ):
-        raise NodeConfigError("invalid SSD staging size, timeout or I/O budget")
-    return {
-        "size": ctx.size // page * page,
-        "hugepage": huge,
-        "options": {
-            "path": path,
-            "staging_size": size,
-            "staging_max_bytes": total,
-            "io_threads": threads,
-            "instance_inflight_max_bytes": instance,
-            "io_inflight_max_bytes": io,
-            "timeout_s": timeout,
-        },
-    }
+    return {"size": ctx.size // page * page, "hugepage": huge, "options": opts}
 
 
 SPEC = TierSpec(
@@ -353,12 +374,14 @@ SPEC = TierSpec(
     level=Level.L2,
     local=True,
     kind=PoolKind.SSD,
-    gpu_only=True,
     keys=frozenset(
         {
             "store",
             "path",
             "size",
+            "read_staging_size",
+            "write_staging_size",
+            "peer_read_max_bytes",
             "staging_size",
             "staging_max_bytes",
             "hugepage",

@@ -149,7 +149,11 @@ class NodeConfig:
         spec = TIERS[t.store]
         return {
             t.store: TierTraits(
-                t.store, spec.level, spec.kind, True, self.role == "memory"
+                t.store,
+                spec.level,
+                spec.kind,
+                True,
+                self.role == "memory" and t.store != "ssd",
             )
         }
 
@@ -211,7 +215,9 @@ def _parse_tier(
             low_watermark=low if role == "memory" else None,
         )
 
-    ctx = TierContext(what=what, index=index, page_size=page_size, last=last, size=size)
+    ctx = TierContext(
+        what=what, index=index, page_size=page_size, last=last, size=size, role=role
+    )
     tier.update(spec.parse(raw, ctx))
     return TierConfig(**tier)
 
@@ -241,7 +247,9 @@ def _parse_budgets(
     if top.store == "remote":
         default_total = refill_target
     elif top.store == "ssd":
-        default_total = min(refill_target, max(page_size, default_total))
+        default_total = top.options.get(
+            "write_staging_size", min(refill_target, max(page_size, default_total))
+        )
     credit_total = size_or(
         "credit_total_max_bytes",
         default_total,
@@ -306,7 +314,10 @@ def _parse_budgets(
             f"{credit_total} (values not set in budgets are defaults; a top tier this "
             "small cannot give one page of credit)"
         )
-    if top.size is not None:
+    if role == "memory" and top.store == "ssd":
+        if credit_total > top.options["write_staging_size"]:
+            raise NodeConfigError("credit_total_max_bytes exceeds write_staging_size")
+    elif top.size is not None:
         # Credit and pending writes leave the transfer reserve free
         capacity = sum(t.size or 0 for t in sized)
         used = (
@@ -329,7 +340,9 @@ def _parse_budgets(
     )
 
 
-def _parse_remote_server(raw: Any, budgets: Budgets) -> RemoteServerConfig:
+def _parse_remote_server(
+    raw: Any, budgets: Budgets, quarantine_max=None
+) -> RemoteServerConfig:
     what = "config.remote_server"
     rs = _require_keys(raw, _REMOTE_SERVER_KEYS, what)
     listen = _str(rs, "listen", what)
@@ -359,7 +372,7 @@ def _parse_remote_server(raw: Any, budgets: Budgets) -> RemoteServerConfig:
         rdma_device=device,
         reserve_ttl_s=float(ttl),
         peer_quarantine_max=peer_max,
-        quarantine_max=cap("quarantine_max", None),
+        quarantine_max=cap("quarantine_max", quarantine_max),
     )
 
 
@@ -447,7 +460,11 @@ def parse_node_config(raw: Any, source: str = "", *, role: str = "gpu") -> NodeC
     budgets = _parse_budgets(raw.get("budgets"), page_size, tiers, role)
     remote_server = None
     if raw.get("remote_server") is not None:
-        remote_server = _parse_remote_server(raw["remote_server"], budgets)
+        remote_server = _parse_remote_server(
+            raw["remote_server"], budgets, tiers[0].options.get("write_staging_size")
+        )
+    elif role == "memory" and tiers[0].store == "ssd":
+        raise NodeConfigError("memory SSD requires remote_server")
     extension = None
     if raw.get("region_extension") is not None:
         if tiers[0].store != "local_cxl":

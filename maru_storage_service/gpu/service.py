@@ -11,6 +11,7 @@ from maru_common.storage_types import (
     HINT_CAPABILITY,
     REMOTE_CAPABILITY,
     SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     SSD_STAGE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     CloseMode,
@@ -45,7 +46,11 @@ class GpuNode:
     def capabilities(self) -> list[str]:
         if self.ssd:
             return [SSD_CAPABILITY]
-        return [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY] if self.remote else []
+        return (
+            [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, SSD_REMOTE_CAPABILITY]
+            if self.remote
+            else []
+        )
 
     def make_store(
         self, run: NodeRun, placement: PlacementPolicy, traits: dict[str, TierTraits]

@@ -47,6 +47,7 @@ from maru_common.storage_types import (
     HINT_CAPABILITY,
     MAX_BATCH,
     MS_PROTOCOL,
+    SSD_REMOTE_CAPABILITY,
     SSD_STAGE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
@@ -645,6 +646,7 @@ class MaruClient:
                 WORKER_RDMA_CAPABILITY,
                 HINT_CAPABILITY,
                 SSD_STAGE_CAPABILITY,
+                SSD_REMOTE_CAPABILITY,
             ],
             ssd_report_seq=self._report_seq,
             ssd_mapped=[

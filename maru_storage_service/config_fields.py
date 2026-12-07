@@ -143,6 +143,7 @@ class TierContext:
     index: int
     page_size: int
     last: bool
+    role: str
     size: int | None  # in bytes; None when the store's size is optional
 
 

@@ -16,10 +16,13 @@ from maru_common.protocol import (
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     CloseMode,
     ExitCause,
     ItemResult,
+    PoolKind,
     SessionRole,
     Status,
 )
@@ -46,7 +49,11 @@ def env():
     service = make_service(clock)
     wire = Wire(service)
     gpu, memory = FakeNode(wire, "gpu"), FakeNode(wire, "memory")
-    gpu.capabilities = [WORKER_RDMA_CAPABILITY, REMOTE_CAPABILITY]
+    gpu.capabilities = [
+        WORKER_RDMA_CAPABILITY,
+        REMOTE_CAPABILITY,
+        SSD_REMOTE_CAPABILITY,
+    ]
     memory.capabilities = [MEMORY_CAPABILITY]
     assert gpu.open(pools=[gpu.dram(), gpu.cxl()], pid_ns=101).status == Status.OK
     assert (
@@ -329,12 +336,23 @@ def test_worker_rdma_hit_owns_a_worker_pin_and_pool_registration(env, name):
     assert pin.holder_kind == HolderKind.WORKER and pin.keep_on_departure
 
 
-def test_remote_lookups_select_only_the_connected_memory_node(env):
+@pytest.mark.parametrize("ssd", [False, True])
+def test_remote_lookups_select_only_the_connected_memory_node(env, ssd):
     other = FakeNode(env.wire, "other")
     other.capabilities = [MEMORY_CAPABILITY]
-    assert other.open().status == Status.OK
+    pool = other.dram()
+    if ssd:
+        other.capabilities.extend([SSD_CAPABILITY, SSD_REMOTE_CAPABILITY])
+        pool = replace(
+            pool,
+            kind=PoolKind.SSD,
+            pool_id="ssd:other:/pool",
+            path="/pool",
+            device_id="file",
+        )
+    assert other.open(pools=[pool]).status == Status.OK
     only, both = key("other-only"), key("both")
-    first, second = (other.loc(other.dram(), i) for i in (1, 2))
+    first, second = (other.loc(pool, i) for i in (1, 2))
     reachable = env.memory.loc(env.memory.dram(), 2)
     assert all(
         i.result == ItemResult.ADDED

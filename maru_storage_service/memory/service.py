@@ -12,7 +12,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from maru_common.remote_protocol import RemoteHintResponse
-from maru_common.storage_types import MEMORY_CAPABILITY, CloseMode, KeptCause
+from maru_common.storage_types import (
+    MEMORY_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
+    CloseMode,
+    KeptCause,
+)
 
 from .. import region_extension
 from ..config import TierTraits
@@ -39,7 +45,8 @@ class MemoryNode:
     name = "memory"
     local = None
 
-    def __init__(self):
+    def __init__(self, ssd=False):
+        self.ssd = ssd
         self.parts = None
         self.ops = None
         self.run = None
@@ -56,7 +63,11 @@ class MemoryNode:
         self.remote_ops = RunOps()
 
     def capabilities(self) -> list[str]:
-        return [MEMORY_CAPABILITY]
+        return (
+            [MEMORY_CAPABILITY, SSD_CAPABILITY, SSD_REMOTE_CAPABILITY]
+            if self.ssd
+            else [MEMORY_CAPABILITY]
+        )
 
     def bind(self, run: NodeRun) -> None:
         self.run = run

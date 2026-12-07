@@ -49,6 +49,7 @@ from maru_common.serializer import (
 )
 from maru_common.storage_types import (
     REMOTE_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -520,9 +521,15 @@ class TcpRemoteServer(RemoteServer):
             refusal = HelloRefusal.PAGE_SIZE
         elif (req.node_id, req.node_epoch) in self._retired:
             refusal = HelloRefusal.RETIRED
-        elif not {REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY} <= set(
-            req.capabilities
-        ) or set(req.capabilities) - {REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY}:
+        elif (
+            not {REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY} <= set(req.capabilities)
+            or set(req.capabilities)
+            - {REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, SSD_REMOTE_CAPABILITY}
+            or (
+                SSD_REMOTE_CAPABILITY in self.capabilities
+                and SSD_REMOTE_CAPABILITY not in req.capabilities
+            )
+        ):
             error = "incompatible capabilities"
         else:
             origin = peer_origin(req.node_id, req.node_epoch)

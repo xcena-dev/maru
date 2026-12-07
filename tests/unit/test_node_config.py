@@ -467,7 +467,7 @@ def test_served_stores_are_explicit_per_role():
     assert list(TIERS) == ["dram", "local_cxl", "remote", "ssd"]
     assert SERVED_TIERS == {
         "gpu": (["dram"], ["local_cxl"], ["remote"], ["ssd"]),
-        "memory": (["dram"], ["local_cxl"]),
+        "memory": (["dram"], ["local_cxl"], ["ssd"]),
     }
     c = parse_node_config(GPU_NODE)
     with pytest.raises(NotServableError):
@@ -685,9 +685,21 @@ def test_ssd_hugepage_requires_whole_huge_pages(monkeypatch):
 SSD_NODE = with_tier(GPU_NODE, 0, store="ssd", path="/mnt/nvme0/maru")
 
 
-def test_ssd_config_rejects_memory_role():
+def test_memory_ssd_config():
     raw = edit(MEMORY_NODE, tiers=copy.deepcopy(SSD_NODE["tiers"]))
-    rejects(raw, "a memory node cannot have a ssd tier", role="memory")
+    rejects(raw, "requires remote_server", role="memory")
+    raw["remote_server"] = {"listen": "localhost:5600", "key_file": "/key"}
+    config = parse_node_config(raw, role="memory")
+    opts = config.top.options
+    assert opts["read_staging_size"] == 2 * opts["io_inflight_max_bytes"]
+    assert opts["peer_read_max_bytes"] == opts["io_inflight_max_bytes"]
+    assert config.remote_server.quarantine_max == opts["write_staging_size"] == 2 * G
+    assert config.budgets.credit_total_max_bytes == 2 * G
+    assert not config.traits()["ssd"].evicts
+    for key in ("read_staging_size", "write_staging_size", "peer_read_max_bytes"):
+        rejects(with_tier(SSD_NODE, 0, **{key: G}), "unknown keys")
+    for key in ("staging_size", "staging_max_bytes", "instance_inflight_max_bytes"):
+        rejects(with_tier(raw, 0, **{key: G}), "unknown keys", role="memory")
 
 
 @pytest.mark.parametrize(

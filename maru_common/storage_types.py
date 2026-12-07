@@ -43,6 +43,7 @@ HINT_CAPABILITY = "hint_v1"
 REMOTE_CAPABILITY = "remote_v1"
 MEMORY_CAPABILITY = "memory_v1"
 SSD_CAPABILITY = "ssd_v1"
+SSD_REMOTE_CAPABILITY = "ssd_remote_v1"
 SSD_STAGE_CAPABILITY = "ssd_stage_v1"
 WORKER_RDMA_CAPABILITY = "worker_rdma_v1"
 # Items in one multi-storage request
@@ -321,6 +322,14 @@ class RemotePool:
 
 
 @dataclass
+class StagePeer:
+    staging: RemotePool
+    ssd_pool_id: str
+    ssd_registration: int
+    max_frame_items: int
+
+
+@dataclass
 class ReadPeer:
     """Read registrations of one memory node connection."""
 
@@ -332,6 +341,7 @@ class ReadPeer:
     boot: str
     conn_gen: int
     generation_known: bool = False
+    stage: StagePeer | None = None
 
 
 @dataclass(frozen=True)

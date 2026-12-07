@@ -42,6 +42,7 @@ from maru_common.storage_types import (
     HINT_CAPABILITY,
     MAX_BATCH,
     MS_PROTOCOL,
+    SSD_REMOTE_CAPABILITY,
     SSD_STAGE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     PoolDescriptor,
@@ -599,6 +600,12 @@ class LocalServer:
         if WORKER_RDMA_CAPABILITY in self.capabilities:
             if not probe and WORKER_RDMA_CAPABILITY not in req.capabilities:
                 return reject("remote requires worker_rdma_v1")
+        if (
+            not probe
+            and SSD_REMOTE_CAPABILITY in self.capabilities
+            and SSD_REMOTE_CAPABILITY not in req.capabilities
+        ):
+            return reject("remote SSD requires ssd_remote_v1")
         staging = None
         if self.ssd and not probe and SSD_STAGE_CAPABILITY not in req.capabilities:
             return reject("ssd requires ssd_stage_v1")

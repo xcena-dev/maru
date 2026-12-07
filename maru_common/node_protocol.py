@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum, unique
 
+from . import remote_protocol as peer
 from .protocol import HEADER_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, MessageHeader
 from .remote_protocol import TransferEnd
 from .storage_types import (
@@ -60,6 +61,8 @@ class NodeMessageType(IntEnum):
     READ_JOIN = 0x1C
     STAGE = 0x1D
     SSD_WRITE = 0x1E
+    REMOTE_STAGE = 0x1F
+    UNSTAGE = 0x22
     LOCAL_PIN = 0x20
     LOCAL_UNPIN = 0x21
     # 0x28: retired (DRAIN_ACK); never reuse it
@@ -157,6 +160,28 @@ class StageResponse:
     op: SsdOp | None = None
     error: str | None = None
     items: list[StageAnswer] = field(default_factory=list)
+
+
+@dataclass
+class RemoteStageRequest:
+    seq: int
+    items: list[peer.StageItem]
+    registration: int
+    budget_ms: int
+
+
+@dataclass
+class RemoteStageResponse:
+    status: Status
+    error: str | None = None
+    op: int = 0
+    known: bool = True
+    items: list[peer.StageAnswer] = field(default_factory=list)
+
+
+@dataclass
+class UnstageRequest:
+    items: list[peer.Unstaged]
 
 
 @dataclass
@@ -458,6 +483,8 @@ class NotifyAck:
 
 
 NODE_MESSAGE_CLASSES = {
+    NodeMessageType.REMOTE_STAGE: (RemoteStageRequest, RemoteStageResponse),
+    NodeMessageType.UNSTAGE: (UnstageRequest, peer.UnstageResponse),
     NodeMessageType.STAGE: (StageRequest, StageResponse),
     NodeMessageType.SSD_WRITE: (SsdWriteRequest, SsdWriteResponse),
     NodeMessageType.READ_JOIN: (ReadJoinRequest, ReadJoinResponse),

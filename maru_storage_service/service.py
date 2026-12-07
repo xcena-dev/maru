@@ -43,7 +43,7 @@ class StorageService(NodeRun):
         if config.role == "memory":
             from .memory.service import MemoryNode
 
-            role = MemoryNode()
+            role = MemoryNode(ssd=config.top.store == "ssd")
         else:
             from .gpu.service import GpuNode
 
