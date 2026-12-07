@@ -85,6 +85,9 @@ class MaruConfig:
     rdma_load_reserve: float = 0.0
     read_hints: bool = False
     read_promotes: bool = False
+    # maru_node worker: hint each retrieve's READ batch (read_batch_hint) to
+    # region extensions that take it
+    read_batch_hints: bool = False
     # UDS of this node's StorageService; set, the handler uses MaruClient
     maru_node: str | None = None
     # maru_node: how long store/batch_store wait for publication

@@ -37,6 +37,68 @@ MAX_HINT_RANGES = 4096
 MAX_WRITE_HINTED_PAGES = 1 << 16
 
 
+class _WriteHinted:
+    """One connection's credited pages whose write hint awaits its end.
+
+    A page is kept once, by pool and offset: a new credit for a page means
+    the old one came back (CANCEL, or a fence after the reserve TTL), so it
+    replaces the old entry, and a write hint left with no page then ends.
+    """
+
+    def __init__(self) -> None:
+        # (pool_id, offset) -> (credited location, write hint request)
+        self.pages: OrderedDict[tuple[str, int], tuple[object, str]] = OrderedDict()
+        # write hint request -> its pages still kept
+        self.requests: dict[str, set[tuple[str, int]]] = {}
+
+    def add(self, request: str, credits) -> list[str]:
+        """Keep ``credits`` under ``request``; the requests this left with no
+        page (their pages were credited again), to end."""
+        ended = []
+        for credit in credits:
+            page = (credit.pool_id, credit.offset)
+            old = self._remove(page)
+            if old is not None and old != request and not self.requests.get(old):
+                self.requests.pop(old, None)
+                ended.append(old)
+            self.pages[page] = (credit, request)
+            self.requests.setdefault(request, set()).add(page)
+        while len(self.pages) > MAX_WRITE_HINTED_PAGES:
+            page = next(iter(self.pages))
+            old = self._remove(page)
+            if old is not None and not self.requests.get(old):
+                self.requests.pop(old, None)  # forgotten: no end
+        return ended
+
+    def pop(self, locations, request: str | None = None) -> list[str]:
+        """Forget ``locations`` (exact credits) and every page of ``request``;
+        the write hints that had one of them, in order."""
+        found = []
+        for location in locations:
+            page = (location.pool_id, location.offset)
+            kept = self.pages.get(page)
+            if kept is not None and kept[0] == location:
+                found.append(self._remove(page))
+        if request is not None:
+            for page in list(self.requests.get(request, ())):
+                self._remove(page)
+            if request in self.requests:
+                found.append(request)
+        for name in found:
+            if not self.requests.get(name):
+                self.requests.pop(name, None)
+        return list(dict.fromkeys(found))
+
+    def _remove(self, page) -> str | None:
+        kept = self.pages.pop(page, None)
+        if kept is None:
+            return None
+        pages = self.requests.get(kept[1])
+        if pages is not None:
+            pages.discard(page)
+        return kept[1]
+
+
 class MemoryNode:
     """A store without local workers or local readers."""
 
@@ -54,8 +116,8 @@ class MemoryNode:
         self.write_ends = False
         self._regions = {}
         self._hint_requests = {}
-        # Connection -> write-hinted page -> its write hint's request
-        self._write_hinted: dict[int, OrderedDict] = {}
+        # Connection -> its pages whose write hint awaits an end
+        self._write_hinted: dict[int, _WriteHinted] = {}
         self._extension_lock = threading.Lock()
         self._fence_failed = None
         self._extension_closed = False
@@ -313,7 +375,7 @@ class MemoryNode:
         action = request.action
         if (
             action not in self.hint_actions
-            or action not in region_extension.HINT_ACTIONS[:3]
+            or action not in region_extension.READ_HINT_ACTIONS
         ):
             done(RemoteHintResponse(Status.REJECTED, error="hint action unsupported"))
             return
@@ -330,7 +392,7 @@ class MemoryNode:
                     return
                 ranges = self._ranges(request.ranges)
                 opened = self._hint_requests.setdefault(conn, set())
-                if action == "read_hint":
+                if action in ("read_hint", "read_batch_hint"):
                     if (
                         request.request not in opened
                         and len(opened)
@@ -380,33 +442,36 @@ class MemoryNode:
             with self._extension_lock:
                 if is_closed():
                     return
-                hinted = self._write_hinted.setdefault(conn, OrderedDict())
-                for credit in credits:
-                    hinted[credit] = token
-                    hinted.move_to_end(credit)
-                while len(hinted) > MAX_WRITE_HINTED_PAGES:
-                    hinted.popitem(last=False)
+                hinted = self._write_hinted.setdefault(conn, _WriteHinted())
+                ended = hinted.add(token, credits)
+            self._send_write_ends(conn, ended)
 
-    def write_end(self, conn, items, is_closed=lambda: False) -> None:
-        """A WRITE_DONE reported ``items``: their WRITEs are over.
+    def write_end(self, conn, locations, is_closed=lambda: False, reserve=None):
+        """The WRITEs to ``locations`` are over, committed or not.
 
-        Sends the extension a write hint end for each write hint that named
-        one of the items' pages, in the order of the items.
+        Called after a WRITE_DONE (its items' locations) and after a CANCEL
+        (its locations, and with ``reserve``, the ``(origin, seq)`` of the
+        RESERVE whose credits it returned). Sends the extension a write hint
+        end for each write hint that named one of those pages.
         """
         if not self.write_ends or is_closed():
             return
+        request = f"{reserve[0]}:{reserve[1]}" if reserve is not None else None
         with self._extension_lock:
             hinted = self._write_hinted.get(conn)
-            if not hinted:
+            if hinted is None:
                 return
-            tokens = [hinted.pop(item.location, None) for item in items]
-        for token in dict.fromkeys(t for t in tokens if t is not None):
+            ended = hinted.pop(locations, request)
+        self._send_write_ends(conn, ended)
+
+    def _send_write_ends(self, conn, requests) -> None:
+        for request in requests:
             try:
                 self.extension.hint(
                     conn,
                     {
                         "action": region_extension.WRITE_HINT_END,
-                        "request": token,
+                        "request": request,
                         "epoch": self.run.node_epoch,
                     },
                     [],

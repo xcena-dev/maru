@@ -528,10 +528,12 @@ def test_busy_post_is_a_terminal_miss(env, which):
 
 
 @pytest.mark.parametrize("which", ["read", "write"])
-def test_post_waits_out_a_brief_transport_hold(env, which):
+def test_post_waits_out_a_brief_transport_hold(env, which, monkeypatch):
     """A poll or post holding the transport lock briefly delays a post; it does
     not fail it (a failed READ was a recomputed load, a failed WRITE a lost
     store)."""
+    # Ample on a loaded runner; main's transport fails the post at once
+    monkeypatch.setattr("maru_remote.transport._POST_LOCK_WAIT_S", 10.0)
     lock = env.reader.transport._lock
     held = threading.Event()
 
@@ -1467,11 +1469,12 @@ def test_client_result_error_releases_collected_reads_and_finishes_the_rest(
     assert env.reader.capacity() == env.reader.slot_count
 
 
+@pytest.mark.parametrize("option", ["read_hints", "read_batch_hints"])
 def test_client_cancel_finishes_all_requests_and_raises_the_first_error(
-    env, client, monkeypatch
+    env, client, monkeypatch, option
 ):
     monkeypatch.setattr("maru_handler.client.maru_client.MAX_BATCH", 2)
-    client.config.read_hints = True
+    setattr(client.config, option, True)
     client.attach_info.capabilities.append(HINT_CAPABILITY)
     hints = Mock()
     monkeypatch.setattr(client, "_hints", hints)
@@ -1491,23 +1494,36 @@ def test_client_cancel_finishes_all_requests_and_raises_the_first_error(
     with pytest.raises(RuntimeError, match="cancel failed"):
         pending.cancel()
 
-    # One READ batch hint per lookup batch, with its ranges in read order
-    assert [c.args for c in hints.hint_ranges.call_args_list] == [
-        (pending.hint_id, [("node", [r.outcome.location for r in (first, second)])]),
-        (pending.hint_id, [("node", [third.outcome.location])]),
-    ]
-    assert all(c.kwargs == {"append": True} for c in hints.hint_ranges.mock_calls)
-    hints.hint.assert_not_called()
-    hints.end.assert_called_once_with(pending.hint_id)
+    if option == "read_hints":
+        hints.hint.assert_called_once_with(pending.hint_id, ["a", "b", "c"])
+        hints.hint_ranges.assert_not_called()
+        assert not pending.batch_hint_id
+        hints.end.assert_called_once_with(pending.hint_id)
+    else:
+        # One READ batch hint per lookup batch, with its ranges in post order
+        assert [c.args for c in hints.hint_ranges.call_args_list] == [
+            (
+                pending.batch_hint_id,
+                [("node", [r.outcome.location for r in (first, second)])],
+            ),
+            (pending.batch_hint_id, [("node", [third.outcome.location])]),
+        ]
+        assert all(c.kwargs == {"batch": True} for c in hints.hint_ranges.mock_calls)
+        hints.hint.assert_not_called()
+        assert not pending.hint_id
+        hints.end.assert_called_once_with(pending.batch_hint_id)
     assert all(r.decided for r in (first, second, third))
     assert second.reason == third.reason == "cancelled"
     assert env.unpins == [r.outcome.pin_id for r in (first, second, third)]
     assert env.reader.capacity() == env.reader.slot_count
 
 
-def test_client_ends_read_hint_when_start_and_cleanup_fail(env, client, monkeypatch):
+@pytest.mark.parametrize("option", ["read_hints", "read_batch_hints"])
+def test_client_ends_read_hint_when_start_and_cleanup_fail(
+    env, client, monkeypatch, option
+):
     monkeypatch.setattr("maru_handler.client.maru_client.MAX_BATCH", 1)
-    client.config.read_hints = True
+    setattr(client.config, option, True)
     client.attach_info.capabilities.append(HINT_CAPABILITY)
     hints = Mock()
     monkeypatch.setattr(client, "_hints", hints)
@@ -1527,9 +1543,13 @@ def test_client_ends_read_hint_when_start_and_cleanup_fail(env, client, monkeypa
     with pytest.raises(RuntimeError, match="lookup failed"):
         client.start_retrieve(["a", "b"])
 
-    # The first batch was hinted before its READ; the failed lookup's was not
-    ((hint_id, groups),) = [c.args for c in hints.hint_ranges.call_args_list]
-    assert hint_id and [len(ranges) for _, ranges in groups] == [1]
+    if option == "read_hints":
+        hint_id, keys = hints.hint.call_args.args
+        assert hint_id and keys == ["a", "b"]
+    else:
+        # The first batch was hinted with its READ; the failed lookup's was not
+        ((hint_id, groups),) = [c.args for c in hints.hint_ranges.call_args_list]
+        assert hint_id and [len(ranges) for _, ranges in groups] == [1]
     hints.end.assert_called_once_with(hint_id)
     assert env.unpins == ["a"]
     assert env.reader.capacity() == env.reader.slot_count
@@ -1943,3 +1963,19 @@ def test_close_waits_for_a_post_in_progress(env, monkeypatch):
     assert closed.is_set()
     assert requests[0].result() is None
     assert env.reader.transport._registrations
+
+
+def test_a_read_batch_hint_that_cannot_be_queued_leaves_the_retrieve(
+    env, client, monkeypatch
+):
+    client.config.read_batch_hints = True
+    client.attach_info.capabilities.append(HINT_CAPABILITY)
+    hints = Mock()
+    hints.hint_ranges.side_effect = RuntimeError("can't start new thread")
+    monkeypatch.setattr(client, "_hints", hints)
+    pending = client.start_retrieve(["a"])
+    env.reader.progress()
+    (request,) = [r for c in pending._chunks for r in c.remote.values()]
+    assert not request.reason
+    pending.cancel()
+    hints.end.assert_called_once_with(pending.batch_hint_id)

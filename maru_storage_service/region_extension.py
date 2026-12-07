@@ -16,7 +16,9 @@ from typing import Any, Protocol, runtime_checkable
 
 REGION_EXTENSION_GROUP = "maru.region_extensions"
 DEFAULT_HINT_ACTIONS = ("read_hint", "read_hint_end")
-HINT_ACTIONS = (*DEFAULT_HINT_ACTIONS, "read_promote", "write_hint", "write_wait")
+#: The actions a worker or scheduler sends through HINT
+READ_HINT_ACTIONS = (*DEFAULT_HINT_ACTIONS, "read_promote", "read_batch_hint")
+HINT_ACTIONS = (*READ_HINT_ACTIONS, "write_hint", "write_wait")
 #: The memory node's own hint: after a WRITE_DONE, one per write hint whose
 #: pages it reports, under that write hint's request, with no ranges. The
 #: WRITEs to those pages are over, committed or not. Memory whose cache the
