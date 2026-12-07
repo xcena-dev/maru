@@ -193,10 +193,21 @@ def judge(
                 reasons=[f"no expectation for {key} in expect_corrupt_detected"],
             )
         expected = sorted(case.expect_corrupt_detected[key])
+        # Without the corruption the bytes compare equal and the analysis is
+        # ok, so the run counts only when every rank recorded corrupting
+        # what was asked.
+        made = sorted(
+            {
+                c["rank"]
+                for c in kv.get("corrupt") or []
+                if (c.get("target"), c.get("mode")) == (target, mode)
+            }
+        )
+        corrupted = made == list(range(case.tp))
         # In a corrupt run the analysis is ok only when it reports exactly
         # the corrupted blocks on every rank.
         found = set()
-        if kv_ok:
+        if kv_ok and corrupted and kv.get("corrupt_detected") is True:
             found.add("bytes")
         if output is False:
             found.add("output")
@@ -220,8 +231,13 @@ def judge(
         # The expectation names the checks that must catch the corruption;
         # catching it with more checks is not a failure.
         missed = sorted(set(expected) - set(detected))
-        ok = proof and not missed
+        ok = proof and corrupted and not missed
         reasons = list(proof_reasons)
+        if not corrupted:
+            reasons.append(
+                f"{key}: ranks {made} recorded the corruption, "
+                f"expected 0..{case.tp - 1}"
+            )
         if missed:
             reasons.append(f"{key}: detected {detected}, expected {expected}")
             if not kv_ok:

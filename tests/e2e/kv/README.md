@@ -21,7 +21,7 @@ Every request is greedy, ignores EOS, generates `probe.max_tokens` tokens and re
 
 Without vLLM's batch invariant mode a full prefill and a prefill after a cache hit can round differently even when Maru returns every byte, so cases with `batch_invariant: false` record their outputs without judging them and rely on the byte comparison. The connector subclass (`kvcheck.py`) records a digest of the GPU blocks after the prefill forward and after Maru's load; it synchronizes the device at each record, so it does not show timing races between copies and the forward.
 
-A negative control (`--corrupt MODE`, `--corrupt-target kv|state`) corrupts what Maru loaded before the forward reads it: one low bit (`lsb`), one high bit (`msb`), a zeroed block (`zero`) or a block overwritten by its neighbour (`swap`). It passes when every check the case's `expect_corrupt_detected` lists catches it; the summary also shows in how many prompts the output changed. It is refused with layerwise objects, which load without a single point between the load and the forward.
+A negative control (`--corrupt MODE`, `--corrupt-target kv|state`) corrupts what Maru loaded before the forward reads it: one low bit (`lsb`), one high bit (`msb`), a zeroed block (`zero`) or a block overwritten by its neighbour (`swap`). It passes when every rank recorded the corruption asked for and every check the case's `expect_corrupt_detected` lists catches it, so a run that corrupted nothing fails; the summary also shows in how many prompts the output changed. It is refused with layerwise objects, which load without a single point between the load and the forward.
 
 Each case ends in one status: PASS; FAIL; SETUP (a process never became ready, or a setting is missing).
 

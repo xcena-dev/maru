@@ -112,6 +112,20 @@ def test_judge_corrupt_bytes_missed_fails():
     assert v.corrupt["detected"] == []
 
 
+def test_judge_corruption_not_made_fails():
+    # A run whose corruption never happened compares equal; that must not
+    # count as the comparison catching it, nor may another target's.
+    case = _corrupt_case({"kv:lsb": ("bytes",), "state:lsb": ("bytes",)})
+    made = {"rank": 0, "target": "kv", "mode": "lsb"}
+    caught = {**KV_OK, "corrupt": [made], "corrupt_detected": True}
+    assert judge(case, [_run()], caught, ("kv", "lsb"), None).status == "PASS"
+    clean = {**KV_OK, "corrupt": [], "corrupt_detected": None}
+    v = judge(case, [_run()], clean, ("kv", "lsb"), None)
+    assert v.status == "FAIL"
+    assert v.corrupt["detected"] == []
+    assert judge(case, [_run()], caught, ("state", "lsb"), None).status == "FAIL"
+
+
 def test_judge_missing_rank_fails():
     # a TP=2 case whose witness has rank 0 only
     case = dataclasses.replace(CASE, tp=2)
