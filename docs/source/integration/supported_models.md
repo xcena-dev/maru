@@ -35,6 +35,27 @@ The directly mapped `cxl` backend and local `dram` or `local_cxl` on the node ba
 
 TP > 1 or multiple KV groups require async loads. Requests containing multimodal inputs, LoRA adapters, cache salts or prompt embeddings are computed without Maru caching. These requests can still run in the engine. See {ref}`vllm-hybrid-models` for group and MLA format restrictions and {ref}`vllm-node-support` for store restrictions.
 
+## Checking a model
+
+[`tests/e2e/kv`](https://github.com/xcena-dev/maru/tree/main/tests/e2e/kv) runs the check behind the storage columns above. It starts MaruServer, the StorageService of a store and `vllm serve`, sends each prompt three times, and compares the KV cache that Maru loads back with the bytes the model computed. Run it from a Maru checkout with the `dev` extra and vLLM installed in the same environment, on a machine with the GPUs and the weights the model needs:
+
+```bash
+python -m tests.e2e.kv.run \
+    --cases tests/e2e/kv/cases/qwen3.yaml --cases site.yaml \
+    --case 'qwen3-0.6b/dram/tp1' --gpus 0 --out /tmp/kv-verify
+```
+
+`tests/e2e/kv/cases/` has one case file per model, and `--list` prints the case names. `site.yaml` holds the settings of the machine. `cxl` and `local_cxl` need `dax_path` and a running MaruResourceManager (`rm_address`, default `127.0.0.1:9850`); a `remote` store needs `rdma_addr`, the address of the RDMA NIC its memory node listens on, and `key_file`:
+
+```yaml
+site:
+  dax_path: /dev/dax0.0
+  rdma_addr: 192.0.2.10
+  key_file: /path/to/maru.key
+```
+
+Each case ends in PASS, FAIL, KNOWN or SETUP. `<out>/summary.md` lists them, and `<out>/<case>/` keeps `result.json`, `analysis.txt` and the process logs. To check another model, add a case file with its `model`, the vLLM flags it needs and node page sizes; the [README](https://github.com/xcena-dev/maru/blob/main/tests/e2e/kv/README.md) describes every field.
+
 ## Reporting results
 
 If you run a model that this page does not list, please [open an issue](https://github.com/xcena-dev/maru/issues) with the model, the versions of vLLM and Maru, the parallel settings and the result.
