@@ -55,7 +55,7 @@ site:
   key_file: /path/to/maru.key
 ```
 
-Each case ends in PASS, FAIL, KNOWN or SETUP. `<out>/summary.md` lists them, and `<out>/<case>/` keeps `result.json`, `analysis.txt` and the process logs.
+Each case ends in PASS, FAIL or SETUP. `<out>/summary.md` lists them, and `<out>/<case>/` keeps `result.json`, `analysis.txt` and the process logs.
 
 `tests/e2e/kv/cases/` has one case file per model, and `--list` prints the case names. The harness passes a case's vLLM flags (`vllm_args`) and Maru settings (`kv_extra`, `gpu_storage`, `memory_storage`) through unread. `matrix` expands a case into one per store and TP size, named `<name>/<store>/tp<tp>`, and `cells` sets fields for the ones that match a pattern. This is `qwen3.yaml`, shortened:
 

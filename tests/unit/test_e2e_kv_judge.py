@@ -152,28 +152,6 @@ def test_judge_transfer_mismatch_fails():
     assert any("transferred" in r for r in v.reasons)
 
 
-def test_judge_expect_hit():
-    case = dataclasses.replace(CASE, expect_hit=3584)
-    v = judge(case, [_run()], KV_OK, None, None)
-    assert v.status == "FAIL"
-    assert any("3584" in r for r in v.reasons)
-    case = dataclasses.replace(CASE, expect_hit=3840)
-    assert judge(case, [_run()], KV_OK, None, None).status == "PASS"
-
-
-def test_judge_known_issue():
-    case = dataclasses.replace(CASE, known_issue="https://example.invalid/issues/1")
-    v = judge(case, [_run()], {"ok": False, "reasons": []}, None, None)
-    assert v.status == "KNOWN"
-
-
-def test_judge_known_issue_resolved_warns():
-    case = dataclasses.replace(CASE, known_issue="https://example.invalid/issues/1")
-    v = judge(case, [_run()], KV_OK, None, None)
-    assert v.status == "PASS"
-    assert any("known_issue resolved" in r for r in v.reasons)
-
-
 def _corrupt_case(expect):
     return dataclasses.replace(BI, expect_corrupt_detected=expect)
 

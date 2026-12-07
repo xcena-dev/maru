@@ -183,8 +183,6 @@ def _run_case(
         )
     if probe_error is not None:
         verdict = Verdict("FAIL", reasons=[probe_error])
-        if case.known_issue:
-            verdict.status = "KNOWN"
     else:
         verdict = judge(case, runs, kv, corrupt, setup_error)
     write_result(run_dir / "result.json", case, verdict, runs, kv, plan, meta)
@@ -232,7 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         (args.out / "summary.md").write_text(summary_table(rows))
         (args.out / "summary.json").write_text(json.dumps(rows, indent=1) + "\n")
     print(summary_table(rows))
-    return 0 if all(r["status"] in ("PASS", "KNOWN") for r in rows) else 1
+    return 0 if all(r["status"] == "PASS" for r in rows) else 1
 
 
 if __name__ == "__main__":

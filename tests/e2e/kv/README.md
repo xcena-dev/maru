@@ -23,7 +23,7 @@ Without vLLM's batch invariant mode a full prefill and a prefill after a cache h
 
 A negative control (`--corrupt MODE`, `--corrupt-target kv|state`) corrupts what Maru loaded before the forward reads it: one low bit (`lsb`), one high bit (`msb`), a zeroed block (`zero`) or a block overwritten by its neighbour (`swap`). It passes when every check the case's `expect_corrupt_detected` lists catches it; the summary also shows in how many prompts the output changed. It is refused with layerwise objects, which load without a single point between the load and the forward.
 
-Each case ends in one status: PASS; FAIL; KNOWN (failed, and the case names a `known_issue`); SETUP (a process never became ready, or a setting is missing).
+Each case ends in one status: PASS; FAIL; SETUP (a process never became ready, or a setting is missing).
 
 ## Running
 
@@ -37,7 +37,7 @@ python -m tests.e2e.kv.run \
 - `--gpus` is the `CUDA_VISIBLE_DEVICES` value for the GPU node and vLLM; a TP case needs as many GPUs.
 - `--python` is the interpreter for the Maru processes (default: the one running the harness), and `vllm` is looked up next to it unless `--vllm` names it.
 - Overrides without editing a file: `--set FIELD=VALUE` (`--set store=cxl`, `--set probe.chunks=10`), `--vllm-arg=--enforce-eager`, `--kv-extra KEY=VALUE`, `--env NAME=VALUE`, `--server-arg ARG`, `--site KEY=VALUE`. Values parse as JSON when they can.
-- The exit status is 0 when every case is PASS or KNOWN.
+- The exit status is 0 when every case is PASS.
 
 Results go to `<out>/<case>/` (`result.json`, the process logs, `kvcheck/` and `analysis.txt`) and to `<out>/summary.md`. `result.json` keeps the hit counts, both output comparisons, the byte comparison, the verdict and its reasons, and every process's command line and the environment the case and the harness set, with the Maru commit and the vLLM version.
 
@@ -52,8 +52,6 @@ A YAML file holds an optional `site:` mapping and a `cases:` list.
 | `tp` | tensor parallel size |
 | `batch_invariant` | run with `VLLM_BATCH_INVARIANT=1` and judge the outputs |
 | `probe` | `prompts` (3), `max_tokens` (32), `chunks` (15) |
-| `expect_hit` | R3's exact Maru hit in tokens, if it should be checked |
-| `known_issue` | issue URL; a failure is reported as KNOWN |
 | `expect_corrupt_detected` | `<kv\|state>:<mode>` → checks that must catch it (`bytes`, `output`) |
 | `vllm_args` | appended to `vllm serve` |
 | `kv_extra` | merged into `kv_connector_extra_config` |

@@ -51,7 +51,7 @@ class Diff:
 
 @dataclass
 class Verdict:
-    status: Literal["PASS", "FAIL", "KNOWN", "SETUP"]
+    status: Literal["PASS", "FAIL", "SETUP"]
     load_proof: bool | None = None
     kv_bytes: bool | None = None
     output: bool | None = None
@@ -104,8 +104,6 @@ def load_proof(case: Case, runs: list[PromptRun]) -> tuple[bool, list[str]]:
             reasons.append(
                 f"{p}: R3 transferred {r3.transferred} tokens but hit {r3.maru} in Maru"
             )
-        if case.expect_hit is not None and r3.maru != case.expect_hit:
-            reasons.append(f"{p}: R3 hit {r3.maru} tokens, expected {case.expect_hit}")
     if not runs:
         reasons.append("no prompt ran")
     return not reasons, reasons
@@ -218,11 +216,4 @@ def judge(
         return Verdict("PASS" if ok else "FAIL", proof, kv_ok, output, info, reasons)
 
     passed = proof and kv_ok and output is not False
-    status: Literal["PASS", "FAIL", "KNOWN", "SETUP"] = "PASS" if passed else "FAIL"
-    if case.known_issue:
-        if passed:
-            reasons.append(f"known_issue resolved: {case.known_issue}")
-        else:
-            status = "KNOWN"
-            reasons.append(f"known issue: {case.known_issue}")
-    return Verdict(status, proof, kv_ok, output, None, reasons)
+    return Verdict("PASS" if passed else "FAIL", proof, kv_ok, output, None, reasons)

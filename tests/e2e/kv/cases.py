@@ -69,15 +69,11 @@ _SCALAR_FIELDS = (
     "store",
     "tp",
     "batch_invariant",
-    "expect_hit",
-    "known_issue",
 )
 _META_FIELDS = ("extends", "matrix", "cells")
 # what a matrix cell override may change
 _CELL_FIELDS = (
     "batch_invariant",
-    "expect_hit",
-    "known_issue",
     *_LIST_FIELDS,
     *_DICT_FIELDS,
 )
@@ -102,8 +98,6 @@ class Case:
     store: str
     tp: int = 1
     batch_invariant: bool = False
-    expect_hit: int | None = None
-    known_issue: str | None = None
     expect_corrupt_detected: dict[str, tuple[str, ...]] = field(default_factory=dict)
     probe: Probe = field(default_factory=Probe)
     vllm_args: tuple[str, ...] = ()
@@ -310,14 +304,6 @@ def _build(entry: dict, source: str) -> Case:
     bi = entry.get("batch_invariant", False)
     if not isinstance(bi, bool):
         raise CaseError(f"case {name!r}: batch_invariant must be true or false")
-    expect_hit = entry.get("expect_hit")
-    if expect_hit is not None and (
-        not isinstance(expect_hit, int) or isinstance(expect_hit, bool)
-    ):
-        raise CaseError(f"case {name!r}: expect_hit must be an integer")
-    known_issue = entry.get("known_issue")
-    if known_issue is not None and not isinstance(known_issue, str):
-        raise CaseError(f"case {name!r}: known_issue must be a string")
 
     vllm_args = _strings(name, "vllm_args", entry.get("vllm_args") or [])
     for arg in vllm_args:
@@ -368,8 +354,6 @@ def _build(entry: dict, source: str) -> Case:
         store=store,
         tp=tp,
         batch_invariant=bi,
-        expect_hit=expect_hit,
-        known_issue=known_issue,
         expect_corrupt_detected=expect,
         probe=Probe(**probe_raw),
         vllm_args=vllm_args,
@@ -413,7 +397,7 @@ def apply_overrides(case: Case, ov: Overrides) -> Case:
                 raise CaseError(f"--set {key}: {top} is not a mapping field")
             entry[top] = deep_merge(entry.get(top) or {}, {sub: _value(text)})
         elif top in _SCALAR_FIELDS and top != "name":
-            entry[top] = _value(text) if top not in ("model", "known_issue") else text
+            entry[top] = _value(text) if top != "model" else text
         else:
             raise CaseError(f"--set {key}: not a field --set can change")
     entry["vllm_args"] += list(ov.vllm_args)
