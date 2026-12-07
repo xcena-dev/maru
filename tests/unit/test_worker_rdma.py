@@ -2003,51 +2003,6 @@ def test_remote_stage_frames_and_release_on_a_new_connection(env):
 
 @pytest.mark.parametrize("env", [{"staged": True}], indirect=True)
 @pytest.mark.parametrize(
-    "change",
-    [
-        "negative",
-        "too_high",
-        "unaligned",
-        "duplicate_lease",
-        "duplicate_offset",
-        "lost_ready",
-        "wrong_op",
-    ],
-)
-def test_remote_stage_discards_invalid_whole_reply(env, change):
-    from types import SimpleNamespace
-
-    from maru_common.node_protocol import RemoteStageRequest
-    from maru_handler.client.storage_conn import _check_answer
-
-    attach = SimpleNamespace(peers=[env.peer], page_size=PAGE)
-    items = [
-        peer_wire.StageAnswer(peer_wire.StageEnd.READY, 1, 0),
-        peer_wire.StageAnswer(peer_wire.StageEnd.READY, 2, PAGE),
-    ]
-    req = RemoteStageRequest(
-        3, [peer_wire.StageItem(None, env.outcome().location)] * 2, 7, 1000
-    )
-    response = RemoteStageResponse(Status.OK, op=req.seq, items=items)
-    if change == "lost_ready":
-        response.known = False
-    elif change == "wrong_op":
-        response.op += 1
-    elif change == "duplicate_lease":
-        items[1].lease = 1
-    else:
-        items[1].offset = {
-            "negative": -PAGE,
-            "too_high": 2 * PAGE,
-            "unaligned": 1,
-            "duplicate_offset": 0,
-        }[change]
-    with pytest.raises(ValueError):
-        _check_answer(req, response, NodeMessageType.REMOTE_STAGE, attach)
-
-
-@pytest.mark.parametrize("env", [{"staged": True}], indirect=True)
-@pytest.mark.parametrize(
     "fault", ["lost_answer", "refused_session", "not_posted", "read_error"]
 )
 def test_stage_miss_returns_only_resources_with_evidence(env, monkeypatch, fault):

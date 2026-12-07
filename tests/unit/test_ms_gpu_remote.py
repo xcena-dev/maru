@@ -73,12 +73,20 @@ from tests.unit.ssd_harness import pool_file as pool_file
 
 @pytest.fixture
 def pair(monkeypatch, request):
+    yield from _gpu_memory_pair(monkeypatch, request, getattr(request, "param", "dram"))
+
+
+@pytest.fixture
+def ssd_pair(monkeypatch, request):
+    yield from _gpu_memory_pair(monkeypatch, request, "ssd")
+
+
+def _gpu_memory_pair(monkeypatch, request, profile):
     reset_fake_agents()
     directory = short_tmpdir()
     catalog = MetadataServer()
     key = f"{directory}/maru.key"
     write_key(key)
-    profile = getattr(request, "param", "dram")
     store_batches = profile == "store_batches"
     if store_batches:
         # Scale the 32 MiB page workload to the test pool.

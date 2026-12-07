@@ -14,6 +14,7 @@ import pytest
 
 from maru_common.node_protocol import (
     NodeMessageType,
+    RemoteStageResponse,
     StageEnd,
     StageItem,
     StageRequest,
@@ -36,6 +37,7 @@ from tests.unit.ssd_harness import PAGE, end_runs, next_run, pause_call, reattac
 from tests.unit.ssd_harness import attached as attached
 from tests.unit.ssd_harness import pool_file as pool_file
 from tests.unit.ssd_harness import service_ops as service_ops
+from tests.unit.test_ms_gpu_remote import ssd_pair as ssd_pair
 
 
 @pytest.mark.parametrize(
@@ -355,50 +357,85 @@ def test_read_error_ends_page_and_preserves_source(attached, monkeypatch):
     assert a.node.pools.bytes_in(PageState.READY) == PAGE
 
 
-@pytest.mark.parametrize("change", ["op", "contradiction"])
-def test_invalid_stage_answer(change):
-    from maru_common.node_protocol import SsdOp, StageAnswer
-    from maru_handler.client.storage_conn import _check_answer
+@pytest.mark.parametrize(
+    "remote, change",
+    [
+        (remote, change)
+        for remote in (False, True)
+        for change in ("header", "op", "contradiction")
+    ]
+    + [
+        (True, change)
+        for change in (
+            "negative",
+            "too_high",
+            "unaligned",
+            "duplicate_lease",
+            "duplicate_offset",
+            "lost_ready",
+        )
+    ],
+)
+def test_invalid_answer_retires_only_original(request, monkeypatch, remote, change):
+    if remote:
+        pair = request.getfixturevalue("ssd_pair")
+        writer = pair.client()
+        keys = ["first", "second"]
+        handles = [writer.alloc(1) for _ in keys]
+        assert all(writer.batch_store(keys, handles))
+        client = pair.client(load_only=True)
+        conn = client._storage
+        endpoint = pair.gpu.manager.workers.endpoint(client.identity.incarnation)
+        page = client.attach_info.page_size
+        capacity = client.retrieve_capacity()
+        pins = pair.catalog.server.ms_service.pins
+        unpinned = threading.Event()
+        client.server_conn.on_unpinned.append(lambda: not len(pins) and unpinned.set())
+    else:
+        a = request.getfixturevalue("attached")
+        a.store()
+        client, conn, endpoint, keys = a.client, a.conn, a.endpoint, ["k"]
 
-    op = SsdOp("run", "worker", "staging", 1)
-    request = StageRequest(op, [Mock(spec=StageItem)], 100)
-    response = StageResponse(Status.BUSY, op, items=[StageAnswer(StageEnd.DONE)])
-    if change == "op":
-        response.op = replace(op, staging_id="retired")
-        response.status = Status.OK
-    reason = "mismatched" if change == "op" else "contradictory"
-    with pytest.raises(ValueError, match=reason):
-        _check_answer(request, response, NodeMessageType.STAGE)
+    post = endpoint.post_response
 
+    def corrupt(header, reply):
+        if isinstance(reply, (StageResponse, RemoteStageResponse)):
+            if change == "header":
+                header = replace(header, sequence=header.sequence + 10000)
+            elif change == "op":
+                reply.op = (
+                    reply.op + 1 if remote else replace(reply.op, staging_id="retired")
+                )
+            elif change == "contradiction":
+                reply.status = Status.BUSY
+            elif change == "lost_ready":
+                reply.known = False
+            elif change == "duplicate_lease":
+                reply.items[1].lease = reply.items[0].lease
+            else:
+                reply.items[1].offset = {
+                    "negative": -page,
+                    "too_high": client.attach_info.remote_stage.staging.capacity,
+                    "unaligned": 1,
+                    "duplicate_offset": reply.items[0].offset,
+                }[change]
+        post(header, reply)
 
-def test_invalid_answer_retires_only_original(attached, monkeypatch):
-    a = attached
-    a.store()
-
-    def reject_once(change):
-        post = a.endpoint.post_response
-
-        def corrupt(header, reply):
-            if isinstance(reply, StageResponse):
-                if change == "header":
-                    header = replace(header, sequence=header.sequence + 10000)
-                elif change == "op":
-                    reply.op = replace(reply.op, staging_id="retired")
-                else:
-                    reply.status = Status.BUSY
-            post(header, reply)
-
-        with monkeypatch.context() as m:
-            m.setattr(a.endpoint, "post_response", corrupt)
-            assert a.read().result() == [None]
-            assert a.conn.closed
+    monkeypatch.setattr(endpoint, "post_response", corrupt)
+    assert client.batch_retrieve(keys, offthread=remote) == [None] * len(keys)
+    assert conn.closed
+    if remote:
+        assert unpinned.wait(3) and client.retrieve_capacity() == capacity
+        client.close()
+        assert (
+            pair.memory.staging_regions.stats()["read_held_bytes"]["gpu"]
+            == len(keys) * page
+        )
+    else:
         reattached(a, a.reader)
         (lease,) = a.read().result()
         assert bytes(lease.view) == b"hello"
         lease.release()
-
-    for change in ("op", "contradiction", "header"):
-        reject_once(change)
 
 
 @pytest.mark.parametrize(

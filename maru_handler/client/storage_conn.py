@@ -366,7 +366,9 @@ class StorageConn:
                     logger.warning(
                         "response to an unknown request (seq %d)", header.sequence
                     )
-                    if self.attach_response and self.attach_response.ssd:
+                    attach = self.attach_response
+                    if attach and (attach.ssd or attach.remote_stage):
+                        reason = f"unknown SSD response sequence {header.sequence}"
                         break
                     continue
                 code, future = entry
@@ -446,7 +448,7 @@ def _check_answer(request, response, code, attach=None):
         ):
             raise ValueError("invalid remote STAGE reply")
         ready = [i for i in response.items if i.end == peer.StageEnd.READY]
-        stage = next((p.stage for p in attach.peers if p.stage), None)
+        stage = attach.remote_stage
         if (
             not stage
             or len({i.lease for i in ready}) != len(ready)
