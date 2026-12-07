@@ -64,10 +64,12 @@ def analyze(witness_dir: Path) -> dict:
     ranks = sorted({r["rank"] for r in recs if r["ev"] == "register"})
     groups: list[dict] = []
     layers = 0
+    chunk_tokens = None
     for r in recs:
         if r["ev"] == "register" and r["rank"] == ranks[0]:
             groups = [{"group": g["group"], "kind": g["kind"]} for g in r["groups"]]
             layers = sum(len(g["layers"]) for g in r["groups"])
+            chunk_tokens = r.get("chunk_tokens")
             kinds = ",".join(f"{g['group']}:{g['kind']}" for g in groups)
             lines.append(
                 f"registered: ranks={ranks} groups={kinds} layers={layers} "
@@ -261,6 +263,7 @@ def analyze(witness_dir: Path) -> dict:
         "ranks_with_load": sorted(seen_load),
         "groups": groups,
         "layers": layers,
+        "chunk_tokens": chunk_tokens,
         "equal": total["equal"],
         "equal_other": total["equal_other"],
         "differ": total["differ"],

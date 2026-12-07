@@ -60,6 +60,7 @@ def test_analyze_pass(tmp_path):
     res = analyze(_write(tmp_path, _basic()))
     assert res["ok"], res["reasons"]
     assert res["equal"] == 2
+    assert res["chunk_tokens"] == 256
     assert res["differ"] == 0
     assert res["bytes_compared"] == 200
 

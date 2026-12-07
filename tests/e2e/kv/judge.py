@@ -81,8 +81,14 @@ def compare(ref: Output, got: Output) -> Diff:
     return Diff(exact, first, lp_diff, sets_equal)
 
 
-def load_proof(case: Case, runs: list[PromptRun]) -> tuple[bool, list[str]]:
-    """R3 must load from Maru alone, and only R3 may load from Maru."""
+def load_proof(
+    case: Case, runs: list[PromptRun], chunk_tokens: int | None
+) -> tuple[bool, list[str]]:
+    """R3 must load from Maru alone, and only R3 may load from Maru.
+
+    R3 must also take every whole chunk before the prompt's last token: a load
+    of the first chunk alone would still pass the byte and output checks.
+    """
     reasons: list[str] = []
     for i, run in enumerate(runs):
         r1, r2, r3 = run.hits["R1"], run.hits["R2"], run.hits["R3"]
@@ -100,10 +106,13 @@ def load_proof(case: Case, runs: list[PromptRun]) -> tuple[bool, list[str]]:
             )
         if r3.maru <= 0:
             reasons.append(f"{p}: R3 hit nothing in Maru")
-        if case.min_hit is not None and r3.maru < case.min_hit:
-            reasons.append(
-                f"{p}: R3 hit {r3.maru} tokens in Maru, expected at least {case.min_hit}"
-            )
+        if chunk_tokens:
+            whole = (run.prompt_tokens - 1) // chunk_tokens * chunk_tokens
+            if r3.maru != whole:
+                reasons.append(
+                    f"{p}: R3 hit {r3.maru} tokens in Maru, expected {whole}: every "
+                    f"whole {chunk_tokens}-token chunk before the prompt's last token"
+                )
         if r3.transferred != r3.maru:
             reasons.append(
                 f"{p}: R3 transferred {r3.transferred} tokens but hit {r3.maru} in Maru"
@@ -161,7 +170,7 @@ def judge(
         missing = "probe results" if runs is None else "witness analysis"
         return Verdict("SETUP", reasons=[f"no {missing}"])
 
-    proof, proof_reasons = load_proof(case, runs)
+    proof, proof_reasons = load_proof(case, runs, kv.get("chunk_tokens"))
     output, output_reasons = output_check(case, runs)
     kv_ok = bool(kv.get("ok"))
     reasons = proof_reasons + output_reasons

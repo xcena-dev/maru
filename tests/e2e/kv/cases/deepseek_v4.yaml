@@ -13,7 +13,6 @@ cases:
     store: dram
     tp: 4
     batch_invariant: false
-    min_hit: 3840
     vllm_args: ["--max-model-len", "16384", "--gpu-memory-utilization", "0.93",
                 "--max-num-seqs", "4"]
     kv_extra: {maru_async_load: true}

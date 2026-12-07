@@ -16,7 +16,7 @@ from tests.e2e.kv.judge import (
 
 CASE = Case(name="c", model="m", store="dram")
 BI = dataclasses.replace(CASE, batch_invariant=True)
-KV_OK = {"ok": True, "reasons": []}
+KV_OK = {"ok": True, "reasons": [], "chunk_tokens": 256}
 
 
 def _out(tokens=("a", "b", "c"), lps=(-0.1, -0.2, -0.3), top=None) -> Output:
@@ -86,19 +86,19 @@ def test_judge_miss_with_equal_outputs_fails():
 
 
 def test_load_proof_r3_local_hit_fails():
-    ok, reasons = load_proof(CASE, [_run(hits=_hits(local=16))])
+    ok, reasons = load_proof(CASE, [_run(hits=_hits(local=16))], KV_OK["chunk_tokens"])
     assert not ok
     assert any("R3" in r and "local" in r for r in reasons)
 
 
-def test_judge_min_hit_fails_a_partial_load():
-    # A load of the first chunk alone still has equal bytes and outputs.
-    case = dataclasses.replace(CASE, min_hit=3840)
+def test_judge_partial_load_fails():
+    # A load of the first chunk alone still has equal bytes and outputs;
+    # R3 must take every whole chunk before the prompt's last token.
     partial = _run(hits=_hits(maru=256, transferred=256))
-    v = judge(case, [partial], KV_OK, None, None)
+    v = judge(CASE, [partial], KV_OK, None, None)
     assert v.status == "FAIL"
-    assert any("at least 3840" in r for r in v.reasons)
-    assert judge(case, [_run()], KV_OK, None, None).status == "PASS"
+    assert any("expected 3840" in r for r in v.reasons)
+    assert judge(CASE, [_run()], KV_OK, None, None).status == "PASS"
 
 
 def _corrupt_case(expect):

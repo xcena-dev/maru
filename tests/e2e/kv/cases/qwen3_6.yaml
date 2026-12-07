@@ -8,7 +8,6 @@ cases:
     model: Qwen/Qwen3.6-35B-A3B-FP8
     store: dram
     batch_invariant: false
-    min_hit: 3168
     vllm_args: ["--max-model-len", "8192", "--gpu-memory-utilization", "0.85", "--max-num-seqs", "4", "--gdn-prefill-backend", "triton"]
     kv_extra: {maru_async_load: true}
     matrix: {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1, 2]}
