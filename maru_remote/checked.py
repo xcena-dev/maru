@@ -16,6 +16,8 @@ class UncheckedTransportError(RuntimeError):
 
 def require_checked_transport(environ: MutableMapping[str, str]) -> str:
     """Validate the transport and disable registration caching before NIXL starts."""
+    if environ.setdefault("UCX_IB_PCI_RELAXED_ORDERING", "no").strip().lower() != "no":
+        raise UncheckedTransportError("UCX PCI relaxed ordering must be off")
     cache = environ.get("UCX_RCACHE_ENABLE", "").strip().lower()
     if not cache:
         environ["UCX_RCACHE_ENABLE"] = "n"

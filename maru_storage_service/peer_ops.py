@@ -104,6 +104,7 @@ class PeerOps:
         check_memory: Callable[[], bool] = lambda: True,
     ):
         self.manager, self.registrations = manager, registrations
+        self.write_staging = None
         self.pools = manager.pools
         self.page_size = self.pools.page_size
         self.reserve_ttl_s = reserve_ttl_s
@@ -140,7 +141,9 @@ class PeerOps:
         with self._lock:
             self._stop.set()
             for domain, entry in self._domains.items():
-                if entry.state == "preparing":
+                if entry.state == "preparing" or (
+                    self.write_staging and entry.state == "open"
+                ):
                     self._fence(domain, entry)
             jobs = self._setup_jobs.copy()
         self._setup.shutdown(wait=False)
@@ -444,32 +447,46 @@ class PeerOps:
                     if item.end == TransferEnd.UNKNOWN
                     and self._owns(entry, item.location)
                 }
-                for i, item in enumerate(request.items):
-                    if not self._owns(entry, item.location):
-                        continue
-                    if item.end == TransferEnd.UNKNOWN:
-                        outcomes[i] = ItemOutcome(ItemResult.OK)
-                    elif (
-                        item.end == TransferEnd.DONE
-                        and _page_key(item.location) not in uncertain
-                    ):
-                        ref, location, _ = self.pools.write_done(
-                            origin, item.location, item.key, item.logical_bytes
-                        )
-                        if ref is not None and location is not None:
-                            del entry.credits[_page_key(item.location)]
-                            outcomes[i] = None
-                            pages[i] = (
-                                ref,
-                                CommitItem(item.key, location, item.logical_bytes),
+                if self.write_staging is not None:
+                    answer = self.write_staging.persist(
+                        self.manager,
+                        origin,
+                        entry,
+                        request.items,
+                        outcomes,
+                        self._owns,
+                        done,
+                    )
+                else:
+                    answer = None
+                    for i, item in enumerate(request.items):
+                        if not self._owns(entry, item.location):
+                            continue
+                        if item.end == TransferEnd.UNKNOWN:
+                            outcomes[i] = ItemOutcome(ItemResult.OK)
+                        elif (
+                            item.end == TransferEnd.DONE
+                            and _page_key(item.location) not in uncertain
+                        ):
+                            ref, location, _ = self.pools.write_done(
+                                origin, item.location, item.key, item.logical_bytes
                             )
+                            if ref is not None and location is not None:
+                                del entry.credits[_page_key(item.location)]
+                                outcomes[i] = None
+                                pages[i] = (
+                                    ref,
+                                    CommitItem(item.key, location, item.logical_bytes),
+                                )
                 # Accepted PENDING pages belong to their COMMIT tickets.
                 if uncertain:
                     self._fence(domain, entry)
-                answer = None
-        if answer is not None:
+        if answer == "uncertain":
+            self.manager.end_run("SSD write submission uncertain")
+            done(None)
+        elif answer is not None:
             done(answer)
-        else:
+        elif self.write_staging is None:
             self.manager.commit_written(
                 outcomes,
                 pages,
@@ -602,9 +619,8 @@ class PeerOps:
         done(RemoteHintResponse(Status.REJECTED, error="hint action unsupported"))
 
     def peer_received(self, origin: str) -> None:
-        with self._lock:
-            if origin not in self._retired and not self._stop.is_set():
-                self._last_received[origin] = self._clock()
+        if origin not in self._retired and not self._stop.is_set():
+            self._last_received[origin] = self._clock()
 
     def peer_lost(self, origin: str) -> None:
         with self._lock:

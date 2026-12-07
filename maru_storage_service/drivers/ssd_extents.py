@@ -44,9 +44,17 @@ class Extent:
 class ExtentBatch:
     """One submission and its item results in request order."""
 
-    def __init__(self, items: tuple[Extent, ...], buffer: ExtentBuffer, *, write: bool):
+    def __init__(
+        self,
+        items: tuple[Extent, ...],
+        buffer: ExtentBuffer,
+        *,
+        write: bool,
+        zero_tail: bool = False,
+    ):
         self.items = items
         self.buffer = buffer
+        self.zero_tail = zero_tail
         self.write = write
         self.refs: list[PageRef] = []
         self.results: list[Result | None] = [None] * len(items)
@@ -151,7 +159,7 @@ class SsdExtents:
         """Publish the acquired batch. Each job calls done outside io_lock."""
         jobs = collections.deque(
             Job(
-                partial(self._io, batch.buffer, item, batch.write, deadline),
+                partial(self._io, batch, item, deadline),
                 partial(self.finish, batch, i, done),
             )
             for i, item in enumerate(batch.items)
@@ -161,11 +169,14 @@ class SsdExtents:
         ):
             raise RuntimeError("SSD executor closed during admission")
 
-    def _io(self, buffer, item, write, deadline):
+    def _io(self, batch, item, deadline):
+        buffer, write = batch.buffer, batch.write
         if not write and deadline is not None and time.monotonic() >= deadline:
             raise ReadExpiredError("SSD read expired")
         n = round_up(item.logical_bytes, self.file.alignment.offset)
         with buffer.view(item.staging_offset, n) as view:
+            if batch.zero_tail and n > item.logical_bytes:
+                view[item.logical_bytes :] = bytes(n - item.logical_bytes)
             transfer(
                 self.file.fd,
                 self.file.header_size + item.location.offset,

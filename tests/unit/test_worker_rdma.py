@@ -1748,6 +1748,7 @@ def test_post_and_notifications_under_real_thread_contention(env):
 @pytest.mark.parametrize(
     "settings",
     [
+        {"UCX_IB_PCI_RELAXED_ORDERING": "yes"},
         {"UCX_TLS": "tcp"},
         {"UCX_TLS": "all"},
         {"UCX_TLS": "rc,tcp"},
@@ -1771,7 +1772,13 @@ def test_checked_settings_precede_agent_creation(env, monkeypatch):
     def native(name, **kwargs):
         import os
 
-        observed.append((os.environ["UCX_TLS"], os.environ["UCX_RCACHE_ENABLE"]))
+        observed.append(
+            (
+                os.environ["UCX_TLS"],
+                os.environ["UCX_RCACHE_ENABLE"],
+                os.environ["UCX_IB_PCI_RELAXED_ORDERING"],
+            )
+        )
         return FakeNixlAgent(name)
 
     monkeypatch.setenv("UCX_TLS", "")
@@ -1779,7 +1786,7 @@ def test_checked_settings_precede_agent_creation(env, monkeypatch):
     monkeypatch.setattr(maru_remote.native_agent, "NativeNixlAgent", native)
     transport = _transport(env.reader.config, uuid.uuid4().hex)
     try:
-        assert observed == [("rc,dc,cuda_copy", "n")]
+        assert observed == [("rc,dc,cuda_copy", "n", "no")]
     finally:
         transport.close()
 

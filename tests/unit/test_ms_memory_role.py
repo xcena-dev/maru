@@ -16,6 +16,9 @@ from maru_common.remote_protocol import (
     HelloRequest,
     RemoteWriteDoneRequest,
     ReserveRequest,
+    StageEnd,
+    StageItem,
+    StageRequest,
     TransferEnd,
     Written,
     peer_origin,
@@ -27,6 +30,7 @@ from maru_common.serializer import op_digest
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     Key,
     OpRef,
@@ -35,12 +39,13 @@ from maru_common.storage_types import (
 )
 from maru_remote.auth import load_key, write_key
 from maru_remote.transport import TransferState
-from maru_storage_service.config import RemoteServerConfig
+from maru_storage_service.config import RemoteServerConfig, parse_node_config
 from maru_storage_service.remote_client import RemoteConnection
 from maru_storage_service.service import StorageService
 from tests.unit.ms_fake_server import FakeMaruServer
 from tests.unit.ms_node_helpers import (
     PAGE,
+    MetadataServer,
     free_port,
     node_config,
     remove_tree,
@@ -48,6 +53,7 @@ from tests.unit.ms_node_helpers import (
 )
 from tests.unit.remote_fakes import reset_fake_agents
 from tests.unit.remote_transport_fakes import FakeTransport, mapped
+from tests.unit.ssd_harness import pool_file as pool_file
 
 A = peer_origin("gpu-a", "run-a")
 DOMAIN = WriteDomain("gpu-a", "run-a", "instance", 1)
@@ -69,13 +75,15 @@ def call(fn, origin, req):
 
 
 class MemoryEnv:
-    def __init__(self):
+    def __init__(self, ssd_directory=None):
         self.directory = short_tmpdir()
-        self.fake = FakeMaruServer()
+        self.fake = MetadataServer() if ssd_directory else FakeMaruServer()
         self.key_path = f"{self.directory}/maru.key"
         write_key(self.key_path)
         config = node_config(
-            self.fake.url, f"{self.directory}/unused.sock", role="memory"
+            self.fake.address if ssd_directory else self.fake.url,
+            f"{self.directory}/unused.sock",
+            role="memory",
         )
         self.config = dataclasses.replace(
             config,
@@ -83,6 +91,31 @@ class MemoryEnv:
                 f"127.0.0.1:{free_port()}", self.key_path, 2 * PAGE, 8 * PAGE
             ),
         )
+        if ssd_directory:
+            self.config = parse_node_config(
+                {
+                    "node_id": "memory",
+                    "page_size": PAGE,
+                    "state_dir": self.directory,
+                    "server": self.fake.address,
+                    "tiers": [
+                        {
+                            "store": "ssd",
+                            "size": 16 * PAGE,
+                            "path": str(ssd_directory),
+                            "read_staging_size": 2 * PAGE,
+                            "peer_read_max_bytes": PAGE,
+                            "write_staging_size": 4 * PAGE,
+                        }
+                    ],
+                    "remote_server": {
+                        "listen": self.config.remote_server.listen,
+                        "key_file": self.key_path,
+                        "peer_quarantine_max": PAGE,
+                    },
+                },
+                role="memory",
+            )
         self.nodes, self.clients = [], []
         self.seq = 0
         self.node = self.start()
@@ -142,6 +175,8 @@ class MemoryEnv:
             1,
             [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY],
         )
+        if self.config.top.store == "ssd":
+            req.capabilities.append(SSD_REMOTE_CAPABILITY)
         req = dataclasses.replace(req, **changes)
         conn, answer = RemoteConnection.open(
             self.parts.server.address, load_key(self.key_path), req, 3
@@ -165,9 +200,15 @@ class MemoryEnv:
 
 
 @pytest.fixture
-def memory():
+def memory(request, monkeypatch):
     reset_fake_agents()
-    env = MemoryEnv()
+    root = None
+    if getattr(request, "param", "") == "ssd":
+        root = request.getfixturevalue("pool_file")[1]
+        monkeypatch.setattr(
+            "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
+        )
+    env = MemoryEnv(root)
     yield env
     env.close()
     reset_fake_agents()
@@ -189,7 +230,8 @@ def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
     assert not conn.closed
 
 
-def test_workers_write_and_read_directly_through_separate_registrations(memory):
+@pytest.mark.parametrize("memory", ["dram", "ssd"], indirect=True)
+def test_workers_write_and_read_through_separate_registrations(memory):
     conn, hello = memory.connect()
     gpu = FakeTransport("worker")
     source, addr = mapped(PAGE, 7)
@@ -224,12 +266,34 @@ def test_workers_write_and_read_directly_through_separate_registrations(memory):
         ),
     )
     assert result.items[0].result == "ADDED"
-    reader = gpu.add_peer(hello.pools[0].metadata)
+    if hello.stage:
+        assert hello.pools == []
+        read_pool = hello.stage.staging
+        assert read_pool.pool_id != pool.pool_id == credit.pool_id
+        req = StageRequest(
+            1,
+            "worker",
+            hello.stage.ssd_registration,
+            [
+                StageItem(
+                    Key("ns", "data"),
+                    memory.fake.server.ms_service.catalog.locations(Key("ns", "data"))[
+                        0
+                    ].location,
+                )
+            ],
+            1000,
+        )
+        ready = conn.call(Code.STAGE, req, 3)
+        assert ready.items[0].end == StageEnd.READY
+        offset = ready.items[0].offset
+    else:
+        read_pool = hello.pools[0]
+        offset = credit.offset
+    reader = gpu.add_peer(read_pool.metadata)
     source[:] = bytes(PAGE)
     assert (
-        gpu.post(
-            "READ", reader, [(addr, hello.pools[0].base + credit.offset, PAGE)]
-        ).poll_state()
+        gpu.post("READ", reader, [(addr, read_pool.base + offset, PAGE)]).poll_state()
         == TransferState.DONE
     )
     assert source[:] == bytes([7]) * PAGE
@@ -505,3 +569,35 @@ def test_add_failure_after_native_install_ends_the_run(memory, monkeypatch):
         assert call(memory.ops.agents, A, request).status == Status.REJECTED
         assert memory.node.wait_finished(5) and memory.node.new_run
         assert not agent.regs
+
+
+@pytest.mark.parametrize("memory", ["ssd"], indirect=True)
+def test_ssd_peer_control_preserves_reader_progress_and_cleanup_order(
+    memory, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from maru_common.remote_protocol import HelloRefusal, PingRequest
+    from tests.unit.ssd_harness import pause_call
+
+    conn, hello = memory.connect()
+    entered, resume = pause_call(monkeypatch, memory.parts, "agents")
+    with ThreadPoolExecutor() as threads:
+        adding = threads.submit(conn.call, Code.AGENTS, AgentsRequest(), 3)
+        try:
+            assert entered.wait(2)
+            assert conn.call(Code.PING, PingRequest(), 2).status == Status.OK
+            refused = conn.call(
+                Code.STAGE, StageRequest(1, "w", hello.stage.ssd_registration, [], 1), 2
+            )
+            assert refused.status == Status.REJECTED
+            conn.close()
+            _, blocked = memory.connect(node_epoch="next")
+            assert (blocked.status, blocked.refusal) == (
+                Status.BUSY,
+                HelloRefusal.NOT_READY,
+            )
+        finally:
+            resume.set()
+        with pytest.raises(ConnectionError):
+            adding.result(3)

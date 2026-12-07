@@ -54,6 +54,11 @@ class Node:
             from .gpu.ssd_staging import StagingLedger
 
             self.staging_ledger = StagingLedger()
+        self.staging_regions = None
+        if config.role == "memory" and config.top.store == "ssd":
+            from .memory.ssd_remote import StagingRegions
+
+            self.staging_regions = StagingRegions(config)
         self.service: NodeRun | None = None
         self.runs = 0
         # Why the last run ended on its own
@@ -84,6 +89,8 @@ class Node:
                 if self.ssd_file.close():
                     if self.staging_ledger is not None:
                         self.staging_ledger.close()
+                    if self.staging_regions is not None:
+                        self.staging_regions.close()
                     self._ownership.close()
 
     def _run(self) -> bool:
@@ -95,6 +102,7 @@ class Node:
             service._ownership = self._ownership
             service._owns_ownership = False
             service.ssd_file = self.ssd_file
+            service.staging_regions = self.staging_regions
             service.staging_ledger = self.staging_ledger
             service.later_run = self.runs > 0
             self.service = service
