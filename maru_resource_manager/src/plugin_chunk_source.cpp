@@ -24,12 +24,12 @@ static bool writableByOthers(const struct stat &st) {
     return (st.st_mode & (S_IWGRP | S_IWOTH)) != 0;
 }
 
-static std::string providerPath(const std::string &root, std::string_view path) {
+static std::string pluginPath(const std::string &root, std::string_view path) {
     if (path.empty()) return root;
     return root + (root.back() == '/' ? "" : "/") + std::string(path);
 }
 
-static int openProviderDirectory(const std::string &root, std::string_view path) {
+static int openPluginDirectory(const std::string &root, std::string_view path) {
     constexpr auto endOfPath = std::string_view::npos;
     constexpr int directoryFlags = O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     size_t begin = 0;
@@ -43,8 +43,8 @@ static int openProviderDirectory(const std::string &root, std::string_view path)
         if (::fstat(directory.get(), &st) != 0) return -errno;
         const bool writable = writableByOthers(st);
         if (!trustedOwner(st) || (writable && (leaf || !(st.st_mode & S_ISVTX)))) {
-            logf(LogLevel::Error, "unsafe chunk provider directory owner or mode: %s",
-                 providerPath(root, path.substr(0, end)).c_str());
+            logf(LogLevel::Error, "unsafe allocator plugin directory owner or mode: %s",
+                 pluginPath(root, path.substr(0, end)).c_str());
             return -EACCES;
         }
         if (leaf) return directory.release();
@@ -64,7 +64,7 @@ static int openProviderDirectory(const std::string &root, std::string_view path)
     }
 }
 
-static int providerFiles(DIR *directory, std::vector<std::string> &files) {
+static int pluginFiles(DIR *directory, std::vector<std::string> &files) {
     constexpr std::string_view suffix = ".so";
     for (;;) {
         errno = 0;
@@ -82,20 +82,20 @@ int PluginChunkSource::select(const std::string &root, std::string_view relative
     out.reset();
     if (name == "none") return 0;
     if (name.find_first_of("/\r\n") != std::string::npos) {
-        logf(LogLevel::Error, "--chunk-provider needs a name without a path or line breaks");
+        logf(LogLevel::Error, "--allocator-plugin needs a name without a path or line breaks");
         return -EINVAL;
     }
     if (root.empty() || root.front() != '/' || relativeDirectory.empty() ||
         relativeDirectory.front() == '/') {
-        logf(LogLevel::Error, "invalid chunk provider root or relative directory");
+        logf(LogLevel::Error, "invalid allocator plugin root or relative directory");
         return -EINVAL;
     }
 
-    const std::string directory = providerPath(root, relativeDirectory);
-    const int directoryResult = openProviderDirectory(root, relativeDirectory);
+    const std::string directory = pluginPath(root, relativeDirectory);
+    const int directoryResult = openPluginDirectory(root, relativeDirectory);
     if (directoryResult < 0) {
         if (directoryResult == -ENOENT && name.empty()) return 0;
-        logf(LogLevel::Error, "cannot open chunk provider directory %s: %s",
+        logf(LogLevel::Error, "cannot open allocator plugin directory %s: %s",
              directory.c_str(), std::strerror(-directoryResult));
         return directoryResult;
     }
@@ -105,16 +105,16 @@ int PluginChunkSource::select(const std::string &root, std::string_view relative
     std::unique_ptr<DIR, decltype(closeDirectory)> entries(::fdopendir(fd.get()), closeDirectory);
     if (!entries) {
         const int error = errno;
-        logf(LogLevel::Error, "cannot read chunk provider directory %s: %s",
+        logf(LogLevel::Error, "cannot read allocator plugin directory %s: %s",
              directory.c_str(), std::strerror(error));
         return -error;
     }
     const int directoryFd = fd.release();
     std::vector<std::string> files;
     if (name.empty()) {
-        const int rc = providerFiles(entries.get(), files);
+        const int rc = pluginFiles(entries.get(), files);
         if (rc != 0) {
-            logf(LogLevel::Error, "cannot read chunk provider directory %s: %s",
+            logf(LogLevel::Error, "cannot read allocator plugin directory %s: %s",
                  directory.c_str(), std::strerror(-rc));
             return rc;
         }
@@ -131,13 +131,13 @@ int PluginChunkSource::select(const std::string &root, std::string_view relative
         if (!plugin) return -EINVAL;
         const int present = plugin->ops_->probe();
         if (present < 0 || present > 1) {
-            logf(LogLevel::Error, "chunk provider probe failed for %s (status=%d)",
+            logf(LogLevel::Error, "allocator plugin probe failed for %s (status=%d)",
                  plugin->path().c_str(), present);
             return present < 0 ? present : -EINVAL;
         }
         if (present == 0) {
             if (!name.empty()) {
-                logf(LogLevel::Error, "backing allocator is not installed for chunk provider %s",
+                logf(LogLevel::Error, "backing allocator is not installed for allocator plugin %s",
                      plugin->path().c_str());
                 return -ENODEV;
             }
@@ -145,7 +145,7 @@ int PluginChunkSource::select(const std::string &root, std::string_view relative
             continue;
         }
         if (selected) {
-            logf(LogLevel::Error, "multiple chunk providers detected: %s and %s; select a name",
+            logf(LogLevel::Error, "multiple allocator plugins detected: %s and %s; select a name",
                  selected->path().c_str(), plugin->path().c_str());
             return -EEXIST;
         }
@@ -154,12 +154,12 @@ int PluginChunkSource::select(const std::string &root, std::string_view relative
     if (!selected) return 0;
     const int rc = selected->ops_->open(config.c_str(), &selected->context_);
     if (rc != 0) {
-        logf(LogLevel::Error, "chunk provider open failed for %s (status=%d)",
+        logf(LogLevel::Error, "allocator plugin open failed for %s (status=%d)",
              selected->path().c_str(), rc);
         return rc;
     }
     selected->opened_ = true;
-    logf(LogLevel::Info, "using chunk provider %s", selected->path().c_str());
+    logf(LogLevel::Info, "using allocator plugin %s", selected->path().c_str());
     out = std::move(selected);
     return 0;
 }
@@ -168,7 +168,7 @@ std::unique_ptr<PluginChunkSource> PluginChunkSource::load(int directoryFd,
                                                           const std::string &directory,
                                                           const std::string &fileName) {
     if (fileName.find_first_of("\r\n") != std::string::npos) {
-        logf(LogLevel::Error, "chunk provider file name contains a line break");
+        logf(LogLevel::Error, "allocator plugin file name contains a line break");
         return nullptr;
     }
     const std::string path = directory + "/" + fileName;
@@ -177,29 +177,29 @@ std::unique_ptr<PluginChunkSource> PluginChunkSource::load(int directoryFd,
                                  O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK));
     struct stat st{};
     if (!plugin->file_.valid() || ::fstat(plugin->file_.get(), &st) != 0) {
-        logf(LogLevel::Error, "cannot open chunk provider %s: %s",
+        logf(LogLevel::Error, "cannot open allocator plugin %s: %s",
              path.c_str(), std::strerror(errno));
         return nullptr;
     }
     if (!S_ISREG(st.st_mode) || !trustedOwner(st) || writableByOthers(st)) {
-        logf(LogLevel::Error, "unsafe chunk provider file type, owner or mode: %s", path.c_str());
+        logf(LogLevel::Error, "unsafe allocator plugin file type, owner or mode: %s", path.c_str());
         return nullptr;
     }
     const std::string fdPath = "/proc/self/fd/" + std::to_string(plugin->file_.get());
     plugin->library_ = ::dlopen(fdPath.c_str(), RTLD_NOW | RTLD_LOCAL);
     if (!plugin->library_) {
-        logf(LogLevel::Error, "cannot load chunk provider %s: %s", path.c_str(), ::dlerror());
+        logf(LogLevel::Error, "cannot load allocator plugin %s: %s", path.c_str(), ::dlerror());
         return nullptr;
     }
-    const auto entry = reinterpret_cast<decltype(&maru_chunk_provider_v1)>(
-        ::dlsym(plugin->library_, "maru_chunk_provider_v1"));
+    const auto entry = reinterpret_cast<decltype(&maru_allocator_plugin_v1)>(
+        ::dlsym(plugin->library_, "maru_allocator_plugin_v1"));
     const auto *ops = entry ? entry() : nullptr;
-    if (!ops || ops->abi_version != MARU_CHUNK_PROVIDER_ABI_VERSION ||
+    if (!ops || ops->abi_version != MARU_ALLOCATOR_PLUGIN_ABI_VERSION ||
         ops->struct_size < sizeof(*ops) || !ops->open || !ops->close || !ops->allocate ||
         !ops->release || !ops->status || !ops->max_chunks || !ops->probe ||
         std::any_of(std::begin(ops->reserved), std::end(ops->reserved),
                     [](const void *slot) { return slot != nullptr; })) {
-        logf(LogLevel::Error, "invalid chunk provider ABI or operations: %s", path.c_str());
+        logf(LogLevel::Error, "invalid allocator plugin ABI or operations: %s", path.c_str());
         return nullptr;
     }
     plugin->ops_ = ops;
@@ -220,7 +220,7 @@ int PluginChunkSource::allocate(uint64_t size, Chunk &out) {
     if (!fd.valid() || ::fcntl(fd.get(), F_SETFD, FD_CLOEXEC) < 0) {
         fd.reset();
         ops_->release(context_, chunk.id);
-        logf(LogLevel::Error, "chunk provider returned an unusable fd");
+        logf(LogLevel::Error, "allocator plugin returned an unusable fd");
         return -EIO;
     }
     out = Chunk{chunk.id, chunk.size, std::move(fd)};

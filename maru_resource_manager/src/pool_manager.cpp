@@ -1583,7 +1583,7 @@ static std::string ownerProcessInfo(const char *clientId)
 int PoolManager::adminStatus(std::string &out)
 {
     if (chunkSource_)
-        out += "chunk_provider=" + chunkSource_->path() + "\n" + chunkSource_->status();
+        out += "allocator_plugin=" + chunkSource_->path() + "\n" + chunkSource_->status();
     std::lock_guard<std::mutex> lock(mu_);
     std::map<uint32_t, size_t> counts;
     for (const auto &[id, a] : allocations_) ++counts[a.poolId];
@@ -1629,7 +1629,7 @@ int PoolManager::adminAllocations(const std::string &device, std::string &out)
     }
     std::lock_guard<std::mutex> lock(mu_);
     auto deviceOf = [&](uint32_t poolId, uint64_t regionId) -> std::string {
-        if (poolId == kChunkPoolId) return "provider chunk=" + std::to_string(chunks_.at(regionId).id);
+        if (poolId == kChunkPoolId) return "plugin chunk=" + std::to_string(chunks_.at(regionId).id);
         if (const PoolState *pool = findPoolById(poolId)) return pool->devPath;
         for (const auto &[path, u] : unserved_)
             if (u.poolId == poolId)
@@ -1687,13 +1687,13 @@ static std::string unsyncedExclusionNote(const std::string &stateDir, int syncRc
            "' until it succeeds\n";
 }
 
-static constexpr char kProviderManagedDevices[] = "devices are managed by the chunk provider\n";
+static constexpr char kPluginManagedDevices[] = "devices are managed by the allocator plugin\n";
 
 int PoolManager::adminExclude(const std::string &device, std::string &out)
 {
     if (chunkSource_)
     {
-        out = kProviderManagedDevices;
+        out = kPluginManagedDevices;
         return -EOPNOTSUPP;
     }
     std::string name;
@@ -1805,7 +1805,7 @@ int PoolManager::adminInclude(const std::string &device, IncludeMode mode, std::
 {
     if (chunkSource_)
     {
-        out = kProviderManagedDevices;
+        out = kPluginManagedDevices;
         return -EOPNOTSUPP;
     }
     std::string name;
@@ -1981,7 +1981,7 @@ int PoolManager::adminDiscard(const std::string &device, bool confirmed, bool fo
 {
     if (chunkSource_)
     {
-        out = kProviderManagedDevices;
+        out = kPluginManagedDevices;
         return -EOPNOTSUPP;
     }
     std::string name;
@@ -2070,7 +2070,7 @@ int PoolManager::adminWipe(const std::string &device, bool confirmed, std::strin
 {
     if (chunkSource_)
     {
-        out = kProviderManagedDevices;
+        out = kPluginManagedDevices;
         return -EOPNOTSUPP;
     }
     std::string name;

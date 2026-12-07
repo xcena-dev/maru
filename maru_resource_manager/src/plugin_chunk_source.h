@@ -5,7 +5,7 @@
 #include <string_view>
 
 #include "chunk_source.h"
-#include "maru/chunk_provider.h"
+#include "maru/allocator_plugin.h"
 
 namespace maru {
 
@@ -30,7 +30,7 @@ private:
     const std::string path_;
     UniqueFd file_;
     void *library_{nullptr};
-    const maru_chunk_provider_ops *ops_{nullptr};
+    const maru_allocator_plugin_ops *ops_{nullptr};
     void *context_{nullptr};
     bool opened_{false};
     std::mutex mutex_;

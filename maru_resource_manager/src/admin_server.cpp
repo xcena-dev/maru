@@ -58,7 +58,7 @@ int AdminServer::bindSocket() {
     }
     UniqueFd fd(::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0));
     if (!fd.valid()) return -errno;
-    // INTENTIONAL: bind before loading providers because umask affects the whole process.
+    // INTENTIONAL: bind before loading plugins because umask affects the whole process.
     const mode_t previous = ::umask(0177);
     int rc = ::bind(fd.get(), reinterpret_cast<sockaddr *>(&addr), sizeof(addr));
     if (rc != 0) rc = -errno;

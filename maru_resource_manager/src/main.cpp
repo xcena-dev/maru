@@ -48,15 +48,15 @@ static void raiseOpenFileLimit(int maxClients, uint64_t maxChunks) {
     if (maxChunks != 0 && limit.rlim_cur != RLIM_INFINITY &&
         (limit.rlim_cur < clients || maxChunks > limit.rlim_cur - clients)) {
         maru::logf(maru::LogLevel::Warn,
-                   "open file limit %llu is below capacity for %llu provider chunks and %d "
+                   "open file limit %llu is below capacity for %llu plugin chunks and %d "
                    "clients; raise LimitNOFILE",
                    static_cast<unsigned long long>(limit.rlim_cur),
                    static_cast<unsigned long long>(maxChunks), maxClients);
     }
 }
 
-int maru::runResourceManager(int argc, char **argv, const std::string &providerRoot,
-                            std::string_view providerDirectory) {
+int maru::runResourceManager(int argc, char **argv, const std::string &pluginRoot,
+                            std::string_view pluginDirectory) {
     maru::ServerConfig cfg = maru::parseArgs(argc, argv);
     maru::setLogLevel(cfg.logLevel);
 
@@ -92,14 +92,14 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
     }
 
     std::unique_ptr<maru::ChunkSource> chunkSource;
-    const auto firstComponent = providerDirectory.find_first_not_of('/');
-    providerDirectory.remove_prefix(std::min(firstComponent, providerDirectory.size()));
-    if (maru::PluginChunkSource::select(providerRoot, providerDirectory, cfg.chunkProvider,
-                                        cfg.chunkProviderConfig, chunkSource) != 0) {
+    const auto firstComponent = pluginDirectory.find_first_not_of('/');
+    pluginDirectory.remove_prefix(std::min(firstComponent, pluginDirectory.size()));
+    if (maru::PluginChunkSource::select(pluginRoot, pluginDirectory, cfg.allocatorPlugin,
+                                        cfg.allocatorPluginConfig, chunkSource) != 0) {
         return 1;
     }
-    const bool providerMode = chunkSource != nullptr;
-    if (providerMode) {
+    const bool pluginMode = chunkSource != nullptr;
+    if (pluginMode) {
         if (cfg.socketPath.empty()) {
             if (cfg.stateDir.find_first_of("\r\n") != std::string::npos) {
                 maru::logf(maru::LogLevel::Error, "default socket path must not contain line breaks");
@@ -138,7 +138,7 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
                    "loadPools failed (rc=%d); refusing to serve or checkpoint invalid state", rc);
         return 1;
     }
-    if (!providerMode && !pm.hasPools()) {
+    if (!pluginMode && !pm.hasPools()) {
         maru::logf(maru::LogLevel::Warn,
                     "no pool is served yet (no CXL/DAX device, or every device was refused "
                     "or skipped; see maru-rm-ctl status)");
@@ -182,12 +182,12 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
     while (!gStop) {
         if (gRescan) {
             gRescan = 0;
-            if (!providerMode) pm.rescanDevices();
+            if (!pluginMode) pm.rescanDevices();
             lastRescan = std::chrono::steady_clock::now();
         }
 
         auto now = std::chrono::steady_clock::now();
-        if (!providerMode && now - lastRescan >= std::chrono::seconds(10)) {
+        if (!pluginMode && now - lastRescan >= std::chrono::seconds(10)) {
             maru::logf(maru::LogLevel::Debug,
                        "rescanning for newly available CXL/DAX devices...");
             int ret = pm.rescanDevices();
@@ -217,7 +217,7 @@ int maru::runResourceManager(int argc, char **argv, const std::string &providerR
 }
 
 int main(int argc, char **argv) {
-    constexpr std::string_view directory = MARU_CHUNK_PROVIDER_DIRECTORY;
+    constexpr std::string_view directory = MARU_ALLOCATOR_PLUGIN_DIRECTORY;
     static_assert(directory.front() == '/');
     return maru::runResourceManager(argc, argv, "/", directory);
 }

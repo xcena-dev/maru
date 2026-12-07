@@ -4,7 +4,7 @@
 Commands talk to the running RM over <state-dir>/admin.sock (root or the RM's
 own user only):
 
-  status                       pools, excluded devices, checkpoint and provider status
+  status                       pools, excluded devices, checkpoint and plugin status
   allocations [daxN.M]         live allocations, whether their owner runs,
                                and who holds them (a worker with its identity)
   exclude daxN.M               stop using a device for good (e.g. for ROOF);
@@ -45,8 +45,8 @@ own user only):
                                and forgets the node, once its StorageService
                                is stopped and no worker maps them
 
-When a chunk provider is selected, exclude, include, discard, and wipe are
-unavailable because the provider manages the devices.
+When an allocator plugin is selected, exclude, include, discard, and wipe are
+unavailable because the plugin manages the devices.
 
 Exit codes: 0 = done, 1 = refused by the RM, 2 = RM unreachable,
 3 = sent but no reply in time (the command may still complete; run status),
@@ -159,9 +159,7 @@ def parser() -> argparse.ArgumentParser:
     )
     target.add_argument("--socket", help="admin socket path (overrides --state-dir)")
     commands = root.add_subparsers(dest="command", required=True)
-    commands.add_parser(
-        "status", help="show pools, excluded devices and provider status"
-    )
+    commands.add_parser("status", help="show pools, excluded devices and plugin status")
     listing = commands.add_parser("allocations", help="list live allocations")
     listing.add_argument("device", nargs="?", type=device_name)
     exclude = commands.add_parser("exclude", help="stop using a device")

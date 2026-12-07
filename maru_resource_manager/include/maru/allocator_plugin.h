@@ -1,22 +1,22 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 /* Copyright 2026 XCENA Inc. */
 /**
- * @file chunk_provider.h
- * @brief ABI of a chunk provider plugin for the Maru resource manager.
+ * @file allocator_plugin.h
+ * @brief ABI of an allocator plugin for the Maru resource manager.
  *
- * A chunk provider gives the resource manager (RM) memory from an allocator
+ * An allocator plugin gives the resource manager (RM) memory from an allocator
  * outside Maru, one chunk at a time, as a file descriptor. At startup the RM
- * looks for providers in its configured library directory. It uses probe()
+ * looks for plugins in its configured library directory. It uses probe()
  * to find an installed backing allocator and calls open() on the selected
- * provider. Each chunk becomes an FD node region. Processes map it through
+ * plugin. Each chunk becomes an FD node region. Processes map it through
  * the fd that NODE_HOLD returns on the RM's Unix socket.
  *
- * The RM makes one call at a time per context, so a provider need not be
+ * The RM makes one call at a time per context, so a plugin need not be
  * thread-safe. allocate() may block; the RM calls it without holding its own
  * locks.
  */
-#ifndef MARU_CHUNK_PROVIDER_H
-#define MARU_CHUNK_PROVIDER_H
+#ifndef MARU_ALLOCATOR_PLUGIN_H
+#define MARU_ALLOCATOR_PLUGIN_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -25,11 +25,11 @@
 extern "C" {
 #endif
 
-#define MARU_CHUNK_PROVIDER_ABI_VERSION 1u
+#define MARU_ALLOCATOR_PLUGIN_ABI_VERSION 1u
 
-/** A chunk the provider granted. */
+/** A chunk the plugin granted. */
 typedef struct maru_chunk {
-  /** The provider's ID for release(); unique among the context's live chunks.
+  /** The plugin's ID for release(); unique among the context's live chunks.
    */
   uint64_t id;
   /** Bytes; at least the size asked for. */
@@ -39,10 +39,10 @@ typedef struct maru_chunk {
   int fd;
 } maru_chunk;
 
-typedef struct maru_chunk_provider_ops {
-  /** MARU_CHUNK_PROVIDER_ABI_VERSION. */
+typedef struct maru_allocator_plugin_ops {
+  /** MARU_ALLOCATOR_PLUGIN_ABI_VERSION. */
   uint32_t abi_version;
-  /** sizeof(maru_chunk_provider_ops) in the provider's build. */
+  /** sizeof(maru_allocator_plugin_ops) in the plugin's build. */
   uint32_t struct_size;
 
   /**
@@ -51,8 +51,8 @@ typedef struct maru_chunk_provider_ops {
    * Does no I/O to the backing allocator: the RM has to start while that
    * allocator is still starting or restarting.
    *
-   * @param config Provider-specific override from `--chunk-provider-config`.
-   *               An empty string asks the provider to use its own settings.
+   * @param config Plugin-specific override from `--allocator-plugin-config`.
+   *               An empty string asks the plugin to use its own settings.
    * @return 0, or -errno; the RM then refuses to start.
    */
   int (*open)(const char *config, void **ctx);
@@ -78,7 +78,7 @@ typedef struct maru_chunk_provider_ops {
    * Give a chunk back. Returns at once; the RM has already closed its fd.
    *
    * While any other fd or mapping of the chunk exists, its bytes must not
-   * be given to anyone else. Finishing the return later is the provider's
+   * be given to anyone else. Finishing the return later is the plugin's
    * job.
    */
   void (*release)(void *ctx, uint64_t id);
@@ -110,17 +110,17 @@ typedef struct maru_chunk_provider_ops {
 
   /** For re-attaching chunks after an RM restart. NULL in version 1. */
   void *reserved[4];
-} maru_chunk_provider_ops;
+} maru_allocator_plugin_ops;
 
 /**
  * The one symbol the RM looks up.
  *
- * @return the provider's operations, valid until the plugin is unloaded.
+ * @return the plugin's operations, valid until the plugin is unloaded.
  */
-const maru_chunk_provider_ops *maru_chunk_provider_v1(void);
+const maru_allocator_plugin_ops *maru_allocator_plugin_v1(void);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* MARU_CHUNK_PROVIDER_H */
+#endif /* MARU_ALLOCATOR_PLUGIN_H */

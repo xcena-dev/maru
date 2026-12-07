@@ -39,7 +39,7 @@ int PoolManager::nodeAllocChunk(const std::string &nodeId, const std::string &ep
     }
     if (!chunk.fd.valid() || chunk.size < size || chunk.size > kMaxChunkRegionBytes)
     {
-        logf(LogLevel::Error, "provider granted chunk %llu with %llu bytes for %llu",
+        logf(LogLevel::Error, "plugin granted chunk %llu with %llu bytes for %llu",
              static_cast<unsigned long long>(chunk.id),
              static_cast<unsigned long long>(chunk.size), static_cast<unsigned long long>(size));
         rc = -EIO;
@@ -90,7 +90,7 @@ int PoolManager::addChunkRegionLocked(const std::string &nodeId, const std::stri
         logWalAppendFailure("allocation", rc);
         return rc;
     }
-    logf(LogLevel::Info, "node %s: region %llu is provider chunk %llu (%llu bytes)",
+    logf(LogLevel::Info, "node %s: region %llu is plugin chunk %llu (%llu bytes)",
          nodeId.c_str(), static_cast<unsigned long long>(a.handle.regionId),
          static_cast<unsigned long long>(chunk.id), static_cast<unsigned long long>(chunk.size));
     allocations_[a.handle.regionId] = a;
@@ -160,7 +160,7 @@ int PoolManager::dropChunkRegionsLocked(bool &dropped)
         endRunLocked(nodeId, it->second.epoch);
         it->second.fenced = it->second.releasing = true;
         endedRun = true;
-        logf(LogLevel::Warn, "node %s: run %s ended, its provider regions are gone",
+        logf(LogLevel::Warn, "node %s: run %s ended, its plugin regions are gone",
              nodeId.c_str(), it->second.epoch.c_str());
     }
     if (endedRun)

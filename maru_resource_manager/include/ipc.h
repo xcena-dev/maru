@@ -13,7 +13,7 @@ static constexpr uint16_t kVersion = 2;
 enum class AccessType : uint32_t {
   LOCAL  = 0,   // client opens device path directly + mmap (current)
   REMOTE = 1,   // reserved: RDMA or software-based remote memory access
-  /// A node region backed by a provider chunk. It has no path: a process
+  /// A node region backed by a plugin chunk. It has no path: a process
   /// maps it through the fd that NODE_HOLD_RESP carries (SCM_RIGHTS) on the
   /// RM's Unix socket, from offset 0. GET_ACCESS, HOLD, MAP_HOLD and a
   /// NODE_HOLD over TCP answer -EOPNOTSUPP for it.

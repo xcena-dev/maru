@@ -23,8 +23,8 @@ struct ServerConfig {
     std::string socketPath;
     std::optional<std::string> socketGroupName;
     std::optional<gid_t> socketGroup;
-    std::string chunkProvider;
-    std::string chunkProviderConfig;
+    std::string allocatorPlugin;
+    std::string allocatorPluginConfig;
 };
 
 ServerConfig parseArgs(int argc, char **argv);

@@ -362,7 +362,7 @@ TEST_F(ChunkRegionTest, ARestartEndsTheRunAndNeverReusesItsRegionIds) {
     for (bool checkpoint : {false, true}) {
         for (bool chunksAfter : {true, false}) {
             SCOPED_TRACE(std::string(checkpoint ? "checkpoint" : "wal") +
-                         (chunksAfter ? ", provider" : ", DAX"));
+                         (chunksAfter ? ", plugin" : ", DAX"));
             TearDown();
             SetUp();
             uint64_t last = 0;
@@ -505,17 +505,17 @@ TEST_F(ChunkRegionTest, ARetryChecksItsRunAfterLookingUpThePendingAllocation) {
     TcpServer server(*pm, "127.0.0.1", 0);
     NodeAllocReq request{};
     request.size = kGranule;
-    std::promise<void> providerEntered;
-    std::promise<void> providerResume;
-    auto resumeAlloc = providerResume.get_future();
+    std::promise<void> pluginEntered;
+    std::promise<void> pluginResume;
+    auto resumeAlloc = pluginResume.get_future();
     chunks->duringAllocate = [&] {
-        providerEntered.set_value();
+        pluginEntered.set_value();
         resumeAlloc.wait();
     };
 
     auto allocate = [&] { return TcpServerTestPeer::alloc(server, request); };
     auto original = std::async(std::launch::async, allocate);
-    const auto providerStarted = providerEntered.get_future().wait_for(5s);
+    const auto pluginStarted = pluginEntered.get_future().wait_for(5s);
     auto pendingLock = TcpServerTestPeer::lockPendingAllocs(server);
     auto *pendingMutex = pendingLock.mutex()->native_handle();
     std::promise<void> pendingLookupStarted;
@@ -528,9 +528,9 @@ TEST_F(ChunkRegionTest, ARetryChecksItsRunAfterLookingUpThePendingAllocation) {
     EXPECT_TRUE(claim(*pm, "e2").empty());
     pendingLock.unlock();
     const auto retryFinished = retry.wait_for(5s);
-    providerResume.set_value();
+    pluginResume.set_value();
 
-    EXPECT_EQ(providerStarted, std::future_status::ready);
+    EXPECT_EQ(pluginStarted, std::future_status::ready);
     EXPECT_EQ(retryFinished, std::future_status::ready);
     EXPECT_EQ(allocHeader(retry.get()).status, -ESTALE);
     EXPECT_EQ(allocHeader(original.get()).status, -ESTALE);

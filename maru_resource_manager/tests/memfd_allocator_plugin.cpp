@@ -10,7 +10,7 @@
 #include <string>
 #include <string_view>
 
-#include "maru/chunk_provider.h"
+#include "maru/allocator_plugin.h"
 #include "unique_fd.h"
 
 namespace {
@@ -20,7 +20,7 @@ struct Grant {
     bool retired{false};
 };
 
-struct Provider {
+struct Plugin {
     uint64_t capacity{1};
     bool deferMappedRelease{false};
     std::string backing;
@@ -30,8 +30,8 @@ struct Provider {
     std::map<uint64_t, Grant> grants;
 };
 
-int openProvider(const char *config, void **ctx) {
-    auto provider = std::make_unique<Provider>();
+int openPlugin(const char *config, void **ctx) {
+    auto plugin = std::make_unique<Plugin>();
     std::string_view options(config);
     while (!options.empty()) {
         const size_t comma = options.find(',');
@@ -43,32 +43,32 @@ int openProvider(const char *config, void **ctx) {
         const auto value = option.substr(separator + 1);
         if (key == "capacity") {
             const char *end = value.data() + value.size();
-            const auto parsed = std::from_chars(value.data(), end, provider->capacity);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || provider->capacity == 0)
+            const auto parsed = std::from_chars(value.data(), end, plugin->capacity);
+            if (parsed.ec != std::errc{} || parsed.ptr != end || plugin->capacity == 0)
                 return -EINVAL;
         } else if (key == "busy" && (value == "0" || value == "1")) {
-            provider->deferMappedRelease = value == "1";
+            plugin->deferMappedRelease = value == "1";
         } else if (key == "backing" && !value.empty() && value.front() == '/') {
-            provider->backing = value;
+            plugin->backing = value;
         } else {
             return -EINVAL;
         }
     }
-    *ctx = provider.release();
+    *ctx = plugin.release();
     return 0;
 }
 
-void closeProvider(void *ctx) { delete static_cast<Provider *>(ctx); }
+void closePlugin(void *ctx) { delete static_cast<Plugin *>(ctx); }
 
 bool stillMapped(const Grant &grant) {
     // INTENTIONAL: each grant has fresh bytes; the seal only models delayed capacity reuse.
     return ::fcntl(grant.fd.get(), F_ADD_SEALS, F_SEAL_WRITE) != 0;
 }
 
-void collectRetired(Provider &provider) {
-    for (auto it = provider.grants.begin(); it != provider.grants.end();) {
+void collectRetired(Plugin &plugin) {
+    for (auto it = plugin.grants.begin(); it != plugin.grants.end();) {
         if (it->second.retired && !stillMapped(it->second)) {
-            it = provider.grants.erase(it);
+            it = plugin.grants.erase(it);
         } else {
             ++it;
         }
@@ -76,52 +76,52 @@ void collectRetired(Provider &provider) {
 }
 
 int allocate(void *ctx, uint64_t size, maru_chunk *out) {
-    auto &provider = *static_cast<Provider *>(ctx);
-    provider.connected = provider.backing.empty() || ::access(provider.backing.c_str(), F_OK) == 0;
-    if (!provider.connected) return -EAGAIN;
+    auto &plugin = *static_cast<Plugin *>(ctx);
+    plugin.connected = plugin.backing.empty() || ::access(plugin.backing.c_str(), F_OK) == 0;
+    if (!plugin.connected) return -EAGAIN;
     if (size == 0 || size > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return -EINVAL;
-    collectRetired(provider);
-    if (provider.grants.size() >= provider.capacity) return -ENOMEM;
+    collectRetired(plugin);
+    if (plugin.grants.size() >= plugin.capacity) return -ENOMEM;
 
     maru::UniqueFd fd(::memfd_create("maru-test-chunk", MFD_ALLOW_SEALING | MFD_CLOEXEC));
     if (!fd.valid() || ::ftruncate(fd.get(), static_cast<off_t>(size)) != 0) return -EIO;
     maru::UniqueFd duplicate(::fcntl(fd.get(), F_DUPFD_CLOEXEC, 0));
     if (!duplicate.valid()) return -EIO;
-    const uint64_t id = provider.nextId++;
-    provider.grants.emplace(id, Grant{std::move(fd)});
+    const uint64_t id = plugin.nextId++;
+    plugin.grants.emplace(id, Grant{std::move(fd)});
     *out = maru_chunk{id, size, duplicate.release()};
     return 0;
 }
 
 void release(void *ctx, uint64_t id) {
-    auto &provider = *static_cast<Provider *>(ctx);
-    auto it = provider.grants.find(id);
-    if (it == provider.grants.end()) return;
-    if (provider.deferMappedRelease && stillMapped(it->second)) {
+    auto &plugin = *static_cast<Plugin *>(ctx);
+    auto it = plugin.grants.find(id);
+    if (it == plugin.grants.end()) return;
+    if (plugin.deferMappedRelease && stillMapped(it->second)) {
         it->second.retired = true;
-        ++provider.busyReleases;
+        ++plugin.busyReleases;
     } else {
-        provider.grants.erase(it);
+        plugin.grants.erase(it);
     }
 }
 
 size_t status(void *ctx, char *buf, size_t len) {
-    auto &provider = *static_cast<Provider *>(ctx);
-    collectRetired(provider);
+    auto &plugin = *static_cast<Plugin *>(ctx);
+    collectRetired(plugin);
     return std::snprintf(buf, len, "state=%s\ncapacity=%llu\nlive_chunks=%zu\nbusy_releases=%llu\n",
-                         provider.connected ? "up" : "down",
-                         static_cast<unsigned long long>(provider.capacity), provider.grants.size(),
-                         static_cast<unsigned long long>(provider.busyReleases));
+                         plugin.connected ? "up" : "down",
+                         static_cast<unsigned long long>(plugin.capacity), plugin.grants.size(),
+                         static_cast<unsigned long long>(plugin.busyReleases));
 }
 
 uint64_t maxChunks(void *ctx) {
-    const auto &provider = *static_cast<Provider *>(ctx);
-    return provider.connected ? provider.capacity : 0;
+    const auto &plugin = *static_cast<Plugin *>(ctx);
+    return plugin.connected ? plugin.capacity : 0;
 }
 
 int probe() {
-#ifdef MARU_TEST_PROVIDER_PROBE_RESULT
-    return MARU_TEST_PROVIDER_PROBE_RESULT;
+#ifdef MARU_TEST_PLUGIN_PROBE_RESULT
+    return MARU_TEST_PLUGIN_PROBE_RESULT;
 #else
     return 1;
 #endif
@@ -129,14 +129,14 @@ int probe() {
 
 }  // namespace
 
-extern "C" const maru_chunk_provider_ops *maru_chunk_provider_v1() {
-#ifdef MARU_TEST_BAD_PROVIDER_ABI
-    constexpr uint32_t version = MARU_CHUNK_PROVIDER_ABI_VERSION + 1;
+extern "C" const maru_allocator_plugin_ops *maru_allocator_plugin_v1() {
+#ifdef MARU_TEST_BAD_PLUGIN_ABI
+    constexpr uint32_t version = MARU_ALLOCATOR_PLUGIN_ABI_VERSION + 1;
 #else
-    constexpr uint32_t version = MARU_CHUNK_PROVIDER_ABI_VERSION;
+    constexpr uint32_t version = MARU_ALLOCATOR_PLUGIN_ABI_VERSION;
 #endif
-    static const maru_chunk_provider_ops ops{
-        version, sizeof(ops), openProvider, closeProvider, allocate, release, status, maxChunks,
+    static const maru_allocator_plugin_ops ops{
+        version, sizeof(ops), openPlugin, closePlugin, allocate, release, status, maxChunks,
         probe, {}};
     return &ops;
 }

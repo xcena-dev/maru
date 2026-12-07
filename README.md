@@ -100,7 +100,7 @@ sudo maru-resource-manager --log-level debug
 sudo maru-resource-manager --host <ip> --port <port> --log-level debug
 ```
 
-The RM listens on TCP by default. Use `--socket PATH` to open a client Unix socket. When a chunk provider is selected, the RM also opens `<state-dir>/rm.sock` unless a path was given. Configure clients that map provider regions to use the socket's `unix:/path` address.
+The RM listens on TCP by default. Use `--socket PATH` to open a client Unix socket. When an allocator plugin is selected, the RM also opens `<state-dir>/rm.sock` unless a path was given. Configure clients that map plugin regions to use the socket's `unix:/path` address.
 
 > If you change the RM port, pass the same address to MaruServer: `maru-server --rm-address 127.0.0.1:9851`
 

@@ -83,20 +83,21 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back("--socket");
         args.push_back(fakeRoot + "/" + name);
     }
-    if (const char *name = std::getenv("MARU_TEST_CHUNK_PROVIDER")) {
-        args.push_back("--chunk-provider");
+    if (const char *name = std::getenv("MARU_TEST_ALLOCATOR_PLUGIN")) {
+        args.push_back("--allocator-plugin");
         args.push_back(name);
     }
-    if (const char *config = std::getenv("MARU_TEST_CHUNK_PROVIDER_CONFIG")) {
-        args.push_back("--chunk-provider-config");
+    if (const char *config = std::getenv("MARU_TEST_ALLOCATOR_PLUGIN_CONFIG")) {
+        args.push_back("--allocator-plugin-config");
         args.push_back(config);
     }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
-    const char *providerDirectory = std::getenv("MARU_TEST_CHUNK_PROVIDER_DIRECTORY");
-    return maru::runResourceManager(static_cast<int>(args.size()), argv.data(), fakeRoot,
-                                    providerDirectory ? providerDirectory : "lib/maru/chunk-providers");
+    const char *pluginDirectory = std::getenv("MARU_TEST_ALLOCATOR_PLUGIN_DIRECTORY");
+    return maru::runResourceManager(
+        static_cast<int>(args.size()), argv.data(), fakeRoot,
+        pluginDirectory ? pluginDirectory : "lib/maru/allocator-plugins");
 }
 
 extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t size) {
