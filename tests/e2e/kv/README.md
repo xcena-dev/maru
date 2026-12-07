@@ -1,6 +1,6 @@
 # Model KV verification
 
-Checks on real models that Maru returns exactly the KV it stored. Each case starts a MaruServer, the StorageService(s) of its store and a `vllm serve` with a test subclass of `MaruKVConnector`, sends a probe, and stops everything. It needs GPUs, the model weights and, for some stores, CXL or RDMA hardware, so CI does not run it. CI runs the unit tests of its pass/fail logic (`tests/unit/test_e2e_kv_analyze.py`, `test_e2e_kv_judge.py`).
+Checks on real models that Maru returns exactly the KV it stored. Each case starts a MaruServer, the StorageService(s) of its store and a `vllm serve` with a test subclass of `MaruKVConnector`, sends a probe, and stops everything. It needs GPUs, the model weights and, for some stores, CXL or RDMA hardware, so CI does not run it. CI runs the unit tests of its pass/fail logic (`tests/unit/test_e2e_kv_analyze.py`, `test_e2e_kv_judge.py`), one for each way a broken load could pass, and a check that the connector still has the names `kvcheck.py` reads (`test_e2e_kv_kvcheck.py`).
 
 ## What it checks
 

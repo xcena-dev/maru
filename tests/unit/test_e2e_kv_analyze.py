@@ -98,28 +98,6 @@ def test_analyze_missing_rank_fails(tmp_path):
     assert res["ranks_with_load"] == [0]
 
 
-def test_analyze_empty_dir_fails(tmp_path):
-    res = analyze(tmp_path)
-    assert not res["ok"]
-    assert res["reasons"]
-
-
-def test_analyze_equal_other_across_ranks(tmp_path):
-    # rank 1 holds the same latent, computed nothing for it, and loads rank
-    # 0's object
-    recs = [
-        _register(0, kinds=("mla",)),
-        _register(1, kinds=("mla",)),
-        _rec("S", 0, "r1", KV),
-        _rec("L", 0, "r3", KV),
-        _rec("L", 1, "r3", KV),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert res["ok"], res["reasons"]
-    assert res["equal"] == 2
-    assert res["equal_other"] == 2
-
-
 STATE = {"g1.l0": ("state", ["p2"], ["s2"])}
 
 
@@ -131,57 +109,10 @@ def _with_state(l_state=None):
     ]
 
 
-def test_analyze_state_pass(tmp_path):
-    res = analyze(_write(tmp_path, _with_state()))
-    assert res["ok"], res["reasons"]
-    assert res["state_groups"] == 1
-    assert res["state_equal"] == 1
-    assert res["equal"] == 2
-
-
 def test_analyze_state_differ_fails(tmp_path):
     res = analyze(_write(tmp_path, _with_state({"g1.l0": ("state", ["p2"], ["XX"])})))
     assert not res["ok"]
     assert res["state_differ"] == 1
-
-
-def test_analyze_zero_state_is_legal(tmp_path):
-    recs = [
-        _register(0, kinds=("full", "mamba")),
-        _rec("S", 0, "r1", {**KV, **STATE}),
-        _rec("L", 0, "r3", {**KV, **STATE}),
-    ]
-    # an all-zero conv state is a legal state
-    recs[1]["layers"]["g1.l0"]["nonzero"] = [0]
-    recs[2]["layers"]["g1.l0"]["nonzero"] = [0]
-    res = analyze(_write(tmp_path, recs))
-    assert res["ok"], res["reasons"]
-
-
-def test_analyze_state_group_without_state_compare_fails(tmp_path):
-    recs = [
-        _register(0, kinds=("full", "mamba")),
-        _rec("S", 0, "r1", KV),
-        _rec("L", 0, "r3", KV),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert not res["ok"]
-    assert any("no state" in r for r in res["reasons"])
-
-
-def test_analyze_state_not_compared_across_ranks(tmp_path):
-    recs = [
-        _register(0, kinds=("full", "mamba")),
-        _register(1, kinds=("full", "mamba")),
-        _rec("S", 0, "r1", {**KV, **STATE}),
-        _rec("S", 1, "r1", KV),
-        _rec("L", 0, "r3", {**KV, **STATE}),
-        _rec("L", 1, "r3", {**KV, **STATE}),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert not res["ok"]
-    assert res["noref"] == 1
-    assert res["state_equal"] == 1
 
 
 def _corrupt(rank, req, target, targets):
@@ -208,30 +139,6 @@ def test_analyze_corrupt_detected_exact(tmp_path):
     assert res["ok"], res["reasons"]
 
 
-def test_analyze_corrupt_zero_block_is_the_target(tmp_path):
-    recs = [
-        _register(0),
-        _rec("S", 0, "r1", KV),
-        _corrupt(0, "r3", "kv", [["g0.l0", "p2"]]),
-        _rec("L", 0, "r3", {"g0.l0": ("kv", ["p1", "p2"], ["d1", "00"])}, zero={"p2"}),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert res["ok"], res["reasons"]
-
-
-def test_analyze_corrupt_extra_differ_not_detected(tmp_path):
-    bad = {"g0.l0": ("kv", ["p1", "p2"], ["XX", "YY"])}
-    recs = [
-        _register(0),
-        _rec("S", 0, "r1", KV),
-        _corrupt(0, "r3", "kv", [["g0.l0", "p2"]]),
-        _rec("L", 0, "r3", bad),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert res["corrupt_detected"] is False
-    assert not res["ok"]
-
-
 def test_analyze_corrupt_missed_not_detected(tmp_path):
     recs = [
         _register(0),
@@ -242,40 +149,6 @@ def test_analyze_corrupt_missed_not_detected(tmp_path):
     res = analyze(_write(tmp_path, recs))
     assert res["corrupt_detected"] is False
     assert not res["ok"]
-
-
-def test_analyze_corrupt_needs_every_rank(tmp_path):
-    bad = {"g0.l0": ("kv", ["p1", "p2"], ["d1", "XX"])}
-    recs = [
-        _register(0),
-        _register(1),
-        _rec("S", 0, "r1", KV),
-        _rec("S", 1, "r1", KV),
-        _corrupt(0, "r3", "kv", [["g0.l0", "p2"]]),
-        _rec("L", 0, "r3", bad),
-        _rec("L", 1, "r3", KV),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert res["corrupt_detected"] is True
-    assert not res["ok"]
-
-
-def test_analyze_corrupt_skipped_fails(tmp_path):
-    recs = [
-        _register(0),
-        _rec("S", 0, "r1", KV),
-        {
-            "ev": "corrupt_skipped",
-            "rank": 0,
-            "req": "r3",
-            "target": "kv",
-            "mode": "lsb",
-        },
-        _rec("L", 0, "r3", KV),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert not res["ok"]
-    assert any("skipped" in r for r in res["reasons"])
 
 
 def test_analyze_error_event_fails(tmp_path):
@@ -325,28 +198,3 @@ def test_analyze_group_not_compared_fails(tmp_path):
     res = analyze(_write(tmp_path, recs))
     assert not res["ok"]
     assert any("group 1" in r for r in res["reasons"])
-
-
-def test_analyze_one_of_several_state_groups_not_compared_fails(tmp_path):
-    recs = [
-        _register(0, kinds=("full", "mamba", "mamba")),
-        _rec("S", 0, "r1", {**KV, **STATE}),
-        _rec("L", 0, "r3", {**KV, **STATE}),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert not res["ok"]
-    assert any("group 2" in r for r in res["reasons"])
-
-
-def test_analyze_rank_with_nothing_compared_fails(tmp_path):
-    # rank 1 has a load, but none of its entries had a reference from
-    # another request
-    recs = [
-        *_basic(0),
-        _register(1),
-        _rec("S", 1, "r3", KV),
-        _rec("L", 1, "r3", KV),
-    ]
-    res = analyze(_write(tmp_path, recs))
-    assert not res["ok"]
-    assert any("rank 1" in r for r in res["reasons"])

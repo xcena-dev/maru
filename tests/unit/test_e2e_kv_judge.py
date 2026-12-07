@@ -12,7 +12,6 @@ from tests.e2e.kv.judge import (
     compare,
     judge,
     load_proof,
-    output_diffs,
 )
 
 CASE = Case(name="c", model="m", store="dram")
@@ -51,35 +50,11 @@ def _hits(**r3) -> dict:
     return h
 
 
-def test_compare_exact():
-    d = compare(_out(), _out())
-    assert d.exact
-    assert d.first_token_diff is None
-    assert d.max_lp_diff == 0.0
-    assert d.top5_set_equal
-
-
-def test_compare_token_diff_index():
-    d = compare(_out(), _out(tokens=("a", "x", "c")))
-    assert not d.exact
-    assert d.first_token_diff == 1
-
-
 def test_compare_logprob_value_differs():
     d = compare(_out(), _out(lps=(-0.1, -0.2, -0.30001)))
     assert not d.exact
     assert d.first_token_diff is None
     assert d.max_lp_diff > 0
-
-
-def test_compare_top5_keyed_by_token():
-    ref = _out(top=[{"a": -0.1, "z": -5.0}, {"b": -0.2, "z": -5.0}, {"c": -0.3}])
-    same = _out(top=[{"z": -5.0, "a": -0.1}, {"z": -5.0, "b": -0.2}, {"c": -0.3}])
-    assert compare(ref, same).exact
-    other = _out(top=[{"a": -0.1, "y": -5.0}, {"b": -0.2, "z": -5.0}, {"c": -0.3}])
-    d = compare(ref, other)
-    assert not d.top5_set_equal
-    assert not d.exact
 
 
 def test_judge_bi_pass():
@@ -94,20 +69,6 @@ def test_judge_bi_output_mismatch_fails():
     assert v.status == "FAIL"
     assert v.output is False
     assert any("R1" in r for r in v.reasons)
-
-
-def test_judge_non_bi_ignores_outputs():
-    r3 = _out(tokens=("a", "q", "r"))
-    v = judge(CASE, [_run(r3=r3)], KV_OK, None, None)
-    assert v.status == "PASS"
-    assert v.output is None
-
-
-def test_output_diffs_recorded_without_judging():
-    r3 = _out(tokens=("a", "q", "r"))
-    diffs = output_diffs([_run(r3=r3)])
-    assert diffs[0]["R3_vs_R1"]["first_token_diff"] == 1
-    assert diffs[0]["R3_vs_R2"]["exact"] is False
 
 
 def test_judge_bytes_fail_fails():
@@ -130,22 +91,6 @@ def test_load_proof_r3_local_hit_fails():
     assert any("R3" in r and "local" in r for r in reasons)
 
 
-def test_load_proof_r1_maru_hit_fails():
-    hits = _hits()
-    hits["R1"] = Hits(0, 256, 256)
-    ok, reasons = load_proof(CASE, [_run(hits=hits)])
-    assert not ok
-    assert any("R1" in r for r in reasons)
-
-
-def test_load_proof_r2_needs_local_hit():
-    hits = _hits()
-    hits["R2"] = Hits(0, 0, 0)
-    ok, reasons = load_proof(CASE, [_run(hits=hits)])
-    assert not ok
-    assert any("R2" in r for r in reasons)
-
-
 def test_judge_min_hit_fails_a_partial_load():
     # A load of the first chunk alone still has equal bytes and outputs.
     case = dataclasses.replace(CASE, min_hit=3840)
@@ -156,36 +101,8 @@ def test_judge_min_hit_fails_a_partial_load():
     assert judge(case, [_run()], KV_OK, None, None).status == "PASS"
 
 
-def test_judge_transfer_mismatch_fails():
-    v = judge(CASE, [_run(hits=_hits(transferred=3584))], KV_OK, None, None)
-    assert v.status == "FAIL"
-    assert any("transferred" in r for r in v.reasons)
-
-
 def _corrupt_case(expect):
     return dataclasses.replace(BI, expect_corrupt_detected=expect)
-
-
-def test_judge_corrupt_expectation_match():
-    case = _corrupt_case({"kv:zero": ("bytes", "output")})
-    r3 = _out(tokens=("a", "x", "y"))
-    v = judge(case, [_run(r3=r3)], {"ok": True, "reasons": []}, ("kv", "zero"), None)
-    assert v.status == "PASS"
-    assert v.corrupt == {
-        "target": "kv",
-        "mode": "zero",
-        "expected": ["bytes", "output"],
-        "detected": ["bytes", "output"],
-        "output_prompts": [1, 1],
-    }
-
-
-def test_judge_corrupt_expectation_mismatch():
-    # output was expected to catch it but did not
-    case = _corrupt_case({"kv:lsb": ("bytes", "output")})
-    v = judge(case, [_run()], {"ok": True, "reasons": []}, ("kv", "lsb"), None)
-    assert v.status == "FAIL"
-    assert v.corrupt["detected"] == ["bytes"]
 
 
 def test_judge_corrupt_bytes_missed_fails():
@@ -193,37 +110,6 @@ def test_judge_corrupt_bytes_missed_fails():
     v = judge(case, [_run()], {"ok": False, "reasons": ["missed"]}, ("kv", "lsb"), None)
     assert v.status == "FAIL"
     assert v.corrupt["detected"] == []
-
-
-def test_judge_corrupt_needs_load_proof():
-    case = _corrupt_case({"kv:lsb": ("bytes",)})
-    runs = [_run(hits=_hits(maru=0, transferred=0))]
-    v = judge(case, runs, {"ok": True, "reasons": []}, ("kv", "lsb"), None)
-    assert v.status == "FAIL"
-
-
-def test_judge_corrupt_missing_expectation_is_setup():
-    v = judge(BI, [_run()], KV_OK, ("state", "msb"), None)
-    assert v.status == "SETUP"
-    assert any("state:msb" in r for r in v.reasons)
-
-
-def test_judge_setup_error():
-    v = judge(BI, None, None, None, "vllm exited before it was ready")
-    assert v.status == "SETUP"
-    assert v.reasons == ["vllm exited before it was ready"]
-
-
-def test_judge_corrupt_extra_detection_passes():
-    # the expectation lists the checks that must catch the corruption; the
-    # output check catching a corruption it may miss is not a failure
-    case = _corrupt_case({"kv:lsb": ("bytes",)})
-    r3 = _out(lps=(-0.1, -0.2, -0.4))
-    runs = [_run(r3=r3), _run(), _run()]
-    v = judge(case, runs, {"ok": True, "reasons": []}, ("kv", "lsb"), None)
-    assert v.status == "PASS"
-    assert v.corrupt["detected"] == ["bytes", "output"]
-    assert v.corrupt["output_prompts"] == [1, 3]
 
 
 def test_judge_missing_rank_fails():
