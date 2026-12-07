@@ -298,6 +298,7 @@ class LocalServer:
         ownership: NodeOwnership | None = None,
     ):
         self.path = path
+        self.ssd_ops = None
         self.ssd = None
         self.staging_ledger = None
         # ATTACH capabilities this endpoint serves
@@ -468,10 +469,10 @@ class LocalServer:
             )
             return
         if code in _SSD_REQUESTS:
-            if self.ssd is None or self.ssd.ops is None:
+            if self.ssd_ops is None:
                 conn.close()
             else:
-                self.ssd.ops.dispatch(
+                self.ssd_ops.dispatch(
                     self._manager(),
                     conn,
                     header,

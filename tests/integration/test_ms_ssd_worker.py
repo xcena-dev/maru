@@ -26,8 +26,7 @@ def serve(config, fault):
     from maru_common.protocol import MessageType
     from maru_common.serializer import Serializer
     from maru_storage_service.cli import main
-    from maru_storage_service.drivers import ssd
-    from maru_storage_service.gpu import ssd_ops
+    from maru_storage_service.drivers import ssd, ssd_extents
     from maru_storage_service.ports import ReplyError
     from maru_storage_service.server_client import ServerClient
 
@@ -54,7 +53,7 @@ def serve(config, fault):
 
         ServerClient.commit = uncertain
     if fault == "partial":
-        transfer = ssd_ops.transfer
+        transfer = ssd_extents.transfer
 
         def partial(fd, offset, view, alignment, *, write, deadline):
             marker = path / "partial"
@@ -66,11 +65,11 @@ def serve(config, fault):
                 raise OSError("short extent followed by EIO")
             return transfer(fd, offset, view, alignment, write=write, deadline=deadline)
 
-        ssd_ops.transfer = partial
+        ssd_extents.transfer = partial
     if fault == "syscall":
         from threading import get_native_id
 
-        transfer = ssd_ops.transfer
+        transfer = ssd_extents.transfer
 
         def announced(fd, offset, *args, write, **kwargs):
             if write:
@@ -84,9 +83,9 @@ def serve(config, fault):
                     time.sleep(0.001)
             return transfer(fd, offset, *args, write=write, **kwargs)
 
-        ssd_ops.transfer = announced
+        ssd_extents.transfer = announced
     if fault in ("read", "write"):
-        transfer = ssd_ops.transfer
+        transfer = ssd_extents.transfer
 
         def paused(*args, write, **kw):
             if write == (fault == "write"):
@@ -101,7 +100,7 @@ def serve(config, fault):
                     (path / "ended").touch()
             return transfer(*args, write=write, **kw)
 
-        ssd_ops.transfer = paused
+        ssd_extents.transfer = paused
     return main(["--role", "gpu", "--config", config])
 
 
@@ -488,6 +487,10 @@ def test_kill_during_service_pwritev_holds_file_lock(cluster, tmp_path):
 
 def test_two_catalog_restarts_while_write_is_undrained(cluster, tmp_path):
     catalog, stack, worker, start_service = cluster
+    cfg = tmp_path / "node.json"
+    data = json.loads(cfg.read_text())
+    data["tiers"][0]["timeout_s"] = 1
+    cfg.write_text(json.dumps(data))
     svc = start_service("write")
     rank, run = worker("writer")
     first = rank.call("state")["generation"]

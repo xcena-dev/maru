@@ -273,10 +273,6 @@ class NodeRun:
         )
         ssd = tiers.get("ssd")
         if isinstance(ssd, SsdTier):
-            if self.staging_ledger is None:
-                from .gpu.ssd_staging import StagingLedger
-
-                self.staging_ledger = StagingLedger()
             ssd.open_run(self.ssd_file, self.pools)
         traits = config.traits()
         self._credit_tiers = {name for name, t in traits.items() if t.credit}

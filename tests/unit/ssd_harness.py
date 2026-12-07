@@ -18,6 +18,7 @@ from maru_storage_service.config import parse_node_config
 from maru_storage_service.drivers import ssd, ssd_alignment
 from maru_storage_service.drivers.ssd import SsdDrain, SsdRunFile
 from maru_storage_service.drivers.ssd_alignment import DioAlignment
+from maru_storage_service.drivers.ssd_extents import SsdExtents
 from maru_storage_service.drivers.ssd_io import SsdExecutor
 from maru_storage_service.gpu.ssd_ops import SsdOps
 from maru_storage_service.gpu.ssd_staging import Owner, StagingLedger
@@ -58,15 +59,15 @@ class Service:
         self.pm.end_pool_quarantine(self.info.pool_id, True)
         self.executor = SsdExecutor(4)
         self.drain = SsdDrain(self.pm, self.executor)
-        self.ops = SsdOps(
+        self.extents = SsdExtents(
             SsdRunFile(self.info, DioAlignment(512, 512), PAGE, -1),
             self.drain,
-            16 * PAGE,
         )
+        self.ops = SsdOps(self.extents, 16 * PAGE)
         self.executor.start()
 
     def shutdown(self):
-        self.ops.stop()
+        self.extents.stop()
         self.ledger.close()
 
 

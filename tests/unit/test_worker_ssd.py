@@ -28,6 +28,7 @@ from maru_common.storage_types import (
     StorageUnavailableError,
 )
 from maru_handler.client.maru_client import CreditUnavailableError, MaruClient
+from maru_storage_service.drivers import ssd_extents
 from maru_storage_service.gpu import ssd_ops
 from maru_storage_service.page_table import PageState
 from tests.unit.ms_node_helpers import wait_until
@@ -98,7 +99,7 @@ def test_split_frames_do_not_retry_busy_items(attached, monkeypatch):
     for key in keys:
         a.store(key)
     assert a.reader.desc.max_frame_items == 1
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     held = a.read(offthread=True)
     try:
         assert entered.wait(2)
@@ -123,7 +124,7 @@ def test_split_store_owns_keys_and_handles_until_answer(attached, monkeypatch):
     keys = ["first", "second"]
     for i, handle in enumerate(handles):
         handle.buf[0] = i
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     pending = a.client.store_async(keys, handles)
     try:
         assert entered.wait(2)
@@ -151,7 +152,7 @@ def test_close_returns_unsent_write_page_and_credit(attached, monkeypatch):
     a = attached
     wait_until(lambda: a.client.credits.unused_bytes >= 2 * PAGE)
     handles = [a.client.alloc(1), a.client.alloc(1)]
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     draining, finish_close = pause_call(monkeypatch, a.conn, "request")
     request = Mock(wraps=a.conn.request)
     monkeypatch.setattr(a.conn, "request", request)
@@ -184,7 +185,7 @@ def test_cuda_stop_keeps_unsent_write_page_and_credit(attached, monkeypatch):
     handles = [a.client.alloc(1), a.client.alloc(1)]
     put = Mock(wraps=a.client.credits.put)
     monkeypatch.setattr(a.client.credits, "put", put)
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     pending = a.client.store_async(["first", "unsent"], handles)
     try:
         assert entered.wait(2)
@@ -210,7 +211,7 @@ def test_next_frame_admitted_while_reply_callback_returns(attached, monkeypatch)
     keys = ["first", "second"]
     for key in keys:
         a.store(key, key.encode())
-    ops = a.node.local.ssd.ops
+    ops = a.node.local.ssd_ops
     submit = ops.submit
     statuses = []
     second = threading.Event()
@@ -265,7 +266,7 @@ def test_cancel_between_ssd_read_frames(attached, monkeypatch, queued):
         with a.conn._send_lock:
             first = a.read(offthread=True)
     else:
-        entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+        entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
         first = a.client.start_retrieve(keys, offthread=True)
     try:
         assert entered.wait(2)
@@ -346,7 +347,9 @@ def test_write_return_preserves_ref_while_gate_busy(attached, unknown):
 def test_read_error_ends_page_and_preserves_source(attached, monkeypatch):
     a = attached
     a.store()
-    monkeypatch.setattr(ssd_ops, "transfer", Mock(side_effect=OSError("read failed")))
+    monkeypatch.setattr(
+        ssd_extents, "transfer", Mock(side_effect=OSError("read failed"))
+    )
     assert a.read().result() == [None]
     assert a.reader.capacity() == 4
     assert a.node.pools.bytes_in(PageState.READY) == PAGE
@@ -408,7 +411,7 @@ def test_observed_refusal_prevents_unconfirmed_hit(attached, monkeypatch, kind):
     original_epoch = server.server_epoch
     during_io = kind.endswith("_during_io")
     if during_io:
-        entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+        entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     request = a.read(offthread=during_io)
     flight = request._chunks[0].remote[0].flight
     try:
@@ -476,7 +479,7 @@ def test_join_only_within_lookup_session(attached, monkeypatch, renew_during):
             server.open()
         return reply
 
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     try:
         with monkeypatch.context() as m:
             if renew_during:
@@ -627,7 +630,7 @@ def test_stage_budget_starts_after_loader_and_lookup(
         return rpc(code, request, **kwargs)
 
     monkeypatch.setattr(server._rpc, "call", lookup)
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     with ThreadPoolExecutor(1) as loader:
         try:
             prior = loader.submit(a.handler.batch_retrieve, ["prior"], offthread=True)
@@ -690,7 +693,7 @@ def test_split_unanswered_stage_expires_unsent_frames(
     keys = ["one", "two", "three"]
     for key in keys:
         a.store(key)
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     post = Mock(wraps=a.reader.transport.post)
     monkeypatch.setattr(a.reader.transport, "post", post)
 
@@ -901,7 +904,7 @@ def test_admission_exception_sends_no_answer(attached, monkeypatch, after_publis
     a.store()
     executor = a.node.tier("ssd").executor
     submit = executor.submit_batch
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
 
     def broken(*args, **kwargs):
         if after_publish:
@@ -962,7 +965,7 @@ def test_run_start_with_pending_ssd_io(attached, monkeypatch, stop):
     a = attached
     a.store()
     info = a.node.tier("ssd").file.info
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     checked = threading.Event()
     drained = SsdDrain.drained.fget
 
@@ -1271,7 +1274,7 @@ def test_refusal_of_an_old_run_spares_live_read(attached, monkeypatch, late_sess
             return rpc(code, request, **kw)
 
         monkeypatch.setattr(server._rpc, "call", answer_late)
-        entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+        entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
         with ThreadPoolExecutor(1) as executor:
             try:
                 old = a.read(offthread=True)
@@ -1394,7 +1397,7 @@ def test_stage_dispatch_requires_current_worker_endpoint(attached):
     from maru_common.node_protocol import SsdOp
 
     a = attached
-    ops = a.node.local.ssd.ops
+    ops = a.node.local.ssd_ops
     stale = Mock(staging=a.endpoint.staging, worker=a.endpoint.worker)
     loc = replace(a.store(), length=5)
     op = SsdOp(a.reader.run, a.reader.origin, a.reader.desc.staging_id, 2)
@@ -1463,7 +1466,7 @@ def test_send_rechecks_deadline_after_encoding(attached, monkeypatch):
 def test_queued_and_submitted_page_stays_with_old_connection(attached, monkeypatch):
     a = attached
     a.store()
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     pending = a.read(offthread=True)
     try:
         assert entered.wait(2)
@@ -1496,11 +1499,13 @@ def test_write_checks_format_before_credit(service_ops, bad):
     svc, st = service_ops
     key = Key("ns", "write")
     credit = svc.pm.credit(st.owner.incarnation, PAGE)[0]
-    first = ssd_ops.Extent(key, credit, 0, 1)
+    first = ssd_extents.Extent(key, credit, 0, 1)
     second = (
-        ssd_ops.Extent(key, replace(credit, offset=credit.offset + PAGE), st.size, 1)
+        ssd_extents.Extent(
+            key, replace(credit, offset=credit.offset + PAGE), st.size, 1
+        )
         if bad == "range"
-        else ssd_ops.Extent(key, credit, PAGE, 1)
+        else ssd_extents.Extent(key, credit, PAGE, 1)
     )
     with pytest.raises(ssd_ops.InvalidBatchError):
         svc.ops.submit(
@@ -1525,7 +1530,7 @@ def test_wire_write_checks_format_before_credit(attached, monkeypatch):
 
     a = attached
     a.store()
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     p = a.read(offthread=True)
     try:
         assert entered.wait(2)
@@ -1561,7 +1566,7 @@ def test_worker_page_and_service_mapping_remain_while_io_runs(attached, monkeypa
     a = attached
     a.store()
     service_stage = a.endpoint.staging
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     p = a.read(offthread=True)
     try:
         assert entered.wait(2)
@@ -1581,7 +1586,7 @@ def test_slow_read_batch_emits_one_answer(attached, monkeypatch):
     a.store("b", b"second")
     file = a.node.tier("ssd").file
     entered, resume, fast = threading.Event(), threading.Event(), threading.Event()
-    transfer = ssd_ops.transfer
+    transfer = ssd_extents.transfer
 
     def mixed(fd, offset, *args, **kw):
         if offset == file.header_size + slow.offset:
@@ -1591,7 +1596,7 @@ def test_slow_read_batch_emits_one_answer(attached, monkeypatch):
         if offset != file.header_size + slow.offset:
             fast.set()
 
-    monkeypatch.setattr(ssd_ops, "transfer", mixed)
+    monkeypatch.setattr(ssd_extents, "transfer", mixed)
     try:
         p = a.client.start_retrieve(["a", "b"], offthread=True)
         assert entered.wait(2) and fast.wait(2)
@@ -1638,7 +1643,7 @@ def short_stage_send(monkeypatch, a, during=lambda: None):
 
 
 def record_stage_ops(monkeypatch, a):
-    ops, recorded = a.node.tier("ssd").ops, []
+    ops, recorded = a.node.local.ssd_ops, []
     dispatch = ops.dispatch
 
     def record(store, conn, header, req, **kw):
@@ -1693,7 +1698,7 @@ def test_unknown_stage_never_replayed_on_reattach(attached, monkeypatch, loss):
         assert out == [(threading.get_ident(), NodeMessageType.STAGE)]
         assert flight in reader._flights and flight.slot not in reader._free
     else:
-        entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+        entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
         try:
             pending = a.read(offthread=True)
             assert entered.wait(2)
@@ -1795,7 +1800,7 @@ def test_two_instances_read_same_location(attached, monkeypatch):
     a.node.local.ssd.config = replace(
         a.config.top, options={**a.config.top.options, "staging_max_bytes": 8 * PAGE}
     )
-    pools, transfer = a.node.pools, ssd_ops.transfer
+    pools, transfer = a.node.pools, ssd_extents.transfer
     entered, both, resume = [], threading.Event(), threading.Event()
     lock = threading.Lock()
 
@@ -1807,7 +1812,7 @@ def test_two_instances_read_same_location(attached, monkeypatch):
         assert resume.wait(5)
         return transfer(*args, **kwargs)
 
-    monkeypatch.setattr(ssd_ops, "transfer", held)
+    monkeypatch.setattr(ssd_extents, "transfer", held)
     other = MaruClient(
         replace(a.client.config, engine_id="other", instance_id="other-instance")
     )
@@ -2019,8 +2024,9 @@ def test_writes_never_expire(attached, monkeypatch):
     skew = [0.0]
     clock = SimpleNamespace(monotonic=lambda: time.monotonic() + skew[0])
     monkeypatch.setattr(ssd_ops, "time", clock)
+    monkeypatch.setattr(ssd_extents, "time", clock)
     monkeypatch.setattr(ssd_io, "time", clock)
-    transfer, writes = ssd_ops.transfer, []
+    transfer, writes = ssd_extents.transfer, []
     entered, resume = threading.Event(), threading.Event()
 
     def held(*args, **kwargs):
@@ -2031,7 +2037,7 @@ def test_writes_never_expire(attached, monkeypatch):
             assert resume.wait(5)
         return transfer(*args, **kwargs)
 
-    monkeypatch.setattr(ssd_ops, "transfer", held)
+    monkeypatch.setattr(ssd_extents, "transfer", held)
     wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
     handle = a.client.alloc(3)
     handle.buf[:3] = b"new"
@@ -2065,10 +2071,10 @@ def test_busy_cancels_whole_batch(attached, monkeypatch):
     for key in ("held", "a", "b"):
         a.store(key, key.encode())
     assert a.reader.desc.max_frame_items == 2
-    ops, stage = a.node.tier("ssd").ops, a.endpoint.staging
+    ops, stage = a.node.local.ssd_ops, a.endpoint.staging
     post = Mock(wraps=a.endpoint.post_response)
     monkeypatch.setattr(a.endpoint, "post_response", post)
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     held = a.client.start_retrieve(["held"], offthread=True)
     try:
         assert entered.wait(2)
@@ -2185,7 +2191,7 @@ def test_unpin_after_final_answer_only(attached, monkeypatch, end):
     rpc = Mock(wraps=server._rpc.call)
     monkeypatch.setattr(server._rpc, "call", rpc)
     entered, resume = threading.Event(), threading.Event()
-    transfer = ssd_ops.transfer
+    transfer = ssd_extents.transfer
 
     def held(*args, **kwargs):
         entered.set()
@@ -2201,7 +2207,7 @@ def test_unpin_after_final_answer_only(attached, monkeypatch, end):
             if c.args[0] == MessageType.UNPIN and pin in c.args[1].pin_ids
         ]
 
-    monkeypatch.setattr(ssd_ops, "transfer", held)
+    monkeypatch.setattr(ssd_extents, "transfer", held)
     pending = a.read(offthread=True)
     request = pending._chunks[0].remote[0]
     pin = request.outcome.pin_id
@@ -2371,7 +2377,7 @@ def test_read_interrupted_after_its_stage_went_out_keeps_its_page(
     a = attached
     a.client.config.rdma_load_reserve = 0.0
     a.store("k", b"hello")
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     transport = a.reader.transport
     post = transport.post
     offsets = []
@@ -2468,7 +2474,7 @@ def test_lost_ssd_write_credit_is_returned(attached, monkeypatch):
     wait_until(lambda: a.client.credits.unused_bytes >= PAGE)
     handle = a.client.alloc(5)
     handle.buf[:5] = b"lost!"
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     try:
         stored = a.client.store_async(["k"], [handle])
         assert entered.wait(2)

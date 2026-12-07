@@ -26,10 +26,11 @@ import pytest
 
 from maru_common.memfd import F_GET_SEALS, SIZE_SEALS
 from maru_common.node_protocol import Budgets, process_start_time
-from maru_common.storage_types import Key
+from maru_common.storage_types import Key, Location, make_generation
 from maru_storage_service.drivers import ssd, ssd_alignment, ssd_fs, ssd_io
+from maru_storage_service.drivers.ssd_extents import Extent, ExtentBatch, SsdExtents
 from maru_storage_service.gpu import ssd_staging
-from maru_storage_service.gpu.ssd_ops import Extent, InvalidBatchError, SsdOps
+from maru_storage_service.gpu.ssd_ops import InvalidBatchError, SsdOps
 from maru_storage_service.gpu.ssd_staging import Owner, StagingBusyError, StagingLedger
 from maru_storage_service.ownership import NodeOwnership
 from maru_storage_service.page_table import PageState
@@ -558,7 +559,8 @@ def test_write_after_eight_reads_and_cancel_at_dequeue():
         executor.stop()
 
 
-def test_no_generation_bump_until_last_callback(pool_file):
+@pytest.mark.parametrize("write", [False, True], ids=["read", "write"])
+def test_no_generation_bump_until_last_callback(pool_file, write):
     file, path, _, _ = pool_file
     drain = new_drain()
 
@@ -566,27 +568,62 @@ def test_no_generation_bump_until_last_callback(pool_file):
         return file.start_run(str(path), "n", PAGE, PAGE, d)
 
     opened = start(drain)
+    pools = drain.pools
+    pools.set_epoch_seq(1)
+    key, value = Key("ns", "key"), b"hello"
+    if write:
+        pools.add_pool(opened.info, creditable=True, tier="ssd")
+        (location,) = pools.credit("owner", PAGE)
+    else:
+        info = opened.info
+        pools.add_pool(info, creditable=False, state=PageState.QUARANTINED, tier="ssd")
+        location = Location(
+            info.pool_id, "old", make_generation(0, 1), 0, len(value), info.kind
+        )
+        pools.recovered(info.pool_id, [(key, location)])
+        os.pwrite(opened.fd, value, opened.header_size)
+    extent = Extent(key, location, PAGE, len(value))
+    extents = SsdExtents(opened, drain)
     entered, resume, completed = threading.Event(), threading.Event(), threading.Event()
 
-    def callback(result):
+    def callback(index, result):
+        assert result == ssd_io.Result.DONE
         entered.set()
         assert resume.wait(3)
         completed.set()
 
     drain.executor.start()
-    try:
-        assert drain.executor.submit_batch(
-            collections.deque([ssd_io.Job(lambda: None, callback)]),
-            write=True,
-            publishing=lambda: None,
+    with ssd_alignment.aligned_buffer(2 * PAGE, 512) as data:
+        if write:
+            data[PAGE : PAGE + len(value)] = value
+        buffer = types.SimpleNamespace(
+            view=lambda off, n: data[off : off + n],
+            job_started=lambda: None,
+            job_ended=lambda: None,
         )
-        assert entered.wait(3)
-        drain.executor.stop()
-        for _ in range(2):
-            assert start(new_drain()) is None and not file.close()
-        assert opened.info.pool_generation == 1
-    finally:
-        resume.set()
+        batch = ExtentBatch((extent,), buffer, write=write)
+        try:
+            with pools.io_lock, extents.check_and_acquire(batch, "owner") as status:
+                assert status == "OK"
+                extents.post(batch, deadline=None, done=callback)
+            assert entered.wait(3)
+            if write:
+                assert pools.bytes_in(PageState.PENDING) == PAGE
+                assert (
+                    os.pread(
+                        opened.fd, len(value), opened.header_size + location.offset
+                    )
+                    == value
+                )
+            else:
+                assert pools.bytes_in(PageState.READY) == PAGE
+                assert data[PAGE : PAGE + len(value)] == value
+            extents.stop()
+            for _ in range(2):
+                assert start(new_drain()) is None and not file.close()
+            assert opened.info.pool_generation == 1
+        finally:
+            resume.set()
     assert completed.wait(3)
     # Synchronize on the executor's actual callback completion.
     with drain.executor._cv:
@@ -746,7 +783,6 @@ def test_pidfd_watch_survives_detach(service_first):
 def test_no_plain_write_publication_and_whole_batch_rejection(service_ops):
 
     from maru_common.storage_types import Key
-    from maru_storage_service.gpu.ssd_ops import Extent
 
     svc, st = service_ops
     credit = svc.pm.credit(st.owner.incarnation, PAGE)[0]
@@ -805,13 +841,13 @@ def test_queue_deadline_skips_io_and_limits_survive_completion(
     service_ops, monkeypatch
 ):
     from maru_common.storage_types import Key
-    from maru_storage_service.gpu.ssd_ops import Extent
 
     svc, st = service_ops
     svc.ops.instance_max_bytes = PAGE
     ran = []
     monkeypatch.setattr(
-        "maru_storage_service.gpu.ssd_ops.transfer", lambda *_args, **_kw: ran.append(1)
+        "maru_storage_service.drivers.ssd_extents.transfer",
+        lambda *_args, **_kw: ran.append(1),
     )
     saved = []
     finished = threading.Event()
@@ -880,7 +916,7 @@ def test_pwritev_error_frees_only_unpublished_slot(service_ops, monkeypatch, res
             == "OK"
         )
         if result == "drain":
-            svc.ops.stop()
+            svc.extents.stop()
         assert finished.wait(3)
         assert received == ["CANCELLED" if result == "drain" else "ERR"]
         assert len(calls) == (0 if result == "drain" else 2)
@@ -944,7 +980,7 @@ def test_caps_count_items_and_page_bytes_across_old_connections(
         saved.append(batch)
         finished.set()
 
-    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", block)
+    monkeypatch.setattr("maru_storage_service.drivers.ssd_extents.transfer", block)
     assert len(items) * PAGE == st.size
     assert (
         svc.ops.submit(st, "I", "ns", items, write=True, deadline=None, done=done)
@@ -1100,7 +1136,8 @@ def test_cancel_and_dequeue_are_exclusive(service_ops, monkeypatch, first):
     executor = ssd_io.SsdExecutor(1, 4)
     lock = HeldLock()
     executor._cv = threading.Condition(lock)
-    ops = SsdOps(svc.ops.file, ssd.SsdDrain(svc.pm, executor), 16 * PAGE)
+    extents = SsdExtents(svc.extents.file, ssd.SsdDrain(svc.pm, executor))
+    ops = SsdOps(extents, 16 * PAGE)
     finish = Mock(wraps=ops._finish)
     monkeypatch.setattr(ops, "_finish", finish)
     running, resume, done = threading.Event(), threading.Event(), threading.Event()
@@ -1115,7 +1152,7 @@ def test_cancel_and_dequeue_are_exclusive(service_ops, monkeypatch, first):
         batch.release()
         done.set()
 
-    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", transfer)
+    monkeypatch.setattr("maru_storage_service.drivers.ssd_extents.transfer", transfer)
     executor.start()
     assert lock.idle.wait(3)
     # The worker is woken for the job and waits at the executor lock.
@@ -1131,11 +1168,11 @@ def test_cancel_and_dequeue_are_exclusive(service_ops, monkeypatch, first):
         )
         assert worker_arrived.wait(3)
         if first == "cancel":
-            ops.stop()
+            extents.stop()
             worker_go.set()
         else:
             stopper_arrived, stopper_go = lock.hold("stopper")
-            stopper = threading.Thread(target=ops.stop, name="stopper")
+            stopper = threading.Thread(target=extents.stop, name="stopper")
             stopper.start()
             assert stopper_arrived.wait(3)
             worker_go.set()
@@ -1346,7 +1383,7 @@ def test_stalled_write_stops_credit(service_ops, monkeypatch):
         batch.release()
         finished.set()
 
-    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", held)
+    monkeypatch.setattr("maru_storage_service.drivers.ssd_extents.transfer", held)
     item = Extent(Key("ns", "new"), loc, 0, 1)
     try:
         assert (
@@ -1368,10 +1405,10 @@ def test_stalled_write_stops_credit(service_ops, monkeypatch):
 
 
 def test_append_failure_keeps_refs_and_logs(service_ops, monkeypatch, caplog):
-    caplog.set_level("WARNING", logger="maru_storage_service.gpu.ssd_ops")
+    caplog.set_level("WARNING", logger="maru_storage_service.drivers.ssd_extents")
     svc, st = service_ops
 
-    assert svc.ops.unpublished_refs == 0
+    assert svc.extents.unpublished_refs == 0
 
     def append_failed(jobs, *, write, publishing):
         publishing()
@@ -1389,11 +1426,11 @@ def test_append_failure_keeps_refs_and_logs(service_ops, monkeypatch, caplog):
             deadline=time.monotonic() + 30,
             done=lambda _: pytest.fail("answered"),
         )
-    assert svc.ops.unpublished_refs == 2
+    assert svc.extents.unpublished_refs == 2
     assert svc.pm.io_ref_count == 2 and st.jobs == 2 and st.pages == {0, PAGE}
     assert svc.ops._worker_bytes[st.owner.incarnation] == 2 * PAGE
     assert "SSD batch publication uncertain, retaining refs" in caplog.text
-    svc.ops.stop()
+    svc.extents.stop()
     assert not svc.drain.drained
 
 
@@ -1413,7 +1450,7 @@ def test_read_error_retains_ready_and_retire_waits(service_ops, monkeypatch):
             st, "I", "ns", [item], write=False, deadline=float("inf"), done=done
         )
 
-    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", fail)
+    monkeypatch.setattr("maru_storage_service.drivers.ssd_extents.transfer", fail)
     for retire in (False, True):
         entered.clear()
         resume.clear()
@@ -1440,11 +1477,11 @@ def test_completed_item_stays_reserved_until_batch_finishes(service_ops, monkeyp
     answer = Future()
 
     def transfer(fd, offset, *args, **kwargs):
-        if offset == svc.ops.file.header_size + PAGE:
+        if offset == svc.extents.file.header_size + PAGE:
             held.set()
             assert resume.wait(3)
 
-    monkeypatch.setattr("maru_storage_service.gpu.ssd_ops.transfer", transfer)
+    monkeypatch.setattr("maru_storage_service.drivers.ssd_extents.transfer", transfer)
 
     def submit(items):
         return svc.ops.submit(

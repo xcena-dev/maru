@@ -17,10 +17,9 @@ from maru_common.ms_rpc import MsRpcClient, RpcUnknownError
 from maru_common.node_protocol import process_start_time
 from maru_common.protocol import MessageType
 from maru_common.storage_types import ItemResult, Key, Status
-from maru_storage_service.drivers import ssd, ssd_io
-from maru_storage_service.gpu import ssd_ops
+from maru_storage_service.drivers import ssd, ssd_extents, ssd_io
+from maru_storage_service.drivers.ssd_extents import Extent
 from maru_storage_service.gpu.service import GpuNode
-from maru_storage_service.gpu.ssd_ops import Extent
 from maru_storage_service.gpu.ssd_staging import Owner
 from maru_storage_service.page_table import PageState
 from tests.unit import ms_node_helpers
@@ -99,7 +98,7 @@ def test_teardown_closes_admission_cancels_queue_and_commit_submission(
     a = attached
     run, store = a.node, a.node.store
     location = a.store("b", b"b")
-    ops, executor = run.tier("ssd").ops, run.tier("ssd").executor
+    ops, executor = run.local.ssd_ops, run.tier("ssd").executor
     finish = Mock(wraps=ops._finish)
     monkeypatch.setattr(ops, "_finish", finish)
     commit, commits = store.metadata.commit, []
@@ -117,7 +116,7 @@ def test_teardown_closes_admission_cancels_queue_and_commit_submission(
     handles = [a.client.alloc(1) for _ in range(3)]
     in_commit = a.client.store_async(["c"], handles[:1])
     assert committing.wait(2)
-    transfer, transfers = ssd_ops.transfer, []
+    transfer, transfers = ssd_extents.transfer, []
     entered, resume = threading.Event(), threading.Event()
 
     def held(*args, **kwargs):
@@ -126,7 +125,7 @@ def test_teardown_closes_admission_cancels_queue_and_commit_submission(
         assert resume.wait(5)
         return transfer(*args, **kwargs)
 
-    monkeypatch.setattr(ssd_ops, "transfer", held)
+    monkeypatch.setattr(ssd_extents, "transfer", held)
     post, answers = a.endpoint.post_response, []
 
     def answer(header, reply):
@@ -248,7 +247,7 @@ def test_normal_renew_keeps_generation_staging_and_attach(
     session = run.server.session
     start_run = Mock(wraps=run.ssd_file.start_run)
     monkeypatch.setattr(run.ssd_file, "start_run", start_run)
-    transfer = ssd_ops.transfer
+    transfer = ssd_extents.transfer
     entered, resume = threading.Event(), threading.Event()
 
     def held(*args, **kwargs):
@@ -256,7 +255,7 @@ def test_normal_renew_keeps_generation_staging_and_attach(
         assert resume.wait(5)
         return transfer(*args, **kwargs)
 
-    monkeypatch.setattr(ssd_ops, "transfer", held)
+    monkeypatch.setattr(ssd_extents, "transfer", held)
     pending = a.read(offthread=True)
     try:
         assert entered.wait(2)

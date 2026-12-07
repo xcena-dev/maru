@@ -18,8 +18,8 @@ from maru_common.node_protocol import (
     StageRequest,
 )
 from maru_common.storage_types import Key, Status, StorageUnavailableError
+from maru_storage_service.drivers import ssd_extents
 from maru_storage_service.drivers.ssd_alignment import buffer_address, round_up
-from maru_storage_service.gpu import ssd_ops
 from maru_storage_service.page_table import PageState
 from tests.unit.ms_node_helpers import wait_until
 from tests.unit.ssd_harness import PAGE, pause_call
@@ -55,7 +55,7 @@ def canary(a, monkeypatch, fault=None):
     with memoryview(st.mapping) as m:
         base = buffer_address(m)
     written = []
-    real = ssd_ops.transfer
+    real = ssd_extents.transfer
 
     def recorded(fd, offset, view, alignment, *, write, deadline):
         if fault:
@@ -63,7 +63,7 @@ def canary(a, monkeypatch, fault=None):
         real(fd, offset, view, alignment, write=write, deadline=deadline)
         written.append((buffer_address(view) - base, len(view)))
 
-    monkeypatch.setattr(ssd_ops, "transfer", recorded)
+    monkeypatch.setattr(ssd_extents, "transfer", recorded)
 
     def changed_only_by_transfer():
         data = bytes(st.mapping)
@@ -81,9 +81,9 @@ def canary(a, monkeypatch, fault=None):
 def test_inflight_overlap_closes_before_capacity_check(attached, monkeypatch):
     a = attached
     loc = replace(a.store(), length=5)
-    ops, pools, st = a.node.local.ssd.ops, a.node.pools, a.endpoint.staging
+    ops, pools, st = a.node.local.ssd_ops, a.node.pools, a.endpoint.staging
     raw = Raw(a)
-    entered, resume = pause_call(monkeypatch, ssd_ops, "transfer")
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
     with ThreadPoolExecutor(1) as pool:
         flight = pool.submit(raw.stage, [item(loc, 0)])
         try:
@@ -145,7 +145,7 @@ def test_duplicate_frees_only_second_slot(attached):
 def test_service_never_touches_staging_from_cpu(attached, monkeypatch, path):
     a = attached
     loc = replace(a.store(), length=5)
-    ops = a.node.local.ssd.ops
+    ops = a.node.local.ssd_ops
     raw = Raw(a)
     # Held transfers: one for busy, both executor threads for cancelled.
     running = threading.Barrier(3 if path == "cancelled" else 2)
@@ -169,7 +169,7 @@ def test_service_never_touches_staging_from_cpu(attached, monkeypatch, path):
         reply = raw.stage([item(bad, 0)])
         assert reply.status == Status.REJECTED
     elif path == "drained":
-        ops.stop()
+        ops.extents.stop()
         reply = raw.stage([item(loc, 0)])
         assert reply.status == Status.REJECTED
         assert [i.reason for i in reply.items] == ["drained"]
@@ -182,7 +182,7 @@ def test_service_never_touches_staging_from_cpu(attached, monkeypatch, path):
                 if path == "busy":
                     assert raw.stage([item(loc, PAGE)]).status == Status.BUSY
                 else:
-                    ops.stop()
+                    ops.extents.stop()
                 assert untouched() and not written
             finally:
                 resume.set()
@@ -208,7 +208,7 @@ def test_stage_reads_location_length_only(attached, monkeypatch):
     _, pattern, written, untouched = canary(a, monkeypatch)
     reply = raw.stage([item(loc, PAGE)])
     assert [i.end for i in reply.items] == [StageEnd.DONE]
-    n = round_up(5, a.node.local.ssd.ops.file.alignment.offset)
+    n = round_up(5, a.node.local.ssd.file.alignment.offset)
     assert n < PAGE and written == [(PAGE, n)] and untouched()
     data = a.endpoint.staging.mapping
     assert data[PAGE : PAGE + 5] == b"hello"

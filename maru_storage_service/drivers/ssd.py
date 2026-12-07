@@ -22,6 +22,7 @@ from ..ports import ServerStopped
 from ..tiers import Level, Tier
 from .dram import default_huge_page_size
 from .ssd_alignment import DioAlignment, aligned_buffer, direct_alignment, round_up
+from .ssd_extents import SsdExtents
 from .ssd_fs import birth_time, check_filesystem
 from .ssd_io import SsdExecutor, transfer
 
@@ -264,14 +265,12 @@ class SsdTier(Tier):
         self.env = env
         opts = config.options
         self.file = None
-        self.ops = None
+        self.extents = None
         self.executor = SsdExecutor(
             opts["io_threads"], opts["io_inflight_max_bytes"] // env.page_size
         )
 
     def open_run(self, owner, pools):
-        from ..gpu.ssd_ops import SsdOps
-
         opts = self.config.options
         drain = SsdDrain(pools, self.executor)
         self.file = owner.start_run(
@@ -284,7 +283,7 @@ class SsdTier(Tier):
             interrupted=self.env.interrupted,
         )
         if self.file:
-            self.ops = SsdOps(self.file, drain, opts["instance_inflight_max_bytes"])
+            self.extents = SsdExtents(self.file, drain)
             self.executor.start()
         else:
             logging.getLogger(__name__).error("ssd_drain_pending: serving without SSD")
@@ -293,8 +292,8 @@ class SsdTier(Tier):
         return [self.file.info] if self.file else []
 
     def stop(self):
-        if self.ops:
-            self.ops.stop()
+        if self.extents:
+            self.extents.stop()
         else:
             self.executor.stop()
 

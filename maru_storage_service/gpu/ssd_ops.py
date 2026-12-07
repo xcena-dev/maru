@@ -1,12 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 XCENA Inc.
-"""Atomic service-side admission of SSD extents."""
+"""GPU worker staging admission and SSD replies."""
 
 import collections
-import logging
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
 from functools import partial
 
 from maru_common.node_protocol import (
@@ -15,66 +13,37 @@ from maru_common.node_protocol import (
     StageEnd,
     StageResponse,
 )
-from maru_common.protocol import CommitItem
 from maru_common.storage_types import (
     MAX_BATCH,
     ItemOutcome,
     ItemResult,
-    Key,
-    Location,
     Status,
 )
 
-from ..drivers.ssd import SsdDrain, SsdRunFile
-from ..drivers.ssd_alignment import round_up
-from ..drivers.ssd_io import Job, ReadExpiredError, Result, transfer
-from ..page_table import PageRef
+from ..drivers.ssd_extents import Extent, ExtentBatch, SsdExtents
 from .ssd_staging import Staging
-
-logger = logging.getLogger(__name__)
 
 
 class InvalidBatchError(ValueError):
     """A protocol violation closes the originating connection."""
 
 
-@dataclass(frozen=True)
-class Extent:
-    key: Key
-    location: Location
-    staging_offset: int
-    logical_bytes: int
-
-
-class Batch:
+class Batch(ExtentBatch):
     """The caller releases the charge when the final outcome is known."""
 
-    def __init__(self, items: tuple[Extent, ...], release: Callable[[], None]):
-        self.items = items
-        self.refs: list[PageRef] = []
-        self.results: list[Result | None] = [None] * len(items)
+    def __init__(self, items, staging, write, release: Callable[[], None]):
+        super().__init__(items, staging, write=write)
         self.remaining = len(items)
         self.release = release
-        self.published = False
-        self.abandoned = False
-
-    def publishing(self) -> None:
-        self.published = True
 
 
 class SsdOps:
-    def __init__(self, file: SsdRunFile, drain: SsdDrain, instance_max_bytes: int):
-        self.file, self.pools, self.executor = file, drain.pools, drain.executor
+    def __init__(self, extents: SsdExtents, instance_max_bytes: int):
+        self.extents = extents
+        self.pools = extents.pools
         self.instance_max_bytes = instance_max_bytes
         self._worker_bytes = collections.Counter()
         self._instance_bytes = collections.Counter()
-        self._closed = False
-        self.unpublished_refs = 0
-
-    def stop(self) -> None:
-        with self.pools.io_lock:
-            self._closed = True
-        self.executor.stop()
 
     def submit(
         self,
@@ -91,7 +60,7 @@ class SsdOps:
     ) -> str:
         """Accepted batches complete off the reader. Exceptions require closing the connection."""
         items = tuple(items)
-        ps = self.file.info.page_size
+        ps = self.extents.file.info.page_size
         offsets = {item.staging_offset for item in items}
         if (not write and deadline is None) or (
             not 0 < len(items) <= MAX_BATCH
@@ -120,14 +89,7 @@ class SsdOps:
                         del self._instance_bytes[instance]
                     charged = False
 
-        batch = Batch(items, release)
-        jobs = collections.deque(
-            Job(
-                partial(self._io, staging, item, write, deadline),
-                partial(self._finish, batch, i, staging, write, done),
-            )
-            for i, item in enumerate(items)
-        )
+        batch = Batch(items, staging, write, release)
         with self.pools.io_lock:
             if staging.pools is not self.pools or staging.retired:
                 raise InvalidBatchError("stale SSD staging")
@@ -142,57 +104,32 @@ class SsdOps:
                 staging.last_op = op.seq
             if staging.pages & offsets:
                 raise InvalidBatchError("overlapping SSD staging page")
-            if self._closed:
-                return "CANCELLED"
-            for item in items:
-                if (
-                    item.key.namespace != namespace
-                    or item.location.pool_id != self.file.info.pool_id
-                    or not 0 < item.logical_bytes <= item.location.length <= ps
-                    or (not write and item.logical_bytes != item.location.length)
-                ):
-                    return "REJECTED"
-                ref = self.pools.check_ssd_slot(holder, item.location, item.key, write)
-                if ref is None:
-                    return "REJECTED"
-                batch.refs.append(ref)
-            if (
-                self._worker_bytes[holder] + charge > staging.size
-                or self._instance_bytes[instance] + charge > self.instance_max_bytes
-                or not self.executor.has_room(len(items))
-            ):
-                return "BUSY"
-            acquired = 0
-            try:
-                staging.pages.update(offsets)
-                for ref, item in zip(batch.refs, items, strict=True):
-                    loc = (
-                        replace(item.location, length=item.logical_bytes)
-                        if write
-                        else None
+            if any(item.key.namespace != namespace for item in items):
+                return "CANCELLED" if self.extents.closed else "REJECTED"
+            has_budget = (
+                self._worker_bytes[holder] + charge <= staging.size
+                and self._instance_bytes[instance] + charge <= self.instance_max_bytes
+            )
+            with self.extents.check_and_acquire(
+                batch, holder, has_budget=has_budget
+            ) as status:
+                if status != "OK":
+                    return status
+                try:
+                    staging.pages.update(offsets)
+                    self._worker_bytes[holder] += charge
+                    self._instance_bytes[instance] += charge
+                    charged = True
+                    self.extents.post(
+                        batch,
+                        deadline=deadline,
+                        done=partial(self._finish, batch, staging, done),
                     )
-                    self.pools.acquire_io(ref, loc, item.key)
-                    acquired += 1
-                    staging.jobs += 1
-                self._worker_bytes[holder] += charge
-                self._instance_bytes[instance] += charge
-                charged = True
-                if not self.executor.submit_batch(
-                    jobs, write=write, publishing=batch.publishing
-                ):
-                    raise RuntimeError("SSD executor closed during admission")
-            except BaseException:
-                if not batch.published:
-                    for ref in batch.refs[:acquired]:
-                        self.pools.finish_io(ref, write=write, success=False)
-                    staging.jobs -= acquired
-                    staging.pages.difference_update(offsets)
-                    release()
-                else:
-                    batch.abandoned = True
-                    self.unpublished_refs += acquired
-                    logger.exception("SSD batch publication uncertain, retaining refs")
-                raise
+                except BaseException:
+                    if not batch.published:
+                        staging.pages.difference_update(offsets)
+                        release()
+                    raise
         return "OK"
 
     def dispatch(self, store, conn, header, request, *, write, timeout):
@@ -229,23 +166,7 @@ class SsdOps:
 
             try:
                 if write:
-                    pages = {}
-                    outcomes = []
-                    for index, (item, result) in enumerate(
-                        zip(items, batch.results, strict=True)
-                    ):
-                        if result != Result.DONE:
-                            outcomes.append(ItemOutcome(ItemResult.REJECTED))
-                            continue
-                        outcomes.append(None)
-                        loc = replace(item.location, length=item.logical_bytes)
-                        pages[index] = (
-                            batch.refs[index],
-                            CommitItem(item.key, loc, item.logical_bytes),
-                        )
-                    store.commit_written(
-                        outcomes, pages, committed, report_unknown=True
-                    )
+                    batch.commit(store, committed)
                 else:
                     ends = [StageAnswer(StageEnd(r.value)) for r in batch.results]
                     batch.release()
@@ -286,32 +207,8 @@ class SsdOps:
             )
             conn.post_response(header, response)
 
-    def _io(
-        self, staging: Staging, item: Extent, write: bool, deadline: float | None
-    ) -> None:
-        if not write and deadline is not None and time.monotonic() >= deadline:
-            raise ReadExpiredError("SSD read expired")
-        n = round_up(item.logical_bytes, self.file.alignment.offset)
-        with (
-            memoryview(staging.mapping) as mapping,
-            mapping[item.staging_offset : item.staging_offset + n] as view,
-        ):
-            transfer(
-                self.file.fd,
-                self.file.header_size + item.location.offset,
-                view,
-                self.file.alignment,
-                write=write,
-                deadline=None,
-            )
-
-    def _finish(self, batch, i, staging, write, done, result):
+    def _finish(self, batch, staging, done, _index, _result):
         with self.pools.io_lock:
-            self.pools.finish_io(
-                batch.refs[i], write=write, success=result == Result.DONE
-            )
-            staging.jobs -= 1
-            batch.results[i] = result
             batch.remaining -= 1
             last = batch.remaining == 0
             if last:

@@ -50,7 +50,7 @@ class Node:
         )
         self.ssd_file = SsdFile(self._ownership)
         self.staging_ledger = None
-        if config.top.store == "ssd":
+        if config.role == "gpu" and config.top.store == "ssd":
             from .gpu.ssd_staging import StagingLedger
 
             self.staging_ledger = StagingLedger()

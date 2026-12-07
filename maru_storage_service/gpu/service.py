@@ -23,6 +23,8 @@ from ..tiers import L1Pool, L1Tier, Leased
 from .local_pin import LocalPins
 from .local_server import LocalServer
 from .peer_watcher import PeerWatcher
+from .ssd_ops import SsdOps
+from .ssd_staging import StagingLedger
 from .workers import WorkerOps
 
 if TYPE_CHECKING:
@@ -96,10 +98,15 @@ class GpuNode:
             tier = run.tier("ssd")
             self.local.capabilities = frozenset([SSD_STAGE_CAPABILITY])
             self.local.ssd = tier
+            if tier.extents is not None:
+                self.local.ssd_ops = SsdOps(
+                    tier.extents, tier.config.options["instance_inflight_max_bytes"]
+                )
+            if run.staging_ledger is None:
+                run.staging_ledger = StagingLedger()
             self.local.staging_ledger = run.staging_ledger
             run.store.staging_ledger = run.staging_ledger
-            run.store.ssd_drain_pending = tier.file is None
-            run.store.ssd_tier = tier
+            run.store.ssd_extents = tier.extents
         from .orphans import OrphanWatch
 
         self.orphans = OrphanWatch(run.store, run.server.host_boot_id)

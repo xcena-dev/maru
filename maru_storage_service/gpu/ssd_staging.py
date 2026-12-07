@@ -95,6 +95,16 @@ class Staging:
         self.retired = False
         self._releasing = False
 
+    def view(self, offset: int, n: int) -> memoryview:
+        with memoryview(self.mapping) as mapping:
+            return mapping[offset : offset + n]
+
+    def job_started(self) -> None:
+        self.jobs += 1
+
+    def job_ended(self) -> None:
+        self.jobs -= 1
+
     def sent(self) -> None:
         """Drop the delivery fd after sendmsg returns, including a failed send."""
         with self.pools.io_lock:
