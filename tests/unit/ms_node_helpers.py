@@ -420,9 +420,28 @@ def anon_region(pool):
 
 
 def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A loopback TCP port for a server the test starts.
+
+    Binding to port 0 and closing the socket would hand the port back to the
+    kernel, which can give it to the next bind to port 0. pytest-xdist runs
+    the tests in several processes at once, so another worker could take the
+    port before this test's server binds it. Instead, the port is left with a
+    connection in TIME_WAIT: until it expires (60 s on Linux) the kernel picks
+    other ports for every bind to port 0 and every outgoing connection, while
+    a server that sets SO_REUSEADDR, as ZMQ and socket.create_server do, can
+    bind it at once. A plain bind without that option fails on it.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            accepted, _ = listener.accept()
+            # The side that closes first keeps the TIME_WAIT: the port's side
+            accepted.close()
+            client.recv(1)
+    return port
 
 
 class MetadataServer:

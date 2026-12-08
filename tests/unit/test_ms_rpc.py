@@ -34,13 +34,7 @@ from maru_common.storage_types import Status
 from maru_server.node_rpc import NodeRpcServer
 from maru_server.node_server import NodeServer
 from tests.unit.ms_fakes import FakeNode, FakeWorker, RpcWire, admin_delete, key
-from tests.unit.ms_node_helpers import wait_until
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+from tests.unit.ms_node_helpers import free_port, wait_until
 
 
 @pytest.fixture(params=[MessageType.PROBE, MessageType.LOOKUP_AND_PIN])
@@ -421,6 +415,9 @@ def test_a_stop_before_the_start_is_kept():
     serving.join(5)
     assert not serving.is_alive()
     with socket.socket() as s:
+        # free_port() leaves the port in TIME_WAIT, which only a socket with
+        # SO_REUSEADDR may bind over; a listening server would still refuse it
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind(("127.0.0.1", port))  # never bound
     server.close()
 
