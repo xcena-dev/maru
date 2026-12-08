@@ -618,7 +618,7 @@ _REMOVED_STORAGE_KNOBS = (
     "maru_write_order",
     "maru_read_order",
 )
-# Share of worker staging slots that asynchronous stores leave for loads.
+# Share of worker staging reserved for loads when either transfer is async.
 _NODE_ASYNC_LOAD_RESERVE = 0.5
 # Failed handler creations in a row (5 s apart) after which the engine says,
 # at ERROR, that it serves without the cache and what to check
@@ -1693,7 +1693,8 @@ def _create_node_handler(
         lookup_timeout_ms=int(extra_config.get("maru_lookup_timeout_ms", 100)),
         instance_id=extra_config.get("_maru_vllm_instance") or None,
         rdma_load_reserve=_NODE_ASYNC_LOAD_RESERVE
-        if _get_knob(extra_config, "maru_async_load")
+        if not metadata_only
+        and any(_get_knob(extra_config, knob) for knob in _TRANSFER_KNOBS)
         else 0,
         read_hints=metadata_only and bool(extra_config.get("maru_read_hints", False)),
         read_promotes=not metadata_only
@@ -2134,17 +2135,16 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             waiting request's prompt and lookahead before admitting another
             load. On vLLM 0.23+ without lookahead, admission uses vLLM's own
             reservation without an additional Maru block budget.
-            (default: false; was
-            maru_enable_deferred_loading)
+            (enabled by default on remote nodes, with async scheduling on node
+            stores, with TP > 1 or with multiple KV groups)
         maru_async_store: bool - Gather completed prompt chunks into a
             reusable GPU staging slab after the forward, then copy them to CXL
             with asynchronous D2H DMA. Metadata registration finishes on a
             background thread; finished requests retain their GPU blocks until
             get_finished() reports the store complete
-            (default: false; was
-            maru_enable_write_behind)
-            On maru_node, chunks without credit can hold up to 256 MiB of
-            device slabs outside vLLM's memory profile. Each credit job waits
+            (disabled by default).
+            When enabled on maru_node, chunks without credit can hold up to
+            256 MiB of device slabs outside vLLM's memory profile. Each credit job waits
             for at most 1 second; queued jobs can retain slabs for longer.
         maru_credit_wait_ms: float - Engine-thread allocation wait budget
             per step on maru_node, including write-behind preparation.

@@ -45,14 +45,17 @@ def parse(raw: dict, ctx: TierContext) -> dict:
     staging = parse_size(
         raw.get("staging_size", default_staging), f"{ctx.what}.staging_size"
     )
-    total = parse_size(raw.get("staging_max_bytes", staging), "staging_max_bytes")
     kept = parse_size(raw.get("quarantine_max", staging // 2), "quarantine_max")
     if staging < 2 * ctx.page_size or staging % ctx.page_size:
         raise NodeConfigError("staging_size: need two or more whole pages")
-    if total < staging or not ctx.page_size <= kept <= staging:
-        raise NodeConfigError(
-            "need staging_max_bytes >= staging_size >= quarantine_max >= page_size"
-        )
+    if not ctx.page_size <= kept <= staging:
+        raise NodeConfigError("need staging_size >= quarantine_max >= page_size")
+    limits = {}
+    if "staging_max_bytes" in raw:
+        total = parse_size(raw["staging_max_bytes"], "staging_max_bytes")
+        if total < staging:
+            raise NodeConfigError("need staging_max_bytes >= staging_size")
+        limits["staging_max_bytes"] = total
     return {
         "options": {
             "url": f"{host}:{port}",
@@ -63,7 +66,7 @@ def parse(raw: dict, ctx: TierContext) -> dict:
             "write_hints": write_hints,
             "write_wait_ms": wait_ms,
             "staging_size": staging,
-            "staging_max_bytes": total,
+            **limits,
             "quarantine_max": kept,
         }
     }

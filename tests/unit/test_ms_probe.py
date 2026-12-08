@@ -232,13 +232,14 @@ class TestProbeAttach:
             "page_size": PAGE,
             "budgets": {"transfer_reserve_bytes": PAGE},
         }
-        for store in ("dram", "local_cxl"):
-            tier = {"store": store, "size": 64 * PAGE}
-            if store == "local_cxl":
-                tier["region_size"] = 4 * PAGE
+        for tier, async_load in (
+            ({"store": "dram", "size": 64 * PAGE}, False),
+            ({"store": "local_cxl", "size": 64 * PAGE, "region_size": 4 * PAGE}, False),
+            ({"store": "remote", "url": "localhost:5600", "key_file": "~/key"}, True),
+        ):
             config = dict(base, tiers=[tier])
             assert parse_node_config(config).transfer_defaults() == TransferDefaults(
-                async_load=False, async_store=False
+                async_load=async_load, async_store=False
             )
 
 

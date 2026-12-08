@@ -77,6 +77,9 @@ def pair(monkeypatch, request):
     key = f"{directory}/maru.key"
     write_key(key)
     profile = getattr(request, "param", "dram")
+    staging_budget = {
+        "staging_max_bytes": (8 if profile == "one_worker_budget" else 32) * PAGE
+    }
     store_batches = profile == "store_batches"
     if store_batches:
         # Scale the 32 MiB page workload to the test pool.
@@ -132,11 +135,7 @@ def pair(monkeypatch, request):
                     "url": memory_config.remote_server.listen,
                     "key_file": key,
                     "staging_size": (32 if store_batches else 8) * PAGE,
-                    **(
-                        {}
-                        if profile == "default_staging_budget"
-                        else {"staging_max_bytes": 32 * PAGE}
-                    ),
+                    **({} if profile == "default_staging_budget" else staging_budget),
                     "quarantine_max": 2 * PAGE,
                     "timeout_s": 0.5,
                     **(
@@ -1103,10 +1102,18 @@ def test_memory_restart_uses_new_pool_registrations(pair, monkeypatch, restart):
     assert writer.batch_store(["after"], [writer.alloc(PAGE)]) == [True]
 
 
-def test_staging_budget_rejects_a_fifth_worker(pair):
+@pytest.mark.parametrize(
+    ("pair", "capped"),
+    [("default_staging_budget", False), ("dram", True)],
+    indirect=["pair"],
+)
+def test_staging_budget_for_concurrent_workers(pair, capped):
     for i in range(4):
         pair.client(str(i), load_only=True)
-    with pytest.raises(AttachRefusedError, match="staging budget"):
+    if capped:
+        with pytest.raises(AttachRefusedError, match="staging budget"):
+            pair.client("extra", load_only=True)
+    else:
         pair.client("extra", load_only=True)
 
 
@@ -1413,7 +1420,7 @@ def test_staging_mapping_lifetime_follows_exported_tensor(pair, source):
     assert mapping() is None
 
 
-@pytest.mark.parametrize("pair", ["default_staging_budget"], indirect=True)
+@pytest.mark.parametrize("pair", ["one_worker_budget"], indirect=True)
 @pytest.mark.parametrize("failure", ["nixl", "cuda", "exported_view"])
 def test_uncertain_staging_teardown_keeps_admission(pair, monkeypatch, failure):
     torch = pytest.importorskip("torch") if failure == "cuda" else None
@@ -1451,7 +1458,7 @@ def test_uncertain_staging_teardown_keeps_admission(pair, monkeypatch, failure):
         view.release()
 
 
-@pytest.mark.parametrize("pair", ["dram", "default_staging_budget"], indirect=True)
+@pytest.mark.parametrize("pair", ["dram", "one_worker_budget"], indirect=True)
 @pytest.mark.parametrize("load_only", [False, True])
 def test_clean_close_reuses_budget_and_keeps_one_process_watch(pair, load_only):
     service = pair.gpu.store
@@ -1734,7 +1741,7 @@ def test_closed_snapshot_cannot_post_before_loss_callback(pair, monkeypatch, pau
 
 @pytest.mark.parametrize(
     ("pair", "released"),
-    [("default_staging_budget", True), ("dram", False)],
+    [("one_worker_budget", True), ("dram", False)],
     indirect=["pair"],
 )
 def test_terminal_detach_cannot_rebind_or_release_successor(

@@ -39,7 +39,8 @@ class RemoteWorkers(WorkerRegistry):
                 return None, "remote incarnation already attached in this run"
             rec = RemoteWorker(ident, conn)
             if (
-                rec.staging_key not in self.admissions
+                self._staging_limit is not None
+                and rec.staging_key not in self.admissions
                 and len(self.admissions) >= self._staging_limit
             ):
                 return None, "worker staging budget exhausted"

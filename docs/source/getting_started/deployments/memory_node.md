@@ -119,7 +119,7 @@ maru-storage --role gpu --config gpu.json --check
 maru-storage --role gpu --config gpu.json
 ```
 
-If a node has several RDMA NICs, set `rdma_device` in the `remote` tier and in `remote_server`. Each worker gets its own staging (`staging_size`, 2 GiB with this page size), and the default `staging_max_bytes` admits one worker per GPU node. For TP or DP, set `staging_max_bytes` to `staging_size` times the number of workers on the node. Workers and their GPU StorageService must share a PID namespace.
+If a node has several RDMA NICs, set `rdma_device` in the `remote` tier and in `remote_server`. Each worker gets its own staging (`staging_size`, 2 GiB with this page size) with no node-wide cap by default. To limit total staging, set `staging_max_bytes` to `staging_size` times the number of simultaneous workers, including TP and DP ranks. Workers and their GPU StorageService must share a PID namespace.
 
 ## 2. Check without a GPU
 

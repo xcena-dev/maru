@@ -252,12 +252,12 @@ class RemoteControl:
 class RemoteWorkerOps(WorkerOps):
     def __init__(self, *, run, **kwargs):
         self.remote = RemoteControl(run, self._notify)
+        cap = self.remote.options.get("staging_max_bytes")
         super().__init__(
             **kwargs,
             registry_factory=partial(
                 RemoteWorkers,
-                staging_limit=self.remote.options["staging_max_bytes"]
-                // self.remote.staging.size,
+                staging_limit=None if cap is None else cap // self.remote.staging.size,
                 node_id=run.config.node_id,
                 on_terminal=self._queue_cleanup,
             ),

@@ -399,8 +399,6 @@ def test_local_cxl_without_size_needs_explicit_budgets():
     raw = edit(LOCAL_CXL_NODE, tiers=[{"store": "local_cxl"}])
     rejects(raw, "credit_total_max_bytes: required")
     raw["budgets"] = {"credit_total_max_bytes": "4G", "commit_pending_max_bytes": "2G"}
-    rejects(raw, "transfer_reserve_bytes: required")
-    raw["budgets"]["transfer_reserve_bytes"] = "1G"
     c = parse_node_config(raw)
     with pytest.raises(NotServableError, match="local_cxl tier needs a size"):
         check_servable(c)
@@ -414,7 +412,7 @@ def test_budget_defaults_and_reserve_names(raw, role):
     b, size = c.budgets, c.top.size
     assert b.credit_total_max_bytes == int(size * 0.25)
     assert b.commit_pending_max_bytes == b.credit_total_max_bytes
-    assert b.transfer_reserve_bytes == {c.top.store: int(size * 0.05)}
+    assert b.transfer_reserve_bytes == {c.top.store: 0}
     c = parse_node_config(
         edit(raw, budgets={"transfer_reserve_bytes": {c.top.store: "1G"}}), role=role
     )
