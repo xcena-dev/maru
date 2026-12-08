@@ -41,6 +41,15 @@ from maru_storage_service.service import StorageService
 KIB = 1 << 10
 PAGE = 64 * KIB
 
+# Past these deadlines the code treats a late answer as none: a lookup misses,
+# a memory node counts as lost and its run ends. pytest-xdist runs several test
+# processes at once, so on a busy host a healthy answer can come later than the
+# production lookup deadline (100 ms) or the 0.5 s tests used to give a memory
+# node. Shared fixtures therefore use these; a test of what happens when such a
+# deadline passes sets its own short value.
+LOOKUP_TIMEOUT_MS = 2000  # MaruConfig.lookup_timeout_ms
+REMOTE_TIMEOUT_S = 5.0  # the remote tier's timeout_s (30 s by default)
+
 
 def wait_until(pred, timeout: float = 10.0, interval: float = 0.01, what: str = ""):
     deadline = time.monotonic() + timeout

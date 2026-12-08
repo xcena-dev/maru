@@ -50,6 +50,7 @@ from maru_storage_service.pool_manager import PageState
 from maru_storage_service.service import StorageService
 from tests.unit.ms_fake_server import FakeMaruServer
 from tests.unit.ms_node_helpers import (
+    LOOKUP_TIMEOUT_MS,
     PAGE,
     RawWorker,
     node_config,
@@ -444,7 +445,7 @@ class TestRepliesAndResults:
         from maru_handler.client.server_conn import MAX_UNRESOLVED_LOOKUPS
 
         node = nodes()
-        h = handlers(node, timeout_ms=60)
+        h = handlers(node, timeout_ms=60, lookup_timeout_ms=100)
         assert put(h, "k")
         conn = h._cpu.server_conn
         fake.pause(hold=False)
@@ -1718,7 +1719,7 @@ def handlers(nodes):
                 timeout_ms=timeout_ms,
                 auto_connect=False,
                 store_timeout_s=store_timeout_s,
-                **options,
+                **{"lookup_timeout_ms": LOOKUP_TIMEOUT_MS, **options},
             )
         )
         handler.connect()
@@ -2013,7 +2014,7 @@ class TestHandlerFacade:
 
     def test_unknown_lookup_is_resolved_in_the_background(self, fake, nodes, handlers):
         node = nodes()
-        h = handlers(node)
+        h = handlers(node, lookup_timeout_ms=100)
         assert put(h, "k")
         fake.drop_responses(MessageType.LOOKUP_AND_PIN)
         assert h.retrieve("k") is None  # unavailable now
@@ -2469,7 +2470,7 @@ class TestMaruServerDown:
 
     def test_close_does_not_wait_for_it(self, fake, nodes, handlers):
         node = nodes()
-        h = handlers(node, timeout_ms=500)
+        h = handlers(node, timeout_ms=500, lookup_timeout_ms=100)
         wait_credit(h)
         fake.pause(hold=False)
         try:

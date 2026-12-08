@@ -28,7 +28,12 @@ from maru_handler.client.maru_client import MaruClient
 from maru_handler.hints import MemoryHints
 from maru_storage_service.config import NodeConfigError, parse_node_config
 from maru_storage_service.service import StorageService
-from tests.unit.ms_node_helpers import PAGE, wait_until
+from tests.unit.ms_node_helpers import (
+    LOOKUP_TIMEOUT_MS,
+    PAGE,
+    REMOTE_TIMEOUT_S,
+    wait_until,
+)
 from tests.unit.test_ms_memory_role import DOMAIN
 from tests.unit.test_ms_region_extension import FakeExtension
 from tests.unit.test_ms_region_extension import extension_env as extension_env
@@ -76,7 +81,7 @@ def world(extension_env, monkeypatch):
                     "key_file": env.key_path,
                     "staging_size": 4 * PAGE,
                     "staging_max_bytes": 32 * PAGE,
-                    "timeout_s": 1,
+                    "timeout_s": REMOTE_TIMEOUT_S,
                     **options,
                 }
             ],
@@ -102,7 +107,7 @@ def world(extension_env, monkeypatch):
                     chunk_size_bytes=PAGE,
                     pin_pools=False,
                     auto_connect=False,
-                    **kwargs,
+                    **{"lookup_timeout_ms": LOOKUP_TIMEOUT_MS, **kwargs},
                 ),
                 rpc_timeout_s=1,
                 reconnect_s=0.02,
@@ -481,7 +486,9 @@ def test_a_wait_that_runs_out_still_writes(world):
 
 
 def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
-    w = world(write_hints=True, write_wait_ms=2000, writer_setup_timeout_s=5)
+    w = world(
+        write_hints=True, write_wait_ms=2000, writer_setup_timeout_s=5, timeout_s=1
+    )
     parts = w.env.node.role.parts
     make = parts._make_transport
 
@@ -541,7 +548,7 @@ def test_a_waiting_store_holds_up_no_other_connection(world):
 
 
 def test_reader_joins_during_a_followup_write_wait(world, monkeypatch):
-    w = world(write_hints=True, write_wait_ms=3200)
+    w = world(write_hints=True, write_wait_ms=3200, timeout_s=1)
     writer = w.client()
     remote = w.gpu.store.remote
     call = remote.connection.call
@@ -593,7 +600,9 @@ def test_busy_write_wait_still_grants_new_and_existing_writers(
         "maru_storage_service.peer_ops.ThreadPoolExecutor",
         partial(ThreadPoolExecutor, max_workers=1),
     )
-    w = world(write_hints=True, write_wait_ms=3000, writer_setup_timeout_s=2)
+    w = world(
+        write_hints=True, write_wait_ms=3000, writer_setup_timeout_s=2, timeout_s=1
+    )
     conn, _ = w.env.connect()
     if not first_grant_waits:
         assert w.env.reserve().credits
@@ -929,7 +938,7 @@ def test_slow_read_hint_keeps_control_and_the_run_alive(
     monkeypatch.setattr(w.ext, "hint", hint)
     try:
         scheduler.hint_read("r", ["k0"])
-        assert entered.wait(1)
+        assert entered.wait(10)
         if explicit_ping:
             with remote.lock:
                 assert (
