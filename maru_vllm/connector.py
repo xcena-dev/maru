@@ -32,6 +32,7 @@ from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
+from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -996,27 +997,93 @@ def _loaded_weights(model: Any) -> tuple[Any, Any]:
     )
 
 
-def _cxl_namespace(extra: dict[str, Any], config: Any) -> str:
+def _spec_format(spec: Any) -> dict[str, Any]:
+    """What a KV cache spec says of the bytes it holds: its kind, and the
+    dtypes and quantization it keeps them in. Its sizes change with the TP
+    size and its block size with the engine's setting, and the objects depend
+    on neither. An MLA spec keeps the cache_dtype setting as given, and vLLM
+    reads "fp8" as "fp8_e4m3" wherever it reads the setting."""
+    found: dict[str, Any] = {"kind": type(spec).__name__}
+    for name in ("dtype", "dtypes", "kv_quant_mode", "cache_dtype_str"):
+        value = getattr(spec, name, None)
+        if isinstance(value, Enum):
+            found[name] = value.name
+        elif isinstance(value, (tuple, list)):
+            found[name] = [str(item) for item in value]
+        elif value is not None:
+            found[name] = str(value)
+    if found.get("cache_dtype_str") == "fp8":
+        found["cache_dtype_str"] = "fp8_e4m3"
+    return found
+
+
+def _kv_cache_format(kv_cache_config: Any) -> list[dict[str, Any]]:
+    """What the KV cache config says of the bytes each group stores.
+
+    vLLM builds it from the specs the workers report once the model has
+    loaded, and hands the scheduler the first worker's with each
+    UniformTypeKVCacheSpecs group's first spec in its place
+    (generate_scheduler_kv_cache_config): each group is named by that spec
+    here too. The specs name what the KV cache dtype setting does not: the
+    attention type, a packed format a model picks as it loads (DeepSeek-V4.1's
+    fp8_ds_mla), and a Mamba-type state's dtypes.
+    """
+    specs = []
+    for group in kv_cache_config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        members = getattr(spec, "kv_cache_specs", None)
+        specs.append(next(iter(members.values())) if members else spec)
+    return [_spec_format(spec) for spec in specs]
+
+
+def _draft_model(config: Any) -> dict[str, Any] | None:
+    """The draft model a speculative method runs, whose layers store their
+    KV with the target's: named as the target's weights are, and by the method
+    and the quantization it runs. None without a draft model, as for n-gram."""
+    speculative = getattr(config, "speculative_config", None)
+    draft = getattr(speculative, "draft_model_config", None)
+    if draft is None:
+        return None
+    weights, revision = _loaded_weights(draft)
+    quantization = getattr(draft, "quantization", None) or getattr(
+        speculative, "quantization", None
+    )
+    method = getattr(speculative, "method", None)
+    return {
+        "method": None if method is None else str(method),
+        "weights": weights,
+        "revision": revision,
+        "quantization": None if quantization is None else str(quantization),
+    }
+
+
+def _cxl_namespace(
+    extra: dict[str, Any], config: Any, kv_cache_config: Any = None, log: bool = True
+) -> str:
     """The namespace engines share KV under on the cxl backend.
 
     MaruServer keeps one key space for every engine on it, and a chunk key
     hashes only the prompt's tokens, so engines that compute other KV for the
-    same tokens must name it apart: other weights, another model config, or
-    another dtype, KV cache dtype or quantization. The weights are named by
-    ``maru_cache_namespace`` when it is set, else by the model vLLM serves,
-    and by their commit (_loaded_weights).
+    same tokens must name it apart: other weights, another model config,
+    another dtype, KV cache format or quantization, random weights, or another
+    draft model. The weights are named by ``maru_cache_namespace`` when it is
+    set, else by the model vLLM serves, and by their commit (_loaded_weights).
 
-    Only settings that every process of the engine has before the model loads
-    go in, so that the scheduler and the workers compute the same namespace
-    without a handshake. A model can change its hf_config where a worker
-    loads it (vLLM's Transformers backend writes the dtype it runs,
-    MiniMax-M2 its max_model_len), and the scheduler, which runs in another
-    process under TP, DP or the mp and ray executors, loads none; the config
-    is named by the overrides the engine applies to it instead. The TP size
-    is left out, so that engines with other TP sizes still share the KV heads
-    they both hold, and so are the block size and the chunk length: the
-    objects lay KV out token by token (an MLA group's key names its block
-    size) and the key names the chunk length.
+    The scheduler's namespace names the keys: the workers store under the
+    suffix it sends with every step (MaruConnectorMetadata.layout_suffix). A
+    model can change its hf_config and the KV cache dtype setting where a
+    worker loads it (vLLM's Transformers backend writes the dtype it runs,
+    DeepSeek-V4.1 its packed KV format), and the scheduler sees the change
+    only where the worker runs in its process (vLLM's uni executor, the
+    default for one GPU). The namespace names the KV cache dtype setting as
+    the scheduler holds it, and the KV cache config the workers report
+    (_kv_cache_format), which tells apart what the setting does not; the
+    model config is named by the overrides the engine applies to it.
+
+    The TP size is left out, so that engines with other TP sizes still share
+    the KV heads they both hold, and so are the block size and the chunk
+    length: the objects lay KV out token by token (an MLA group's key names
+    its block size) and the key names the chunk length.
     """
     model = config.model_config
     weights, revision = _loaded_weights(model)
@@ -1025,20 +1092,40 @@ def _cxl_namespace(extra: dict[str, Any], config: Any) -> str:
         # A function prints with its address, which differs between processes
         fn = overrides if hasattr(overrides, "__qualname__") else type(overrides)
         overrides = f"{fn.__module__}.{fn.__qualname__}"
+    config_path = getattr(model, "hf_config_path", None)
+    settings = _run_settings(config)
+    if settings["kv_dtype"] == "fp8":
+        # vLLM reads "fp8" as "fp8_e4m3" wherever it reads the setting
+        settings["kv_dtype"] = "fp8_e4m3"
+    if kv_cache_config is not None:
+        settings["kv_format"] = _kv_cache_format(kv_cache_config)
     identity = {
         "weights": extra.get("maru_cache_namespace") or weights,
         "revision": revision,
         "hf_overrides": overrides or None,
-        "hf_config_path": getattr(model, "hf_config_path", None),
+        "hf_config_path": _hub_snapshot(config_path) or config_path,
         "storage_backend": "cxl",
-        **_run_settings(config),
+        **settings,
     }
+    # Each set only where it changes the KV, so that other engines keep theirs
+    skip_layers = getattr(config.cache_config, "kv_cache_dtype_skip_layers", None)
+    if skip_layers:
+        identity["kv_cache_dtype_skip_layers"] = sorted(skip_layers)
+    load_format = getattr(getattr(config, "load_config", None), "load_format", None)
+    if str(getattr(load_format, "value", load_format)) == "dummy":
+        # Random weights: no engine that loads the checkpoint may read their KV
+        identity["load_format"] = "dummy"
+    draft = _draft_model(config)
+    if draft is not None:
+        identity["draft"] = draft
     digest = _digest(identity)
-    logger.info(
-        "Maru cxl namespace %s (weights %r); engines share KV only with the same value",
-        digest[:16],
-        identity["weights"],
-    )
+    if log:
+        logger.info(
+            "Maru cxl namespace %s (weights %r); engines share KV only with the "
+            "same value",
+            digest[:16],
+            identity["weights"],
+        )
     return digest
 
 
@@ -1055,39 +1142,73 @@ def _require_fixed_kv_scales(cache: Any, owner: str) -> None:
         )
 
 
-def _cxl_engine_config(extra: dict[str, Any], config: Any) -> dict[str, Any]:
-    """Check a cxl engine and name the namespace its keys carry.
+def _unnamed_inputs(config: Any) -> list[str]:
+    """What a cxl engine computes its KV from that no setting names: files
+    loaded from a local path, where other files can later be written under the
+    same settings (a Hugging Face cache snapshot names its commit), and a
+    callable hf_overrides, named only by the function's name."""
+    model = config.model_config
+    draft = getattr(
+        getattr(config, "speculative_config", None), "draft_model_config", None
+    )
+    paths = [
+        ("weights", getattr(model, "model", None)),
+        ("the model config", getattr(model, "hf_config_path", None)),
+        ("the draft model", getattr(draft, "model", None)),
+    ]
+    found, seen = [], set()
+    for what, path in paths:
+        # A draft that is the target model (MTP) is named once
+        if path and path not in seen and not _hub_snapshot(path):
+            seen.add(path)
+            if os.path.exists(str(path)):
+                found.append(f"{what} loaded from a local path ({path})")
+    if callable(getattr(model, "hf_overrides", None)):
+        found.append("a callable hf_overrides, named only by the function's name")
+    return found
+
+
+def _cxl_engine_config(
+    extra: dict[str, Any], config: Any, kv_cache_config: Any = None, log: bool = True
+) -> dict[str, Any]:
+    """Check a cxl engine and name the namespace its keys carry, logging it
+    where ``log`` is set: in the scheduler, whose namespace the workers use.
 
     Raises:
         ValueError: For pipeline or context parallelism, for FP8 KV cache
-            scales calculated at runtime, and for weights loaded from a local
-            path without ``maru_cache_namespace``.
+            scales calculated at runtime, and without ``maru_cache_namespace``
+            for files loaded from a local path or a callable hf_overrides.
     """
     # No key names a pipeline stage's layers or a context-parallel rank's tokens
     _validate_cxl_parallelism(getattr(config, "parallel_config", None))
     _require_fixed_kv_scales(config.cache_config, "Maru on the cxl backend")
     model = config.model_config
     path = getattr(model, "model", None)
-    if path and not extra.get("maru_cache_namespace") and not _hub_snapshot(path):
-        # Nothing names what a local path holds: other weights can later be
-        # written there under the same config. A cache snapshot names its commit.
-        if os.path.exists(str(path)):
+    if not extra.get("maru_cache_namespace"):
+        unnamed = _unnamed_inputs(config)
+        if unnamed:
             raise ValueError(
                 "Maru on the cxl backend requires maru_cache_namespace for "
-                f"weights loaded from a local path ({path}): other weights "
-                "can later be written to the same path, and engines would then "
-                "load the KV these computed. Set it to a name of these exact "
-                "weights, such as their checkpoint revision"
+                + "; ".join(unnamed)
+                + ": no setting tells them from other files later written to the "
+                "same path, or from another function of the same name, and "
+                "engines would load each other's KV. Set it to a name of these "
+                "exact inputs, such as the weights' checkpoint revision, and "
+                "change it whenever they change"
             )
-        if not _COMMIT.fullmatch(str(_loaded_weights(model)[1])):
-            logger.warning(
-                "Maru cannot tell which commit of %s vLLM loads: an engine "
-                "started after the hub moves the revision to other weights "
-                "would load the KV these computed. Pass --revision with a "
-                "commit, or set maru_cache_namespace",
-                path,
-            )
-    return {**extra, "maru_cache_namespace": _cxl_namespace(extra, config)}
+        if path and not _hub_snapshot(path):
+            if not _COMMIT.fullmatch(str(_loaded_weights(model)[1])):
+                logger.warning(
+                    "Maru cannot tell which commit of %s vLLM loads: an engine "
+                    "started after the hub moves the revision to other weights "
+                    "would load the KV these computed. Pass --revision with a "
+                    "commit, or set maru_cache_namespace",
+                    path,
+                )
+    return {
+        **extra,
+        "maru_cache_namespace": _cxl_namespace(extra, config, kv_cache_config, log),
+    }
 
 
 def _cxl_key_suffix(namespace: str | None) -> str:
@@ -1898,6 +2019,12 @@ class MaruConnectorMetadata(KVConnectorMetadata):
     layerwise_load_req_ids: set[str] = field(default_factory=set)
     trace_step: int = 0
     trace_attempts: dict[str, int] = field(default_factory=dict)
+    # cxl: the key suffix the scheduler looks chunks up under, its namespace
+    # and DSpark layout. Workers store and load under it, not under their
+    # own: a model can change its settings where a worker loads it, which the
+    # scheduler does not see where the worker runs in another process (TP,
+    # DP, the mp and ray executors). None on the node backend.
+    layout_suffix: str | None = None
 
 
 @dataclass
@@ -2124,14 +2251,20 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         if node:
             extra = _node_engine_config(extra, vllm_config, self._kv_groups)
         else:
-            extra = _cxl_engine_config(extra, vllm_config)
+            extra = _cxl_engine_config(
+                extra,
+                vllm_config,
+                kv_cache_config,
+                log=role == KVConnectorRole.SCHEDULER,
+            )
         tp_size, total_kv_heads = _tp_geometry(vllm_config)
         if tp_size > 1:
             extra = _tensor_parallel_defaults(extra, tp_size)
         # The scheduler computes another namespace than the workers above
         # TP=1, where it loads no model, and with several KV cache groups,
-        # which vLLM describes to it differently (take_worker_namespace). The
-        # cxl namespace names only settings every process has (_cxl_namespace).
+        # which vLLM describes to it differently (take_worker_namespace). On
+        # cxl the workers take the scheduler's instead, from each step's
+        # metadata (MaruConnectorMetadata.layout_suffix).
         self._namespace_handshake = node and (tp_size > 1 or len(self._kv_groups) > 1)
         attention_by_rank = _names_attention_by_rank(
             self._kv_groups, tp_size, total_kv_heads
@@ -2241,6 +2374,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                 ],
                 dp_rank=_dp_index(vllm_config),
                 layer_indices=_scheduler_layer_indices(self._kv_groups, vllm_config),
+                layout_suffix=None if node else layout_suffix,
             )
             # The first request's lookup finds the node handler connected
             self._scheduler.connect_node()
@@ -2419,6 +2553,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         if self._worker is not None and isinstance(
             connector_metadata, MaruConnectorMetadata
         ):
+            self._worker.use_scheduler_layout(connector_metadata.layout_suffix)
             self._worker.want_step_credit(connector_metadata)
 
     @classmethod
@@ -2657,6 +2792,7 @@ class MaruSchedulerConnector:
     """Scheduler-side: checks chunk-by-chunk which prefix is cached in Maru."""
 
     _node_mode = False
+    _layout_suffix: str | None = None
     _shard_suffixes: tuple[str, ...] = ("",)
     _state_suffixes: tuple[str, ...] = ("",)
 
@@ -2674,9 +2810,13 @@ class MaruSchedulerConnector:
         group_admission: Sequence[GroupAdmission] = (),
         dp_rank: int = 0,
         layer_indices: Sequence[int] = (),
+        layout_suffix: str | None = None,
     ):
         self._block_size = block_size
         self._dp_rank = dp_rank
+        # cxl: the key suffix every step's metadata hands the workers, which
+        # store and load under it (MaruConnectorMetadata.layout_suffix)
+        self._layout_suffix = layout_suffix
         # The model's layer indices, which name a chunk's per-layer objects in
         # layerwise format with one KV cache group (_chunk_layer_key): its
         # read hints name those objects. Empty when unknown.
@@ -3833,6 +3973,7 @@ class MaruSchedulerConnector:
             preempted_req_ids=set(scheduler_output.preempted_req_ids or ()),
             finished_req_ids=set(scheduler_output.finished_req_ids or ()),
             recv_only_finished_req_ids=set(self._recv_only_finished_req_ids),
+            layout_suffix=self._layout_suffix,
         )
         self._recv_only_finished_req_ids.clear()
 
@@ -7681,6 +7822,22 @@ class MaruWorkerConnector:
                 return
         self._unsound_kv_req_ids.add(req_meta.req_id)
 
+    def use_scheduler_layout(self, layout_suffix: str | None) -> None:
+        """Store and load under the key suffix the scheduler looks chunks up
+        under (cxl). Its namespace names the settings the scheduler holds,
+        and a model can rewrite them where a worker loads it, as DeepSeek-V4.1
+        writes its packed fp8_ds_mla into the KV cache dtype. None on
+        maru_node, whose scheduler takes the workers' namespace instead."""
+        if layout_suffix is None or layout_suffix == self._layout_suffix:
+            return
+        logger.info(
+            "Maru stores under the scheduler's cxl key suffix %s, not %s, which "
+            "this worker computed from its settings after the model loaded",
+            layout_suffix,
+            self._layout_suffix,
+        )
+        self._layout_suffix = layout_suffix
+
     def want_step_credit(self, metadata: MaruConnectorMetadata) -> None:
         """Ask the node, before the step's forward pass, for the pages its
         stores take, so the credit is at hand when they come (maru_node).
@@ -8096,7 +8253,8 @@ class MaruWorkerConnector:
     def handshake_metadata(self) -> MaruHandshakeMetadata | None:
         """The namespace and transfer modes this node worker uses.
 
-        The cxl backend has no namespace, and sends nothing.
+        A cxl worker sends nothing: it stores under the key suffix its
+        scheduler sends with each step (use_scheduler_layout).
         """
         if self._node_mode:
             return MaruHandshakeMetadata(
