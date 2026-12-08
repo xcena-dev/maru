@@ -12,7 +12,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
 from dataclasses import replace
 
 from maru_common.node_protocol import Budgets
@@ -220,6 +220,8 @@ class PoolManager:
         holder: str,
         want_bytes: int,
         tiers: str | Sequence[str] | None = None,
+        *,
+        unmapped_pools: Set[str] = frozenset(),
     ) -> list[Location]:
         """Grant FREE pages within all budgets, visiting ``tiers`` in order
         (all tiers when None). Fill creditable pools in registration order
@@ -237,7 +239,9 @@ class PoolManager:
             if self._write_pending() >= self.budgets.commit_pending_max_bytes:
                 self._short("pending", want)
                 return []
-            rooms, space, worker_room, node_room = self._rooms(holder, tiers)
+            rooms, space, worker_room, node_room = self._rooms(
+                holder, tiers, unmapped_pools
+            )
             held = self._held[holder]
             uncapped = min(want, worker_room, space)
             granted = max(min(uncapped, node_room), 0)
@@ -290,12 +294,15 @@ class PoolManager:
             return max(0, min(space, worker_room, node_room)) * self.page_size
 
     def _rooms(
-        self, holder: str, tiers: str | Sequence[str] | None
+        self,
+        holder: str,
+        tiers: str | Sequence[str] | None,
+        unmapped_pools: Set[str] = frozenset(),
     ) -> tuple[list[tuple[list[PageTable], int]], int, int, int]:
         """Caller holds the lock. The credit tiers' rooms, and the pages
         ``holder`` may get by space, by its own cap and by the node cap."""
         ps = self.page_size
-        rooms = self._credit_tiers(tiers)
+        rooms = self._credit_tiers(tiers, unmapped_pools)
         now = time.monotonic()
         self._waiting = {
             h: w for h, w in self._waiting.items() if now - w[1] < CREDIT_WAIT_S
@@ -309,7 +316,7 @@ class PoolManager:
         return rooms, sum(room for _, room in rooms), worker_room, node_room
 
     def _credit_tiers(
-        self, tiers: str | Sequence[str] | None
+        self, tiers: str | Sequence[str] | None, unmapped_pools: Set[str]
     ) -> list[tuple[list[PageTable], int]]:
         """Caller holds the lock. Per tier in credit order: its creditable
         pools and the pages it may give (FREE less its transfer reserve)."""
@@ -334,7 +341,11 @@ class PoolManager:
                 continue
             reserve = self.budgets.transfer_reserve_bytes.get(tier, 0)
             free = sum(t.bytes[PageState.FREE] for t in tables)
-            out.append((tables, max(0, (free - reserve) // self.page_size)))
+            room = max(0, (free - reserve) // self.page_size)
+            if unmapped_pools:
+                tables = [t for t in tables if t.pool_id not in unmapped_pools]
+                room = min(room, sum(t.free_count() for t in tables))
+            out.append((tables, room))
         return out
 
     def write_pending_bytes(self) -> int:

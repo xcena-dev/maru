@@ -225,11 +225,12 @@ class DetachResponse:
 
 @dataclass
 class CreditRequest:
-    """CREDIT (0x10)."""
+    """CREDIT (0x10). Skip local pools this worker could not map."""
 
     op: OpRef
     worker_session: str
     want_bytes: int
+    unmapped_pools: list[str] = field(default_factory=list)
 
 
 @dataclass

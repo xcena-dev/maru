@@ -334,6 +334,7 @@ class MaruClient:
         self._keep_exit_watch = False
         self._ops: OpTracker | None = None
         self.attach_info: AttachResponse | None = None
+        self._unmapped_pools: list[str] = []
         self.node_epoch: str | None = None
         # The run whose pools an ATTACH is installing, not current yet
         self._attaching_epoch: str | None = None
@@ -664,6 +665,7 @@ class MaruClient:
         """Take in an ATTACH reply (pools, credit and ops of its run); after
         close() nothing is installed (a re-attach close() gave up waiting on)."""
         added: list[str] = []
+        unmapped: list[str] = []
         try:
             if self._closing.is_set():
                 raise StorageUnavailableError("the client is closed")
@@ -736,6 +738,7 @@ class MaruClient:
                         logger.error(
                             "cannot map CXL pool %s: %s", descriptor.pool.pool_id, e
                         )
+                        unmapped.append(descriptor.pool.pool_id)
                         continue
                 elif descriptor.memfd is not None:
                     # pools.add closes the fd, also on failure
@@ -774,6 +777,7 @@ class MaruClient:
                     self._credit_op = None
                     self._returns.clear()
                 self.attach_info = response
+                self._unmapped_pools = unmapped
                 self._storage = conn
                 self._count("attach")
                 self._cv.notify_all()
@@ -1439,6 +1443,7 @@ class MaruClient:
                 self._server,
                 self.attach_info,
             )
+            unmapped_pools = self._unmapped_pools
         if (
             storage is None
             or storage.closed
@@ -1477,6 +1482,7 @@ class MaruClient:
                 op=PLACEHOLDER_OP,
                 worker_session=server.session,
                 want_bytes=want,
+                unmapped_pools=unmapped_pools,
             )
         )
         epoch = ops.node_epoch

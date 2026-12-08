@@ -6,6 +6,7 @@ go, and the StorageService registering them."""
 import dataclasses
 import threading
 import time
+from contextlib import ExitStack
 
 import pytest
 
@@ -515,26 +516,34 @@ def test_excess_claimed_regions_stop_startup_before_alloc(
     assert [code for code, _ in fake.log] == [MessageType.HANDSHAKE]
 
 
-def test_a_cxl_only_node_gives_credit_from_its_regions(fake, sockdir):
-    from tests.unit.ms_node_helpers import RawWorker
+def test_a_cxl_only_node_gives_credit_from_each_workers_mapped_regions(
+    fake, sockdir, tmp_path
+):
+    from maru_common.storage_types import Key
+    from tests.unit.ms_node_helpers import Agent
 
-    rm = FakeRm()
-    node = start_node(
-        cxl_only_config(fake, sockdir), region_source=rm, cxl_renew_s=0.02
-    )
-    try:
+    with ExitStack() as stack:
+        node = start_node(cxl_only_config(fake, sockdir), region_source=FakeRm())
+        stack.callback(node.stop)
         assert node.tier("dram") is None
-        worker = RawWorker(f"{sockdir}/node.sock")
-        response = worker.attach()
-        assert {d.pool.pool_id for d in response.pools} == {
-            p.pool_id for p in node.tier("local_cxl").pools
-        }
-        credits = worker.credit(2 * PAGE).credits
-        assert credits and all(c.kind == PoolKind.CXL for c in credits)
-        assert worker.write_done(credits[:1], ["k1"]).status.value == "OK"
-        worker.close()
-    finally:
-        node.stop()
+        a, b = node.tier("local_cxl").pools
+        paths = {}
+        # The first worker can map only B. The second can map both.
+        for pool in (b, a):
+            path = tmp_path / pool.pool_id
+            with path.open("wb") as f:
+                f.truncate(pool.capacity)
+            paths[pool.region.handle.region_id] = str(path)
+            worker = Agent(node.config.socket, cxl_paths=paths)
+            stack.callback(worker.stop)
+            worker.connect()
+            stack.callback(worker.call, "close")
+            assert worker.call("store", key=pool.pool_id, value="ab")
+            (location,) = fake.locations(Key("ns", pool.pool_id))
+            assert location.pool_id == pool.pool_id
+            with path.open("rb") as f:
+                f.seek(location.offset)
+                assert f.read(1) == b"\xab"
 
 
 def test_pressure_on_a_cxl_only_node_retires_its_pages(fake, sockdir):

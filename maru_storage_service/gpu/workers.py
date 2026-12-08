@@ -233,6 +233,7 @@ class WorkerOps(NodeStore):
                 rec.incarnation,
                 req.want_bytes,
                 self.credit_tiers,
+                unmapped_pools=set(req.unmapped_pools),
             )
             asks = [
                 (conn, nbytes)
