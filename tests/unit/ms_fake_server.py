@@ -929,20 +929,18 @@ class FakeMaruServer:
             ):
                 items.append(ItemOutcome(ItemResult.REJECTED))
                 continue
-            # As Catalog.commit: the key's location in this pool first (the very
-            # same one is ADDED again), then any page holder REJECTS
-            same_pool = [
-                e
+            readable = [
+                e.location
                 for e in self.catalog.get(item.key, [])
-                if e.location.pool_id == loc.pool_id
+                if e.node_id == node.node_id
+                and e.location.pool_id in node.pools
+                and e.location.pool_id not in self.hidden_pools
             ]
-            if same_pool and same_pool[0].location != loc:
-                items.append(
-                    ItemOutcome(ItemResult.DUPLICATE, location=same_pool[0].location)
-                )
-                continue
-            if same_pool:  # the same location again
+            if loc in readable:
                 items.append(ItemOutcome(ItemResult.ADDED))
+                continue
+            if readable:
+                items.append(ItemOutcome(ItemResult.DUPLICATE, location=readable[0]))
                 continue
             if self._page_holder(loc) is not None:
                 items.append(ItemOutcome(ItemResult.REJECTED))

@@ -1131,7 +1131,16 @@ def test_read_agent_metadata_covers_every_memory_pool(pair):
     assert len({r.location.pool_id for r in reads}) > 1
     for i, read in enumerate(reads):
         assert bytes(read.view) == bytes([i]) * PAGE
-    reader.release_retrieved(reads)
+    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
+    duplicate = writer.alloc(PAGE)
+    assert duplicate.location.pool_id != reads[0].location.pool_id
+    duplicate.buf[:] = b"x" * PAGE
+    assert writer.batch_store(["k0"], [duplicate]) == [True]
+    assert pair.memory.pools.bytes_in(PageState.READY) == len(reads) * PAGE
+    [original] = reader.batch_retrieve(["k0"])
+    assert original.location == reads[0].location
+    assert bytes(original.view) == bytes(PAGE)
+    reader.release_retrieved([*reads, original])
 
 
 @pytest.mark.parametrize("after", ["connected", "restart", "reattach", "disconnect"])

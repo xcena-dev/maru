@@ -627,13 +627,15 @@ class TestEpochReplacement:
         assert response.status == Status.OK and response.adopted == []
         pool = service.catalog.pool(node.cxl().pool_id)
         assert pool.state == PoolState.ACTIVE and not pool.entries
-        # A new run still needs evidence that the old reader ended.
+        # A pinned location in the old registration cannot serve this run.
+        current = node.loc(node.dram(), 1)
+        assert results(node.commit((keys["c"], current))) == ["ADDED"]
         drain(service)
         assert service.pins.get(pin) is not None
         node.worker_exit(worker.ref())
         drain(service)
         assert service.pins.get(pin) is None
-        assert not service.catalog.locations(keys["c"])
+        assert [e.location for e in service.catalog.locations(keys["c"])] == [current]
 
     def test_a_new_run_releases_only_its_own_dram_pins(self, env):
         clock, service, wire = env
