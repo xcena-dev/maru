@@ -429,14 +429,14 @@ def _two_pool_manager(free_a: int, free_b: int, reserve: int = 0):
     return pm
 
 
-def test_each_page_comes_from_the_pool_with_the_most_room():
+def test_credit_fills_pools_in_order_and_reuses_space_in_earlier_pools():
     pm = _two_pool_manager(2, 6)
     a, b = cxl_pool_id(DOMAIN, ord("a")), cxl_pool_id(DOMAIN, ord("b"))
     got = pm.credit("w", 3 * PAGE, "local_cxl")
-    assert [c.pool_id for c in got] == [b, b, b]
-    # b has 3 left and a 2: b, then a on the tie, then the rest
-    got = pm.credit("w", 5 * PAGE, "local_cxl")
-    assert [c.pool_id for c in got] == [b, a, b, a, b]
+    assert [c.pool_id for c in got] == [a, a, b]
+    assert pm.credit_return("w", got[0])[0]
+    got = pm.credit("w", 2 * PAGE, "local_cxl")
+    assert [c.pool_id for c in got] == [a, b]
     pm.check()
 
 
@@ -566,7 +566,7 @@ def test_a_fuller_region_is_no_pressure_while_the_tier_has_room(fake, sockdir):
             node.pools.bytes_in(PageState.READY, p.pool_id) // PAGE
             for p in node.tier("local_cxl").pools
         ]
-        assert max(used) == 2 and sum(used) == 12
+        assert max(used) == 4 and sum(used) == 12
         node.manager._evict_once()
         assert not node.manager.retire_results
     finally:

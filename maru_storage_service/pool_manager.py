@@ -8,7 +8,6 @@ a wrong transition asked by the service is a bug (InvalidTransitionError).
 """
 
 import collections
-import heapq
 import logging
 import math
 import threading
@@ -222,12 +221,11 @@ class PoolManager:
         want_bytes: int,
         tiers: str | Sequence[str] | None = None,
     ) -> list[Location]:
-        """FREE pages for ``holder`` within every budget, from ``tiers`` in
-        order (all creditable pools when None): the first tier's
-        pages come first, and within a tier the roomiest pool gives each page.
-        Each tier keeps its transfer reserve. Empty when credit is stopped or
-        the workers' commit-pending bytes reached their cap. A short grant
-        counts its cause in ``credit_short``."""
+        """Grant FREE pages within all budgets, visiting ``tiers`` in order
+        (all tiers when None). Fill creditable pools in registration order
+        within each tier, keeping its transfer reserve. Empty when credit is
+        stopped or commit-pending bytes reach their cap. A short grant counts
+        its cause in ``credit_short``."""
         if want_bytes <= 0:
             return []
         ps = self.page_size
@@ -268,17 +266,15 @@ class PoolManager:
                     return []
             out: list[Location] = []
             for tables, room in rooms:
-                # Roomiest pool first, the earlier one on a tie
-                heap = [(-t.free_count(), i) for i, t in enumerate(tables)]
-                heapq.heapify(heap)
-                for _ in range(min(room, granted - len(out))):
-                    free, i = heapq.heappop(heap)
-                    table = tables[i]
-                    page = table.take(PageState.CREDITED, self._next_generation())
-                    page.holder = holder
-                    self._held[holder] += ps
-                    out.append(table.location(page))
-                    heapq.heappush(heap, (free + 1, i))
+                target = min(granted, len(out) + room)
+                for table in tables:
+                    if len(out) == target:
+                        break
+                    for _ in range(min(table.free_count(), target - len(out))):
+                        page = table.take(PageState.CREDITED, self._next_generation())
+                        page.holder = holder
+                        self._held[holder] += ps
+                        out.append(table.location(page))
                 if len(out) >= granted:
                     break
             return out
