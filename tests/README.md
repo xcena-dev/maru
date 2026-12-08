@@ -10,19 +10,21 @@
 
 CI runs the core unit tests on Python 3.12, 3.13, and 3.14. Each version uploads its own coverage report; Python 3.12 retains the `coverage-report` artifact name for PR comments, while newer versions use a version suffix. SGLang tests and integration tests are excluded, and tests requiring optional dependencies may be skipped.
 
+CI runs the suite in eight worker processes (`-n 8`, pytest-xdist). Most tests wait on timeouts and retry intervals rather than use the CPU, so this cuts the run several-fold. A test that starts a TCP server takes its port from `free_port()` in `tests/unit/ms_node_helpers.py`, which keeps other workers from being given the same port.
+
 To reproduce a CI test run locally, choose a version from the matrix:
 
 ```bash
 uv venv --python 3.13 .venv-3.13
 uv pip install --python .venv-3.13/bin/python -e ".[dev]"
-.venv-3.13/bin/python -m pytest -m "not integration"
+.venv-3.13/bin/python -m pytest -m "not integration" -n 8
 ```
 
 The maintenance latency benchmark runs separately, without coverage and on an otherwise idle host: `python -m pytest benchmarks/test_ms_maintenance.py -q`. It retains the 10 ms p99 increase limit. The unit suite checks the corresponding concurrency guarantees deterministically: bounded cleanup batches release the lock and allow real lookups to complete between them.
 
 ```bash
-# Unit tests only
-pytest -v tests/ -m "not integration"
+# Unit tests only (-n 8 runs them in eight processes; omit it to run serially)
+pytest -v tests/ -m "not integration" -n 8
 
 # Integration tests only
 pytest -v tests/ -m integration
