@@ -384,6 +384,11 @@ class FakeMaruServer:
                 response = response_cls(
                     status=self._fail[code].pop(0), error="injected"
                 )
+                if (
+                    code == MessageType.WORKER_OPEN
+                    and response.status == Status.REJECTED
+                ):
+                    response.server_epoch = self.server_epoch
             else:
                 response = self._dispatch(code, decoded)
                 if self._rewrite[code]:

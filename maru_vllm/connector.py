@@ -1733,30 +1733,44 @@ def _wait_node_handler(
     attach_timeout_s: float | None = None,
     *,
     extra_config: dict[str, Any] | None = None,
-) -> None:
+) -> bool:
     """Wait at startup for a node handler: its ATTACH up to
     ``attach_timeout_s`` (default the node connect timeout), then its
     MaruServer session briefly. A handler not connected by then keeps
     connecting in the background.
 
     Raises:
-        ValueError: If the node refuses the ATTACH (a config error, such as
-            an object larger than the node's page).
+        ValueError: If the cache configuration is refused.
     """
     from maru_handler.client import AttachRefusedError
 
     try:
-        if handler.wait_attached(attach_timeout_s):
-            handler.wait_connected(_NODE_SESSION_WAIT_S)
+        ready = _node_handler_ready(
+            handler, extra_config or {}, attach_timeout_s, _NODE_SESSION_WAIT_S
+        )
     except AttachRefusedError as e:
-        raise ValueError(f"Maru: the StorageService refused this {role}: {e}") from e
-    _check_node_modes(handler, extra_config or {})
-    if not handler.connected:
+        raise ValueError(f"Maru refused this {role}: {e}") from e
+    if not ready:
         logger.warning(
             "Maru: the %s is not connected to the StorageService and MaruServer "
             "yet; it serves without the cache until it is",
             role,
         )
+    return ready
+
+
+def _node_handler_ready(
+    handler: Any,
+    extra_config: dict[str, Any],
+    attach_timeout_s: float | None = 0,
+    session_timeout_s: float = 0,
+) -> bool:
+    if not handler.wait_attached(attach_timeout_s):
+        return False
+    ready = handler.wait_connected(session_timeout_s)
+    if ready or session_timeout_s:
+        _check_node_modes(handler, extra_config)
+    return ready
 
 
 def _check_node_modes(handler: Any, extra_config: dict[str, Any]) -> None:
@@ -1774,8 +1788,10 @@ def _check_node_modes(handler: Any, extra_config: dict[str, Any]) -> None:
         if _get_knob(extra_config, "maru_use_layerwise") or _get_knob(
             extra_config, "maru_overlap_load_with_compute"
         ):
-            raise ValueError(
-                "Maru: remote nodes do not support layerwise or overlap loads"
+            from maru_handler.client import AttachRefusedError
+
+            raise AttachRefusedError(
+                "remote nodes do not support layerwise or overlap loads"
             )
 
 
@@ -3171,15 +3187,15 @@ class MaruSchedulerConnector:
         if not self._node_mode:
             return
         with self._handler_lock:
-            if self._shut_down or self._node_handler is not None:
+            if self._shut_down or self._node_refused or self._node_handler is not None:
                 return
             handler = _create_maru_handler(self._extra_config, metadata_only=True)
             self._node_handler = handler
-        _wait_node_handler(
+        ready = _wait_node_handler(
             handler, "scheduler", attach_timeout_s, extra_config=self._extra_config
         )
         with self._handler_lock:
-            if handler is self._node_handler and handler.connected:
+            if handler is self._node_handler and ready:
                 self._handler = handler
 
     def _take_node_handler(self) -> None:
@@ -3188,20 +3204,18 @@ class MaruSchedulerConnector:
         and connects in the background. Caller holds ``_handler_lock``."""
         from maru_handler.client import AttachRefusedError
 
+        if self._node_refused:
+            return
         handler = self._node_handler
         if handler is None:
             handler = _create_maru_handler(self._extra_config, metadata_only=True)
             self._node_handler = handler
         try:
-            handler.wait_attached(0)
+            if _node_handler_ready(handler, self._extra_config):
+                self._handler = handler
         except AttachRefusedError as e:
-            if not self._node_refused:
-                self._node_refused = True
-                logger.error("Maru: the StorageService refused the scheduler: %s", e)
-            return
-        if handler.connected:
-            _check_node_modes(handler, self._extra_config)
-            self._handler = handler
+            self._node_refused = True
+            logger.error("Maru: scheduler cache disabled: %s", e)
 
     def request_arrived(self, request: Request) -> None:
         """vLLM received ``request``: hint its reads off the caller's thread.
@@ -4648,6 +4662,7 @@ class MaruWorkerConnector:
         # whether the node refused it after startup
         self._node_handler: Any = None
         self._node_refused = False
+        self._refused_handler_close: threading.Thread | None = None
 
         # Opt-in per-request phase timing (diagnostics only).
         self._timing = bool(extra_config.get("maru_log_timing", False))
@@ -4739,20 +4754,25 @@ class MaruWorkerConnector:
         if handler is None:
             handler = self._node_handler = self._create_node_worker_handler()
         if wait:
-            _wait_node_handler(handler, "worker", extra_config=self._extra_config)
+            ready = _wait_node_handler(
+                handler, "worker", extra_config=self._extra_config
+            )
         else:
             try:
-                handler.wait_attached(0)
+                ready = _node_handler_ready(handler, self._extra_config)
             except AttachRefusedError as e:
                 self._node_refused = True
+                self._node_handler = None
+                self._refused_handler_close = threading.Thread(
+                    target=handler.close, name="maru-refused-close", daemon=True
+                )
+                self._refused_handler_close.start()
                 logger.error(
-                    "Maru: the StorageService refused this worker (%s); it "
-                    "serves without the cache",
+                    "Maru refused this worker (%s); it serves without the cache",
                     e,
                 )
                 return
-        if handler.connected:
-            _check_node_modes(handler, self._extra_config)
+        if ready:
             self._handler = handler
         if wait:
             self._prepare_node_reads(handler)
@@ -11245,6 +11265,8 @@ class MaruWorkerConnector:
                 handler.close()
             except Exception as e:
                 logger.error("Error closing MaruHandler: %s", e)
+        if self._refused_handler_close is not None:
+            self._refused_handler_close.join()
 
     def _wait_node_stores(self, timeout_s: float) -> None:
         """Wait up to ``timeout_s`` in all for MaruServer to answer the stores

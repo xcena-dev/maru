@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Connector settings and GPU ownership for direct worker reads."""
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -12,26 +13,58 @@ import torch
 
 import maru
 import maru_vllm.connector as connector
+from tests.unit.ms_node_helpers import wait_until
+from tests.unit.test_ms_gpu_remote import pair as pair
 from tests.unit.test_vllm_node import node_extra, node_vllm_config, pinning_worker
+from tests.unit.test_vllm_tp import BLOCK, CHUNK, NUM_BLOCKS, load_into, rank_kv
 from tests.unit.test_worker_rdma import PAGE
 from tests.unit.test_worker_rdma import env as env
+from tests.unit.vllm_connector_helpers import make_worker
 
 
 @pytest.mark.parametrize(
     "knob", ["maru_use_layerwise", "maru_overlap_load_with_compute"]
 )
 @pytest.mark.parametrize("role", ["worker", "scheduler"])
-def test_remote_attach_rejects_unsupported_load_modes_at_startup(knob, role):
-    handler = SimpleNamespace(
-        _cpu=SimpleNamespace(
-            attach_info=SimpleNamespace(capabilities=["worker_rdma_v1"])
-        ),
-        wait_attached=lambda _: True,
-        wait_connected=lambda _: True,
-        connected=True,
+@pytest.mark.parametrize("pair", ["one_worker_budget"], indirect=True)
+def test_remote_attach_rejects_unsupported_load_modes(
+    knob, role, pair, monkeypatch, caplog
+):
+    extra = node_extra(
+        pair.config.socket, _maru_object_bytes=pair.config.page_size, **{knob: True}
     )
-    with pytest.raises(ValueError, match="layerwise or overlap"):
-        connector._wait_node_handler(handler, role, extra_config={knob: True})
+    handler = connector._create_node_handler(
+        extra, metadata_only=role == "scheduler", load_only=False
+    )
+    close = handler.close
+    resume, closed = threading.Event(), threading.Event()
+
+    def close_after_request():
+        assert resume.wait(5)
+        close()
+        closed.set()
+
+    try:
+        assert handler.wait_connected(5)
+        with pytest.raises(ValueError, match="layerwise or overlap"):
+            connector._wait_node_handler(handler, role, extra_config=extra)
+        if role == "worker":
+            wait_until(
+                lambda: handler._cpu.credits.unused_bytes > 0, what="worker credit"
+            )
+            worker = make_worker(BLOCK, CHUNK, extra)
+            monkeypatch.setattr(worker, "_create_node_worker_handler", lambda: handler)
+            monkeypatch.setattr(handler, "close", close_after_request)
+            with caplog.at_level("ERROR", logger="maru_vllm.connector"):
+                load_into(worker, rank_kv(1, 2), None)
+            assert worker.take_failed_load_blocks() == set(range(NUM_BLOCKS))
+            assert "serves without the cache" in caplog.text
+            resume.set()
+            assert closed.wait(5)
+            assert pair.client().connected
+    finally:
+        resume.set()
+        close()
 
 
 def test_local_attach_keeps_layerwise_and_overlap_modes():

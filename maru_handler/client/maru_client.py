@@ -331,6 +331,7 @@ class MaruClient:
         self._storage: StorageConn | None = None
         self._connecting: StorageConn | None = None  # an ATTACH under way
         self._server: ServerConn | None = None
+        self._keep_exit_watch = False
         self._ops: OpTracker | None = None
         self.attach_info: AttachResponse | None = None
         self.node_epoch: str | None = None
@@ -354,7 +355,7 @@ class MaruClient:
         self._attached = threading.Event()
         self._ready = threading.Event()  # connected, or refused
         self.refused: AttachRefusedError | None = None
-        # The node refused a re-attach after the start: Maru is off here
+        # A permanent refusal disables the cache in this process.
         self.off: AttachRefusedError | None = None
         # Server epochs that ended; reads of their pins finish, none start
         self._ended_epochs: set[str] = set()
@@ -422,6 +423,7 @@ class MaruClient:
             server.on_server_epoch.append(self._server_epoch_changed)
             server.on_stale_node.append(self._stale_node)
             server.open()
+            server.on_refused = self._turn_off
             with self._lock:
                 if self._closing.is_set():
                     raise StorageUnavailableError("closed while connecting")
@@ -449,7 +451,7 @@ class MaruClient:
         """Connect on a thread of its own, retrying until close(): attach and
         map the pools once, then open the worker session. ``connected`` turns
         True once both are done; a MaruServer outage never unmaps the pools.
-        A refusal by the node stops it (``refused``, ``wait_attached``)."""
+        A permanent ATTACH or WORKER_OPEN refusal stops it."""
         with self._lock:
             if self._closing.is_set():
                 raise RuntimeError("Create a fresh handler after close")
@@ -564,6 +566,10 @@ class MaruClient:
                     server.pid, server.pid_start = info.pid, info.pid_start
                 try:
                     server.open()
+                    server.on_refused = self._turn_off
+                    break
+                except AttachRefusedError as e:
+                    self._turn_off(e)
                     break
                 except StorageUnavailableError as e:
                     warned("cannot open the MaruServer session", e)
@@ -858,11 +864,9 @@ class MaruClient:
         owned = handles or reads or (self._rdma is not None and self._rdma.has_owners())
         with self._lock:
             server, self._server = self._server, None
-        ended = (
-            server.close(goodbye=not (owned or self._stopped.is_set()))
-            if server
-            else True
-        )
+            ended = not self._keep_exit_watch
+        if server is not None:
+            ended = server.close(goodbye=not (owned or self._stopped.is_set()))
         if ended and not owned and not self._stopped.is_set():
             try:
                 if storage is not None and not storage.closed:
@@ -2094,6 +2098,11 @@ class MaruClient:
                 server, info = self._server, self.attach_info
             if self._closing.is_set():
                 return
+            if self.off is not None:
+                if self._rdma is None or server is None:
+                    return
+                self._end_session_when_off()
+                continue
             if storage is not None and not storage.closed:
                 if self._rdma is not None:
                     self._rdma.refresh_peers()
@@ -2114,11 +2123,7 @@ class MaruClient:
                 self._take_attach(conn, response, fds, first=False)
             except AttachRefusedError as e:
                 self._turn_off(e)
-                while self._rdma is not None and self._server is not None:
-                    if self._closing.wait(RECONNECT_S):
-                        break
-                    self._end_session_when_off()
-                return
+                continue
             except Exception as e:
                 now = time.monotonic()
                 failing_since = failing_since or now
@@ -2134,21 +2139,19 @@ class MaruClient:
             logger.info("attached again to node epoch %s", response.node_epoch)
 
     def _turn_off(self, error: AttachRefusedError) -> None:
-        """The node refused a re-attach (a config that changed, such as a
-        smaller page): no loads or stores until the process restarts; no
-        retries. Reads already handed out finish."""
+        """Disable new loads and stores after a permanent refusal."""
         with self._lock:
             if self.off is not None:
                 return
             self.off = error
             self.refused = error
+            self._ready.set()
         if self._rdma is not None:
             self._rdma.advance()
         self.credits.close()
         self._refill_wake.set()
         logger.error(
-            "the StorageService refused to attach this worker again (%s); Maru "
-            "is off here until vLLM restarts",
+            "Maru session refused (%s); cache disabled until the process restarts",
             error,
         )
         server = self._server
@@ -2162,6 +2165,8 @@ class MaruClient:
         with self._lock:
             if (
                 self.off is None
+                or self._server is None
+                or self._closing.is_set()
                 or self._reads
                 or self._stopped.is_set()
                 or (self._rdma is not None and self._rdma.has_owners())
@@ -2169,10 +2174,14 @@ class MaruClient:
             ):
                 return
             server, self._server = self._server, None
-        if server is not None:
-            threading.Thread(
-                target=server.close, name="maru-off-close", daemon=True
-            ).start()
+            self._keep_exit_watch = True
+
+            def close_session() -> None:
+                if server.close():
+                    with self._lock:
+                        self._keep_exit_watch = False
+
+            self._start_thread(close_session, "maru-off-close")
 
     def _stale_node(self, node_epoch: str) -> None:
         """WORKER_OPEN was refused for ``node_epoch``. Reopen under the run the

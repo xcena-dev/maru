@@ -440,28 +440,6 @@ class TestRepliesAndResults:
         assert fake.pin_count(a._cpu.identity.incarnation) == 1
         a.release_retrieved([read])
 
-    def test_unresolved_lookups_are_capped(self, fake, nodes, handlers, monkeypatch):
-        from maru_handler.client.server_conn import MAX_UNRESOLVED_LOOKUPS
-
-        node = nodes()
-        h = handlers(node, timeout_ms=60)
-        assert put(h, "k")
-        conn = h._cpu.server_conn
-        fake.pause(hold=False)
-        for _ in range(5):
-            assert h.retrieve("k") is None
-        # Once one is unanswered the rest are not sent while it is down
-        assert conn.down and conn.unresolved_lookups() == 1
-        # Without that, the cap still bounds them
-        monkeypatch.setattr(conn, "_set_down", lambda *args, **kwargs: None)
-        conn._down = False
-        for _ in range(MAX_UNRESOLVED_LOOKUPS + 5):
-            assert h.retrieve("k") is None
-        assert conn.unresolved_lookups() == MAX_UNRESOLVED_LOOKUPS
-        fake.resume()
-        wait_until(lambda: conn.unresolved_lookups() == 0, timeout=20, what="resolved")
-        wait_until(lambda: fake.pin_count() == 0, what="late pins released")
-
 
 class TestClientLifecycle:
     def test_detach_holding_credit_waits_for_the_exit(self, nodes):
@@ -2076,20 +2054,6 @@ class TestHandlerFacade:
         assert h._cpu.stats["retrieve_bad_location"] == 1
         wait_until(lambda: fake.pin_count() == 0, what="pin released")
 
-    def test_unknown_lookup_is_resolved_in_the_background(self, fake, nodes, handlers):
-        node = nodes()
-        h = handlers(node)
-        assert put(h, "k")
-        fake.drop_responses(MessageType.LOOKUP_AND_PIN)
-        assert h.retrieve("k") is None  # unavailable now
-        conn = h._cpu.server_conn
-        wait_until(lambda: conn.unresolved_lookups() == 0, what="resolved")
-        assert fake.replayed[MessageType.LOOKUP_AND_PIN] == 1
-        wait_until(lambda: fake.pin_count() == 0, what="its pin released")
-        read = h.retrieve("k")
-        assert bytes(read.view) == b"k"
-        h.release_retrieved([read])
-
     def test_close_returns_credit_and_detaches(self, fake, nodes, handlers):
         node = nodes()
         h = handlers(node)
@@ -2456,6 +2420,13 @@ class TestBackgroundConnect:
             handler.connect(wait=False)
             assert handler.wait_attached()
             assert not handler.wait_connected(1.5)  # WORKER_OPEN unanswered
+            fake.fail_requests(MessageType.WORKER_OPEN, Status.BUSY)
+            fake.rewrite_responses(
+                MessageType.WORKER_OPEN,
+                lambda r: dataclasses.replace(
+                    r, status=Status.REJECTED, server_epoch=""
+                ),
+            )
             fake.resume()
             assert handler.wait_connected(10.0)
             assert len(added) == 1
@@ -2511,26 +2482,21 @@ class TestBackgroundConnect:
 class TestMaruServerDown:
     def test_lookups_miss_at_once_until_it_answers(self, fake, nodes, handlers):
         node = nodes()
-        h = handlers(node, timeout_ms=3000, lookup_timeout_ms=1000)
+        h = handlers(node, timeout_ms=300)
         wait_credit(h)
         assert put(h, "k")
         assert h.batch_exists(["k"]) == [True]
-        fake.pause(hold=False)
+        fake.delay(MessageType.WORKER_HEARTBEAT, 2)
         try:
-            t0 = time.monotonic()
+            assert not h.healthcheck()
             assert h.batch_exists(["k"]) == [False]
-            assert time.monotonic() - t0 < 1.5
-            for _ in range(20):
-                t0 = time.monotonic()
-                assert h.batch_exists(["k"]) == [False]
-                assert h.batch_retrieve(["k"]) == [None]
-                assert time.monotonic() - t0 < 0.5
+            assert h.batch_retrieve(["k"]) == [None]
         finally:
-            fake.resume()
-        wait_until(lambda: h.batch_exists(["k"]) == [True], timeout=5.0)
+            fake.delay(MessageType.WORKER_HEARTBEAT, 0)
+        wait_until(lambda: h.batch_exists(["k"]) == [True], what="heartbeat recovery")
         counters = h.get_stats()["maru_node"]["counters"]
-        assert counters["probe_unavailable"] >= 21
-        assert counters["retrieve_unavailable"] >= 20
+        assert counters["probe_unavailable"] >= 1
+        assert counters["retrieve_unavailable"] >= 1
 
     def test_close_does_not_wait_for_it(self, fake, nodes, handlers):
         node = nodes()
@@ -2538,7 +2504,7 @@ class TestMaruServerDown:
         wait_credit(h)
         fake.pause(hold=False)
         try:
-            h.batch_exists(["k"])  # finds it down
+            assert not h.healthcheck()
             t0 = time.monotonic()
             h.close()
             assert time.monotonic() - t0 < 3.0

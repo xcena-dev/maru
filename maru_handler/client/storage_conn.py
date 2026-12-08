@@ -49,8 +49,7 @@ class NodeNotListeningError(StorageUnavailableError):
 
 
 class AttachRefusedError(StorageUnavailableError):
-    """The node refused the ATTACH (a config or version mismatch, not a
-    passing outage)."""
+    """The StorageService or MaruServer refused the client configuration."""
 
 
 def close_fds(fds: list[int]) -> None:

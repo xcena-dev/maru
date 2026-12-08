@@ -1435,7 +1435,7 @@ def test_a_scheduler_lookup_does_not_wait_for_a_maruserver_that_is_down(
         assert lookup() == 2
         fake.pause(hold=False)
         try:
-            lookup()  # finds it down
+            assert not scheduler._handler.healthcheck()
             for _ in range(10):
                 t0 = time.monotonic()
                 assert lookup() == 0
@@ -1447,18 +1447,24 @@ def test_a_scheduler_lookup_does_not_wait_for_a_maruserver_that_is_down(
         scheduler.shutdown()
 
 
-def test_a_refusal_stops_startup_but_only_disables_a_running_worker(fake, node, caplog):
+@pytest.mark.parametrize("server_refusal", [False, True])
+def test_a_refusal_stops_startup_but_only_disables_a_running_worker(
+    fake, node, caplog, server_refusal
+):
     worker = make_worker(BLOCK, CHUNK, node_extra(node.config.socket))
-    worker._page_size_bytes = 2 * PAGE  # an object larger than the node page
+    page_size = PAGE if server_refusal else 2 * PAGE
+    if server_refusal:
+        fake.fail_requests(MessageType.WORKER_OPEN, Status.REJECTED, count=2)
+    worker._page_size_bytes = page_size
     try:
         with pytest.raises(ValueError, match="refused this worker"):
             worker._take_node_handler(wait=True)
     finally:
         worker.shutdown()
-    # The same refusal later (a node restarted with smaller pages)
+    # The same refusal after startup.
     worker = make_worker(BLOCK, CHUNK, node_extra(node.config.socket))
     worker._num_layers = NUM_LAYERS
-    worker._page_size_bytes = 2 * PAGE
+    worker._page_size_bytes = page_size
     try:
         with caplog.at_level("ERROR", logger="maru_vllm.connector"):
             worker._ensure_handler()

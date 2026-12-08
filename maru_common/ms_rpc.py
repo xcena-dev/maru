@@ -29,6 +29,10 @@ class RpcUnknownError(Exception):
     """No valid response in time: the request may or may not have run (UNKNOWN)."""
 
 
+class RpcConnectionError(RpcUnknownError):
+    """The RPC connection is closed or the transport failed."""
+
+
 class OpOrigin:
     """Sender side of ops: seq from 1; ack never passes an unresolved seq."""
 
@@ -151,7 +155,7 @@ class MsRpcClient:
         waiter = _Waiter()
         with self._lock:
             if self._closed:
-                raise RpcUnknownError("the MaruServer connection is closed")
+                raise RpcConnectionError("the MaruServer connection is closed")
             self._pending[seq] = waiter
             self._outbox.append((seq, frame))
         self._wake()
@@ -184,7 +188,7 @@ class MsRpcClient:
         self._check_pid()
         with self._lock:
             if self._closed:
-                raise RpcUnknownError("the MaruServer connection is closed")
+                raise RpcConnectionError("the MaruServer connection is closed")
             if getattr(self._direct_local, "entry", None) is not None:
                 return
             entry = (
@@ -231,7 +235,7 @@ class MsRpcClient:
         with guard:
             try:
                 if self._closed:
-                    raise RpcUnknownError("the MaruServer connection is closed")
+                    raise RpcConnectionError("the MaruServer connection is closed")
                 sock.send_multipart([b"", frame], flags=zmq.NOBLOCK)
                 while not self._closed:
                     left = end - time.monotonic()
@@ -244,8 +248,14 @@ class MsRpcClient:
                         raise RpcUnknownError("response shorter than a header")
                     if MessageHeader.unpack(reply[:HEADER_SIZE]).sequence == seq:
                         return reply
-            except (zmq.ZMQError, ValueError) as e:
+            except zmq.Again as e:
+                raise RpcUnknownError("read socket is not ready") from e
+            except zmq.ZMQError as e:
+                raise RpcConnectionError(f"direct RPC failed: {e}") from e
+            except ValueError as e:
                 raise RpcUnknownError(f"direct RPC failed: {e}") from e
+        if self._closed:
+            raise RpcConnectionError("the MaruServer connection is closed")
         raise RpcUnknownError(f"no response from {self.url}")
 
     def close(self) -> None:
