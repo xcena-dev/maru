@@ -1583,25 +1583,42 @@ def test_an_unfinished_layerwise_chunk_is_dropped_at_the_step_boundary(
     assert fake.keys() == set()
 
 
-def test_store_steps_do_not_wait_for_maruserver_commits(fake, nodes_small):
-    """Every chunk's WRITE_DONE is in flight at once: draining takes two
-    commit rounds (layers, then markers), not one per layer."""
-    from maru_common.protocol import MessageType
+def test_store_steps_do_not_wait_for_maruserver_commits(fake, nodes_small, monkeypatch):
+    """Every chunk's WRITE_DONE is in flight at once: the step returns, and
+    all of them reach the node, while its first COMMIT is still unanswered.
 
+    The node sends a COMMIT a moment after the first WRITE_DONE arrives, so
+    how many COMMIT rounds the others take depends on machine load. The first
+    COMMIT is therefore held until the test has seen every WRITE_DONE at the
+    node, instead of timing the rounds."""
     node = nodes_small(credit_pages=16, total_pages=32, rpc_timeout_s=3.0)
     writer = layerwise_writer(node)
+    store = node.store
+    commit = store.metadata.commit
+    release = threading.Event()
+    held = []  # the items of the first COMMIT, then whether the test released it
+
+    def hold_first(items):
+        if not held:
+            held.append(list(items))
+            held.append(release.wait(10))
+        return commit(items)
+
+    monkeypatch.setattr(store.metadata, "commit", hold_first)
     try:
         wait_until(lambda: writer._handler._cpu.credits.unused_bytes >= 8 * PAGE)
-        fake.delay(MessageType.COMMIT, 1.0)
-        kv = rank_kv(1, 2)
-        meta = [store_meta("r1", 0)]
-        t0 = time.monotonic()
-        save_step(writer, kv, meta)
-        assert time.monotonic() - t0 < 0.5
+        save_step(writer, rank_kv(1, 2), [store_meta("r1", 0)])
+        wait_until(
+            lambda: held and len(held[0]) + len(store._tickets) >= 2 * NUM_LAYERS,
+            what="every layer's WRITE_DONE at the node",
+        )
+        assert not release.is_set()
+        release.set()
         drain(writer)
-        assert time.monotonic() - t0 < 3.0  # two rounds in parallel, four in series
+        assert held[1]  # released above, not by its timeout
         assert len(fake.keys()) == 2 * (NUM_LAYERS + 1)
     finally:
+        release.set()
         writer.shutdown()
 
 
