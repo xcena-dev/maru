@@ -1363,7 +1363,10 @@ class MaruClient:
         deadline: float | None = None,
     ) -> Future:
         """Send an op, tracked until its result is known; on_result runs once.
-        Unknown and BUSY stay tracked: resent after a reconnect or a pause."""
+        Unknown and BUSY stay tracked: resent after a reconnect or a pause.
+        The future returned completes after this reply is handled, on_result
+        included when this reply runs it: a reply's own future wakes a waiter
+        before its callbacks run."""
         reply: Future = Future()
         if self._stopped.is_set():
             reply.set_exception(StorageUnavailableError("worker stopped"))
@@ -1382,32 +1385,36 @@ class MaruClient:
         if storage is None or storage.closed:
             reply.set_exception(StorageUnavailableError("not connected"))
             return reply
-        reply = storage.submit(code, request)
+        sent = storage.submit(code, request)
         seq = request.op.seq
 
         def done(f: Future) -> None:
             try:
                 response = f.result()
-            except Exception:
+            except Exception as exc:
+                reply.set_exception(exc)
                 return  # unresolved; resent after reconnecting
-            if response.status == Status.BUSY:
-                _deadlines().schedule(
-                    time.monotonic() + BUSY_RESEND_S,
-                    lambda: self._post(
-                        lambda: self._send_op(
-                            code, ops.origin.refresh(request), on_result, ops, True
-                        )
-                    ),
-                )
-                return
-            if not ops.resolved(seq):
-                return  # another reply of this op was handled already
             try:
-                on_result(response, storage)
-            except Exception:
-                logger.exception("handling the result of 0x%02X failed", code)
+                if response.status == Status.BUSY:
+                    _deadlines().schedule(
+                        time.monotonic() + BUSY_RESEND_S,
+                        lambda: self._post(
+                            lambda: self._send_op(
+                                code, ops.origin.refresh(request), on_result, ops, True
+                            )
+                        ),
+                    )
+                    return
+                if not ops.resolved(seq):
+                    return  # another reply of this op was handled already
+                try:
+                    on_result(response, storage)
+                except Exception:
+                    logger.exception("handling the result of 0x%02X failed", code)
+            finally:
+                reply.set_result(response)
 
-        reply.add_done_callback(done)
+        sent.add_done_callback(done)
         return reply
 
     def _resend_unresolved(self) -> None:

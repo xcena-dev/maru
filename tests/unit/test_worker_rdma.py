@@ -1686,6 +1686,49 @@ def test_client_discards_remaining_credit_of_a_retired_domain(env, client, write
     assert len(client._storage.requests) == 1
 
 
+def test_refill_returns_once_the_granted_credit_is_at_hand(client, monkeypatch):
+    # A reply wakes a waiter on its future before the future's callbacks run,
+    # and a callback stores the credit, on the thread that got the reply.
+    from concurrent.futures import Future
+
+    from maru_handler.client.credit_cache import CreditCache
+
+    storage, put, send_op = client._storage, CreditCache.put, client._send_op
+    sent, issued = [], threading.Event()
+    storing, stored = threading.Event(), threading.Event()
+
+    class Reply(Future):
+        def add_done_callback(self, fn):
+            super().add_done_callback(fn)
+            # answered once the client watches it, on another thread
+            threading.Thread(
+                target=self.set_result, args=(storage.credit_response,)
+            ).start()
+
+    def held_put(self, credits, node_epoch):
+        storing.set()
+        assert stored.wait(5)
+        return put(self, credits, node_epoch)
+
+    def recorded_send_op(*args, **kwargs):
+        sent.append(send_op(*args, **kwargs))
+        issued.set()
+        return sent[-1]
+
+    monkeypatch.setattr(CreditCache, "put", held_put)
+    monkeypatch.setattr(storage, "submit", lambda code, request: Reply())
+    monkeypatch.setattr(client, "_send_op", recorded_send_op)
+    got = []
+    refill = threading.Thread(target=lambda: got.append(client._refill_once()))
+    refill.start()
+    assert storing.wait(5) and issued.wait(5)
+    answered = sent[0].done()
+    stored.set()
+    refill.join(5)
+    assert not answered  # the CREDIT's future waits for the credit to be stored
+    assert got == [True] and client.credits.unused_bytes == PAGE
+
+
 def test_client_stop_returns_no_reads_slots_or_credit(env, client):
     assert client._refill_once()
     handle = client.alloc(PAGE)
