@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 XCENA Inc.
+# Qwen3.5. See tests/e2e/kv/README.md for the fields.
+# Gated DeltaNet + full attention. With FlashInfer's prefill kernel Maru stores
+# no Mamba-type state, so the Triton kernel is selected.
+cases:
+  - name: qwen3.5-0.8b
+    model: Qwen/Qwen3.5-0.8B
+    store: dram
+    batch_invariant: false
+    vllm_args: ["--max-model-len", "8192", "--gpu-memory-utilization", "0.85", "--max-num-seqs", "4", "--gdn-prefill-backend", "triton"]
+    kv_extra: {maru_async_load: true}
+    matrix: {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1, 2]}
+    cells:
+      # node pages sized to the largest object of a chunk
+      "*/tp1":
+        gpu_storage: {page_size: 8MiB}
+        memory_storage: {page_size: 8MiB}
+      "*/tp2":
+        gpu_storage: {page_size: 4MiB}
+        memory_storage: {page_size: 4MiB}
+      # with the default a rank can be left without store credit
+      "remote_*/tp2":
+        gpu_storage: {budgets: {credit_total_max_bytes: 1GiB}}
+      # negative control of a model with Mamba-type state
+      "dram/tp1":
+        expect_corrupt_detected:
+          {'kv:lsb': [bytes], 'kv:msb': [bytes], 'kv:zero': [bytes], 'kv:swap': [bytes],
+           'state:lsb': [bytes], 'state:msb': [bytes], 'state:zero': [bytes], 'state:swap': [bytes]}

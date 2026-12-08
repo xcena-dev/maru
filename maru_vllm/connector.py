@@ -9012,6 +9012,9 @@ class MaruWorkerConnector:
                 base_key = chunk_keys[ci]
                 maru_key = _chunk_layer_key(base_key, layer_idx)
                 if self._is_stored(maru_key):
+                    # Counted too: a chunk whose layers are all in may lack
+                    # its marker (it was deleted, or its store failed).
+                    self._count_stored_layer(base_key, layer_idx)
                     continue
 
                 # Extract this chunk's slots (absolute token positions)
@@ -9073,11 +9076,27 @@ class MaruWorkerConnector:
                     logger.warning("Maru store failed: %s", maru_key)
                     continue
                 self._record_stored(maru_key)
-                progress = self._chunk_layer_progress.setdefault(base_key, set())
-                progress.add(layer_idx)
-                if self._num_layers > 0 and len(progress) >= self._num_layers:
-                    self._write_done_marker(base_key)
-                    del self._chunk_layer_progress[base_key]
+                self._count_stored_layer(base_key, layer_idx)
+
+    def _count_stored_layer(self, base_key: str, layer_idx: int) -> None:
+        """Count one layer of a chunk as stored, by this step or an earlier
+        one; with the chunk's last layer, write its ``_DONE`` marker.
+
+        A chunk whose marker this worker stored is not counted, and its
+        marker is not written again. Like any key a store skips, the marker
+        is checked with MaruServer after the step
+        (``confirm_skipped_stores``), so a chunk whose marker alone was
+        deleted gets it back the next time the chunk is computed, without
+        its layers being copied again.
+        """
+        if self._is_stored(_chunk_done_key(base_key)):
+            self._chunk_layer_progress.pop(base_key, None)
+            return
+        progress = self._chunk_layer_progress.setdefault(base_key, set())
+        progress.add(layer_idx)
+        if self._num_layers > 0 and len(progress) >= self._num_layers:
+            del self._chunk_layer_progress[base_key]
+            self._write_done_marker(base_key)
 
     def _save_layer_on_node(
         self,
@@ -10936,8 +10955,10 @@ class MaruWorkerConnector:
             if self._kept_if_stopped(done_h):
                 done_h = None  # stopped meanwhile: not stored, kept
                 return
-            handler.store(done_key, handle=done_h)
+            stored = handler.store(done_key, handle=done_h)
             done_h = None  # ownership transferred to store
+            if stored:
+                self._record_stored(done_key)
         except Exception as e:
             logger.warning("Failed to store _DONE marker for %s: %s", base_key, e)
         finally:
