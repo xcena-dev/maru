@@ -235,6 +235,8 @@ class PendingRetrieve:
         self.misses = collections.Counter()
         self._chunks = []
         self.hint_id = ""
+        # Names this retrieve's READ batch hints (read_batch_hints only)
+        self.batch_hint_id = ""
 
     def done(self):
         return all(r.done() for c in self._chunks for r in c.remote.values())
@@ -243,16 +245,19 @@ class PendingRetrieve:
         try:
             return self._client._finish_retrieve(self)
         finally:
-            if self.hint_id:
-                self._client.end_read_hint(self.hint_id)
+            self._end_hints()
 
     def cancel(self):
         chunks, self._chunks = self._chunks, []
         try:
             self._client._drop_chunks(chunks)
         finally:
-            if self.hint_id:
-                self._client.end_read_hint(self.hint_id)
+            self._end_hints()
+
+    def _end_hints(self):
+        for hint_id in (self.hint_id, self.batch_hint_id):
+            if hint_id:
+                self._client.end_read_hint(hint_id)
 
 
 class _Throttle:
@@ -1636,12 +1641,30 @@ class MaruClient:
             self.config.read_hints and info and HINT_CAPABILITY in info.capabilities
         )
 
+    @property
+    def batch_hints_enabled(self):
+        """Whether this worker sends a ``read_batch_hint`` for each READ batch.
+
+        Only with ``read_batch_hints`` on: the GPU StorageService then passes
+        the hints on to a memory node whose region extension lists
+        ``read_batch_hint``, and answers the others without queueing them.
+        """
+        info = self.attach_info
+        return bool(
+            self.role == SessionRole.WORKER
+            and self.config.read_batch_hints
+            and info
+            and HINT_CAPABILITY in info.capabilities
+        )
+
     def hint_read(self, request_id, keys, route_key=None):
         if self.read_hints_enabled and not self._stopped.is_set():
             self._hints.hint(request_id, keys)
 
     def end_read_hint(self, request_id):
-        if self.config.read_hints and not self._stopped.is_set():
+        if (
+            self.config.read_hints or self.config.read_batch_hints
+        ) and not self._stopped.is_set():
             self._hints.end(request_id)
 
     def promote_read(self, request_id, route_key=None):
@@ -1719,9 +1742,13 @@ class MaruClient:
             if self.read_hints_enabled and self.role == SessionRole.WORKER:
                 pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
                 self.hint_read(pending.hint_id, keys)
+            if self.batch_hints_enabled and not self._stopped.is_set():
+                pending.batch_hint_id = f"maru-batch-{uuid.uuid4().hex}"
             for i in range(0, len(keys), MAX_BATCH):
                 pending._chunks.append(
-                    self._start_chunk(keys[i : i + MAX_BATCH], generation)
+                    self._start_chunk(
+                        keys[i : i + MAX_BATCH], generation, pending.batch_hint_id
+                    )
                 )
         except BaseException:
             try:
@@ -1731,7 +1758,7 @@ class MaruClient:
             raise
         return pending
 
-    def _start_chunk(self, keys, generation):
+    def _start_chunk(self, keys, generation, batch_hint_id=""):
         server = self._server
         if not keys or server is None or not self.storage_connected:
             self._count("retrieve_unavailable", len(keys))
@@ -1777,6 +1804,8 @@ class MaruClient:
                         self._take_outcome(server, key, outcome, epoch, node_epoch)
                     )
             if batch:
+                if batch_hint_id:
+                    self._hint_batch(batch_hint_id, batch)
                 self._rdma.post_reads(batch)
         except BaseException:
             self._drop_chunks([chunk])
@@ -1784,6 +1813,26 @@ class MaruClient:
                 server.unpin([o.pin_id for o in outcomes[len(chunk.out) :] if o.pin_id])
             raise
         return chunk
+
+    def _hint_batch(self, batch_hint_id, batch):
+        """Queue a ``read_batch_hint`` with the ranges of the READs ``batch``
+        posts, in post order (by peer, as ``post_reads`` posts them).
+
+        The hint thread sends it while the READs are posted, so it may
+        reach the extension after they end. A hint that cannot be queued is
+        lost; the READs go on.
+        """
+        by_peer = {}
+        for flight in batch:
+            by_peer.setdefault(flight.peer.agent_name, []).append(flight.location)
+        try:
+            self._hints.hint_ranges(
+                batch_hint_id,
+                [("node", [loc for locs in by_peer.values() for loc in locs])],
+                batch=True,
+            )
+        except Exception:
+            logger.debug("READ batch hint not queued", exc_info=True)
 
     def _finish_retrieve(self, pending):
         self._retrieve_local.misses = misses = pending.misses
