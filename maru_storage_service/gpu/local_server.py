@@ -47,7 +47,7 @@ from maru_common.storage_types import (
 )
 
 from ..ownership import FileLock, LocalServerError, NodeOwnership
-from .worker_registry import AttachIdentity, WorkerRecord
+from .worker_registry import AttachIdentity, AttachRefusal, WorkerRecord
 from .workers import WorkerOps
 
 logger = logging.getLogger("maru_storage_service.local_server")
@@ -503,9 +503,11 @@ class LocalServer:
         header = decoded.header
         req: AttachRequest = decoded.request
 
-        def reject(why: str) -> None:
+        def reject(why: str, status: Status = Status.REJECTED) -> None:
             logger.warning("ATTACH from pid %d refused: %s", conn.peer_pid, why)
-            conn.respond(header, AttachResponse(status=Status.REJECTED, error=why))
+            conn.respond(
+                header, AttachResponse(status=status, error=why, node_id=self.node_id)
+            )
 
         if conn.worker is not None:
             return reject("this connection is already attached")
@@ -532,7 +534,7 @@ class LocalServer:
             node_pid = conn.peer_pid
             pid_start = process_start_time(node_pid)
         except OSError as e:
-            return reject(f"cannot read the peer process: {e}")
+            return reject(f"cannot read the peer process: {e}", Status.BUSY)
         if (
             not probe
             and WORKER_RDMA_CAPABILITY in req.capabilities
@@ -561,11 +563,11 @@ class LocalServer:
             if not probe and WORKER_RDMA_CAPABILITY not in req.capabilities:
                 return reject("remote requires worker_rdma_v1")
         if probe:
-            rec, why = manager.workers.attach_probe(conn, ident)
+            rec = manager.workers.attach_probe(conn, ident)
         else:
-            rec, why = manager.workers.attach(conn, ident)
-        if rec is None:
-            return reject(why)
+            rec = manager.workers.attach(conn, ident)
+        if isinstance(rec, AttachRefusal):
+            return reject(rec.error, rec.status)
         agreed = [c for c in req.capabilities if c in self.capabilities]
         rec.capabilities = frozenset(agreed)
         conn.worker = rec

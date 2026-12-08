@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from maru_common.node_protocol import DetachResponse
 from maru_common.storage_types import SessionRole, Status, WriteDomain
 
-from .worker_registry import WorkerRecord, WorkerRegistry
+from .worker_registry import AttachRefusal, WorkerRecord, WorkerRegistry
 
 
 @dataclass(eq=False)
@@ -36,18 +36,20 @@ class RemoteWorkers(WorkerRegistry):
                 ident.incarnation in watch.incarnations
                 for watch in self._processes.values()
             ):
-                return None, "remote incarnation already attached in this run"
+                return AttachRefusal(
+                    Status.BUSY, "remote incarnation already attached in this run"
+                )
             rec = RemoteWorker(ident, conn)
             if (
                 self._staging_limit is not None
                 and rec.staging_key not in self.admissions
                 and len(self.admissions) >= self._staging_limit
             ):
-                return None, "worker staging budget exhausted"
+                return AttachRefusal(Status.BUSY, "worker staging budget exhausted")
             if not self.watch_process(ident.pid, ident.pid_start, rec):
-                return None, "the process has ended"
+                return AttachRefusal(Status.BUSY, "the process has ended")
             self.admissions.setdefault(rec.staging_key, set()).add(rec.incarnation)
-            return rec, ""
+            return rec
 
     def begin_op(self, rec, op, digest):
         return self.while_attached(

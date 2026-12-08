@@ -2623,17 +2623,32 @@ class TestFirstConnect:
             listener.close()
         assert time.monotonic() - t0 < 3.0
 
-    def test_refused_attach_fails_at_once(self, fake, sockdir, monkeypatch):
-        from maru_handler.client import maru_client
+    @pytest.mark.parametrize(
+        "reply, permanent",
+        [
+            ({"status": Status.BUSY, "node_id": "gpu-test"}, False),
+            ({"status": Status.REJECTED, "node_id": "gpu-test"}, True),
+            ({"status": Status.REJECTED}, False),
+        ],
+        ids=["busy", "explicit-rejection", "dispatcher-rejection"],
+    )
+    def test_refused_attach_fails_at_once(
+        self, fake, sockdir, monkeypatch, reply, permanent
+    ):
+        from maru_handler.client import AttachRefusedError
+
+        def refuse(conn, decoded):
+            conn.respond(decoded.header, {**reply, "error": "protocol mismatch"})
 
         path = f"{sockdir}/n.sock"
         node = start_node(node_config(fake.url, path))
-        monkeypatch.setattr(maru_client, "MS_PROTOCOL", "maru-ms/0")
+        monkeypatch.setattr(node.local, "dispatch", refuse)
         handler = self._handler(path, 30.0)
         t0 = time.monotonic()
         try:
-            with pytest.raises(StorageUnavailableError, match="ATTACH refused"):
+            with pytest.raises(AttachRefusedError, match="protocol mismatch") as caught:
                 handler.connect()
+            assert caught.value.permanent is permanent
             assert time.monotonic() - t0 < 3.0
         finally:
             node.stop()

@@ -1532,8 +1532,7 @@ def test_lost_credit_reply_disables_same_run_without_replay(pair, monkeypatch):
 
     monkeypatch.setattr(Connection, "respond", lose_credit)
     worker = pair.client()
-    wait_until(lambda: worker.off or worker.credits.unused_bytes)
-    assert "incarnation" in str(worker.off)
+    wait_until(lambda: not worker.storage_connected)
     assert len(grants) == 1 and not worker.credits.unused_bytes
     wait_until(
         lambda: grants[0].write_agent.domain in pair.memory.role.parts._closed_domains
@@ -1565,7 +1564,7 @@ def test_disconnect_retains_source_pin_and_gpu_consumer(pair, restart):
         assert reader.off is None and old_server.session_node_epoch != reader.node_epoch
     else:
         pair.gpu.store.workers.endpoint(reader.identity.incarnation).close()
-        wait_until(lambda: reader.off)
+        wait_until(lambda: not reader.storage_connected)
     assert pending.result() == [None]
     assert reader._server is old_server and pins.get(pin) is not None
     assert rdma.snapshot()["free_slots"] == rdma.slot_count - 2
@@ -1583,7 +1582,7 @@ def test_disconnect_retains_source_pin_and_gpu_consumer(pair, restart):
         reader.release_retrieved([hit])
     else:
         assert reader.batch_retrieve(["kv"]) == [None]
-        wait_until(lambda: reader._server is None)
+        assert not reader.off
 
 
 @pytest.mark.parametrize("old_first", [False, True])
@@ -1808,12 +1807,39 @@ def test_close_with_posted_read_keeps_catalog_pin_and_staging(pair):
     assert rec.staging_key in pair.gpu.store.workers.admissions
 
 
-def test_writer_recovers_on_new_run_with_same_staging(pair):
+@pytest.mark.parametrize("join_timeout", [False, True])
+def test_writer_recovers_on_new_run_with_same_staging(pair, monkeypatch, join_timeout):
     writer = pair.client()
     old = writer.alloc(PAGE)
     first = pair.gpu.store.workers.get(writer.identity.incarnation)
     staging = writer._rdma.staging
     pair.gpu.stop()
+    if join_timeout:
+        from maru_handler.client.storage_conn import StorageConn
+
+        request = StorageConn.request
+        waiting = threading.Event()
+        failed_epoch = None
+
+        def timeout(conn, code, *args, **kwargs):
+            nonlocal failed_epoch
+            if code == NodeMessageType.READ_JOIN:
+                failed_epoch = conn.attach_response.node_epoch
+                raise TimeoutError
+            if (
+                code == NodeMessageType.DETACH
+                and conn.attach_response.node_epoch == failed_epoch
+            ):
+                waiting.set()
+            return request(conn, code, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(StorageConn, "request", timeout)
+            failed = pair.start_gpu()
+            assert waiting.wait(5)
+            assert not writer.off and not writer.storage_connected
+            assert writer.batch_retrieve(["missing"]) == [None]
+            failed.stop()
     pair.gpu = pair.start_gpu()
     wait_until(lambda: writer.node_epoch == pair.gpu.node_epoch)
     second = pair.gpu.store.workers.get(writer.identity.incarnation)

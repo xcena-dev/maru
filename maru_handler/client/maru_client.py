@@ -336,6 +336,7 @@ class MaruClient:
         self.attach_info: AttachResponse | None = None
         self._unmapped_pools: list[str] = []
         self.node_epoch: str | None = None
+        self._remote_attach_epoch: str | None = None
         # The run whose pools an ATTACH is installing, not current yet
         self._attaching_epoch: str | None = None
         self._handles: set[CreditHandle] = set()
@@ -521,7 +522,7 @@ class MaruClient:
                 break
             except AttachRefusedError as e:
                 self.refused = e
-                logger.error("the StorageService refuses this client: %s", e)
+                logger.error("StorageService attach failed: %s", e)
                 self._attached.set()
                 self._ready.set()
                 return
@@ -664,6 +665,33 @@ class MaruClient:
     ) -> None:
         """Take in an ATTACH reply (pools, credit and ops of its run); after
         close() nothing is installed (a re-attach close() gave up waiting on)."""
+        remote_worker = (
+            self.role == SessionRole.WORKER
+            and WORKER_RDMA_CAPABILITY in response.capabilities
+        )
+        self._remote_attach_epoch = response.node_epoch if remote_worker else None
+        try:
+            self._install_attach(conn, response, fds, first, remote_worker)
+        except AttachRefusedError:
+            raise
+        except Exception as e:
+            if not remote_worker or self._closing.is_set():
+                raise
+            conn.close()
+            if not first:
+                raise
+            raise AttachRefusedError(
+                f"remote worker setup failed after ATTACH: {e!r}"
+            ) from e
+
+    def _install_attach(
+        self,
+        conn: StorageConn,
+        response: AttachResponse,
+        fds: list[int],
+        first: bool,
+        remote_worker: bool,
+    ) -> None:
         added: list[str] = []
         unmapped: list[str] = []
         try:
@@ -692,10 +720,7 @@ class MaruClient:
                         100 * self.config.chunk_size_bytes // response.page_size,
                         response.page_size,
                     )
-            if (
-                self.role == SessionRole.WORKER
-                and WORKER_RDMA_CAPABILITY in response.capabilities
-            ):
+            if remote_worker:
                 if response.staging is not None:
                     settings = response.staging
                     if self._rdma is not None and (
@@ -716,13 +741,19 @@ class MaruClient:
                     )
                 elif self._rdma.staging.slot_bytes != response.page_size:
                     raise AttachRefusedError("RDMA page size changed")
-                joined = conn.request(
-                    NodeMessageType.READ_JOIN,
-                    ReadJoinRequest(self._rdma.name, self._rdma.transport.metadata()),
-                    self.rpc_timeout_s,
-                )
+                join = ReadJoinRequest(self._rdma.name, self._rdma.transport.metadata())
+                timeout_s = max(self.config.node_connect_timeout_s, self.rpc_timeout_s)
+                join_error = AttachRefusedError if first else StorageUnavailableError
+                try:
+                    joined = conn.request(NodeMessageType.READ_JOIN, join, timeout_s)
+                except TimeoutError as e:
+                    raise join_error(
+                        f"READ_JOIN timed out after {timeout_s:g} s"
+                    ) from e
                 if joined.status != Status.OK:
-                    raise AttachRefusedError("READ_JOIN refused")
+                    raise join_error(
+                        f"READ_JOIN refused: {joined.error or joined.status}"
+                    )
             same_run = response.node_epoch == self.node_epoch
             with self._lock:
                 # Its pools are not old ones while they are installed
@@ -2123,14 +2154,20 @@ class MaruClient:
                 self._on_lost(storage)
             self._unmap_on_loss()
             try:
+                if self._remote_attach_epoch is not None:
+                    probe = probe_node(
+                        dataclasses.replace(self.config, node_connect_timeout_s=0)
+                    )
+                    if probe.node_epoch == self._remote_attach_epoch:
+                        continue
                 conn, response, fds = self._attach(
                     max(self.config.node_connect_timeout_s, self.rpc_timeout_s)
                 )
                 self._take_attach(conn, response, fds, first=False)
-            except AttachRefusedError as e:
-                self._turn_off(e)
-                continue
             except Exception as e:
+                if isinstance(e, AttachRefusedError) and e.permanent:
+                    self._turn_off(e)
+                    continue
                 now = time.monotonic()
                 failing_since = failing_since or now
                 if now - last_warning >= ATTACH_WARN_S:

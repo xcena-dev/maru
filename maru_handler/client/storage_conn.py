@@ -49,7 +49,11 @@ class NodeNotListeningError(StorageUnavailableError):
 
 
 class AttachRefusedError(StorageUnavailableError):
-    """The StorageService or MaruServer refused the client configuration."""
+    """The StorageService or MaruServer refused the client."""
+
+    def __init__(self, message: str, *, permanent: bool = True):
+        super().__init__(message)
+        self.permanent = permanent
 
 
 def close_fds(fds: list[int]) -> None:
@@ -131,7 +135,9 @@ class StorageConn:
                 raise StorageUnavailableError("the ATTACH reply does not match")
             if response.status != Status.OK:
                 raise AttachRefusedError(
-                    f"ATTACH refused: {response.status} {response.error}"
+                    f"ATTACH refused: {response.status} {response.error}",
+                    permanent=response.status == Status.REJECTED
+                    and bool(response.node_id),
                 )
             wanted = sorted(d.memfd for d in response.pools if d.memfd is not None)
             if wanted != list(range(len(fds))):
