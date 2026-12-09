@@ -1,5 +1,6 @@
 #include "unix_listener.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/socket.h>
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <thread>
 
 #include "log.h"
@@ -20,6 +22,8 @@ namespace maru {
 namespace {
 
 constexpr const char *kLockDirName = ".maru-socket-locks";
+constexpr const char kStagePrefix[] = ".maru-socket-stage-";
+constexpr size_t kStageNameSize = sizeof(kStagePrefix) - 1 + 6;
 
 std::string fdPath(int fd) {
     return "/proc/self/fd/" + std::to_string(fd);
@@ -94,25 +98,26 @@ int removeStaleSocket(int directory, const char *name) {
 struct StagedSocket {
     std::string directory;
     std::string socketPath;
-    std::string lockPath;
 
     ~StagedSocket() {
         ::unlink(socketPath.c_str());
-        ::rmdir(lockPath.c_str());
         ::rmdir(directory.c_str());
     }
 };
 
-int openLockDirectory(int directory, const StagedSocket &stage, UniqueFd &lock) {
+int openLockDirectory(int directory, const std::string &parentPath, UniqueFd &lock) {
     const int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
     lock.reset(::openat(directory, kLockDirName, flags));
     if (!lock.valid() && errno == ENOENT) {
-        if (::mkdir(stage.lockPath.c_str(), S_IRWXU) != 0 ||
-            ::chmod(stage.lockPath.c_str(), S_IRWXU) != 0)
-            return -errno;
-        if (::renameat2(AT_FDCWD, stage.lockPath.c_str(), directory, kLockDirName,
-                        RENAME_NOREPLACE) != 0 && errno != EEXIST)
-            return -errno;
+        std::string created = parentPath + "/" + kLockDirName + "-XXXXXX";
+        if (!::mkdtemp(created.data())) return -errno;
+        int error = 0;
+        if (::chmod(created.c_str(), S_IRWXU) != 0 ||
+            ::renameat2(AT_FDCWD, created.c_str(), directory, kLockDirName,
+                        RENAME_NOREPLACE) != 0)
+            error = errno;
+        if (error != 0) ::rmdir(created.c_str());
+        if (error != 0 && error != EEXIST) return -error;
         lock.reset(::openat(directory, kLockDirName, flags));
     }
     if (!lock.valid()) return -errno;
@@ -120,6 +125,30 @@ int openLockDirectory(int directory, const StagedSocket &stage, UniqueFd &lock) 
     if (::fstat(lock.get(), &st) != 0) return -errno;
     if (st.st_uid != ::geteuid() || (st.st_mode & 0777) != S_IRWXU) return -EACCES;
     return 0;
+}
+
+struct DirectoryCloser {
+    void operator()(DIR *entries) const { ::closedir(entries); }
+};
+
+void removeStaleStages(int directory) {
+    UniqueFd listing(::openat(directory, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!listing.valid()) return;
+    std::unique_ptr<DIR, DirectoryCloser> entries(::fdopendir(listing.get()));
+    if (!entries) return;
+    listing.release();
+    while (const dirent *entry = ::readdir(entries.get())) {
+        const std::string name = entry->d_name;
+        if (name.size() != kStageNameSize || name.rfind(kStagePrefix, 0) != 0) continue;
+        UniqueFd stage(
+            ::openat(directory, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        struct stat st{};
+        if (!stage.valid() || ::fstat(stage.get(), &st) != 0 || st.st_uid != ::geteuid())
+            continue;
+        ::unlinkat(stage.get(), "socket", 0);
+        if (::unlinkat(directory, name.c_str(), AT_REMOVEDIR) == 0)
+            logf(LogLevel::Info, "removed a stale socket stage %s", name.c_str());
+    }
 }
 
 }  // namespace
@@ -143,19 +172,24 @@ int UnixListener::start(const std::string &path, int backlog, int socketFlags,
         return -EACCES;
 
     const std::string parentFdPath = fdPath(directory.get());
-    std::string stageDir = parentFdPath + "/.maru-socket-XXXXXX";
+    UniqueFd lockDirectory;
+    int rc = openLockDirectory(directory.get(), parentFdPath, lockDirectory);
+    if (rc != 0) return rc;
+    rc = compareEntry(directory.get(), name.c_str(), lockDirectory.get());
+    if (rc != 0) return rc > 0 ? -EINVAL : rc;
+
+    SocketDirectoryLock lock;
+    rc = lock.acquire(lockDirectory.get());
+    if (rc != 0) return rc;
+    // INTENTIONAL: a stage exists only while its RM holds the lock, so any left now is stale.
+    removeStaleStages(directory.get());
+    std::string stageDir = parentFdPath + "/" + kStagePrefix + "XXXXXX";
     if (!::mkdtemp(stageDir.data())) return -errno;
-    const StagedSocket stage{stageDir, stageDir + "/socket", stageDir + "/lock"};
+    const StagedSocket stage{stageDir, stageDir + "/socket"};
     if (::stat(stage.directory.c_str(), &st) != 0) return -errno;
     if ((st.st_mode & S_IRWXU) != S_IRWXU &&
         ::chmod(stage.directory.c_str(), S_IRWXU | (st.st_mode & S_ISGID)) != 0)
         return -errno;
-
-    UniqueFd lockDirectory;
-    int rc = openLockDirectory(directory.get(), stage, lockDirectory);
-    if (rc != 0) return rc;
-    rc = compareEntry(directory.get(), name.c_str(), lockDirectory.get());
-    if (rc != 0) return rc > 0 ? -EINVAL : rc;
 
     sockaddr_un addr{};
     rc = makeAddress(stage.socketPath, addr);
@@ -176,9 +210,6 @@ int UnixListener::start(const std::string &path, int backlog, int socketFlags,
         ::listen(listener.get(), backlog) != 0)
         return -errno;
 
-    SocketDirectoryLock lock;
-    rc = lock.acquire(lockDirectory.get());
-    if (rc != 0) return rc;
     rc = removeStaleSocket(directory.get(), name.c_str());
     if (rc != 0) return rc;
     if (::renameat2(AT_FDCWD, stage.socketPath.c_str(), directory.get(), name.c_str(),

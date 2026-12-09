@@ -1202,6 +1202,21 @@ class ProcessRecoveryTest(unittest.TestCase):
         finally:
             os.close(directory)
 
+    def test_unix_socket_removes_a_stage_left_by_a_killed_rm(self):
+        path = self.root / "custom.sock"
+        stage = self.root / ".maru-socket-stage-dead00"
+        stage.mkdir(mode=0o700)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as left:
+            left.bind(str(stage / "socket"))
+        self.start(socket_name=path.name)
+        self.assertFalse(stage.exists())
+        self.assertEqual(
+            sorted(entry.name for entry in self.root.glob(".maru-socket-*")),
+            [".maru-socket-locks"],
+        )
+        self.stop()
+        self.assertFalse(path.exists())
+
     def test_unix_socket_refuses_a_public_lock_directory(self):
         path = self.root / "custom.sock"
         lock_dir = self.root / ".maru-socket-locks"
