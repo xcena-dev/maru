@@ -49,6 +49,7 @@ from maru_vllm.connector import (
     MaruReqMeta,
     _chunk_keys,
     _LoadMissError,
+    _namespace_digest,
     _node_engine_config,
     _node_transfer_defaults,
     _UnconfirmedCopyError,
@@ -499,6 +500,34 @@ def test_namespace_ignores_weight_path_and_transformers_version():
         != _node_engine_config(other, node("org/model", "5.11.0"))[
             "maru_cache_namespace"
         ]
+    )
+
+
+def test_node_namespace_digest_stays_fixed():
+    """A new digest leaves every node cache unreachable; this pins the digest
+    of one config so that a change to it shows."""
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(
+            model="org/model",
+            revision="abc123",
+            dtype="torch.bfloat16",
+            hf_config=SimpleNamespace(
+                to_dict=lambda: {
+                    "architectures": ["LlamaForCausalLM"],
+                    "num_hidden_layers": 2,
+                    "_name_or_path": "/local/path",
+                    "rope_theta": 500000.0,
+                }
+            ),
+            quantization=None,
+            quantization_config=None,
+        ),
+        cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+    )
+    extra = {"maru_cache_namespace": "weights-v1", "maru_kv_chunk_tokens": 256}
+    assert _namespace_digest(extra, config, [], "maru_node") == (
+        "b145709c4c6c17eed4ac472c7c042e0e9ef63a738ecb587b4fa2e90520391572"
     )
 
 
