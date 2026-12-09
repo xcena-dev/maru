@@ -12,6 +12,7 @@ import mmap as mmap_module
 import os
 import re
 import socket
+import struct
 import threading
 import time
 
@@ -86,7 +87,9 @@ _NOT_RETRYABLE = (
 )
 
 _UNIX_PREFIX = "unix:"
-_UNIX_CONNECT_TIMEOUT = 5.0
+_UNIX_CONNECT_TIMEOUT = 5
+# struct timeval for SO_SNDTIMEO.
+_UNIX_CONNECT_WAIT = struct.pack("ll", _UNIX_CONNECT_TIMEOUT, 0)
 
 
 def is_unix_rm_address(address: str | None) -> bool:
@@ -105,7 +108,10 @@ def _connect_unix(path: str) -> socket.socket:
         raise ValueError(f"Invalid resource manager Unix socket path: {path!r}")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock.settimeout(_UNIX_CONNECT_TIMEOUT)
+        # A blocking connect waits for room in a full accept queue, up to
+        # SO_SNDTIMEO; a non-blocking one fails at once with EAGAIN.
+        sock.settimeout(None)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, _UNIX_CONNECT_WAIT)
         sock.connect(path)
     except OSError as e:
         sock.close()

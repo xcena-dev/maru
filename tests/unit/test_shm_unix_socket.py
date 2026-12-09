@@ -5,7 +5,9 @@
 import errno
 import os
 import socket
+import struct
 import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -105,8 +107,37 @@ class TestUnixAddress:
         with pytest.raises(ConnectionError, match=message) as failed:
             getattr(client, method)()
         assert failed.value.__cause__ is error
-        sock.settimeout.assert_called_once_with(5.0)
+        sock.settimeout.assert_called_once_with(None)
+        sock.setsockopt.assert_called_once_with(
+            socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 5, 0)
+        )
         sock.close.assert_called_once_with()
+
+    def test_a_full_accept_queue_is_waited_for(self, tmp_path):
+        path = str(tmp_path / "rm.sock")
+        queued = []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as rm:
+            rm.bind(path)
+            rm.listen(0)
+            while True:
+                waiting = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                waiting.setblocking(False)
+                try:
+                    waiting.connect(path)
+                except BlockingIOError:
+                    waiting.close()
+                    break
+                queued.append(waiting)
+            accepter = threading.Timer(0.3, lambda: rm.accept()[0].close())
+            accepter.start()
+            try:
+                started = time.monotonic()
+                assert RealShmClient(address=f"unix:{path}").is_running()
+                assert time.monotonic() - started >= 0.2
+            finally:
+                accepter.join()
+                for waiting in queued:
+                    waiting.close()
 
     @pytest.mark.parametrize("method", ["is_running", "stats"])
     def test_an_invalid_unix_socket_path_is_reported(self, tmp_path, method):
