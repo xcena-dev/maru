@@ -65,7 +65,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 |---|---|---|
 | `maru_node` | Required for node stores | GPU service socket path |
 | `maru_engine_id` | Required | Engine identity; ranks share it |
-| `maru_cache_namespace` | Required | Immutable weights revision; connector binds it to KV geometry |
+| `maru_cache_namespace` | Required | Immutable target weights revision. The connector also identifies the stored KV format and geometry, weight and KV dtypes, quantization, dummy weights and any draft model. |
 | `maru_kv_chunk_tokens` | `256` | Tokens per stored chunk, aligned to vLLM blocks |
 | `maru_async_load` | `true` for `remote`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
 | `maru_async_store` | `false` | Asynchronous store completion |

@@ -266,7 +266,9 @@ vllm serve <model> --kv-transfer-config '{
 
 Choose a service page size that holds the largest chunk or group object. Set capacity, page size and the MaruServer address in service JSON. Configure staging size, RDMA device, timeout and remote write hints on the GPU StorageService. ATTACH supplies the effective transfer settings. See {ref}`node connector settings <node-connector-settings>` for the keys rejected by name.
 
-`maru_engine_id` and `maru_cache_namespace` are required. The namespace must identify the exact immutable weights revision; the connector binds it to model and KV geometry. All ranks share the engine name and attach with separate TP and DP indices.
+`maru_engine_id` and `maru_cache_namespace` are required. Set `maru_cache_namespace` to the immutable target checkpoint revision. The connector also includes the model configuration, weight and KV dtypes, quantization, KV geometry and stored format in the node namespace. Dummy weights have a separate namespace. Speculative decoding adds the draft model's identity when one is loaded. N-gram decoding shares the namespace of an engine without a draft model.
+
+The node namespace uses stored KV format v2. After an upgrade, lookups for objects written with the old format miss and vLLM recomputes them. All ranks share the engine name and attach with separate TP and DP indices.
 
 For remote storage, start `maru-storage --role memory --config memory.json` on the memory host and configure GPU `remote.url` and `key_file`. Workers READ and WRITE directly through their own registered staging. ATTACH sizes staging from the worker’s step estimate and load share. Write-behind includes the longest prompt for packed full-attention groups. The default is capped at 8 GiB per worker, rounded down to whole pages. The cap is at least the fallback for workers without an estimate, the larger of 64 pages and 1 GiB rounded up to whole pages. An explicit `staging_size` takes precedence. By default the node admits workers without a total staging cap. Set `staging_max_bytes` to limit their combined staging. Remote nodes reject layerwise format and overlapped loads. Workers and the GPU service must share a PID namespace.
 
@@ -400,23 +402,16 @@ pool, switching DSpark on or off computes any KV missing for the new layout.
 
 **Sharing KV.** Pin the same target checkpoint revision on every engine.
 DSpark readers and writers must also use the same draft checkpoint revision
-and draft quantization settings. For example, changing only draft quantization
-from unquantized to FP8 can change the KV values while leaving both the object
-keys and the node namespace unchanged. On `cxl` the namespace names the draft
-model, its commit and its quantization, so such engines miss each other's KV.
-On the node backend, when either checkpoint revision or the draft quantization
-settings differ, use distinct `maru_cache_namespace` values.
+and draft quantization method. The node namespace includes the speculative
+method and draft quantization. When the draft uses separate weights, it also
+includes their name and revision. If you replace local weights in place,
+change `maru_cache_namespace`.
+On `cxl`, the namespace includes the draft model, its commit and its quantization.
 
-**Upgrading an existing deployment.** On the node backend, DSpark engines that
-predate layout-specific keys can read or write the same keys as an upgraded
-engine with DSpark off. To share a node cache across DSpark ON/OFF restarts,
-take both steps below. On `cxl`, upgraded engines name their namespace in every
-key (`_m<namespace>`) and miss every key that older engines stored, so `cxl`
-needs neither step.
-
-1. Upgrade every participating DSpark reader and writer to a version that
-   uses layout-specific keys.
-2. Start the upgraded deployment with a new `maru_cache_namespace`.
+**Upgrading an existing deployment.** On the node backend, stored KV format
+v2 gives upgraded engines a separate namespace from engines that predate
+layout-specific keys. On `cxl`, upgraded engines include `_m<namespace>` in
+every key and miss all keys stored by engines that omit it.
 
 Other speculative decoding methods store only from the per-layer hooks, as
 without speculative decoding. A method whose draft layers call none, as DFlash's
@@ -540,7 +535,11 @@ Each worker process connects its own MaruHandler:
 - A configured `maru_instance_id` becomes `<id>-tp<rank>`, so that MaruServer sees each rank as its own owner. With data parallelism, replica `d` > 0 adds its index, as `<id>-dp<d>-tp<rank>` (`<id>-dp<d>` at TP=1). Leaving the id unset already gives every process its own UUID.
 - On the node backend, ranks share `maru_engine_id` and attach with their TP rank and DP index. Remote workers each have dedicated staging. Only ranks of the same vLLM instance attached to the same GPU-node run share a memory-node write domain; another GPU node or run has a separate domain.
 
-Under TP the scheduler's process loads no model, and a model can change its config where a worker loads it, as vLLM's Transformers backend does with the dtype. On the node backend the scheduler looks keys up in the cache namespace that the workers report through vLLM's KV connector handshake. vLLM's `MultiConnector` passes the first handshake that any sub-connector returns to all of them, and `NixlConnector` refuses any but its own: above TP=1, list `MaruKVConnector` after `NixlConnector`. The scheduler then keeps the namespace it computes itself, and a model that changes its config where the workers load it misses every lookup. The node backend uses the same handshake at TP=1 for a model with several KV cache groups: the namespace names the groups, and vLLM describes a group whose layers are packed side by side in each block (DeepSeek-V4.1, Qwen3.8-Flash-Next) to the scheduler by its first layer alone. A scheduler that keeps its own namespace misses every lookup for such a model, so do not combine it with `NixlConnector` in a `MultiConnector` on the node backend. On `cxl` the workers store and load under the key suffix the scheduler sends with each step's metadata (see {ref}`vllm-chunk-keys`), so `cxl` sends no handshake and runs next to `NixlConnector` in either order.
+On the node backend, TP and multi-group workers report their namespace at startup. A single-group TP=1 worker sends a handshake only when its registered format differs from config. For per-tensor FP8, `fp8` and `fp8_e4m3` specify the platform FP8 encoding, and `fp8_e5m2` specifies E5M2. Opaque integer caches share only within the same storage dtype, backend, KV dtype setting, vLLM version and platform FP8 dtype. An unnamed backend shares only within its vLLM instance.
+
+In vLLM's `MultiConnector`, list `NixlConnector` first when Maru sends a handshake. With Nixl's handshake, Maru looks up the configured format. This works for standard FP8, including dense FLASHMLA, CUTLASS_MLA, TRITON_MLA and FLASHINFER_MLA. FP8 lookups miss with unverified MLA backends. Lookups miss the worker's chunks when its format differs, including models that pack several group members side by side in a block (DeepSeek-V4.1 and Qwen3.8-Flash-Next). If lookup finds another engine's chunk, the worker can fail to load it and vLLM recomputes it.
+
+On `cxl` the workers store and load under the key suffix the scheduler sends with each step's metadata (see {ref}`vllm-chunk-keys`), so `cxl` sends no handshake and runs next to `NixlConnector` in either order.
 
 Pipeline parallelism and decode or prefill context parallelism are refused at startup: a pipeline stage would have to address its layers locally in the slab and the placement kernel, which index them globally.
 

@@ -71,7 +71,7 @@ The native {doc}`vLLM connector <../integration/vllm>` selects the node or `cxl`
 
 ## Identity and trust
 
-Keys name immutable payloads. The node namespace must identify the exact weights revision and compatible KV geometry. The MaruServer epoch, pool registration, pool generation and service run identify a location; a byte offset alone is insufficient.
+Keys name immutable payloads. The vLLM node namespace binds the target weights revision to the model settings, KV geometry and stored format. It distinguishes dummy weights and includes the draft model when speculative decoding loads one. The MaruServer epoch, pool registration, pool generation and service run identify a location; a byte offset alone is insufficient.
 
 Remote services mutually authenticate with a deployment key, and workers receive RDMA metadata from their GPU service. This is a trusted deployment: possession of memory registration metadata is not general tenant isolation. CXL access also depends on DAX permissions and Resource Manager authorization. Metadata heartbeat success does not establish payload availability or GPU-copy completion.
 

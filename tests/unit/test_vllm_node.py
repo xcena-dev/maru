@@ -49,7 +49,6 @@ from maru_vllm.connector import (
     MaruReqMeta,
     _chunk_keys,
     _LoadMissError,
-    _namespace_digest,
     _node_engine_config,
     _node_transfer_defaults,
     _UnconfirmedCopyError,
@@ -358,7 +357,7 @@ def test_a_failed_load_must_be_recomputed():
 def test_a_model_with_mamba_and_mla_groups_is_accepted():
     """Qwen3.8-Flash-Next keeps Mamba states beside an MLA group of its
     indexed attention; its groups are part of the namespace."""
-    groups = describe_kv_groups(flash_next_config("scheduler"))
+    groups = flash_next_config("scheduler")
     config = engine_config()
     plain = _node_engine_config(node_extra(), config)["maru_cache_namespace"]
     assert _node_engine_config(node_extra(), config, groups)[
@@ -413,14 +412,245 @@ def test_node_namespace_tracks_chunk_length():
     assert len(namespaces) == 2
 
 
-def test_namespace_tracks_revision_and_kv_dtype():
-    config = engine_config()
-    a = _node_engine_config(node_extra(), config)["maru_cache_namespace"]
-    config.model_config.revision = "other-commit"
-    assert a != _node_engine_config(node_extra(), config)["maru_cache_namespace"]
-    config = engine_config()
-    config.cache_config.cache_dtype = "float32"
-    assert a != _node_engine_config(node_extra(), config)["maru_cache_namespace"]
+def format_engine(
+    node,
+    engine_id,
+    *,
+    tp=1,
+    total_heads=2,
+    revision="commit",
+    draft_model=None,
+    load_format="auto",
+    cache_dtype="fp8",
+    dtype=torch.float16,
+    mla=False,
+    names=LAYER_NAMES,
+    v_width=64,
+    backend=None,
+    model_layer=False,
+    layerwise=False,
+    reverse=False,
+    chunk=16,
+    num_blocks=3,
+):
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        MLAAttentionSpec,
+    )
+
+    config = model_vllm_config(
+        tp,
+        total_heads,
+        block_size=16,
+        extra=node_extra(
+            node.config.socket,
+            maru_engine_id=engine_id,
+            maru_kv_chunk_tokens=chunk,
+            maru_use_layerwise=layerwise,
+            maru_async_store=False,
+            maru_async_load=tp > 1,
+        ),
+    )
+    config.instance_id = f"instance-{engine_id}"
+    config.model_config.revision = revision
+    config.load_config = SimpleNamespace(load_format=load_format)
+    if draft_model is not None:
+        config.speculative_config = SimpleNamespace(
+            method="draft_model", draft_model_config=SimpleNamespace(model=draft_model)
+        )
+    config.cache_config.cache_dtype = cache_dtype
+    config.model_config.use_mla = mla
+    config.model_config.get_head_size = lambda: 64
+    config.cache_config.get_resolved_kv_cache_layout = lambda: SimpleNamespace(
+        name="LBNHC"
+    )
+    quant = {}
+    if mla:
+        quant["cache_dtype_str"] = cache_dtype
+    if backend:
+        from vllm.model_executor.layers.attention import Attention, MLAAttention
+        from vllm.v1.attention.backends.registry import AttentionBackendEnum
+        from vllm.v1.kv_cache_interface import get_kv_quant_mode
+
+        name = "TRITON_ATTN" if backend == "triton" else backend.upper()
+        klass = None if backend == "unknown" else AttentionBackendEnum[name].get_class()
+        impl = SimpleNamespace(
+            kv_cache_dtype=cache_dtype, fp8_dtype=torch.float8_e4m3fn
+        )
+        layer = (
+            SimpleNamespace()
+            if model_layer
+            else Mock(spec=MLAAttention if mla else Attention)
+        )
+        layer.attn_backend = klass
+        layer.get_attn_backend = lambda: klass
+        layer.impl = impl
+        layer.kv_cache_dtype = cache_dtype
+        config.compilation_config = SimpleNamespace(
+            static_forward_context=dict.fromkeys(names, layer)
+        )
+        quant["kv_quant_mode"] = get_kv_quant_mode(cache_dtype)
+    heads = 1 if mla else max(1, total_heads // tp)
+    spec_cls = MLAAttentionSpec if mla else FullAttentionSpec
+    spec = spec_cls(
+        block_size=16,
+        num_kv_heads=heads,
+        head_size=64,
+        head_size_v=0 if mla else v_width,
+        dtype=dtype,
+        **quant,
+    )
+    cache = SimpleNamespace(
+        kv_cache_groups=[KVCacheGroupSpec(list(names), spec)], num_blocks=num_blocks
+    )
+    shape = (num_blocks, heads, 16, 64 if mla else 64 + v_width)
+    tensors = {
+        name: torch.full(shape, 0x38, dtype=dtype)
+        for name in (reversed(names) if reverse else names)
+    }
+    return config, cache, tensors
+
+
+def store_format_chunk(worker, tensors):
+    meta = MaruReqMeta(
+        req_id="store",
+        token_ids=list(range(17)),
+        block_ids=[1, 2],
+        is_store=True,
+        num_scheduled_tokens=16,
+    )
+    wait_credit(worker)
+    for name, tensor in tensors.items():
+        worker.save_kv_layer(
+            name,
+            tensor,
+            make_flash_attn_metadata(),
+            MaruConnectorMetadata(requests=[meta]),
+        )
+    drain(worker)
+    return meta
+
+
+_TRITON_FP8 = {"cache_dtype": "fp8_e5m2", "dtype": torch.uint8, "backend": "triton"}
+_FLASHINFER_FP8 = {**_TRITON_FP8, "backend": "flashinfer"}
+_FLASH_ATTN_FP8 = {"cache_dtype": "fp8", "dtype": torch.uint8, "backend": "flash_attn"}
+
+
+@pytest.mark.parametrize(
+    ("writer", "reader", "hit"),
+    [
+        ({}, {"revision": "other-commit"}, False),
+        pytest.param(
+            {"draft_model": "org/draft-a"},
+            {"draft_model": "org/draft-b"},
+            False,
+            id="different-drafts",
+        ),
+        pytest.param({"load_format": "dummy"}, {}, False, id="dummy-weights"),
+        ({}, {"cache_dtype": "auto"}, False),
+        pytest.param({}, {"dtype": torch.float8_e4m3fn}, False, id="spec-dtype"),
+        ({"tp": 1}, {"tp": 1, "mla": True}, False),
+        ({}, {"names": LAYER_NAMES[::-1]}, False),
+        ({}, {"v_width": 32}, False),
+        pytest.param(_TRITON_FP8, _FLASHINFER_FP8, False, id="fp8-packed"),
+        pytest.param(
+            {**_FLASH_ATTN_FP8, "no_spec": True},
+            {**_FLASH_ATTN_FP8, "cache_dtype": "fp8_e4m3", "no_spec": True},
+            True,
+            id="flash-attn-restart-fp8-alias",
+        ),
+        pytest.param(
+            {"mla": True, "dtype": torch.float8_e4m3fn},
+            {"mla": True, "dtype": torch.float8_e4m3fn, "cache_dtype": "fp8_e4m3"},
+            True,
+            id="mla-fp8-alias",
+        ),
+        pytest.param(
+            _FLASH_ATTN_FP8,
+            {**_FLASH_ATTN_FP8, "backend": "flashinfer"},
+            True,
+            id="flash-attn-to-flashinfer",
+        ),
+        pytest.param(
+            {**_FLASH_ATTN_FP8, "model_layer": True},
+            _FLASH_ATTN_FP8,
+            False,
+            id="model-layer-advertises-flash-attn",
+        ),
+        pytest.param(
+            _FLASH_ATTN_FP8,
+            {**_FLASH_ATTN_FP8, "platform_fp8": torch.float8_e4m3fnuz},
+            False,
+            id="different-platform-encoding",
+        ),
+        pytest.param(
+            {**_TRITON_FP8, "layerwise": True},
+            {**_FLASHINFER_FP8, "layerwise": True},
+            False,
+            id="fp8-layerwise",
+        ),
+        pytest.param(
+            {**_TRITON_FP8, "backend": "unknown"},
+            {**_TRITON_FP8, "backend": "unknown"},
+            False,
+            id="unknown-backend",
+        ),
+        pytest.param({}, {"reverse": True}, True, id="numbered-planes"),
+        pytest.param(
+            {"names": ("left", "right")},
+            {"names": ("left", "right"), "reverse": True},
+            False,
+            id="positional-planes",
+        ),
+    ],
+)
+def test_namespace_tracks_revision_and_kv_format(
+    node, monkeypatch, writer, reader, hit
+):
+    with contextlib.ExitStack() as stack:
+
+        def engine(engine_id, no_spec=False, platform_fp8=None, **options):
+            if platform_fp8 is not None:
+                from vllm.platforms import current_platform
+
+                monkeypatch.setattr(current_platform, "fp8_dtype", lambda: platform_fp8)
+            config, cache, tensors = format_engine(node, engine_id, **options)
+            connector = MaruKVConnector(
+                config, KVConnectorRole.WORKER, None if no_spec else cache
+            )
+            stack.callback(connector.shutdown)
+            connector.register_kv_caches(tensors)
+            return connector._worker, tensors
+
+        source, tensors = engine("writer", **writer)
+        meta = store_format_chunk(source, tensors)
+        for worker, expected in ((source, True), (engine("reader", **reader)[0], hit)):
+            (key,) = worker._slice_chunk_keys(meta)
+            keys = [key]
+            if writer.get("layerwise"):
+                keys = [
+                    connector_module._chunk_layer_key(key, i)
+                    for i in range(len(tensors))
+                ]
+                keys.append(connector_module._chunk_done_key(key))
+            assert worker._handler.batch_exists(keys) == [expected] * len(keys)
+
+
+def test_unrecognized_page_format_tracks_one_block(node):
+    def namespace(blocks, swapped=False):
+        config, cache, tensors = format_engine(node, "reader", num_blocks=blocks)
+        # K and V occupy separate planes. Their distance grows with the cache.
+        page = torch.empty(2, blocks, 3, 3, 7, dtype=torch.float16)
+        tensors[LAYER_NAMES[1]] = page.transpose(2, 3) if swapped else page
+        worker = MaruKVConnector(config, KVConnectorRole.WORKER, cache)
+        try:
+            worker.register_kv_caches(tensors)
+            return worker.get_handshake_metadata().cache_namespace
+        finally:
+            worker.shutdown()
+
+    assert namespace(3) == namespace(5) != namespace(5, swapped=True)
 
 
 @pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3", "fp8_e5m2"])
@@ -475,10 +705,22 @@ def test_namespace_tracks_quantization_settings():
     assert namespace(Spec("fp8")) != namespace(Spec("fp8", ("lm_head",)))
 
 
-def test_namespace_ignores_weight_path_and_transformers_version():
-    def node(path, transformers_version):
+@pytest.mark.parametrize("method", [None, "mtp", "dspark"])
+def test_namespace_ignores_weight_path_and_transformers_version(method):
+    def node(path, transformers_version, draft_revision="commit"):
         config = engine_config()
         config.model_config.model = path
+        if method:
+            config.model_config.model_weights = path + "/weights"
+            config.speculative_config = SimpleNamespace(
+                method=method,
+                draft_model_config=SimpleNamespace(
+                    model=config.model_config.model_weights
+                    if method == "mtp"
+                    else path,
+                    revision=draft_revision,
+                ),
+            )
         config.model_config.hf_config = SimpleNamespace(
             to_dict=lambda: {
                 "heads": 4,
@@ -496,6 +738,12 @@ def test_namespace_ignores_weight_path_and_transformers_version():
         "maru_cache_namespace"
     ]
     assert a == b
+    if method:
+        different_draft = node("/models/model", "5.12.0", draft_revision="other-commit")
+        assert (
+            _node_engine_config(node_extra(), different_draft)["maru_cache_namespace"]
+            != a
+        )
     other = {**node_extra(), "maru_cache_namespace": "other-weights"}
     assert (
         a
@@ -524,12 +772,13 @@ def test_node_namespace_digest_stays_fixed():
             quantization=None,
             quantization_config=None,
         ),
+        kv_transfer_config=SimpleNamespace(kv_load_failure_policy="recompute"),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
     )
     extra = {"maru_cache_namespace": "weights-v1", "maru_kv_chunk_tokens": 256}
-    assert _namespace_digest(extra, config, [], "maru_node") == (
-        "b145709c4c6c17eed4ac472c7c042e0e9ef63a738ecb587b4fa2e90520391572"
+    assert _node_engine_config(extra, config)["maru_cache_namespace"] == (
+        "87d41398e31eae1b305de9502e1835fce9af30b6b1a6bbc969f3f02c6d00bb93"
     )
 
 
@@ -4539,30 +4788,88 @@ def test_ranks_storing_in_different_namespaces_stop_the_engine(monkeypatch):
         )
 
 
-def test_another_connectors_handshake_is_said_and_ignored(monkeypatch, caplog):
-    """vLLM's MultiConnector passes on one connector's metadata only."""
-    advise(monkeypatch, TransferDefaults(False, False))
-    scheduler = MaruKVConnector(node_vllm_config(2, 8), KVConnectorRole.SCHEDULER)
-    ours = scheduler._scheduler._extra_config["maru_cache_namespace"]
-    with caplog.at_level("WARNING", logger="maru_vllm.connector"):
-        scheduler.set_xfer_handshake_metadata({0: object(), 1: object()})
-    assert "another connector's handshake metadata" in caplog.text
-    assert scheduler._scheduler._extra_config["maru_cache_namespace"] == ours
+@pytest.mark.parametrize(
+    ("tp", "options", "reader_options"),
+    [
+        (2, {"cache_dtype": "auto"}, None),
+        (1, _FLASH_ATTN_FP8, None),
+        (1, {**_FLASH_ATTN_FP8, "mla": True, "backend": "triton_mla"}, None),
+        (1, _FLASHINFER_FP8, _TRITON_FP8),
+    ],
+)
+def test_foreign_handshake_uses_config_for_lookup(
+    node, monkeypatch, caplog, tp, options, reader_options
+):
+    from vllm.distributed.kv_transfer import kv_transfer_state
+    from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+        MultiConnector,
+    )
 
+    caplog.set_level("WARNING", logger="maru_vllm.connector")
+    multi = object.__new__(MultiConnector)
+    monkeypatch.setattr(kv_transfer_state, "_KV_CONNECTOR_AGENT", multi)
+    monkeypatch.setattr(connector_module, "_tp_rank", lambda: 0)
+    options = {"tp": tp, "total_heads": 1, **options}
+    compatible = reader_options is None
+    config, cache, source = format_engine(node, "writer", **options)
+    with contextlib.ExitStack() as stack:
+        writer = MaruKVConnector(config, KVConnectorRole.WORKER, cache)
+        stack.callback(writer.shutdown)
+        for i, tensor in enumerate(source.values(), 1):
+            tensor.fill_(i)
+        multi._connectors = [writer]
+        multi.register_kv_caches(source)
+        meta = store_format_chunk(writer._worker, source)
 
-def test_tp1_sends_no_namespace_and_takes_none(monkeypatch, caplog):
-    """At TP=1 the scheduler runs in the model's process and needs none, and
-    NixlConnector beside it refuses any handshake metadata but its own."""
-    advise(monkeypatch, TransferDefaults(False, False))
-    config = node_vllm_config(1, 8)
-    worker = MaruKVConnector(config, KVConnectorRole.WORKER)
-    assert worker.get_handshake_metadata() is None
-    scheduler = MaruKVConnector(config, KVConnectorRole.SCHEDULER)
-    ours = scheduler._scheduler._extra_config["maru_cache_namespace"]
-    with caplog.at_level("WARNING", logger="maru_vllm.connector"):
-        scheduler.set_xfer_handshake_metadata({0: object()})
-    assert "handshake" not in caplog.text
-    assert scheduler._scheduler._extra_config["maru_cache_namespace"] == ours
+        stored = {name: t[1].clone() for name, t in source.items()}
+        reader, dest = writer, source
+        if reader_options is not None:
+            config, cache, dest = format_engine(
+                node, "reader", **(options | reader_options)
+            )
+            reader = MaruKVConnector(config, KVConnectorRole.WORKER, cache)
+            stack.callback(reader.shutdown)
+            multi._connectors = [reader]
+            caplog.clear()
+            multi.register_kv_caches(dest)
+            multi.register_kv_caches(dest)
+            assert caplog.text.count("another connector's handshake arrives first") == 1
+        for tensor in dest.values():
+            tensor.zero_()
+        scheduler = MaruKVConnector(config, KVConnectorRole.SCHEDULER, cache)
+        stack.callback(scheduler.shutdown)
+        if tp == 1:
+            assert (reader.get_handshake_metadata() is None) == compatible
+        caplog.clear()
+        scheduler.set_xfer_handshake_metadata(dict.fromkeys(range(tp), object()))
+        if tp == 1 and compatible:
+            assert not caplog.records
+        request = SimpleNamespace(request_id="read", prompt_token_ids=meta.token_ids)
+        matched, is_async = scheduler.get_num_new_matched_tokens(request, 0)
+        assert (matched, is_async) == (16, tp > 1)
+
+        load = MaruReqMeta(
+            req_id=request.request_id,
+            token_ids=meta.token_ids,
+            block_ids=meta.block_ids,
+            is_store=False,
+            num_matched_chunks=1,
+            async_load=is_async,
+        )
+        forward = SimpleNamespace(
+            no_compile_layers={
+                name: SimpleNamespace(kv_cache=t) for name, t in dest.items()
+            },
+            attn_metadata=make_flash_attn_metadata(),
+        )
+        reader.bind_connector_metadata(MaruConnectorMetadata(requests=[load]))
+        reader.start_load_kv(forward)
+        assert reader.get_block_ids_with_load_errors() == (set() if compatible else {1})
+        for name, tensor in dest.items():
+            expected = torch.zeros_like(tensor)
+            if compatible:
+                expected[1].copy_(stored[name])
+            assert torch.equal(tensor.view(torch.uint8), expected.view(torch.uint8))
 
 
 @pytest.mark.parametrize("tp_size", [1, 2])
