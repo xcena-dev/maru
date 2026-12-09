@@ -18,6 +18,8 @@ The figure shows `remote`. For `dram` and `local_cxl`, workers map the node-owne
 
 ## Stores and reads
 
+At ATTACH the GPU service recommends async loads for `remote`. It also recommends async stores if it negotiated staged stores with the memory node during HELLO. For `dram` and `local_cxl`, it recommends synchronous transfers. Set `maru_async_store` in the connector to override the store default.
+
 Engines on the same GPU node can share local keys when their namespace and KV geometry match. To store a key, the worker obtains credit, fills its page and reports write completion. The service publishes the key through Catalog COMMIT after the payload write completes. A local read pins the Catalog location and uses the mapped page until its GPU copy completes.
 
 ```mermaid

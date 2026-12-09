@@ -2227,15 +2227,14 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             reservation without an additional Maru block budget.
             (enabled by default on remote nodes, with async scheduling on node
             stores, with TP > 1 or with multiple KV groups)
-        maru_async_store: bool - Gather completed prompt chunks into a
-            reusable GPU staging slab after the forward, then copy them to CXL
-            with asynchronous D2H DMA. Metadata registration finishes on a
-            background thread; finished requests retain their GPU blocks until
-            get_finished() reports the store complete
-            (disabled by default).
-            When enabled on maru_node, chunks without credit can hold up to
-            256 MiB of device slabs outside vLLM's memory profile. Each credit job waits
-            for at most 1 second; queued jobs can retain slabs for longer.
+        maru_async_store: bool - Allow stores to finish after the forward pass
+            (enabled by default on remote nodes with staged store support).
+            Finished requests retain their GPU blocks until get_finished()
+            reports the store complete.
+            On maru_node, chunks waiting for a staging slot or local credit
+            can hold up to 256 MiB of device slabs outside vLLM's memory
+            profile. Each credit job waits for at most 1 second. Queued jobs
+            can retain slabs for longer.
         maru_credit_wait_ms: float - Engine-thread allocation wait budget
             per step on maru_node, including write-behind preparation.
             A positive value can delay the forward's save hooks (default: 0).

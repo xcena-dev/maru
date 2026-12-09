@@ -89,8 +89,11 @@ class GpuNode:
         """Workers attach from now: they map the L1 pools."""
         assert self.local is not None and run.store is not None
         self.local.manager = run.store
-        if self.remote and run.store.remote.staged_store:
-            self.local.capabilities |= {STAGED_STORE_CAPABILITY}
+        if self.remote:
+            if run.store.remote.staged_store:
+                self.local.capabilities |= {STAGED_STORE_CAPABILITY}
+            else:
+                self.local.transfer_defaults.async_store = False
         if run.dynamic:
             self.local.capabilities |= {POOL_GROWTH_CAPABILITY}
         from .orphans import OrphanWatch

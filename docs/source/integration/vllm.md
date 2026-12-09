@@ -274,7 +274,7 @@ The node namespace uses stored KV format v2. After an upgrade, lookups for objec
 
 For remote storage, start `maru-storage --role memory --config memory.json` on the memory host and configure GPU `remote.url` and `key_file`. Workers READ and WRITE directly through their own registered staging. ATTACH sizes staging from the worker’s step estimate and load share. Write-behind includes the longest prompt for packed full-attention groups. The default is capped at 8 GiB per worker, rounded down to whole pages. The cap is at least the fallback for workers without an estimate, the larger of 64 pages and 1 GiB rounded up to whole pages. An explicit `staging_size` takes precedence. By default the node admits workers without a total staging cap. Set `staging_max_bytes` to limit their combined staging. Remote nodes reject layerwise format and overlapped loads. Workers and the GPU service must share a PID namespace.
 
-Remote nodes default to async loads and synchronous stores. DRAM and local CXL nodes default to synchronous transfers. When you enable `maru_async_store` on a node, each worker can hold up to 256 MiB of device slabs outside vLLM's memory profile while waiting for credit. Async scheduling automatically enables async loads; an explicit `maru_async_load=false` then requires `--no-async-scheduling`. TP > 1 or multiple KV groups require async loads. Store credit waits default to zero (`maru_credit_wait_ms`), and lookup timeout defaults to 100 ms (`maru_lookup_timeout_ms`). `maru_load_read_depth` defaults to 2 and must be at least 1.
+Remote nodes default to async loads. They also default to async stores when the memory node supports staged stores. Set `maru_async_store=false` to use synchronous stores. DRAM and local CXL nodes default to synchronous transfers. With async stores, each worker can hold up to 256 MiB of device slabs outside vLLM's memory profile while waiting for a staging slot or local credit. With async stores, a prompt's chunks enter worker staging when its prefill completes. If many long prompts finish together and staging stays full for about a second, the extra chunks are skipped and counted as `store_skipped_no_staging`. For many concurrent long prompts, raise `staging_size`. Async scheduling automatically enables async loads. An explicit `maru_async_load=false` requires `--no-async-scheduling`. TP > 1 or multiple KV groups require async loads. Store credit waits default to zero (`maru_credit_wait_ms`), and lookup timeout defaults to 100 ms (`maru_lookup_timeout_ms`). `maru_load_read_depth` defaults to 2 and must be at least 1.
 
 Remote keys become visible after memory-node COMMIT. Workers discard read copies after use. See {doc}`../getting_started/deployments/memory_node` for setup and {doc}`../design_doc/node_storage_service` for service configuration, capacity and recovery.
 
@@ -329,7 +329,7 @@ Asynchronous transfer settings
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `maru_async_load` | bool | `false` (`true` for remote nodes, async scheduling on node stores, multiple KV groups and TP>1) | Load cache hits on a background thread between steps instead of inside the forward pass |
-| `maru_async_store` | bool | `false` | Complete the store after the forward pass instead of on the last attention layer |
+| `maru_async_store` | bool | `true` for remote nodes with staged store support, `false` otherwise | Allow stores to complete after the forward pass |
 | `maru_overlap_load_with_compute` | bool | `false` | Overlap an async load's per-layer transfers with attention compute (either storage format) |
 | `maru_overlap_release_after_layers` | int | `1` | Layers that must be copied before an overlapped load is reported complete and vLLM may schedule the request; requires `maru_overlap_load_with_compute` |
 
@@ -361,7 +361,7 @@ These three knobs were renamed to name the axis a deployer chooses. The former n
 
 ### Asynchronous load and store
 
-The load and store settings independently move transfers off the model worker's forward path. Remote nodes enable async loads by default. Enable `maru_async_store` to defer stores as well.
+The load and store settings independently move transfers off the model worker's forward path.
 
 `maru_async_load` holds a cache-hit request in `WAITING_FOR_REMOTE_KVS` while a background thread performs the Maru lookup and the CXL→GPU transfer, then reports completion through a CUDA event. The forward pass no longer waits on the retrieve RPC. This is the mechanism vLLM itself calls an asynchronous load: the request waits in `WAITING_FOR_REMOTE_KVS`.
 
@@ -386,7 +386,7 @@ circular buffer.
 
 This budget counts GPU blocks; `maru_load_admission_window` below counts loads in flight.
 
-`maru_async_store` lets the store finish after the forward pass returns, so the first token of the current step is not delayed by the GPU→CXL copy and the metadata registration.
+`maru_async_store` lets the forward pass return before the store completes. With staged stores on a remote node, the worker copies KV to staging and a background sender obtains destination pages. The memory node publishes the keys at COMMIT.
 
 With DSpark speculative decoding (`"method": "dspark"`), a model with one KV
 cache group, such as Qwen3-4B with `deepseek-ai/dspark_qwen3_4b_block7`, also
