@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The byte formats used to identify vLLM objects on a node store."""
+"""The byte formats of stored vLLM KV caches."""
 
 from __future__ import annotations
 
@@ -146,6 +146,65 @@ def _is_standard_attention(layer) -> bool:
     return isinstance(layer, (Attention, MLAAttention))
 
 
+def _layer_kv_dtype(layer, default=None):
+    return getattr(
+        getattr(layer, "impl", None),
+        "kv_cache_dtype",
+        getattr(layer, "kv_cache_dtype", default),
+    )
+
+
+def _backend_fp8_encoding(layer, backend, setting) -> str | None:
+    """The per-tensor FP8 encoding a known backend uses for uint8 KV."""
+    if setting not in ("fp8", "fp8_e4m3", "fp8_e5m2") or not _is_standard_attention(
+        layer
+    ):
+        return None
+    if backend == "TRITON_ATTN":
+        encoding = getattr(getattr(layer, "impl", None), "fp8_dtype", None)
+    elif backend == "FLASHINFER":
+        resolve = getattr(_backend_class(layer), "get_dtype_for_flashinfer", None)
+        encoding = resolve(setting) if callable(resolve) else None
+    elif setting in ("fp8", "fp8_e4m3") and backend in (
+        "FLASH_ATTN",
+        "FLASHMLA",
+        "CUTLASS_MLA",
+        "TRITON_MLA",
+        "FLASHINFER_MLA",
+    ):
+        from vllm.platforms import current_platform
+
+        encoding = current_platform.fp8_dtype()
+    else:
+        return None
+    if (
+        isinstance(encoding, torch.dtype)
+        and encoding.is_floating_point
+        and encoding.itemsize == 1
+    ):
+        return str(encoding)
+    return None
+
+
+def validate_cxl_fp8_encoding(caches, layers, setting) -> None:
+    """Reject uint8 KV layers whose known FP8 encoding differs from the cxl key."""
+    expected = configured_fp8_encoding(setting)
+    if expected is None:
+        return
+    for name, tensor in caches.items():
+        if getattr(tensor, "dtype", None) != torch.uint8:
+            continue
+        layer = (layers or {}).get(name)
+        backend = attention_backend(layer)
+        actual = _backend_fp8_encoding(layer, backend, _layer_kv_dtype(layer, setting))
+        if actual is not None and actual != expected:
+            raise ValueError(
+                f"Maru on cxl: {backend} uses {actual} for {name}, but "
+                f"{setting} specifies {expected}. Use fp8_e4m3 or another "
+                "attention backend."
+            )
+
+
 def _stored_dtype(tensor, layer, instance):
     dtype = tensor.dtype
     if dtype.is_floating_point or dtype.is_complex:
@@ -153,34 +212,11 @@ def _stored_dtype(tensor, layer, instance):
     from vllm.platforms import current_platform
 
     backend = attention_backend(layer)
-    impl = getattr(layer, "impl", None)
-    setting = getattr(impl, "kv_cache_dtype", getattr(layer, "kv_cache_dtype", None))
-    if (
-        dtype == torch.uint8
-        and setting in ("fp8", "fp8_e4m3", "fp8_e5m2")
-        and _is_standard_attention(layer)
-    ):
-        if backend == "TRITON_ATTN":
-            encoding = getattr(impl, "fp8_dtype", None)
-        elif backend == "FLASHINFER":
-            resolve = getattr(_backend_class(layer), "get_dtype_for_flashinfer", None)
-            encoding = resolve(setting) if callable(resolve) else None
-        elif setting in ("fp8", "fp8_e4m3") and backend in (
-            "FLASH_ATTN",
-            "FLASHMLA",
-            "CUTLASS_MLA",
-            "TRITON_MLA",
-            "FLASHINFER_MLA",
-        ):
-            encoding = current_platform.fp8_dtype()
-        else:
-            encoding = None
-        if (
-            isinstance(encoding, torch.dtype)
-            and encoding.is_floating_point
-            and encoding.itemsize == 1
-        ):
-            return (str(dtype), str(encoding))
+    setting = _layer_kv_dtype(layer)
+    if dtype == torch.uint8:
+        encoding = _backend_fp8_encoding(layer, backend, setting)
+        if encoding is not None:
+            return (str(dtype), encoding)
     from vllm import __version__
 
     if not backend and not instance:

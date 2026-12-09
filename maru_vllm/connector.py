@@ -98,6 +98,7 @@ from maru_vllm.storage_format import (
     group_suffix,
     layer_index_in_name,
     registered_format,
+    validate_cxl_fp8_encoding,
 )
 from maru_vllm.trace import (
     _best_effort,
@@ -1159,6 +1160,9 @@ def _cxl_namespace(
     if settings["kv_dtype"] == "fp8":
         # vLLM reads "fp8" as "fp8_e4m3" wherever it reads the setting
         settings["kv_dtype"] = "fp8_e4m3"
+    encoding = configured_fp8_encoding(settings["kv_dtype"])
+    if encoding is not None:
+        settings["kv_encoding"] = encoding
     if kv_cache_config is not None:
         settings["kv_format"] = _kv_cache_format(kv_cache_config)
     identity = {
@@ -4925,6 +4929,10 @@ class MaruWorkerConnector:
             layers: The model's layers by name (vLLM's static forward
                 context), used to pick a kernel per KV cache group.
         """
+        if not self._node_mode:
+            validate_cxl_fp8_encoding(
+                kv_caches, layers, getattr(self._cache_config, "cache_dtype", None)
+            )
         self._kv_caches = kv_caches
         if self._multi_group:
             self._register_group_caches(kv_caches, layers)
