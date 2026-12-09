@@ -1611,12 +1611,21 @@ class ProcessRecoveryTest(unittest.TestCase):
         finally:
             os.close(directory)
 
+    @staticmethod
+    def leave_socket(directory):
+        # A /proc/self/fd path stays within sun_path however long the temp root is.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as left:
+                left.bind(f"/proc/self/fd/{fd}/socket")
+        finally:
+            os.close(fd)
+
     def test_unix_socket_removes_a_stage_left_by_a_killed_rm(self):
         path = self.root / "custom.sock"
         stage = self.root / ".maru-socket-stage-dead00"
         stage.mkdir(mode=0o700)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as left:
-            left.bind(str(stage / "socket"))
+        self.leave_socket(stage)
         self.start(socket_name=path.name)
         self.assertFalse(stage.exists())
         self.assertEqual(
@@ -1634,8 +1643,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         public = self.root / ".maru-socket-stage-open00"
         public.mkdir()
         public.chmod(0o755)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as left:
-            left.bind(str(public / "socket"))
+        self.leave_socket(public)
         self.start(socket_name=path.name)
         self.stop()
         self.assertEqual((regular / "socket").read_text(), "not a socket")
