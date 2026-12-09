@@ -630,45 +630,55 @@ def recv_frame(sock: socket.socket, max_fds: int = 0) -> tuple[bytes, list[int]]
     """
     if not 0 <= max_fds <= MAX_NODE_FDS:
         raise ValueError(f"max_fds must be within 0..{MAX_NODE_FDS}, got {max_fds}")
-    data, fds, flags = _recv_with_fds(sock, HEADER_SIZE)
-    if not data:
-        for fd in fds:
-            _close_quietly(fd)
-        return None
+    data, fds, flags = recv_frame_header(sock)
     try:
-        if flags & socket.MSG_CTRUNC:
-            raise FrameError("descriptors were truncated")
-        if len(fds) > max_fds:
-            raise FrameError(f"{len(fds)} descriptors where at most {max_fds} may come")
-        if len(data) < HEADER_SIZE:
-            data += _recv_exact(sock, HEADER_SIZE - len(data))
-        header = MessageHeader.unpack(data)
-        if header.magic != PROTOCOL_MAGIC:
-            raise FrameHeaderError(
-                f"not a maru message (magic 0x{header.magic:04X})", header
-            )
-        if header.version != PROTOCOL_VERSION:
-            raise FrameHeaderError(
-                f"protocol version {header.version}, this side speaks {PROTOCOL_VERSION}",
-                header,
-            )
-        if header.payload_length > MAX_NODE_PAYLOAD:
-            raise FrameHeaderError(
-                f"message too large: {header.payload_length} bytes", header
-            )
-        payload = _recv_exact(sock, header.payload_length)
+        frame = recv_frame_payload(sock, data, len(fds), flags, max_fds)
+        if frame is not None:
+            return frame, fds
     except BaseException:
         for fd in fds:
             _close_quietly(fd)
         raise
-    return data + payload, fds
+    for fd in fds:
+        _close_quietly(fd)
+    return None
 
 
-def _recv_with_fds(sock: socket.socket, n: int) -> tuple[bytes, list[int], int]:
-    """recvmsg with MSG_CMSG_CLOEXEC (socket.recv_fds drops its flags argument)."""
+def recv_frame_payload(sock, data, fd_count, flags, max_fds):
+    """Read the rest of a frame. The caller owns the received descriptors."""
+    if not data:
+        return None
+    if flags & socket.MSG_CTRUNC:
+        raise FrameError("descriptors were truncated")
+    if fd_count > max_fds:
+        raise FrameError(f"{fd_count} descriptors where at most {max_fds} may come")
+    if len(data) < HEADER_SIZE:
+        data += _recv_exact(sock, HEADER_SIZE - len(data))
+    header = MessageHeader.unpack(data)
+    if header.magic != PROTOCOL_MAGIC:
+        raise FrameHeaderError(
+            f"not a maru message (magic 0x{header.magic:04X})", header
+        )
+    if header.version != PROTOCOL_VERSION:
+        raise FrameHeaderError(
+            f"protocol version {header.version}, this side speaks {PROTOCOL_VERSION}",
+            header,
+        )
+    if header.payload_length > MAX_NODE_PAYLOAD:
+        raise FrameHeaderError(
+            f"message too large: {header.payload_length} bytes", header
+        )
+    payload = _recv_exact(sock, header.payload_length)
+    return data + payload
+
+
+def recv_frame_header(sock: socket.socket) -> tuple[bytes, list[int], int]:
+    """Receive the initial header bytes and close-on-exec descriptors."""
     fds = array.array("i")
     data, ancdata, flags, _ = sock.recvmsg(
-        n, socket.CMSG_SPACE(MAX_NODE_FDS * fds.itemsize), socket.MSG_CMSG_CLOEXEC
+        HEADER_SIZE,
+        socket.CMSG_SPACE(MAX_NODE_FDS * fds.itemsize),
+        socket.MSG_CMSG_CLOEXEC,
     )
     for level, kind, payload in ancdata:
         if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:

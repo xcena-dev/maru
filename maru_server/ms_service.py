@@ -59,6 +59,8 @@ from maru_common.storage_types import (
     MAX_POOLS_PER_NODE,
     NODE_OPEN_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
+    POOL_KINDS,
+    SSD_CAPABILITY,
     ItemOutcome,
     ItemResult,
     Key,
@@ -534,6 +536,8 @@ class MsService:
                 error
                 or req.node_epoch != session.node_epoch
                 or not node.initial_open.manifest
+                or SSD_CAPABILITY in session.capabilities
+                or POOL_KINDS[info.kind].service_io
             ):
                 return NodePoolAddResponse(Status.REJECTED, error or "invalid pool run")
             error = self.registry._pool_error(
@@ -861,6 +865,12 @@ class MsService:
             rejected = self._too_many(req.items, CommitResponse, "items")
             if rejected:
                 return rejected
+            if SSD_CAPABILITY not in session.capabilities and any(
+                POOL_KINDS[item.location.kind].service_io for item in req.items
+            ):
+                return CommitResponse(
+                    status=Status.REJECTED, error="service I/O pools are not served"
+                )
 
             def run(batch: _Batch) -> CommitResponse:
                 errors = [
@@ -899,6 +909,12 @@ class MsService:
             rejected = self._too_many(req.items, RetireResponse, "items")
             if rejected:
                 return rejected
+            if SSD_CAPABILITY not in session.capabilities and any(
+                POOL_KINDS[item.location.kind].service_io for item in req.items
+            ):
+                return RetireResponse(
+                    status=Status.REJECTED, error="service I/O pools are not served"
+                )
 
             def run(batch: _Batch) -> RetireResponse:
                 batch.applying = True

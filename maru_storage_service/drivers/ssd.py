@@ -4,6 +4,7 @@
 
 import fcntl
 import logging
+import math
 import os
 import stat
 import struct
@@ -15,7 +16,15 @@ from pathlib import Path
 
 from maru_common.storage_types import PoolInfo, PoolKind
 
-from ..config_fields import NodeConfigError, TierSpec, _bool, _number, _str, parse_size
+from ..config_fields import (
+    MAX_DEFAULT_STAGING_BYTES,
+    NodeConfigError,
+    TierSpec,
+    _bool,
+    _number,
+    _str,
+    parse_size,
+)
 from ..ownership import NodeOwnership
 from ..pool_manager import PoolManager
 from ..ports import ServerStopped
@@ -301,11 +310,15 @@ class SsdTier(Tier):
         return self.config.options["path"]
 
 
-def ssd_staging_size(options, page, slots):
-    return options.get(
-        "staging_size",
-        max(2, slots) * page if slots else max(round_up(1 << 30, page), 64 * page),
-    )
+def ssd_staging_size(options, page, slots, *, hugepage=False):
+    if "staging_size" in options:
+        return options["staging_size"]
+    alignment = math.lcm(page, default_huge_page_size()) if hugepage else page
+    fallback = round_up(max(1 << 30, 64 * page), alignment)
+    if not slots:
+        return fallback
+    limit = max(fallback, MAX_DEFAULT_STAGING_BYTES // alignment * alignment)
+    return min(limit, round_up(max(2, slots) * page, alignment))
 
 
 def _parse(raw, ctx):

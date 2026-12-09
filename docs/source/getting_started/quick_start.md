@@ -198,6 +198,12 @@ For an allocator-backed `local_cxl` pool, follow {ref}`allocator-plugin-deployme
 
 Use `{"store": "local_cxl", "size": "16GiB", "rm": "unix:/absolute/path/to/rm.sock"}` as the tier. Replace the socket path with the Resource Manager's client socket and leave `dax_path` unset.
 
+(quickstart-local-ssd)=
+
+## Local SSD
+
+To keep KV on a local NVMe SSD instead, mount a local ext4 or XFS filesystem of a PCIe NVMe device and use `{"store": "ssd", "path": "/mnt/nvme/maru", "size": "64GiB"}` as the tier. The service creates the directory and preallocates `pool.data` there if they are missing, so check that `path` is on that mount. Check the {ref}`SSD requirements <ssd-requirements>` first: the service refuses, for example, LVM, RAID and network filesystems.
+
 ## Next steps
 
 - {doc}`deployments/index` — Choose a setup for your nodes

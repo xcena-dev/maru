@@ -1687,7 +1687,8 @@ class _Unpins:
     def __init__(self):
         self.pins: list[str] = []
 
-    def unpin(self, pin_ids):
+    def unpin(self, pin_ids, *, epoch):
+        assert epoch == "srv"
         self.pins.extend(pin_ids)
 
 

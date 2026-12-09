@@ -28,10 +28,11 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | Configuration | Required | Main optional settings |
 |---|---|---|
 | Common | `node_id`, `server`, `page_size`, exactly one `tiers` entry | `state_dir` (`/run/maru`), `budgets` |
-| GPU service | Store `dram`, `local_cxl` or `remote` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
+| GPU service | Store `dram`, `local_cxl`, `remote` or `ssd` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
 | Memory service | Store `dram` or `local_cxl` | `remote_server`, `region_extension` |
 | `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
 | `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (`host:port` or `unix:/path`, default `127.0.0.1:9850`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
+| `ssd` | Absolute directory `path`, capacity `size` (two or more pages) | `staging_size` (derived at ATTACH at the file stride), `staging_max_bytes` (unlimited by default), `hugepage` (false), `io_threads` (8), `instance_inflight_max_bytes` (explicit staging cap or I/O budget), `io_inflight_max_bytes` (4 pages per I/O thread), `timeout_s` (30) |
 | `remote` | One `url`, `key_file` | `rdma_device` (empty), `timeout_s` (`30`), `staging_size`, `staging_max_bytes`, `quarantine_max`, `write_hints` (`false`), `write_wait_ms` (`50`) |
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
@@ -41,6 +42,8 @@ GPU-local and memory-node DRAM and CXL prepare whole regions in the background a
 `high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only.
 
 ATTACH derives remote staging from the step estimate, load share and negotiated stride. Write-behind includes the longest prompt for packed full-attention groups. Without an estimate, sizing starts from the larger of 64 slots and 1 GiB rounded up to whole slots. Only workers without negotiated `grant_progress_v1` have an 8 GiB cap on this derived request, rounded down to whole slots. An explicit `staging_size` overrides the derived request. Dynamic pools round it down to whole strides and require at least two. Admission checks host and cgroup headroom and any node-wide `staging_max_bytes`.
+
+GPU-local SSD uses the same per-worker cap and fallback at the file stride. With `hugepage` enabled, both sizes use whole huge pages as well. An explicit `staging_size` takes precedence.
 
 See {doc}`../design_doc/node_storage_service` for every store and budget validation rule, derived defaults and complete JSON examples. See {doc}`../design_doc/read_hints` for extension hooks and memory generations.
 
@@ -69,7 +72,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_engine_id` | Required | Engine identity; ranks share it |
 | `maru_cache_namespace` | Required | Immutable target weights revision. The connector also identifies the stored KV format and geometry, weight and KV dtypes, quantization, dummy weights and any draft model. |
 | `maru_kv_chunk_tokens` | `256` | Tokens per stored chunk, aligned to vLLM blocks |
-| `maru_async_load` | `true` for `remote`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
+| `maru_async_load` | `true` for `remote` and `ssd`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
 | `maru_async_store` | `true` for `remote` when the memory node supports staged stores, `false` otherwise | Asynchronous store completion |
 | `maru_lookup_timeout_ms` | `2000` | Foreground Catalog lookup timeout |
 | `maru_credit_wait_ms` | `0` | Engine-thread credit wait per step for directly mapped stores |
@@ -78,7 +81,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
 | `maru_read_batch_hints` | `false` | Workers hint each READ batch (`read_batch_hint`) to remote extensions that take it |
 
-`kv_load_failure_policy` must be `recompute`. Remote stores reject `maru_use_layerwise` and `maru_overlap_load_with_compute`. Synchronous loads require TP=1, one KV group and async scheduling off. See {doc}`../integration/vllm` for transfer modes and model restrictions.
+`kv_load_failure_policy` must be `recompute`. Remote and SSD stores reject `maru_use_layerwise` and `maru_overlap_load_with_compute`. Synchronous loads require TP=1, one KV group and async scheduling off. See {doc}`../integration/vllm` for transfer modes and model restrictions.
 
 | Configuration | Keys the connector rejects with `maru_node` |
 |---|---|
@@ -87,6 +90,8 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | Server, identity and backend | `maru_server_url`, `maru_node_id`, `maru_instance_id`, `maru_storage_backend` |
 | Remote credentials and write hints | `maru_remote_cxl_agent_key_file`, `maru_write_hints`, `maru_write_wait_ms` |
 | Remote staging and RDMA | `maru_rdma_device`, `maru_rdma_staging_size`, `maru_rdma_timeout_s` |
+
+An SSD read frame misses if it does not complete within the GPU node SSD tier's `timeout_s` (30 s by default) from when the worker queues it. An SSD node advises async loads.
 
 ATTACH supplies the RDMA device, timeout and registered staging size. Remote workers stage the GPU copy before requesting destination pages in the background.
 

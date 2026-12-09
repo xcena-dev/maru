@@ -47,7 +47,9 @@ class StorageService(NodeRun):
         else:
             from .gpu.service import GpuNode
 
-            role = GpuNode(remote=config.top.store == "remote")
+            role = GpuNode(
+                remote=config.top.store == "remote", ssd=config.top.store == "ssd"
+            )
         super().__init__(
             config,
             role=role,

@@ -16,6 +16,8 @@ from maru_common.storage_types import PoolKind, Visibility
 
 from .tiers import Level, Tier, TierEnv
 
+MAX_DEFAULT_STAGING_BYTES = 8 << 30
+
 
 class NodeConfigError(ValueError):
     """The node config breaks a rule; the message names the field."""

@@ -533,6 +533,8 @@ class TestOtherRequests:
 class _Endpoint:
     """What a Connection needs of its LocalServer to post frames."""
 
+    ssd = None
+
     serializer = Serializer(NODE_MESSAGE_CLASSES)
 
 

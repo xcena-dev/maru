@@ -122,7 +122,10 @@ class NodeStore:
         """Stop the threads; unresolved requests are given up."""
         with self._cv:
             self._stopping = True
+            abandoned = list(self._tickets)
+            self._tickets.clear()
             self._cv.notify_all()
+        self._abandon(abandoned)
         self._evict_wake.set()
         self.metadata.stop()
         for thread in self._threads:
@@ -183,17 +186,22 @@ class NodeStore:
             self._finish_write_done(wd)
             return
         with self._cv:
-            self._tickets.extend(tickets)
-            self._cv.notify_all()
+            if on_unknown is None or (not self._stopping and self._ended is None):
+                self._tickets.extend(tickets)
+                self._cv.notify_all()
+                return
+        self._finish_write_done(wd)
 
     def _finish_write_done(self, wd: _WriteDone) -> None:
-        items = [o for o in wd.outcomes if o is not None]
-        assert len(items) == len(wd.outcomes)  # every item has its outcome
+        unknown = None in wd.outcomes
+        assert wd.on_unknown is not None or not unknown
         try:
-            if wd.unknown and wd.on_unknown is not None:
+            if wd.on_unknown is not None and (
+                wd.unknown or self._stopping or self._ended or unknown
+            ):
                 wd.on_unknown()
             else:
-                wd.finish(items)
+                wd.finish(wd.outcomes)
         except Exception:
             logger.exception("finishing a WRITE_DONE failed")
 
@@ -223,13 +231,26 @@ class NodeStore:
             if self._stopping:
                 return
 
+    def _abandon(self, batch):
+        with self._cv:
+            self._tickets.extendleft(
+                t for t in reversed(batch) if t.write_done.on_unknown is None
+            )
+        for ticket in batch:
+            wd = ticket.write_done
+            if wd.on_unknown is not None:
+                with self._lock:
+                    wd.remaining -= 1
+                    finished = wd.remaining == 0
+                if finished:
+                    self._finish_write_done(wd)
+
     def _commit_batch(self, batch: list[_Ticket]) -> None:
         try:
             response = self.metadata.commit([t.item for t in batch])
         except (EpochChanged, ServerStopped) as e:
             # Not sent again: the run is over
-            with self._cv:
-                self._tickets.extendleft(reversed(batch))
+            self._abandon(batch)
             if isinstance(e, EpochChanged):
                 self.end_run(f"MaruServer no longer knows the session ({e})")
             return
@@ -240,7 +261,11 @@ class NodeStore:
         except Exception:
             logger.exception("COMMIT failed; the pages stay PENDING")
             with self._cv:
-                self._tickets.extendleft(reversed(batch))
+                retry = not self._stopping and not self._ended
+                if retry:
+                    self._tickets.extendleft(reversed(batch))
+            if not retry:
+                self._abandon(batch)
             time.sleep(0.1)
             return
         self._apply_commit(batch, response)
@@ -264,12 +289,21 @@ class NodeStore:
         finished = []
         for ticket, outcome in zip(batch, outcomes, strict=True):
             try:
-                answer, freshly_added = self._apply_outcome(ticket, outcome)
-                added = added or freshly_added
+                if ticket.item.location.kind == PoolKind.SSD and (
+                    self._stopping or self._ended
+                ):
+                    answer = None
+                else:
+                    answer, freshly_added = self._apply_outcome(ticket, outcome)
+                    added = added or freshly_added
             except Exception:
                 logger.exception("applying the COMMIT result of %s failed", ticket.ref)
-                answer = ItemOutcome(ItemResult.REJECTED)
+                answer = None
+                if ticket.write_done.on_unknown is not None:
+                    self.end_run("could not apply COMMIT result")
             wd = ticket.write_done
+            if answer is None and wd.on_unknown is None:
+                answer = ItemOutcome(ItemResult.REJECTED)
             with self._lock:
                 wd.outcomes[ticket.index] = answer
                 wd.remaining -= 1
@@ -299,7 +333,7 @@ class NodeStore:
         # PENDING and goes with the run
         ticket.write_done.unknown = True
         self.end_run(f"COMMIT of page {ticket.ref} answered {result}")
-        return ItemOutcome(ItemResult.REJECTED), False
+        return None, False
 
     def wake_eviction(self) -> None:
         self._evict_wake.set()

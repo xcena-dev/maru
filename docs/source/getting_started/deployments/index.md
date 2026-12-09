@@ -9,6 +9,7 @@ Run one MaruServer per deployment.
 | Your setup | Start here |
 |---|---|
 | vLLM engines on one GPU node sharing its DRAM or local CXL | {doc}`Quick Start <../quick_start>` (`node`) |
+| vLLM engines on one GPU node sharing its local NVMe SSD | {ref}`Quick Start, Local SSD <quickstart-local-ssd>` (`node`, `ssd` store) |
 | Nodes attached to the same CXL memory, or CXL-backed LMCache or SGLang | {doc}`Shared CXL <shared_cxl>` (`cxl`) |
 | vLLM engines on several GPU nodes sharing a memory node's DRAM or CXL pool over RDMA | {doc}`Memory Node over RDMA <memory_node>` (`node`, `remote` store) |
 

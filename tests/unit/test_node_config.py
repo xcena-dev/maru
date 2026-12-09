@@ -470,7 +470,7 @@ def test_budget_order_and_capacity():
 def test_served_stores_are_explicit_per_role():
     assert list(TIERS) == ["dram", "local_cxl", "remote", "ssd"]
     assert SERVED_TIERS == {
-        "gpu": (["dram"], ["local_cxl"], ["remote"]),
+        "gpu": (["dram"], ["local_cxl"], ["remote"], ["ssd"]),
         "memory": (["dram"], ["local_cxl"]),
     }
     c = parse_node_config(GPU_NODE)
@@ -746,17 +746,23 @@ def test_ssd_one_page_refused_two_pages_commit():
 
 
 @pytest.mark.parametrize(
-    "page,expected", [("4K", G), ("12M", 1032 * M), ("32M", 2 * G)]
+    "page,fallback,slots,expected_slots",
+    [
+        ("4K", G, 5, 5),
+        ("12M", 1032 * M, 5, 5),
+        ("32M", 2 * G, 5, 5),
+        ("14M", 1036 * M, 1024, 585),
+    ],
 )
-def test_ssd_staging_rules_match_remote(page, expected):
+def test_ssd_staging_rules_match_remote(page, fallback, slots, expected_slots):
     ssd = edit(SSD_NODE, page_size=page)
     remote = edit(REMOTE_NODE, page_size=page)
     page = parse_size(page, "page")
     opts = parse_node_config(ssd).top.options
-    assert ssd_staging_size(opts, page, 0) == expected
-    assert ssd_staging_size(opts, page, 5) == 5 * page
+    assert ssd_staging_size(opts, page, 0) == fallback
+    assert ssd_staging_size(opts, page, slots) == expected_slots * page
     assert (
-        worker_staging(parse_node_config(remote).top.options, page, 0).size == expected
+        worker_staging(parse_node_config(remote).top.options, page, 0).size == fallback
     )
     for raw in (ssd, remote):
         rejects(with_tier(raw, 0, staging_size=page), "staging")

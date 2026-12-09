@@ -71,7 +71,7 @@ class ExtentBatch:
                 )
             else:
                 outcomes.append(ItemOutcome(ItemResult.REJECTED))
-        store.commit_written(outcomes, pages, done, report_unknown=True)
+        store.commit_written(outcomes, pages, done, on_unknown=lambda: done(None))
 
 
 class SsdExtents:
