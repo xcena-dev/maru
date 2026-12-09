@@ -37,6 +37,7 @@ from maru_common.node_protocol import (
 from maru_common.protocol import NodeHeartbeatRequest
 from maru_common.remote_protocol import RemoteMessageType, TransferEnd
 from maru_common.storage_types import (
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     ItemResult,
     Key,
@@ -93,7 +94,7 @@ def pair(monkeypatch, request):
             node_id="memory",
             role="memory",
             pages=128 if store_batches else 16,
-            budgets={"credit_total_max_bytes": 32 * PAGE} if store_batches else None,
+            budgets={"credit_total_max_bytes": 8 * PAGE} if store_batches else None,
         ),
         remote_server=RemoteServerConfig(f"127.0.0.1:{free_port()}", key, 8 * PAGE),
     )
@@ -122,6 +123,8 @@ def pair(monkeypatch, request):
         **options,
     )
     memory.start()
+    if profile == "legacy_memory":
+        memory.role.parts.server.capabilities.remove(STAGED_STORE_CAPABILITY)
     gpu_config = parse_node_config(
         {
             "node_id": "gpu",
@@ -175,6 +178,7 @@ def pair(monkeypatch, request):
         engine_id=None,
         reconnect_s=0.02,
         path=gpu_config.socket,
+        legacy=False,
         **kwargs,
     ):
         config = MaruConfig(
@@ -188,6 +192,15 @@ def pair(monkeypatch, request):
             **kwargs,
         )
         worker = MaruClient(config, rpc_timeout_s=1, reconnect_s=reconnect_s)
+        if legacy:
+            attach = worker._attach_request
+
+            def legacy_attach():
+                req = attach()
+                req.capabilities.remove(STAGED_STORE_CAPABILITY)
+                return req
+
+            worker._attach_request = legacy_attach
         clients.append(worker)
         assert worker.connect()
         return worker
@@ -234,7 +247,6 @@ def pair(monkeypatch, request):
 
 def store(pair, value=b"a" * PAGE):
     writer = pair.client()
-    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
     handle = writer.alloc(PAGE)
     handle.buf[:] = value
     assert writer.batch_store(["kv"], [handle]) == [True]
@@ -288,7 +300,6 @@ def replacement_memory(pair):
 
 
 def check_remote_round_trip(pair, writer):
-    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
     handle = writer.alloc(PAGE)
     handle.buf[:] = b"b" * PAGE
     assert writer.batch_store(["after"], [handle]) == [True]
@@ -479,8 +490,18 @@ def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, rea
     assert failed.wait_finished(5) and not failed.new_run
 
 
-def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(pair):
-    writer = store(pair)
+@pytest.mark.parametrize(
+    ("pair", "staged"), [("dram", True), ("legacy_memory", False)], indirect=["pair"]
+)
+def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
+    pair, staged
+):
+    writer = pair.client()
+    assert (STAGED_STORE_CAPABILITY in writer.attach_info.capabilities) == staged
+    handle = writer.alloc(PAGE)
+    assert (handle.location is None) == staged
+    handle.buf[:] = b"a" * PAGE
+    assert writer.batch_store(["kv"], [handle]) == [True]
     reader = pair.client("reader", load_only=True)
     assert writer.attach_info.pools == []
     assert writer._rdma.staging.nbytes == pair.config.top.options["staging_size"]
@@ -513,54 +534,23 @@ def test_worker_reconnects_its_read_peer_while_control_stays_connected(pair):
 
 @pytest.mark.parametrize("pair", ["store_batches"], indirect=True)
 def test_remote_credit_keeps_up_with_consecutive_store_steps(pair, monkeypatch):
-    grants = []
-    reserve = pair.memory.role.ops.reserve
-
-    def record_reserve(origin, request, done):
-        def granted(response):
-            grants.append(len(response.credits))
-            done(response)
-
-        reserve(origin, request, granted)
-
-    monkeypatch.setattr(pair.memory.role.ops, "reserve", record_reserve)
     writer = pair.client()
-    assert grants == [16]
-    assert writer.config.credit_wait_s == 0
-    for step in range(12):
-        keys = [f"{step}-{i}" for i in range(4)]
-        writer.want_credit(len(keys))
+    assert pair.memory.pools.bytes_in(PageState.CREDITED) == 0
+    for step in range(3):
+        keys = [f"{step}-{i}" for i in range(24)]
         handles = [writer.alloc(PAGE) for _ in keys]
         assert writer.batch_store(keys, handles) == [True] * len(keys)
-    assert writer.stats["store_skipped_no_credit"] == 0
-    assert sum(grants) >= 48
-    assert max(grants[1:]) >= 4
-    assert pair.memory.pools.bytes_in(PageState.READY) == 48 * PAGE
+    assert pair.memory.pools.bytes_in(PageState.READY) == 72 * PAGE
 
 
 @pytest.mark.parametrize("pair", ["store_batches"], indirect=True)
-def test_worker_can_use_its_last_step_of_credit_while_reserve_is_in_flight(
-    pair, monkeypatch
-):
+def test_worker_stages_the_next_step_while_reserve_is_in_flight(pair, monkeypatch):
     writer = pair.client()
-    handles = [writer.alloc(PAGE) for _ in range(8)]
-    assert writer.batch_store([f"first-{i}" for i in range(8)], handles) == [True] * 8
-
-    started, release = threading.Event(), threading.Event()
-    reserve = pair.memory.role.ops.reserve
-
-    def hold_reserve(origin, request, done):
-        started.set()
-        assert release.wait(5)
-        reserve(origin, request, done)
-
-    monkeypatch.setattr(pair.memory.role.ops, "reserve", hold_reserve)
-    try:
-        handles = [writer.alloc(PAGE) for _ in range(4)]
-        assert started.wait(5)
-        handles.extend(writer.alloc(PAGE) for _ in range(4))
-    finally:
-        release.set()
+    with pause_call(monkeypatch, pair.memory.role.ops, "reserve") as (entered, _, _):
+        first = writer.store_async(["first"], [writer.alloc(PAGE)])
+        assert entered.wait(5)
+        handles = [writer.alloc(PAGE) for _ in range(8)]
+    assert first.result(5) == [True]
     assert writer.batch_store([f"next-{i}" for i in range(8)], handles) == [True] * 8
 
 
@@ -627,7 +617,7 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
     monkeypatch.setattr(other_remote.connection, "call", record_other)
     monkeypatch.setattr(remote.connection, "call", observe)
     with ThreadPoolExecutor(max_workers=1) as pool:
-        connecting = pool.submit(pair.client, engine_id="tp")
+        connecting = pool.submit(pair.client, engine_id="tp", legacy=True)
         try:
             assert entered.wait(5)
             readers = [
@@ -635,7 +625,7 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
                 for rank in (1, 2)
             ]
             assert all(reader._rdma.name in parts._agents for reader in readers)
-            other_writer = pair.client("other", path=other.config.socket)
+            other_writer = pair.client("other", path=other.config.socket, legacy=True)
             handles = [other_writer.alloc(PAGE) for _ in range(4)]
             assert (
                 other_writer.batch_store([f"other-{i}" for i in range(4)], handles)
@@ -659,7 +649,7 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
     installed = parts._writers[domain].transport.agent.peers
     assert {reader._rdma.name for reader in readers} <= installed
     wait_until(lambda: worker.credits.unused_bytes == 4 * PAGE)
-    assert remote.staging.timeout_s == ordinary
+    assert worker.attach_info.staging.timeout_s == ordinary
     handles = [worker.alloc(PAGE) for _ in range(4)]
     keys = [f"cold-{i}" for i in range(4)]
     for i, handle in enumerate(handles):
@@ -682,7 +672,6 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
 
 def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch):
     writer = pair.client()
-    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
     held, release = threading.Event(), threading.Event()
     real = pair.memory.store.metadata.commit
 
@@ -698,11 +687,17 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch):
     assert held.wait(5)
     try:
         assert not pending.done()
-        assert writer.batch_exists(["kv"]) == [False]
+        second = writer.alloc(PAGE)
+        second.buf[:] = b"s" * PAGE
+        next_commit = writer.store_async(["next"], [second])
+        wait_until(lambda: pair.memory.pools.bytes_in(PageState.PENDING) == 2 * PAGE)
+        assert handle.location != second.location
+        assert writer.batch_exists(["kv", "next"]) == [False, False]
     finally:
         release.set()
     assert pending.result(5) == [True]
-    assert writer.batch_exists(["kv"]) == [True]
+    assert next_commit.result(5) == [True]
+    assert writer.batch_exists(["kv", "next"]) == [True, True]
 
 
 @pytest.mark.parametrize("pair", ["dram", "local_cxl"], indirect=True)
@@ -736,7 +731,6 @@ def test_credit_replay_and_return_use_the_same_reservation(pair):
 
 
 def test_rejected_catalog_commits_release_the_worker_credit_budget(pair, monkeypatch):
-    monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
     writer = pair.client()
     keys = [f"rejected-{i}" for i in range(4)]
     handles = [writer.alloc(PAGE) for _ in keys]
@@ -748,13 +742,10 @@ def test_rejected_catalog_commits_release_the_worker_credit_budget(pair, monkeyp
     assert writer.batch_exists(keys) == [False] * len(keys)
     assert pair.memory.pools.bytes_in(PageState.FREE) == 16 * PAGE
     assert not pair.gpu.store._credits
-    assert writer._refill_once()
-    assert writer.credits.unused_bytes == 4 * PAGE
     assert writer.batch_store(["next"], [writer.alloc(PAGE)]) == [True]
 
 
 def test_failed_write_agent_load_returns_the_full_grant(pair, monkeypatch):
-    monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
     load = FakeTransport.add_peer
     failed = []
 
@@ -766,18 +757,16 @@ def test_failed_write_agent_load_returns_the_full_grant(pair, monkeypatch):
 
     monkeypatch.setattr(FakeTransport, "add_peer", fail_once)
     worker = pair.client()
-    wait_until(lambda: worker.stats["credit_bad_domain"] == 1)
+    assert worker.batch_store(["refused"], [worker.alloc(PAGE)]) == [False]
     assert len(failed) == 1 and worker.credits.unused_bytes == 0
     wait_until(lambda: not pair.gpu.store._credits, what="unused grant returned")
-    worker._refill_once()
-    wait_until(lambda: worker.credits.unused_bytes == 4 * PAGE)
     handle = worker.alloc(PAGE)
     assert worker.batch_store(["after-bind-failure"], [handle]) == [True]
 
 
 def test_returning_remote_credit_releases_128_worker_bindings(pair, monkeypatch):
     monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
-    worker = pair.client()
+    worker = pair.client(legacy=True)
     returned = set()
     for batch in range(32):
         if batch:
@@ -829,7 +818,7 @@ def test_unknown_write_fences_the_shared_instance_before_reclaim(pair):
 
 @pytest.mark.parametrize("failure", ["idle_ttl", "write_error"])
 def test_worker_resumes_storing_after_its_cached_domain_is_fenced(pair, failure):
-    writer = pair.client()
+    writer = pair.client(legacy=True)
     wait_until(lambda: writer.credits.unused_bytes == 4 * PAGE)
     original = pair.gpu.store.workers.domains["instance"]
     if failure == "idle_ttl":
@@ -861,7 +850,8 @@ def test_worker_resumes_storing_after_its_cached_domain_is_fenced(pair, failure)
 def test_worker_exit_fences_only_its_instance_domain(pair):
     first = pair.client("first")
     second = pair.client("second")
-    wait_until(lambda: len(pair.gpu.store._credits) >= 2)
+    for worker in (first, second):
+        assert worker.batch_store(["shared"], [worker.alloc(PAGE)]) == [True]
     domain = pair.gpu.store.workers.domains["first"]
     other = pair.gpu.store.workers.domains["second"]
     pair.gpu.store.workers._worker_exited(first.identity.incarnation)
@@ -870,17 +860,17 @@ def test_worker_exit_fences_only_its_instance_domain(pair):
     assert second.connected
 
 
+@pytest.mark.parametrize("pair", ["one_worker_budget"], indirect=True)
 def test_cuda_stop_fences_writes_and_keeps_worker_ownership(pair):
     writer = pair.client()
-    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
+    assert writer.batch_store(["ready"], [writer.alloc(PAGE)]) == [True]
     handle = writer.alloc(PAGE)
     domain = pair.gpu.store.workers.domains["instance"]
     writer.stop()
     wait_until(lambda: domain in pair.memory.role.parts._closed_domains)
     assert handle in writer._handles and handle.state == "writing"
-    assert writer.identity.incarnation in next(
-        iter(pair.gpu.store.workers.admissions.values())
-    )
+    with pytest.raises(AttachRefusedError, match="staging budget"):
+        pair.client(load_only=True)
 
 
 def test_inflight_read_keeps_its_orphan_pin_while_the_gpu_ss_restarts(pair):
@@ -1017,7 +1007,7 @@ def test_failed_read_join_preserves_another_workers_store(pair, monkeypatch, rep
     writer = store(pair)
     handle = writer.alloc(PAGE)
     handle.buf[:] = b"b" * PAGE
-    domain = handle.remote.agent.domain
+    domain = pair.gpu.store.workers.domains["instance"]
     parts = pair.memory.role.parts
     target = parts._writers[domain].transport if repeated else parts.transport
     transport = writer._rdma.transport
@@ -1058,8 +1048,8 @@ def test_failed_read_join_preserves_another_workers_store(pair, monkeypatch, rep
     assert not pair.memory.ended and not pair.gpu.ended
     assert pair.gpu.store.workers.domains[domain.instance] == domain
     after = writer.alloc(PAGE)
-    assert after.remote.agent.domain == domain
     assert writer.batch_store(["after-join"], [after]) == [True]
+    assert after.remote.agent.domain == domain
     reads = writer.batch_retrieve(["kv", "during-join"])
     assert [bytes(r.view) for r in reads] == [b"a" * PAGE, b"b" * PAGE]
     writer.release_retrieved(reads)
@@ -1111,7 +1101,6 @@ def test_memory_restart_uses_new_pool_registrations(pair, monkeypatch, restart):
     reader = pair.client("reader", load_only=True)
     assert reader.batch_retrieve(["kv"]) == [None]
     wait_until(lambda: writer.node_epoch == pair.gpu.node_epoch)
-    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
     assert writer.batch_store(["after"], [writer.alloc(PAGE)]) == [True]
 
 
@@ -1134,7 +1123,6 @@ def test_staging_budget_for_concurrent_workers(pair, capped):
 def test_read_agent_metadata_covers_every_memory_pool(pair):
     writer = pair.client()
     for index in range(5):
-        wait_until(lambda: writer.credits.unused_bytes >= PAGE)
         handle = writer.alloc(PAGE)
         handle.buf[:] = bytes([index]) * PAGE
         assert writer.batch_store([f"k{index}"], [handle]) == [True]
@@ -1144,11 +1132,10 @@ def test_read_agent_metadata_covers_every_memory_pool(pair):
     assert len({r.location.pool_id for r in reads}) > 1
     for i, read in enumerate(reads):
         assert bytes(read.view) == bytes([i]) * PAGE
-    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
     duplicate = writer.alloc(PAGE)
-    assert duplicate.location.pool_id != reads[0].location.pool_id
     duplicate.buf[:] = b"x" * PAGE
     assert writer.batch_store(["k0"], [duplicate]) == [True]
+    assert duplicate.location.pool_id != reads[0].location.pool_id
     assert pair.memory.pools.bytes_in(PageState.READY) == len(reads) * PAGE
     [original] = reader.batch_retrieve(["k0"])
     assert original.location == reads[0].location
@@ -1241,7 +1228,7 @@ elif command == "reattach":
                 child.kill()
                 child.wait(5)
                 assert entered.wait(3)
-                sibling = pair.client("child-instance")
+                sibling = pair.client("child-instance", legacy=True)
                 handle = sibling.alloc(PAGE)
                 successor = handle.remote.agent.domain
                 assert successor != domain
@@ -1469,11 +1456,6 @@ def test_uncertain_staging_teardown_keeps_admission(pair, monkeypatch, failure):
     worker.close()
     with pytest.raises(AttachRefusedError, match="staging budget"):
         pair.client(load_only=True)
-    incarnation = worker.identity.incarnation
-    service = pair.gpu.store
-    assert {incarnation} in service.workers.admissions.values()
-    assert service.workers.get(incarnation).detached
-    assert len(service.watcher._fds) == 1
     if failure == "cuda":
         assert staging.cuda_registered
     elif failure == "exported_view":
@@ -1514,22 +1496,23 @@ def test_same_staging_and_legacy_workers_have_distinct_admissions(pair):
     b, _ = pair.raw(staging_id="shared")
     legacy, _ = pair.raw()
     other, _ = pair.raw()
-    assert len(registry.admissions) == 3
-    assert {a.incarnation, b.incarnation} in registry.admissions.values()
-    assert {legacy.incarnation} in registry.admissions.values()
-    assert {other.incarnation} in registry.admissions.values()
+    last, _ = pair.raw()
+    with pytest.raises(AttachRefusedError, match="staging budget"):
+        pair.raw()
     rec = registry.get(a.incarnation)
     assert (
         registry.detach(rec, registry.endpoint(b.incarnation), True).status
         == Status.REJECTED
     )
     assert a.request(NodeMessageType.DETACH, DetachRequest(True)).status == Status.OK
-    assert {b.incarnation} in registry.admissions.values()
-    assert len(pair.gpu.store.watcher._fds) == 1
+    with pytest.raises(AttachRefusedError, match="staging budget"):
+        pair.raw()
+    assert b.request(NodeMessageType.DETACH, DetachRequest(True)).status == Status.OK
+    assert pair.raw()[0].credit(PAGE).credits
+    assert all(worker.credit(PAGE).credits for worker in (legacy, other, last))
 
 
 def test_lost_credit_reply_disables_same_run_without_replay(pair, monkeypatch):
-    from maru_handler.client import CreditUnavailableError
     from maru_storage_service.gpu.local_server import Connection
 
     grants = []
@@ -1545,6 +1528,7 @@ def test_lost_credit_reply_disables_same_run_without_replay(pair, monkeypatch):
 
     monkeypatch.setattr(Connection, "post_response", lose_credit)
     worker = pair.client()
+    assert worker.batch_store(["lost"], [worker.alloc(PAGE)]) == [False]
     wait_until(lambda: not worker.storage_connected)
     assert len(grants) == 1 and not worker.credits.unused_bytes
     wait_until(
@@ -1552,7 +1536,7 @@ def test_lost_credit_reply_disables_same_run_without_replay(pair, monkeypatch):
     )
     assert not worker._rdma._peers and not worker._stopped.is_set()
     assert worker.batch_retrieve(["missing"]) == [None]
-    with pytest.raises(CreditUnavailableError):
+    with pytest.raises(StorageUnavailableError):
         worker.alloc(PAGE)
 
 
@@ -1605,7 +1589,7 @@ def test_sibling_writes_mixed_domains(pair, monkeypatch, old_first, fence_first)
     monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
     first, _ = pair.raw()
     d1 = first.credit(PAGE).write_agent.domain
-    sibling = pair.client()
+    sibling = pair.client(legacy=True)
     old = sibling.alloc(PAGE)
     assert old.remote.agent.domain == d1
     sibling._on_notify(
@@ -1804,7 +1788,6 @@ def test_terminal_detach_cannot_rebind_or_release_successor(
     assert (service.workers.get(worker.incarnation) is None) == released
     assert old.credits[0] not in service._credits
     assert new.credits[0] in service._credits
-    assert {successor.incarnation} in service.workers.admissions.values()
     assert successor.credit(PAGE).credits
 
 
@@ -1863,10 +1846,9 @@ def test_writer_recovers_on_new_run_with_same_staging(pair, monkeypatch, join_ti
     assert second.staging_key == first.staging_key and writer._rdma.staging is staging
     assert not writer.off and not writer._rdma.owns_credit(old.location)
     assert writer.batch_store(["old"], [old]) == [False]
-    wait_until(lambda: writer.credits.unused_bytes >= PAGE)
     new = writer.alloc(PAGE)
-    assert new.remote.agent.domain.node_epoch == pair.gpu.node_epoch
     assert writer.batch_store(["new"], [new]) == [True]
+    assert new.remote.agent.domain.node_epoch == pair.gpu.node_epoch
     assert writer.batch_exists(["old", "new"]) == [False, True]
 
 
@@ -1996,39 +1978,34 @@ def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(pair, monkey
     assert held and pools.credit_room("empty") == 0
     parts = pair.memory.role.parts
     monkeypatch.setattr(parts, "domains_max", 1)
-    monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
     first = pair.client("empty")
-    assert not first.credits.unused_bytes
+    waiting = first.store_async(["waiting"], [first.alloc(PAGE)])
+    wait_until(lambda: first.stats["store_grant_space_limited"])
     assert not parts._writers
     first.close()
+    assert waiting.result(3) == [False]
     pair.gpu.store._control_tasks.submit(lambda: None).result(3)
     for credit in held:
         assert pools.abort("other-gpu", credit)[0]
     later = pair.client("next")
-    assert later.credits.unused_bytes == 4 * PAGE
     assert later.batch_store(["next"], [later.alloc(PAGE)]) == [True]
 
 
 def test_refill_after_the_only_writer_slot_is_released(pair, monkeypatch):
-    monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
     parts = pair.memory.role.parts
     parts.domains_max = 1
     first = pair.client("a")
-    assert first.credits.unused_bytes == 4 * PAGE
+    assert first.batch_store(["first"], [first.alloc(PAGE)]) == [True]
     second = pair.client("b")
-    assert second.credits.unused_bytes == 0
+    assert second.batch_store(["refused"], [second.alloc(PAGE)]) == [False]
     domain = pair.gpu.store.workers.domains["b"]
     assert domain not in parts._closed_domains
     first.close()
     wait_until(lambda: not parts._writers)
-    assert second._refill_once()
-    assert second.credits.unused_bytes == 4 * PAGE
-    assert domain in parts._writers
     assert second.batch_store(["b"], [second.alloc(PAGE)]) == [True]
 
 
 def test_refill_after_the_first_writer_registration_fails(pair, monkeypatch):
-    monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
     parts = pair.memory.role.parts
     parts.domains_max = 1
     register = parts.writer
@@ -2040,19 +2017,18 @@ def test_refill_after_the_first_writer_registration_fails(pair, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(parts, "writer", fail)
         worker = pair.client()
-    assert worker.credits.unused_bytes == 0
+        assert worker.batch_store(["refused"], [worker.alloc(PAGE)]) == [False]
     (closed,) = parts._closed_domains
     assert not parts._writers
-    assert worker._refill_once()
     handle = worker.alloc(PAGE)
-    assert handle.remote.agent.domain != closed
     assert worker.batch_store(["after"], [handle]) == [True]
+    assert handle.remote.agent.domain != closed
 
 
 @pytest.mark.parametrize("fence_fails", [False, True])
 def test_registration_failure_on_an_issued_domain(pair, monkeypatch, fence_fails):
     monkeypatch.setattr(MaruClient, "_refill_loop", lambda self: None)
-    worker = pair.client()
+    worker = pair.client(legacy=True)
     old = worker.alloc(PAGE)
     domain = old.remote.agent.domain
     service = pair.gpu.store
@@ -2245,6 +2221,7 @@ config = MaruConfig(
 )
 client = MaruClient(config, rpc_timeout_s=10)
 client.connect()
+client.batch_store(["child"] * 4, [client.alloc(int(sys.argv[2])) for _ in range(4)])
 """
     with subprocess.Popen(
         [sys.executable, "-c", script, pair.config.socket, str(PAGE)],
@@ -2280,5 +2257,4 @@ client.connect()
     assert pair.memory.pools.bytes_in(PageState.CREDITED) == 0
     assert domain in parts._closed_domains and not parts._writers
     later = pair.client("next")
-    assert later.credits.unused_bytes == 4 * PAGE
     assert later.batch_store(["next"], [later.alloc(PAGE)]) == [True]

@@ -15,7 +15,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from maru_common.remote_protocol import AgentsRequest
-from maru_common.storage_types import PoolInfo, RemotePool, WriteAgent, WriteDomain
+from maru_common.storage_types import (
+    STAGED_STORE_CAPABILITY,
+    PoolInfo,
+    RemotePool,
+    WriteAgent,
+    WriteDomain,
+)
 from maru_remote.auth import load_key
 from maru_remote.checked import require_checked_transport
 from maru_remote.exporter import NixlExporter
@@ -378,7 +384,7 @@ def make_remote_parts(run) -> RemoteParts:
         key,
         node_id=config.node_id,
         node_epoch=run.node_epoch,
-        capabilities=run.capabilities(),
+        capabilities=[*run.capabilities(), STAGED_STORE_CAPABILITY],
         page_size=config.page_size,
         agent_name=parts.name,
         agent_metadata=parts.transport.metadata,

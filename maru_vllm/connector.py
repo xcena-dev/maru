@@ -10865,8 +10865,14 @@ class MaruWorkerConnector:
                 self._complete_write_behind_keys([base_key], [False], reported=True)
             else:
                 self._set_credit_drought(False)
-                keys.append(base_key)
-                handles.append(handle)
+                if (
+                    getattr(handle, "remote", None) is not None
+                    and handle.location is None
+                ):
+                    self._publish_on_node([base_key], [handle])
+                else:
+                    keys.append(base_key)
+                    handles.append(handle)
             finally:
                 del slab  # its device memory goes now, unless kept
                 self._release_credit_wait(nbytes)

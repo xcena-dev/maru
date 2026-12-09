@@ -43,6 +43,7 @@ HINT_CAPABILITY = "hint_v1"
 REMOTE_CAPABILITY = "remote_v1"
 MEMORY_CAPABILITY = "memory_v1"
 WORKER_RDMA_CAPABILITY = "worker_rdma_v1"
+STAGED_STORE_CAPABILITY = "staged_store_v1"
 # Items in one multi-storage request
 MAX_BATCH = MAX_STORAGE_BATCH
 # generation = epoch_seq << 40 | counter: a new run always gives higher

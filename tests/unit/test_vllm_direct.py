@@ -13,7 +13,6 @@ import torch
 
 import maru
 import maru_vllm.connector as connector
-from tests.unit.ms_node_helpers import wait_until
 from tests.unit.test_ms_gpu_remote import pair as pair
 from tests.unit.test_vllm_node import node_extra, node_vllm_config, pinning_worker
 from tests.unit.test_vllm_tp import BLOCK, CHUNK, NUM_BLOCKS, load_into, rank_kv
@@ -49,9 +48,6 @@ def test_remote_attach_rejects_unsupported_load_modes(
         with pytest.raises(ValueError, match="layerwise or overlap"):
             connector._wait_node_handler(handler, role, extra_config=extra)
         if role == "worker":
-            wait_until(
-                lambda: handler._cpu.credits.unused_bytes > 0, what="worker credit"
-            )
             worker = make_worker(BLOCK, CHUNK, extra)
             monkeypatch.setattr(worker, "_create_node_worker_handler", lambda: handler)
             monkeypatch.setattr(handler, "close", close_after_request)

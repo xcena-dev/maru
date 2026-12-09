@@ -19,6 +19,7 @@ from typing import Protocol
 from maru_common.protocol import CommitItem
 from maru_common.remote_protocol import (
     DEFAULT_WRITER_SETUP_TIMEOUT_S,
+    WRITE_DOMAIN_CLOSED,
     AgentsRequest,
     AgentsResponse,
     CancelRequest,
@@ -265,7 +266,7 @@ class PeerOps:
     def _closed_reply(entry: _Domain) -> ReserveResponse:
         return ReserveResponse(
             Status.REJECTED,
-            error="write domain closed",
+            error=WRITE_DOMAIN_CLOSED,
             domain_fenced=entry.state == "fenced",
         )
 

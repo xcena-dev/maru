@@ -29,6 +29,7 @@ from .storage_types import (
     WriteDomain,
 )
 
+WRITE_DOMAIN_CLOSED = "write domain closed"
 OP_WINDOW_FULL = "op window full"
 REMOTE_WIRE_VERSION = 1
 # Before the key proof carried frame_version, both endpoints used frame version 1.

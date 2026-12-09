@@ -27,6 +27,7 @@ from maru_common.serializer import op_digest
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     Key,
     OpRef,
@@ -177,7 +178,10 @@ def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
     node, parts = memory.node, memory.parts
     assert node.local is None
     conn, hello = memory.connect()
-    assert hello.status == Status.OK and hello.capabilities == [MEMORY_CAPABILITY]
+    assert hello.status == Status.OK and set(hello.capabilities) == {
+        MEMORY_CAPABILITY,
+        STAGED_STORE_CAPABILITY,
+    }
     assert hello.boot == node.server.host_boot_id
     assert hello.hint_actions == []
     assert hello.agent_name == parts.name

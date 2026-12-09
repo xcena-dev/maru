@@ -104,8 +104,8 @@ class RemoteRead(CpuReadLease):
 class WriteBuffer:
     view: memoryview
     slot: int
-    location: Location
-    agent: WriteAgent
+    location: Location | None
+    agent: WriteAgent | None
     size: int
     released: bool = False
 
@@ -134,6 +134,8 @@ class WorkerRdma:
     ):
         self.config = config
         self.gate = threading.Lock()
+        self._slot_available = threading.Condition(self.gate)
+        self._wait_slots = True
         self.generation = 0
         self.stopped = threading.Event()
         self.closed = False
@@ -653,6 +655,7 @@ class WorkerRdma:
         self._remove_join(flight)
         self._flights.discard(flight)
         self._free.append(flight.slot)
+        self._slot_available.notify_all()
 
     def finish(self, request):
         if request.decided:
@@ -770,7 +773,12 @@ class WorkerRdma:
                 return False
         pools = {p.pool_id: p for p in agent.pools}
         with self.gate:
-            if self.stopped.is_set() or self.closed or self._connection is not conn:
+            if (
+                self.stopped.is_set()
+                or self.closed
+                or self._connection is not conn
+                or domain in self._retired_domains
+            ):
                 return False
             for credit in credits:
                 pool = pools.get(credit.pool_id)
@@ -792,7 +800,11 @@ class WorkerRdma:
             self._domain_agents[domain] = agent
             self._agent_domains[agent.agent_name] = domain
             self._credit_agents.update((credit, agent) for credit in credits)
-        return True
+        return agent
+
+    def domain_retired(self, domain):
+        with self.gate:
+            return domain in self._retired_domains
 
     def owns_credit(self, credit):
         return credit in self._credit_agents
@@ -812,20 +824,31 @@ class WorkerRdma:
         self._credit_agents.pop(credit, None)
         return True
 
-    def alloc_write(self, credit, size):
-        if not self._acquire_gate():
+    def stop_slot_waits(self):
+        with self._slot_available:
+            self._wait_slots = False
+            self._slot_available.notify_all()
+
+    def alloc_write(self, credit, size, wait_s=0.0):
+        if not self.gate.acquire(timeout=min(wait_s, _GATE_WAIT_S)):
             return None
         try:
             agent = self._credit_agents.get(credit)
-            reserve = int(self.slot_count * self.config.rdma_load_reserve)
-            if (
-                self.stopped.is_set()
-                or self.closed
-                or agent is None
-                or agent.domain in self._retired_domains
-                or not self._free
-                or len(self._writing) >= self.slot_count - reserve
+            if credit is not None and (
+                agent is None or agent.domain in self._retired_domains
             ):
+                return None
+            reserve = int(self.slot_count * self.config.rdma_load_reserve)
+
+            def room():
+                return self._free and len(self._writing) < self.slot_count - reserve
+
+            if wait_s > 0:
+                self._slot_available.wait_for(
+                    lambda: room() or not self._wait_slots or self.stopped.is_set(),
+                    wait_s,
+                )
+            if self.stopped.is_set() or self.closed or not room():
                 return None
             slot = self._free.popleft()
             buffer = WriteBuffer(
@@ -851,6 +874,7 @@ class WorkerRdma:
             if (
                 self.closed
                 or self._connection is None
+                or buffer.agent is None
                 or binding is not buffer.agent
                 or buffer.agent.domain in self._retired_domains
             ):
@@ -907,6 +931,7 @@ class WorkerRdma:
             buffer.view = RELEASED_VIEW
             self._writing.discard(buffer)
             self._free.append(buffer.slot)
+            self._slot_available.notify_all()
 
     def close(self):
         self.advance(drop_credits=not self.stopped.is_set())

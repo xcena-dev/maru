@@ -26,6 +26,7 @@ from maru_common.node_protocol import (
 from maru_common.remote_protocol import (
     OP_WINDOW_FULL,
     REMOTE_WIRE_VERSION,
+    WRITE_DOMAIN_CLOSED,
     AgentMetadata,
     AgentsRequest,
     CancelRequest,
@@ -47,6 +48,7 @@ from maru_common.remote_protocol import (
 from maru_common.storage_types import (
     MAX_BATCH,
     MEMORY_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     HintAction,
     ItemOutcome,
     ItemResult,
@@ -93,6 +95,7 @@ class RemoteControl:
         )
         self.origin = OpOrigin(peer_origin(run.config.node_id, run.node_epoch))
         self.peers = []
+        self.staged_store = False
         self.hint_actions = []
         self._wait_retry_at = 0.0
         self.connection = None
@@ -149,6 +152,7 @@ class RemoteControl:
             conn.close()
             raise ConnectionError("memory node HELLO incomplete")
         # Full agent metadata includes every registered pool.
+        self.staged_store = STAGED_STORE_CAPABILITY in hello.capabilities
         self.hint_actions = hello.hint_actions
         self.peers = [
             ReadPeer(
@@ -172,6 +176,7 @@ class RemoteControl:
     def lost(self):
         self.run.server.memory_peer = None
         self.peers = []
+        self.staged_store = False
         self.hint_actions = []
         self.notify(Peers([]))
         if not self.stopping.is_set():
@@ -487,7 +492,7 @@ class RemoteWorkerOps(WorkerOps):
                 raise ConnectionError("invalid write grant")
             with self.remote.lock:
                 if self.workers.domains.get(domain.instance) != domain:
-                    return CreditResponse(Status.REJECTED, error="write domain ended")
+                    return CreditResponse(Status.REJECTED, error=WRITE_DOMAIN_CLOSED)
                 locations.extend(got.credits)
                 self._ready_writers.add(domain)
                 self._credits.update(
@@ -504,6 +509,8 @@ class RemoteWorkerOps(WorkerOps):
                     self._reserves.pop(key, None)
             if self.workers.withdraw_unissued(domain):
                 self._fence(domain)
+            if eligible and not (rec.detached or rec.exited):
+                return CreditResponse(Status.REJECTED, error=WRITE_DOMAIN_CLOSED)
             return CreditResponse(
                 Status.REJECTED, error="write grant no longer eligible"
             )

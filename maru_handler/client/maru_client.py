@@ -41,11 +41,12 @@ from maru_common.node_protocol import (
     WriteDoneRequest,
     process_start_time,
 )
-from maru_common.remote_protocol import TransferEnd
+from maru_common.remote_protocol import WRITE_DOMAIN_CLOSED, TransferEnd
 from maru_common.storage_types import (
     HINT_CAPABILITY,
     MAX_BATCH,
     MS_PROTOCOL,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -181,19 +182,20 @@ class CreditUnavailableError(ValueError):
 
 @dataclass(eq=False)
 class CreditHandle:
-    """A credit page with ``size`` bytes in ``buf``.
+    """A mapped credit or worker staging slot with ``size`` bytes in ``buf``.
 
     Create tensors directly from ``buf``. Never call release() on it or
     on a view from another buffer exporter backed by it.
     """
 
     buf: memoryview
-    location: Location
+    location: Location | None
     node_epoch: str
     size: int
     # writing -> submitted -> done; or writing -> freed / dropped
     state: str = "writing"
     remote: object = None
+    grant_deadline: float = 0.0
 
 
 @dataclass(eq=False)
@@ -340,6 +342,7 @@ class MaruClient:
         # The run whose pools an ATTACH is installing, not current yet
         self._attaching_epoch: str | None = None
         self._handles: set[CreditHandle] = set()
+        self._staged = collections.deque()
         self._reads: set[PinnedRead] = set()
         self._staging_id = uuid.uuid4().hex
         self._rdma: WorkerRdma | None = None
@@ -433,7 +436,7 @@ class MaruClient:
                 self._connected = True
             conn.start_notifications()
             server.start()
-            if self._writes:
+            if self._writes and not self._staged_store:
                 self._refill_once()
         except BaseException:
             if server is not None and self._server is not server:
@@ -468,6 +471,8 @@ class MaruClient:
     def stop_credit_waits(self) -> None:
         """End every wait for credit, now and later; allocations go on."""
         self.credits.close()
+        if self._rdma is not None:
+            self._rdma.stop_slot_waits()
 
     def wait_attached(self, timeout_s: float | None = None) -> bool:
         """Wait until the pools are mapped (by default up to
@@ -616,7 +621,11 @@ class MaruClient:
                 )
             ],
             protocol=MS_PROTOCOL,
-            capabilities=[WORKER_RDMA_CAPABILITY, HINT_CAPABILITY],
+            capabilities=[
+                WORKER_RDMA_CAPABILITY,
+                HINT_CAPABILITY,
+                STAGED_STORE_CAPABILITY,
+            ],
             instance=self.config.instance_id,
             staging_id=self._staging_id,
             role=self.role,
@@ -705,7 +714,11 @@ class MaruClient:
                     )
                 if response.budgets is None:
                     raise StorageUnavailableError("the ATTACH reply has no budgets")
-                if first and self._writes:
+                if (
+                    first
+                    and self._writes
+                    and STAGED_STORE_CAPABILITY not in response.capabilities
+                ):
                     b = response.budgets
                     logger.info(
                         "credit: %d pages at hand, up to %d pages a step asks for",
@@ -952,7 +965,7 @@ class MaruClient:
         if server is not None:
             server.close(goodbye=goodbye)
         self.pools.close(
-            keep={h.location.pool_id for h in kept}
+            keep={h.location.pool_id for h in kept if h.location is not None}
             | {r.location.pool_id for r in reading or ()}
         )
 
@@ -1021,6 +1034,13 @@ class MaruClient:
 
     # ----------------------------------------------------------------- writes
 
+    @property
+    def _staged_store(self):
+        return (
+            self.attach_info is not None
+            and STAGED_STORE_CAPABILITY in self.attach_info.capabilities
+        )
+
     def alloc(
         self,
         size: int,
@@ -1033,6 +1053,8 @@ class MaruClient:
         ``retry_later``: a miss is counted as deferred, not as a skip."""
         if self.off is not None:
             self._count("store_skipped_off")
+            if self._staged_store:
+                raise StorageUnavailableError(str(self.off))
             raise CreditUnavailableError(f"Maru is off on this worker: {self.off}")
         self._ensure()
         if self.role == SessionRole.PROBE:
@@ -1045,9 +1067,33 @@ class MaruClient:
             )
         if not self.storage_connected:
             self._count("store_skipped_unavailable")
+            if self._staged_store:
+                raise StorageUnavailableError("remote worker unavailable")
             raise CreditUnavailableError(
                 "the StorageService is unreachable; skipping this store"
             )
+        if self._staged_store:
+            with self._lock:
+                epoch = self.node_epoch
+            remote = self._rdma.alloc_write(None, size, wait_s)
+            if remote is None:
+                self._count(
+                    "store_deferred_no_staging"
+                    if retry_later
+                    else "store_skipped_no_staging"
+                )
+                raise CreditUnavailableError("no remote staging slot")
+            handle = CreditHandle(remote.view, None, epoch, size, remote=remote)
+            with self._lock:
+                if (
+                    self.off is None
+                    and not self._closing.is_set()
+                    and epoch == self.node_epoch
+                ):
+                    self._handles.add(handle)
+                    return handle
+            self._rdma.release_write(remote)
+            raise StorageUnavailableError("remote worker unavailable")
         taken = self.credits.take()
         if taken is None and wait_s > 0:
             self._refill_wake.set()
@@ -1135,7 +1181,9 @@ class MaruClient:
             reuse = handle.node_epoch == self.node_epoch
         if not reuse:
             self._unmap_unused_old_pools()
-        elif not self.credits.put([handle.location], handle.node_epoch):
+        elif handle.location is not None and not self.credits.put(
+            [handle.location], handle.node_epoch
+        ):
             # the run ended meanwhile
             self._return_credits([handle.location])
         if self.off is not None:
@@ -1219,6 +1267,19 @@ class MaruClient:
                     raise ValueError("The allocation was already submitted")
             for handle in handles:
                 handle.state = "submitted"
+            if handles and all(h.location is None for h in handles):
+                if self._closing.is_set() or self.off is not None:
+                    raise StorageUnavailableError("remote worker unavailable")
+                deadline = time.monotonic() + self.config.store_timeout_s
+                for handle in handles:
+                    handle.grant_deadline = deadline
+                chunks = [(i, Future()) for i in range(len(handles))]
+                self._staged.extend(
+                    (key, h, f)
+                    for key, h, (_, f) in zip(keys, handles, chunks, strict=True)
+                )
+                self._refill_wake.set()
+                return chunks
         chunks = []
         for i in range(0, len(keys), MAX_BATCH):
             future: Future = Future()
@@ -1280,7 +1341,9 @@ class MaruClient:
                 elif storage is None or storage.closed:
                     self._finish_handle(handle, "freed")
                     self._count("store_skipped_unavailable")
-                    if not self.credits.put([handle.location], handle.node_epoch):
+                    if not self._staged_store and not self.credits.put(
+                        [handle.location], handle.node_epoch
+                    ):
                         returns.append(handle.location)  # the run ended meanwhile
                 else:
                     live.append(i)
@@ -1340,6 +1403,8 @@ class MaruClient:
                     "WRITE_DONE refused: %s %s", response.status, response.error
                 )
                 self._abort(abortable)
+                if not future.done():
+                    future.set_result(results)
                 return
             rejected = [
                 credit
@@ -1350,18 +1415,6 @@ class MaruClient:
             if rejected:
                 self._abort(rejected)
 
-        reply = self._send_op(NodeMessageType.WRITE_DONE, request, on_result, ops)
-        # The node no longer counts these pages against our credit
-        self._credit_freed.set()
-        self._refill_wake.set()
-
-        def done(f: Future) -> None:
-            try:
-                response = f.result()
-            except Exception:
-                self._count("write_done_unknown")
-                future.set_result(results)
-                return
             if response.status == Status.OK and len(response.items) == len(live):
                 for i, outcome in zip(live, response.items, strict=True):
                     results[i] = ends.get(
@@ -1370,7 +1423,22 @@ class MaruClient:
                         ItemResult.ADDED,
                         ItemResult.DUPLICATE,
                     )
-            future.set_result(results)
+            if not future.done():
+                future.set_result(results)
+
+        reply = self._send_op(NodeMessageType.WRITE_DONE, request, on_result, ops)
+        # The node no longer counts these pages against our credit
+        self._credit_freed.set()
+        self._refill_wake.set()
+
+        def done(f: Future) -> None:
+            try:
+                f.result()
+            except Exception:
+                self._count("write_done_unknown")
+                if not future.done():
+                    future.set_result(results)
+                return
 
         reply.add_done_callback(done)
 
@@ -1465,7 +1533,7 @@ class MaruClient:
 
     def _refill_once(self) -> bool:
         """One CREDIT if below the low mark; whether credit came."""
-        if not self._writes:
+        if not self._writes or self._staged_store:
             return False
         with self._lock:
             storage, ops, server, info = (
@@ -1582,7 +1650,7 @@ class MaruClient:
         """This step stores ``pages`` pages: ask the node now, not at the low
         mark, so the credit is at hand when the stores come. A store may wait
         up to ``credit_wait_s`` in the step for that answer."""
-        if pages <= 0 or not self._writes or self.off is not None:
+        if pages <= 0 or not self._writes or self.off is not None or self._staged_store:
             return
         info = self.attach_info
         if info is None or info.budgets is None:
@@ -1627,13 +1695,143 @@ class MaruClient:
                 return taken
         return None
 
+    def _finish_staged(self, batch):
+        with self._lock:
+            for _, handle, _ in batch:
+                self._finish_handle(handle, "dropped")
+        for _, _, future in batch:
+            future.set_result([False])
+
+    def _place_staged(self):
+        with self._lock:
+            if not self._staged:
+                return
+            batch = [self._staged.popleft()]
+            epoch = batch[0][1].node_epoch
+            while (
+                self._staged
+                and len(batch) < MAX_BATCH
+                and self._staged[0][1].node_epoch == epoch
+            ):
+                batch.append(self._staged.popleft())
+            storage, ops, server = self._storage, self._ops, self._server
+            info = self.attach_info
+            unmapped = self._unmapped_pools
+        try:
+            if (
+                not self._stopped.is_set()
+                and storage
+                and not storage.closed
+                and ops
+                and ops.node_epoch == epoch
+                and server
+                and server.session
+            ):
+                self._grant_staged(batch, storage, ops, server.session, info, unmapped)
+        finally:
+            self._finish_staged(batch)
+            with self._lock:
+                if self._staged:
+                    self._refill_wake.set()
+
+    def _grant_staged(self, batch, storage, ops, session, info, unmapped):
+        now = time.monotonic()
+        expired = [item for item in batch if item[1].grant_deadline <= now]
+        if expired:
+            self._count("store_skipped_grant_timeout", len(expired))
+            self._finish_staged(expired)
+            batch[:] = [item for item in batch if item[1].grant_deadline > now]
+            if not batch:
+                return
+        request = ops.origin.stamp(
+            CreditRequest(
+                PLACEHOLDER_OP, session, len(batch) * info.page_size, unmapped
+            )
+        )
+        granted = Future()
+        self._send_op(
+            NodeMessageType.CREDIT,
+            request,
+            lambda response, conn: granted.set_result((response, conn)),
+            ops,
+        )
+        while not self._closing.is_set() and not storage.closed and ops is self._ops:
+            try:
+                response, conn = granted.result(REFILL_IDLE_S)
+                break
+            except FutureTimeout:
+                continue
+        else:
+            return
+        if (
+            self._stopped.is_set()
+            or storage is not self._storage
+            or conn is not storage
+        ):
+            return
+        credits = response.credits
+        if response.status == Status.REJECTED and response.error == WRITE_DOMAIN_CLOSED:
+            self._retry_staged(batch, wait=True)
+            return
+        if response.status != Status.OK or (not credits and not response.space_limited):
+            self._count("store_skipped_grant_refused", len(batch))
+            return
+        if credits:
+            agent = response.write_agent
+            valid = (
+                len(credits) <= len(batch)
+                and len(set(credits)) == len(credits)
+                and agent is not None
+                and all(
+                    c.pool_id not in unmapped and c.length >= h.size
+                    for c, (_, h, _) in zip(credits, batch)
+                )
+            )
+            bound = valid and self._rdma.bind_credits(
+                credits, agent, info.node_id, ops.node_epoch, conn
+            )
+            if not bound:
+                self._count("credit_bad_domain")
+                self._return_credits(credits)
+                if valid and self._rdma.domain_retired(agent.domain):
+                    self._retry_staged(batch, wait=True)
+                return
+            keys, handles, futures = zip(*batch[: len(credits)], strict=True)
+            for credit, handle in zip(credits, handles, strict=True):
+                handle.location = handle.remote.location = credit
+                handle.remote.agent = bound
+            written = Future()
+
+            def complete(f):
+                for future, result in zip(futures, f.result(), strict=True):
+                    future.set_result([result])
+
+            written.add_done_callback(complete)
+            self._send_write_done(keys, handles, written)
+            del batch[: len(credits)]
+        elif batch:
+            self._count("store_grant_space_limited")
+        self._retry_staged(batch, wait=not credits)
+
+    def _retry_staged(self, batch, *, wait):
+        if batch and wait:
+            remaining = min(h.grant_deadline for _, h, _ in batch) - time.monotonic()
+            self._closing.wait(min(REFILL_EMPTY_S, max(0.0, remaining)))
+        if batch and not self._closing.is_set():
+            with self._lock:
+                self._staged.extendleft(reversed(batch))
+            batch.clear()
+
     def _refill_loop(self) -> None:
         while not self._closing.is_set():
             self._refill_wake.wait(REFILL_IDLE_S)
             self._refill_wake.clear()
             if self._closing.is_set() or self.off is not None:
-                return
+                break
             try:
+                if self._staged_store or self._staged:
+                    self._place_staged()
+                    continue
                 # A CREDIT sent after a WRITE_DONE sees the credit it freed
                 self._credit_freed.clear()
                 got = self._refill_once()
@@ -1644,6 +1842,10 @@ class MaruClient:
                     self._refill_wake.set()
             except Exception:
                 logger.exception("credit refill failed")
+        with self._lock:
+            remaining = list(self._staged)
+            self._staged.clear()
+        self._finish_staged(remaining)
 
     def _return_credits(self, credits: list[Location]) -> None:
         if self._stopped.is_set():
@@ -2275,9 +2477,9 @@ class MaruClient:
                 if (m := self.pools.get(pool_id)) is not None
                 and m.node_epoch not in current
             ]
-            busy = {h.location.pool_id for h in self._handles} | {
-                r.location.pool_id for r in self._reads
-            }
+            busy = {
+                h.location.pool_id for h in self._handles if h.location is not None
+            } | {r.location.pool_id for r in self._reads}
         for m in old:
             pool_id = m.info.pool_id
             if pool_id not in busy and self.pools.remove(
@@ -2370,7 +2572,10 @@ class MaruClient:
                 lambda: (
                     cancelled()
                     or (
-                        not any(h.location.pool_id == pool_id for h in self._handles)
+                        not any(
+                            h.location and h.location.pool_id == pool_id
+                            for h in self._handles
+                        )
                         and not any(r.location.pool_id == pool_id for r in self._reads)
                     )
                 )

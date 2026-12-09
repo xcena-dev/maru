@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from maru_common.storage_types import (
     HINT_CAPABILITY,
     REMOTE_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     CloseMode,
     PoolDescriptor,
@@ -87,6 +88,8 @@ class GpuNode:
         """Workers attach from now: they map the L1 pools."""
         assert self.local is not None and run.store is not None
         self.local.manager = run.store
+        if self.remote and run.store.remote.staged_store:
+            self.local.capabilities |= {STAGED_STORE_CAPABILITY}
         from .orphans import OrphanWatch
 
         self.orphans = OrphanWatch(run.store, run.server.host_boot_id)
