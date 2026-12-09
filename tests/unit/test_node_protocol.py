@@ -155,6 +155,7 @@ def test_hints_on_the_wire():
         "read_hint",
         "read_hint_end",
         "read_promote",
+        "read_batch_hint",
         "write_hint",
         "write_wait",
     ]

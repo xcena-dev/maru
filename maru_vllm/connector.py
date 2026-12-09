@@ -1699,6 +1699,8 @@ def _create_node_handler(
         read_promotes=not metadata_only
         and bool(extra_config.get("maru_read_hints", False))
         and bool(_get_knob(extra_config, "maru_async_load")),
+        read_batch_hints=not metadata_only
+        and bool(extra_config.get("maru_read_batch_hints", False)),
     )
     handler = MaruHandler(cfg)
     handler.connect(wait=False)

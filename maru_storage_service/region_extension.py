@@ -16,7 +16,15 @@ from typing import Any, Protocol, runtime_checkable
 
 REGION_EXTENSION_GROUP = "maru.region_extensions"
 DEFAULT_HINT_ACTIONS = ("read_hint", "read_hint_end")
-HINT_ACTIONS = (*DEFAULT_HINT_ACTIONS, "read_promote", "write_hint", "write_wait")
+#: The actions a worker or scheduler sends through HINT
+READ_HINT_ACTIONS = (*DEFAULT_HINT_ACTIONS, "read_promote", "read_batch_hint")
+HINT_ACTIONS = (*READ_HINT_ACTIONS, "write_hint", "write_wait")
+#: The memory node's own hint: after a WRITE_DONE, one per write hint whose
+#: pages it reports, under that write hint's request, with no ranges. The
+#: WRITEs to those pages are over, committed or not. Memory whose cache the
+#: writes displaced can bring back what readers still need. A write hint
+#: whose pages come back in several WRITE_DONEs gets an end after each.
+WRITE_HINT_END = "write_hint_end"
 
 
 class RegionExtensionError(RuntimeError):
@@ -51,6 +59,7 @@ class RegionExtension(Protocol):
 class OptionalRegionHooks(Protocol):
     """Hooks called only when the extension defines them."""
 
+    #: Actions of HINT_ACTIONS, and WRITE_HINT_END, the extension takes
     hint_actions: tuple[str, ...]
 
     def memory_generation(self) -> str:

@@ -364,6 +364,7 @@ class TcpRemoteServer(RemoteServer):
         hint_actions: list[str] | None = None,
         extension_hint: Callable | None = None,
         extension_reserve_hint: Callable | None = None,
+        extension_write_end: Callable | None = None,
         connection_closed: Callable[[int], None] | None = None,
     ):
         if not key:
@@ -381,6 +382,7 @@ class TcpRemoteServer(RemoteServer):
         self.hint_actions = hint_actions or []
         self.extension_hint = extension_hint
         self.extension_reserve_hint = extension_reserve_hint
+        self.extension_write_end = extension_write_end
         self.connection_closed = connection_closed
         self.agent_metadata = agent_metadata
         self._cv = threading.Condition(threading.RLock())
@@ -674,6 +676,9 @@ class TcpRemoteServer(RemoteServer):
             else:
                 response = response_cls(status=Status.REJECTED, error="stale op")
             conn.post_response(header, response)
+            if code == RemoteMessageType.WRITE_DONE:
+                # Never committed, but its WRITEs are over
+                self._write_end(conn, [item.location for item in req.items])
             return
         if verdict in (Verdict.CONFLICT, Verdict.BUSY):
             conn.post_response(
@@ -740,7 +745,41 @@ class TcpRemoteServer(RemoteServer):
                     send_hint(response.credits, advice)
                 finish(response)
 
+        if (
+            code in (RemoteMessageType.WRITE_DONE, RemoteMessageType.CANCEL)
+            and self.extension_write_end is not None
+        ):
+            answered = done
+            ended = threading.Event()
+            if code == RemoteMessageType.WRITE_DONE:
+                locations, reserve = [item.location for item in req.items], None
+            else:
+                locations = list(req.locations)
+                reserve = (
+                    (req.op.origin, req.reserve_seq)
+                    if req.reserve_seq is not None
+                    else None
+                )
+
+            def done(response):
+                answered(response)
+                if ended.is_set():
+                    return
+                ended.set()
+                # The WRITEs are over (or never come) whatever the answer
+                self._write_end(conn, locations, reserve)
+
         return method, (origin, req, done), response_cls, done
+
+    def _write_end(self, conn: _Connection, locations, reserve=None) -> None:
+        if self.extension_write_end is None:
+            return
+        try:
+            self.extension_write_end(
+                conn.extension_id, locations, conn.closed.is_set, reserve
+            )
+        except Exception:
+            logger.exception("extension write hint end failed")
 
     def _completion(self, origin: str, entry: LedgerEntry) -> Callable[[Any], None]:
         lock = threading.Lock()

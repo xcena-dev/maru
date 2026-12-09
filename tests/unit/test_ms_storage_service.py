@@ -1140,6 +1140,71 @@ def test_unknown_commit_results_end_the_run(fake, raw, wrong_count):
     assert node.pools.bytes_in(PageState.PENDING) == PAGE
 
 
+def test_partial_commit_replay_keeps_published_bytes(sockdir, monkeypatch):
+    import mmap
+    from contextlib import ExitStack, closing, suppress
+
+    from tests.unit.ms_fakes import FakeNode, FakeWorker, Wire
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        metadata = stack.enter_context(closing(MetadataServer()))
+        service = metadata.server.ms_service
+        config = node_config(metadata.address, f"{sockdir}/node.sock", pages=8)
+        wire = Wire(service)
+        reader = FakeWorker(wire, FakeNode(wire, config.node_id))
+        commit = service.commit
+        commit_item = service.catalog.commit
+        observations = []
+
+        def fail_after_publish(item):
+            result = commit_item(item)
+            if item.key == Key(NS, "old"):
+                raise MemoryError("after Catalog publication")
+            return result
+
+        def resend_before_delivery(request, payload):
+            with monkeypatch.context() as patch:
+                patch.setattr(service.catalog, "commit", fail_after_publish)
+                first = commit(request, payload)
+            replay = wire.call(MessageType.COMMIT, request)
+            (hit,) = reader.lookup(Key(NS, "old")).items
+            observations.append((first, replay, hit))
+            return replay
+
+        monkeypatch.setattr(service, "commit", resend_before_delivery)
+        node = start_node(config)
+        stack.callback(node.stop)
+        writer = stack.enter_context(closing(RawWorker(config.socket)))
+        writer.attach()
+        assert reader.open(node_epoch=node.node_epoch).status == Status.OK
+        data = stack.enter_context(mmap.mmap(writer.fds[0], 0))
+        credits = writer.credit(3 * PAGE).credits
+        old = credits[1]
+        data[old.offset : old.offset + 3] = b"old"
+        with suppress(StorageUnavailableError):
+            writer.write_done(credits, ["first", "old", "last"], size=3)
+
+        # Exercise every writable offset, including a mistakenly freed page.
+        for _ in range(config.top.size // PAGE):
+            offered = node.pools.credit("another-writer", PAGE)
+            if not offered:
+                break
+            (credit,) = offered
+            data[credit.offset : credit.offset + 3] = b"new"
+            node.pools.credit_return("another-writer", credit)
+
+        first, replay, hit = observations[0]
+        assert hit.result is ItemResult.HIT and hit.pin_id
+        loc = hit.location
+        assert data[loc.offset : loc.offset + loc.length] == b"old"
+        assert first.status is Status.UNKNOWN and not first.items
+        assert replay == first
+        assert node.wait_finished(10) and node.new_run
+        assert node.pools.bytes_in(PageState.PENDING) == 3 * PAGE
+        assert node.pools.credit("another-writer", PAGE) == []
+
+
 def test_a_bad_retire_reply_ends_the_run(fake, raw):
     node, worker = raw
     worker.write_done(worker.credit(PAGE).credits, ["k"])

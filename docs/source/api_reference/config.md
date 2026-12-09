@@ -72,6 +72,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across async loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
+| `maru_read_batch_hints` | `false` | Workers hint each READ batch (`read_batch_hint`) to remote extensions that take it |
 
 `kv_load_failure_policy` must be `recompute`. Remote stores reject `maru_use_layerwise` and `maru_overlap_load_with_compute`. Synchronous loads require TP=1, one KV group and async scheduling off. See {doc}`../integration/vllm` for transfer modes and model restrictions.
 
@@ -118,7 +119,7 @@ config = MaruConfig(
 | `store_timeout_s` | `10` | Python store publication wait on node stores |
 | `credit_wait_s` | `0` | Node store credit wait budget |
 | `node_connect_timeout_s` | `30` | Initial node connection wait |
-| `read_hints`, `read_promotes` | `False` | Advisory hints; see {doc}`plugins` and {doc}`../design_doc/read_hints` |
+| `read_hints`, `read_promotes`, `read_batch_hints` | `False` | Advisory hints; see {doc}`plugins` and {doc}`../design_doc/read_hints` |
 
 `MARU_EAGER_MAP` and `MARU_STAT` override eager mapping and handler statistics respectively. Boolean environment values accept `1/0`, `true/false`, `yes/no` and `on/off`.
 

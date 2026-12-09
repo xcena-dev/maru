@@ -17,6 +17,7 @@ import pytest
 from maru_common.config import MaruConfig
 from maru_common.protocol import MessageType, WorkerOpenResponse
 from maru_common.storage_types import (
+    NODE_OPEN_PROTOCOL,
     CloseMode,
     ExitCause,
     ItemOutcome,
@@ -180,7 +181,7 @@ def test_old_server_is_refused_before_node_open(fake, nodes):
     fake.rewrite_responses(
         MessageType.HANDSHAKE, lambda r: dataclasses.replace(r, capabilities=[])
     )
-    with pytest.raises(NodeOpenError, match="does not support ms2"):
+    with pytest.raises(NodeOpenError, match=f"does not support {NODE_OPEN_PROTOCOL}"):
         nodes()
     assert not fake.requests(MessageType.NODE_OPEN) and not fake.nodes
 
