@@ -135,12 +135,17 @@ class TestUnixAddress:
                     waiting.close()
                     break
                 queued.append(waiting)
-            accepter = threading.Timer(0.3, lambda: rm.accept()[0].close())
+            freed_at = []
+
+            def free_one():
+                freed_at.append(time.monotonic())
+                rm.accept()[0].close()
+
+            accepter = threading.Timer(0.3, free_one)
             accepter.start()
             try:
-                started = time.monotonic()
                 assert RealShmClient(address=f"unix:{path}").is_running()
-                assert time.monotonic() - started >= 0.2
+                assert freed_at, "connected before the queue had room"
             finally:
                 accepter.join()
                 for waiting in queued:
