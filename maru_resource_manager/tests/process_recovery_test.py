@@ -93,6 +93,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         hold_grace=None,
         socket_group=None,
         socket_name=None,
+        socket_argument=None,
         deny_socket_probe=False,
         umask=-1,
         expect_tcp_bind=False,
@@ -120,6 +121,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_SOCKET_NAME", None)
         if socket_name is not None:
             env["MARU_TEST_SOCKET_NAME"] = socket_name
+        env.pop("MARU_TEST_SOCKET_ARGUMENT", None)
+        if socket_argument is not None:
+            env["MARU_TEST_SOCKET_ARGUMENT"] = socket_argument
         env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
         if deny_socket_probe:
             env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
@@ -1149,6 +1153,13 @@ class ProcessRecoveryTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660, group)
             self.assertEqual(sock.st_gid, gid, group)
             self.stop()
+
+    def test_unix_socket_needs_an_absolute_path(self):
+        for argument in ("rm.sock", "./rm.sock", "state/rm.sock", ""):
+            with self.subTest(argument=argument):
+                self.start(socket_argument=argument, expected_failure=True)
+                self.assertIn("--socket needs an absolute path", self.log.read_text())
+                self.assertFalse((self.state / "rm.conf").exists())
 
     def test_unix_socket_rejects_line_breaks_before_writing_config(self):
         for separator in ("\r", "\n"):

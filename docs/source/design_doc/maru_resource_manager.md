@@ -196,10 +196,10 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--num-workers`, `-w` | `32` | Worker thread pool size |
 | `--grace-period`, `-g` | `30` | Seconds to wait before reaping a disconnected remote client's allocations |
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
-| `--socket` | Off | Enable the client Unix socket at this path. Mode 0600 by default. |
+| `--socket` | Off | Enable the client Unix socket at this absolute path. Mode 0600 by default. |
 | `--socket-group` | (none) | Set the enabled client socket's group (name or gid) and mode 0660. With the socket off, the RM logs a warning. |
 
-TCP and the admin socket start by default. Startup requires the client Unix socket when you set `--socket PATH`. Socket paths cannot contain line breaks.
+TCP and the admin socket start by default. Startup requires the client Unix socket when you set `--socket PATH`. The `--socket` path must be absolute. Socket paths cannot contain line breaks.
 
 Use an existing client socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on that directory and keeps a private `.maru-socket-locks` directory there. The state directory holds `admin.sock` and needs read permission for recovery.
 

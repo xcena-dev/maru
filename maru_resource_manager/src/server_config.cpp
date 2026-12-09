@@ -107,7 +107,7 @@ void printUsage(const char *prog) {
         "                            alloc or renew from its current run (default: 900)\n"
         "  -G, --hold-grace SEC      Drop a process's hold SEC seconds after that process is\n"
         "                            seen gone on this host (default: 5)\n"
-        "      --socket PATH         Enable the client Unix socket at PATH (mode 0600)\n"
+        "      --socket PATH         Enable the client Unix socket at absolute PATH (mode 0600)\n"
         "                            The socket is off by default.\n"
         "      --socket-group GROUP  Make the enabled socket mode 0660 and owned by GROUP (name or gid)\n"
         "  -h, --help                Show this help\n",
@@ -242,8 +242,8 @@ ServerConfig parseArgs(int argc, char **argv) {
             break;
         }
         case kOptSocket:
-            if (optarg[0] == '\0') {
-                std::fprintf(stderr, "--socket needs a path\n");
+            if (optarg[0] != '/') {
+                std::fprintf(stderr, "--socket needs an absolute path: %s\n", optarg);
                 std::exit(1);
             }
             cfg.socketPath = optarg;
