@@ -896,8 +896,7 @@ def _tensor_parallel_defaults(extra: dict[str, Any], tp_size: int) -> dict[str, 
 def _run_settings(config: Any) -> dict[str, Any]:
     """The dtypes vLLM runs the weights and the KV cache in, and the method it
     quantizes the weights with: what makes the same weights compute other KV
-    for the same tokens. Every process of an engine has them before the model
-    loads."""
+    for the same tokens."""
     model = config.model_config
     settings = {
         "dtype": str(getattr(model, "dtype", None)),

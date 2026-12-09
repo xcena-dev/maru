@@ -166,13 +166,44 @@ def test_maru_cache_namespace_names_the_weights_wherever_they_are_kept():
     )
 
 
-def test_weights_from_a_local_path_need_maru_cache_namespace(tmp_path):
-    """Other weights can be written to the same path under the same config;
-    only the deployer can name them."""
-    config = _engine(model=str(tmp_path), revision=None)
-    with pytest.raises(ValueError, match="maru_cache_namespace"):
+def _set_rope_theta(config, theta):
+    config.rope_theta = theta
+    return config
+
+
+@pytest.mark.parametrize(
+    "change, refusal",
+    [
+        (
+            lambda path: {"model": path, "revision": None},
+            "weights loaded from a local path",
+        ),
+        (
+            lambda path: {
+                "hf_overrides": functools.partial(_set_rope_theta, theta=1e6)
+            },
+            "callable hf_overrides",
+        ),
+        (
+            lambda path: {"hf_config_path": path},
+            "model config loaded from a local path",
+        ),
+        (
+            lambda path: {"speculative": _draft(model=path)},
+            "draft model loaded from a local path",
+        ),
+    ],
+    ids=["weights", "callable-hf-overrides", "config-path", "draft-model"],
+)
+def test_inputs_no_setting_names_need_maru_cache_namespace(tmp_path, change, refusal):
+    """Other files can be written to a local path under the same settings, and
+    a function is named only by its name, so partials of one function that
+    change the config differently would share KV: only the deployer can name
+    these inputs."""
+    config = _engine(**change(str(tmp_path)))
+    with pytest.raises(ValueError, match=refusal):
         _cxl_engine_config({}, config)
-    named = {"maru_cache_namespace": "llama-step-2000"}
+    named = {"maru_cache_namespace": "llama@v2"}
     assert _cxl_engine_config(named, config)["maru_cache_namespace"]
 
 
@@ -360,36 +391,11 @@ def test_workers_store_under_the_key_suffix_their_scheduler_sends():
     _assert_prefix_lookup(scheduler._scheduler, tokens, stored, 2)
 
 
-def test_dummy_weights_get_a_namespace_of_their_own():
-    """vLLM fills dummy weights at random: an engine that loads the checkpoint
-    must not read their KV. Other load formats load the same weights."""
-    base = _namespace(_engine())
-    assert _namespace(_engine(load_format="dummy")) != base
-    assert _namespace(_engine(load_format="safetensors")) == base
-
-
-def _set_rope_theta(config, theta):
-    config.rope_theta = theta
-    return config
-
-
-def test_a_callable_hf_overrides_needs_maru_cache_namespace():
-    """A function is named only by its name: partials of one function that
-    change the config differently would share KV."""
-    config = _engine(hf_overrides=functools.partial(_set_rope_theta, theta=1e6))
-    with pytest.raises(ValueError, match="callable hf_overrides"):
-        _cxl_engine_config({}, config)
-    named = {"maru_cache_namespace": "llama@abc-rope-1e6"}
-    assert _cxl_engine_config(named, config)["maru_cache_namespace"]
-
-
-def test_a_model_config_from_a_local_path_needs_maru_cache_namespace(tmp_path):
-    """Its config can be rewritten at the same path, as weights can."""
-    config = _engine(hf_config_path=str(tmp_path))
-    with pytest.raises(ValueError, match="model config loaded from a local path"):
-        _cxl_engine_config({}, config)
-    named = {"maru_cache_namespace": "llama-long@v2"}
-    assert _cxl_engine_config(named, config)["maru_cache_namespace"]
+def test_load_formats_that_load_the_checkpoint_keep_the_namespace():
+    """vLLM fills dummy weights at random, so they get a namespace of their
+    own (the dummy-weights case above); other load formats load the same
+    weights."""
+    assert _namespace(_engine(load_format="safetensors")) == _namespace(_engine())
 
 
 @pytest.mark.parametrize(
@@ -408,11 +414,8 @@ def test_engines_with_other_draft_models_get_other_namespaces(change):
     assert _namespace(_engine(speculative=_draft(**change))) != base
 
 
-def test_a_draft_model_from_a_local_path_needs_maru_cache_namespace(tmp_path):
-    config = _engine(speculative=_draft(model=str(tmp_path)))
-    with pytest.raises(ValueError, match="draft model loaded from a local path"):
-        _cxl_engine_config({}, config)
-    # A draft that is the target model (MTP) is named with the weights, once
+def test_a_draft_that_is_the_target_model_is_named_once(tmp_path):
+    """A draft that is the target model (MTP) is named with the weights."""
     config = _engine(model=str(tmp_path), speculative=_draft(model=str(tmp_path)))
     with pytest.raises(ValueError) as refused:
         _cxl_engine_config({}, config)
