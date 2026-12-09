@@ -8,6 +8,7 @@
 #include <csignal>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <string>
 #include <thread>
@@ -105,7 +106,14 @@ int maru::runResourceManager(int argc, char **argv, const std::string &pluginRoo
                 maru::logf(maru::LogLevel::Error, "default socket path must not contain line breaks");
                 return 1;
             }
-            cfg.socketPath = cfg.stateDir + "/rm.sock";
+            std::error_code error;
+            const std::filesystem::path stateDir = std::filesystem::absolute(cfg.stateDir, error);
+            if (error) {
+                maru::logf(maru::LogLevel::Error, "cannot make the default socket path absolute: %s",
+                           error.message().c_str());
+                return 1;
+            }
+            cfg.socketPath = (stateDir / "rm.sock").string();
         }
         raiseOpenFileLimit(cfg.maxClients, chunkSource->maxChunks());
     }

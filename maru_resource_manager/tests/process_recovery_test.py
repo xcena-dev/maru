@@ -101,6 +101,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         socket_group=None,
         socket_name=None,
         socket_argument=None,
+        relative_state_dir=False,
         deny_socket_probe=False,
         umask=-1,
         expect_tcp_bind=False,
@@ -134,6 +135,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_SOCKET_ARGUMENT", None)
         if socket_argument is not None:
             env["MARU_TEST_SOCKET_ARGUMENT"] = socket_argument
+        env.pop("MARU_TEST_RELATIVE_STATE_DIR", None)
+        if relative_state_dir:
+            env["MARU_TEST_RELATIVE_STATE_DIR"] = "1"
         env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
         if deny_socket_probe:
             env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
@@ -1029,6 +1033,14 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertNotIn("socket=", (self.state / "rm.conf").read_text())
         self.check_stats()
         self.assertNotIn("allocator_plugin=", self.ctl("status")[1])
+        self.stop()
+
+    def test_allocator_plugin_default_socket_path_is_absolute(self):
+        self.install_test_plugin()
+        self.start(relative_state_dir=True)
+        path = Path(os.path.realpath(self.state)) / "rm.sock"
+        self.assertTrue(path.is_socket())
+        self.assertIn(f"socket={path}\n", (self.state / "rm.conf").read_text())
         self.stop()
 
     def test_allocator_plugin_rejects_line_breaks_in_default_socket_path(self):

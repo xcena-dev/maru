@@ -60,8 +60,13 @@ extern "C" int __wrap_main(int, char **) {
         }
     }
     // Do not accept caller-supplied state directories or listening addresses.
+    std::string stateDir = fakeRoot + "/state";
+    if (std::getenv("MARU_TEST_RELATIVE_STATE_DIR")) {
+        if (::chdir(fakeRoot.c_str()) != 0) return 2;
+        stateDir = "state";
+    }
     std::vector<std::string> args{
-        "maru_rm_process_test_daemon", "--state-dir", fakeRoot + "/state",
+        "maru_rm_process_test_daemon", "--state-dir", stateDir,
         "--host", "127.0.0.1", "--port", "1", "--num-workers", "2",
         "--grace-period", grace};
     if (const char *lease = std::getenv("MARU_TEST_NODE_LEASE")) {
