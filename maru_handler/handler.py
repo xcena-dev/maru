@@ -25,7 +25,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import cast
 
-from maru_common import MaruConfig
+from maru_common import BatchLookupKVResponse, LookupResult, MaruConfig
 from maru_shm import MaruHandle
 from maru_shm.client import is_unix_rm_address
 
@@ -1147,7 +1147,12 @@ class MaruHandler:
         # Plugins observe the mapped batch (e.g. issue prefetch/pin hints).
         # Guarded so the empty-plugin common case stays free on the hot path.
         if self._plugins:
-            self._dispatch_plugins("on_batch_retrieve", self, keys, batch_resp)
+            self._dispatch_plugins(
+                "on_batch_retrieve",
+                self,
+                keys,
+                self._entries_handed_out(batch_resp, results),
+            )
 
         total_bytes = sum(
             entry.kv_length
@@ -1161,6 +1166,32 @@ class MaruHandler:
             result="hit" if hits == len(keys) else ("partial" if hits > 0 else "miss"),
         )
         return results
+
+    @staticmethod
+    def _entries_handed_out(
+        batch_resp: BatchLookupKVResponse, results: list[MemoryInfo | None]
+    ) -> BatchLookupKVResponse:
+        """``batch_resp`` as plugins may see it: a found entry that
+        ``batch_retrieve`` gave no view for (its region is not mapped, or its
+        range is outside the region) is turned into a not-found entry.
+
+        Plugins compute device ranges from ``kv_offset`` and ``kv_length``,
+        which MaruServer supplies. This keeps a range the core refused away
+        from them. The response itself is returned when no entry was refused.
+        """
+        # results holds one item per entry (see batch_retrieve).
+        refused = [
+            entry.found and result is None
+            for entry, result in zip(batch_resp.entries, results, strict=True)
+        ]
+        if not any(refused):
+            return batch_resp
+        return BatchLookupKVResponse(
+            entries=[
+                LookupResult(found=False) if no_view else entry
+                for entry, no_view in zip(batch_resp.entries, refused, strict=True)
+            ]
+        )
 
     def batch_store(
         self,
@@ -1516,10 +1547,21 @@ class MaruHandler:
             return []
         resp = self._rpc.batch_lookup_kv(keys)
         ranges: list[dict] = []
-        for entry in resp.entries:
+        for key, entry in zip(keys, resp.entries, strict=False):
             if not entry.found or entry.handle is None:
                 break  # the load reads the leading hits only
             handle = entry.handle
+            if not self._range_in_region(handle, entry.kv_offset, entry.kv_length):
+                # batch_retrieve gives the load no view of this key either.
+                logger.warning(
+                    "read hint: key=%s names offset=%d length=%d outside "
+                    "region %d; hinting the keys before it only",
+                    key,
+                    entry.kv_offset,
+                    entry.kv_length,
+                    handle.region_id,
+                )
+                break
             ranges.append(
                 {
                     "handle": {
@@ -1532,6 +1574,18 @@ class MaruHandler:
                 }
             )
         return [(_LOCAL_HINTS, ranges)] if ranges else []
+
+    def _range_in_region(self, handle: MaruHandle, offset: int, length: int) -> bool:
+        """Whether ``length`` bytes at ``offset`` lie inside the region of
+        ``handle``: inside the length the handle names and, when this handler
+        maps the region, inside its mapping (the check ``get_buffer_view``
+        makes; a metadata-only handler maps no region)."""
+        size = handle.length
+        if self._mapper is not None:
+            region = self._mapper.get_region(handle.region_id)
+            if region is not None:
+                size = min(size, region.size)
+        return offset >= 0 and length >= 0 and offset + length <= size
 
     def _local_hint_send(self, _target: str, message: dict) -> bool:
         """Give one hint message to the plugins that take its action (cxl

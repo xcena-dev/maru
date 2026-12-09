@@ -6,10 +6,11 @@ Such a load copies each chunk slab to the GPU and injects it layer by layer.
 ``_CopyAhead`` runs the copies on a side stream into a small ring of device
 slabs, so that the next chunk's copy overlaps this chunk's injects. These tests
 check which slabs take it, that a slab in the ring is never overwritten before
-its reader has run, and that loads through it restore every layer, inline and
-deferred.
+its reader has run, and that loads through it restore every layer, sync and
+async.
 """
 
+import logging
 import threading
 import time
 from types import SimpleNamespace
@@ -26,7 +27,7 @@ from maru_vllm.connector import _chunk_keys, _CopyAhead
 from tests.unit.test_vllm_logical_page import logical_pages
 from tests.unit.vllm_connector_helpers import (
     attach_capturing_handler,
-    deferred_metadata,
+    load_metadata,
     make_flash_attn_metadata,
     make_worker,
     store_metadata,
@@ -58,7 +59,7 @@ class TestWhichSlabs:
         off = make_worker(4, 8, {"maru_load_copy_ahead": 0})
         assert off._copy_ahead_for(cuda, slab, None) is None
 
-    def test_a_failed_inject_still_waits_for_its_copy(self, monkeypatch):
+    def test_a_failed_inject_still_waits_for_its_copy(self, monkeypatch, caplog):
         """Without a load stream nothing else waits for the side stream, and
         the caller releases the host slabs once the load returns, those of
         a request whose inject raised (a layout refusal) too."""
@@ -101,6 +102,7 @@ class TestWhichSlabs:
         info = MemoryInfo(
             view=memoryview(slab.numpy()).cast("B"), region_id=0, page_index=0
         )
+        caplog.set_level(logging.INFO, logger="maru_vllm.connector")
         failed = worker._load_packed(
             layers,
             [(request, 1, torch.arange(8), [info])],
@@ -108,6 +110,8 @@ class TestWhichSlabs:
         )
         events.append("return")
         assert failed == {"r1"}
+        assert "Maru load failed for req r1" in caplog.text
+        assert "packed-loaded" not in caplog.text
         assert events == ["stage", "inject", "done", "synchronize", "return"]
 
 
@@ -252,10 +256,10 @@ class TestLoadRoundtrip:
             writer.save_kv_layer(name, cache, attn_metadata, metadata)
         return src, stored, token_ids
 
-    @pytest.mark.parametrize("deferred", [False, True], ids=["inline", "deferred"])
+    @pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
     @pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "pageable"])
     @pytest.mark.parametrize("depth", [0, 1, 2])
-    def test_load_restores_every_layer(self, depth, pinned, deferred):
+    def test_load_restores_every_layer(self, depth, pinned, is_async):
         src, stored, token_ids = self._stored()
         # Host slabs as a pool hands them out: page-locked or not
         host = {
@@ -289,15 +293,15 @@ class TestLoadRoundtrip:
         )
         reader.start_load_kv(
             forward_context,
-            deferred_metadata(
+            load_metadata(
                 token_ids=token_ids,
                 block_ids=list(range(self.NUM_BLOCKS)),
                 num_matched_chunks=len(_chunk_keys(token_ids, self.CHUNK)),
-                deferred_load=deferred,
+                async_load=is_async,
             ),
         )
-        if deferred:
-            # On CUDA a deferred load runs on the background loader thread.
+        if is_async:
+            # On CUDA an async load runs on the background loader thread.
             deadline = time.monotonic() + 30.0
             finished = None
             while finished is None and time.monotonic() < deadline:

@@ -134,6 +134,57 @@ def new_run(node: Node, old: StorageService | None) -> StorageService:
 # =============================================================================
 
 
+def test_initial_open_retries_with_the_same_observed_epochs(fake, nodes):
+    fake.drop_responses(MessageType.NODE_OPEN)
+    node = nodes()
+    opens = fake.requests(MessageType.NODE_OPEN)
+    assert len(opens) == 2 and opens[0] == opens[1]
+    assert not opens[0].renew and opens[0].expected_node_epoch == ""
+    assert opens[0].expected_server_epoch == node.server.server_epoch
+    assert len(fake.requests(MessageType.HANDSHAKE)) == 1
+    assert node.server.epoch_seq == 1
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_server_restart_during_initial_open(fake, nodes, monkeypatch, claimed):
+    from maru_storage_service.ports import NodeOpenError
+    from maru_storage_service.server_client import ServerClient
+
+    observe = ServerClient.observe_run
+    observations = []
+
+    def across_restart(client):
+        hello = observe(client)
+        observations.append(hello.server_epoch)
+        if len(observations) == 1:
+            fake.restart()
+        elif claimed:
+            hello = dataclasses.replace(hello, node_epoch="a-newer-run")
+        return hello
+
+    monkeypatch.setattr(ServerClient, "observe_run", across_restart)
+    if claimed:
+        with pytest.raises(NodeOpenError, match="refused NODE_OPEN"):
+            nodes()
+        assert not fake.nodes
+    else:
+        node = nodes()
+        assert node.server.server_epoch == fake.server_epoch
+        assert fake.nodes[node.config.node_id].node_epoch == node.node_epoch
+    assert len(observations) == 2 and observations[0] != observations[1]
+
+
+def test_old_server_is_refused_before_node_open(fake, nodes):
+    from maru_storage_service.ports import NodeOpenError
+
+    fake.rewrite_responses(
+        MessageType.HANDSHAKE, lambda r: dataclasses.replace(r, capabilities=[])
+    )
+    with pytest.raises(NodeOpenError, match="does not support ms2"):
+        nodes()
+    assert not fake.requests(MessageType.NODE_OPEN) and not fake.nodes
+
+
 def test_an_expired_session_goes_on_in_the_same_run(fake, runs):
     node = runs()
     service = node.service
@@ -332,26 +383,18 @@ def test_an_op_is_never_resent_to_a_new_maruserver(fake):
         client.close()
 
 
-def test_a_restart_between_handshake_and_reopen_is_a_restart(fake, nodes):
-    from maru_common.protocol import HandshakeResponse
-
+def test_restart_refuses_renew_with_the_failed_sessions_epochs(fake, nodes):
     node = nodes()
     client = node.server
     old = client.server_epoch
-    call = client._rpc.call
-    state = {"once": False}
-
-    def old_server_answers_first(code, request, *a, **kw):
-        if code == MessageType.HANDSHAKE and not state["once"]:
-            state["once"] = True  # the old one answers, then is gone
-            return HandshakeResponse(success=True, server_epoch=old)
-        return call(code, request, *a, **kw)
-
-    client._rpc.call = old_server_answers_first
     fake.restart()
     assert node.wait_finished(15)
     assert "restarted" in node.ended and node.new_run
     assert client.server_epoch == old
+    renew = fake.requests(MessageType.NODE_OPEN)[-1]
+    assert renew.renew and renew.expected_server_epoch == old
+    assert renew.expected_node_epoch == node.node_epoch
+    assert not fake.nodes
 
 
 # =============================================================================

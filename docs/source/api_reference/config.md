@@ -30,7 +30,7 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | Common | `node_id`, `server`, `page_size`, exactly one `tiers` entry | `state_dir` (`/run/maru`), `budgets` |
 | GPU service | Store `dram`, `local_cxl` or `remote` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
 | Memory service | Store `dram` or `local_cxl` | `remote_server`, `region_extension` |
-| `dram` | `size` | `hugepage` (`true`) |
+| `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
 | `local_cxl` | `size` to serve | `region_size` (`max(1GiB, ceil(size / 1024))`, rounded up to a multiple of `page_size`), `rm` (`127.0.0.1:9850`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
 | `remote` | One `url`, `key_file` | `rdma_device` (empty), `timeout_s` (`30`), `staging_size`, `staging_max_bytes`, `quarantine_max`, `write_hints` (`false`), `write_wait_ms` (`50`) |
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
@@ -65,13 +65,14 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_engine_id` | Required | Engine identity; ranks share it |
 | `maru_cache_namespace` | Required | Immutable weights revision; connector binds it to KV geometry |
 | `maru_kv_chunk_tokens` | `256` | Tokens per stored chunk, aligned to vLLM blocks |
-| `maru_async_load` | Node advice (`false`) | Deferred load; required for async scheduling, TP > 1 or multiple KV groups |
+| `maru_async_load` | Node advice (`false`) | Async load; required for async scheduling, TP > 1 or multiple KV groups |
 | `maru_async_store` | Node advice (`false`) | Asynchronous store completion |
 | `maru_lookup_timeout_ms` | `100` | Foreground Catalog lookup timeout |
 | `maru_credit_wait_ms` | `0` | Engine-thread store credit wait budget per step |
-| `maru_load_read_depth` | `2` | Deferred reads in flight; minimum `1` |
+| `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across async loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
+| `maru_read_batch_hints` | `false` | Workers hint each READ batch (`read_batch_hint`) to remote extensions that take it |
 
 `kv_load_failure_policy` must be `recompute`. Remote stores reject `maru_use_layerwise` and `maru_overlap_load_with_compute`. Synchronous loads require TP=1, one KV group and async scheduling off. See {doc}`../integration/vllm` for transfer modes and model restrictions.
 
@@ -118,7 +119,7 @@ config = MaruConfig(
 | `store_timeout_s` | `10` | Python store publication wait on node stores |
 | `credit_wait_s` | `0` | Node store credit wait budget |
 | `node_connect_timeout_s` | `30` | Initial node connection wait |
-| `read_hints`, `read_promotes` | `False` | Advisory hints; see {doc}`plugins` and {doc}`../design_doc/read_hints` |
+| `read_hints`, `read_promotes`, `read_batch_hints` | `False` | Advisory hints; see {doc}`plugins` and {doc}`../design_doc/read_hints` |
 
 `MARU_EAGER_MAP` and `MARU_STAT` override eager mapping and handler statistics respectively. Boolean environment values accept `1/0`, `true/false`, `yes/no` and `on/off`.
 

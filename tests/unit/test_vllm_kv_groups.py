@@ -52,6 +52,7 @@ from maru_vllm.kv_groups import (
     GROUP_SLIDING_WINDOW,
     GROUP_UNSUPPORTED,
     KVGroup,
+    _fills_its_span,
     _spec_kind,
     check_multi_group_support,
     check_one_group_support,
@@ -67,6 +68,7 @@ from tests.unit.vllm_connector_helpers import (
     FirstWinsServer,
     attach_capturing_handler,
     cuda_error,
+    cxl_object_keys,
     fake_cached_reqs,
     fake_scheduler_output,
     holds,
@@ -290,7 +292,7 @@ def _check_dsv41(config):
         block_size=DSV41_BLOCK,
         use_layerwise=False,
         speculative_method=None,
-        inline_loads=False,
+        sync_loads=False,
     )
 
 
@@ -311,7 +313,7 @@ def test_dsv41_passes_the_support_check_in_the_layerwise_format():
         block_size=DSV41_BLOCK,
         use_layerwise=True,
         speculative_method=None,
-        inline_loads=False,
+        sync_loads=False,
     )
 
 
@@ -392,7 +394,7 @@ def test_dsv41_without_bounded_replay_passes_the_support_check(layerwise):
         block_size=DSV41_BLOCK // 4,
         use_layerwise=layerwise,
         speculative_method=None,
-        inline_loads=False,
+        sync_loads=False,
     )
 
 
@@ -408,7 +410,7 @@ def test_dsv41_with_dspark_passes_the_support_check(bounded_replay, layerwise):
         block_size=DSV41_BLOCK if bounded_replay else block,
         use_layerwise=layerwise,
         speculative_method="dspark",
-        inline_loads=False,
+        sync_loads=False,
     )
 
 
@@ -423,7 +425,7 @@ def test_dsv41_with_another_speculative_method_is_rejected(method):
             block_size=DSV41_BLOCK,
             use_layerwise=False,
             speculative_method=method,
-            inline_loads=False,
+            sync_loads=False,
         )
 
 
@@ -440,6 +442,90 @@ def test_connector_starts_with_dsv41_and_dspark():
     )
     assert connector._scheduler._multi_group
     assert connector._scheduler._num_lookahead_tokens == 5
+
+
+def _stored_prefix(worker):
+    chunk = worker._kv_chunk_tokens
+    tokens = list(range(2 * chunk + 1))
+    meta = _store_meta(tokens, ([0],), 0, 2 * chunk).requests[0]
+    # Populate the shared index with the worker's packed keys or completion
+    # markers. Every group's objects are present, including window objects.
+    stored = set()
+    for group in worker._kv_groups:
+        if group.kind == GROUP_SKIP:
+            continue
+        for key in worker._slice_chunk_keys(meta, group):
+            if worker._multi_group:
+                key = group.object_key(key, chunk)
+            if worker._use_layerwise:
+                key = connector_module._chunk_done_key(key)
+            stored.add(key)
+    return tokens, stored
+
+
+def _assert_prefix_lookup(scheduler, tokens, stored, expected):
+    scheduler._handler = MagicMock()
+    scheduler._handler.batch_exists.side_effect = lambda keys: [
+        key in stored for key in keys
+    ]
+    keys = _chunk_keys(tokens, scheduler._kv_chunk_tokens)
+    hits = scheduler._count_request_chunks("new", tokens, keys)
+    assert hits == expected
+    if expected == 0:
+        for call in scheduler._handler.batch_exists.call_args_list:
+            assert stored.isdisjoint(call.args[0])
+
+
+@pytest.mark.parametrize("multi_group", [False, True], ids=["qwen", "deepseek"])
+@pytest.mark.parametrize("layerwise", [False, True], ids=["packed", "layerwise"])
+@pytest.mark.parametrize("writer_dspark", [False, True], ids=["off-on", "on-off"])
+def test_first_lookup_after_dspark_switch(multi_group, layerwise, writer_dspark):
+    def engine(role, dspark):
+        config = _connector_config(16, maru_use_layerwise=layerwise)
+        config.num_lookahead_tokens = 5 if dspark else 0
+        if dspark:
+            config.speculative_config = SimpleNamespace(method="dspark")
+        if multi_group:
+            side = "scheduler" if role == KVConnectorRole.SCHEDULER else "worker"
+            cache = dsv41_config(
+                side=side, drafts=dspark, window=_window_mla(4, bounded_replay=False)
+            )
+        else:
+            cache = _one_group_config()
+            if dspark:
+                cache.kv_cache_groups[0].layer_names.append("draft.layers.24.attn")
+        return MaruKVConnector(config, role, cache)
+
+    worker = engine(KVConnectorRole.WORKER, writer_dspark)._worker
+    tokens, stored = _stored_prefix(worker)
+    for reader_dspark, expected in [(writer_dspark, 2), (not writer_dspark, 0)]:
+        scheduler = engine(KVConnectorRole.SCHEDULER, reader_dspark)._scheduler
+        _assert_prefix_lookup(scheduler, tokens, stored, expected)
+
+
+@pytest.mark.parametrize("layerwise", [False, True], ids=["packed", "layerwise"])
+def test_dspark_on_reader_misses_after_layer_regrouping(layerwise):
+    config = _connector_config(16, maru_use_layerwise=layerwise)
+    config.speculative_config = SimpleNamespace(
+        method="dspark", num_speculative_tokens=5
+    )
+    config.num_lookahead_tokens = 5
+    window = _window_mla(4, bounded_replay=False)
+    writer = dsv41_config(side="worker", drafts=True, window=window)
+    reader = dsv41_config(side="scheduler", drafts=True, window=window)
+    worker = MaruKVConnector(config, KVConnectorRole.WORKER, writer)._worker
+    tokens, stored = _stored_prefix(worker)
+
+    def lookup(expected):
+        connector = MaruKVConnector(config, KVConnectorRole.SCHEDULER, reader)
+        _assert_prefix_lookup(connector._scheduler, tokens, stored, expected)
+
+    lookup(2)
+    # Shift one window layer across the boundary, preserving the flattened
+    # layer order, group IDs and block sizes. Only group membership changes.
+    first, second = reader.kv_cache_groups[:2]
+    second.layer_names.insert(0, first.layer_names.pop())
+    lookup(0)
 
 
 def _dspark_scheduler(in_flight=2048):
@@ -469,7 +555,7 @@ def _prompt(tokens):
 
 def test_dspark_admission_counts_the_blocks_of_every_group():
     """vLLM allocates every group's blocks from one pool, the groups Maru
-    skips included, so a parked request needs the blocks of all of them for
+    skips included, so a request waiting for KV needs blocks from all of them for
     its prompt and lookahead: 1,005 tokens take 16 MLA blocks, 32 blocks in
     each window group, and the ring's one block."""
     sched, _ = _dspark_scheduler()
@@ -504,11 +590,9 @@ def test_connector_starts_with_dsv41_without_bounded_replay(setting, chunk, laye
     assert connector._scheduler._kv_chunk_tokens == chunk
 
 
-@pytest.mark.parametrize("ratio", [1, 2], ids=["same-block", "larger-block"])
-def test_a_mamba_group_beside_an_mla_group_is_refused(ratio):
-    """A Mamba group pins the chunk to one block, which holds no whole block
-    of an MLA group with larger blocks. The pair (GLM-5.3-Flash's Kimi Delta
-    Attention states and DSA caches) is refused whatever the block sizes."""
+def _kda_beside_dsa(ratio, side):
+    """GLM-5.3-Flash's shape: Kimi Delta Attention states beside a group of
+    DSA caches, MLA caches alone, on blocks ``ratio`` times the states'."""
     mamba = dataclasses.replace(_mamba_spec(), block_size=DSV41_BLOCK)
     mla = {
         name: MLAAttentionSpec(
@@ -519,15 +603,81 @@ def test_a_mamba_group_beside_an_mla_group_is_refused(ratio):
         )
         for name, size in DSV41_MEMBERS.items()
     }
-    config = SimpleNamespace(
+    return SimpleNamespace(
         kv_cache_groups=[
             KVCacheGroupSpec(["layers.0.kda", "layers.1.kda"], mamba),
-            _group(mla, "worker"),
+            _group(mla, side),
         ],
         num_blocks=NUM_BLOCKS,
     )
-    with pytest.raises(ValueError, match="Mamba-type and an MLA"):
+
+
+def test_a_mamba_group_beside_a_group_of_mla_caches_alone_is_refused():
+    """GLM-5.3-Flash has not been run. Only Qwen3.8-Flash-Next's pair is
+    supported, whose MLA group is of full-attention layers that each keep an
+    MLA cache (see ``flash_next_config``)."""
+    with pytest.raises(ValueError, match="Mamba-type and an MLA .* GLM-5.3-Flash"):
+        _check_dsv41(_kda_beside_dsa(1, "worker"))
+
+
+def test_only_the_worker_tells_a_group_of_mla_caches_alone():
+    """The scheduler sees the group's first member, an MLA cache in
+    Qwen3.8-Flash-Next too, so the worker's refusal stops the engine."""
+    _check_dsv41(_kda_beside_dsa(1, "scheduler"))
+
+
+def test_a_mamba_group_beside_a_plain_mla_group_is_refused_by_the_worker():
+    """Without packing vLLM hands the worker a group of MLA caches as one
+    plain spec, as it hands every such group to the scheduler. The worker
+    knows it sees every member, so the group has no full-attention one."""
+    config = _kda_beside_dsa(1, "scheduler")  # the plain spec, on either side
+    groups = describe_kv_groups(config)
+    assert groups[1].member_specs == ()
+    check = {
+        "block_size": DSV41_BLOCK,
+        "use_layerwise": False,
+        "speculative_method": None,
+        "sync_loads": False,
+    }
+    check_multi_group_support(groups, **check)
+    with pytest.raises(ValueError, match="Mamba-type and an MLA .* GLM-5.3-Flash"):
+        check_multi_group_support(groups, sees_members=True, **check)
+
+
+def test_only_the_worker_role_refuses_a_plain_mla_group_beside_a_mamba_group():
+    config = _kda_beside_dsa(1, "scheduler")
+    connector = MaruKVConnector(
+        _connector_config(DSV41_BLOCK), KVConnectorRole.SCHEDULER, config
+    )
+    assert connector._scheduler._multi_group
+    with pytest.raises(ValueError, match="Mamba-type and an MLA .* GLM-5.3-Flash"):
+        MaruKVConnector(_connector_config(DSV41_BLOCK), KVConnectorRole.WORKER, config)
+
+
+def test_a_mamba_group_beside_a_windowed_mla_group_is_refused():
+    """A window group keeps only the blocks its window reaches."""
+    window = _window_mla(DSV41_BLOCK, bounded_replay=False)
+    config = SimpleNamespace(
+        kv_cache_groups=[
+            KVCacheGroupSpec(
+                ["layers.0.kda"],
+                dataclasses.replace(_mamba_spec(), block_size=DSV41_BLOCK),
+            ),
+            _group({"layers.1.attn.swa": window}, "worker"),
+        ],
+        num_blocks=NUM_BLOCKS,
+    )
+    assert describe_kv_groups(config)[1].windowed
+    with pytest.raises(ValueError, match="with a sliding window"):
         _check_dsv41(config)
+
+
+@pytest.mark.parametrize("side", ["worker", "scheduler"])
+def test_a_mamba_group_beside_an_mla_group_on_larger_blocks_is_refused(side):
+    """A Mamba group pins the chunk to one block, which holds no whole block
+    of an MLA group with larger blocks."""
+    with pytest.raises(ValueError, match="only when the MLA group uses the block"):
+        _check_dsv41(_kda_beside_dsa(2, side))
 
 
 def test_a_refused_model_does_not_first_warn_about_its_chunk(caplog):
@@ -562,15 +712,20 @@ def test_a_group_mixing_mla_and_window_layers_is_refused():
         _check_dsv41(config)
 
 
-def test_mamba_states_in_one_uniform_group_are_refused():
-    """vLLM wraps GLM-5.3-Flash's KDA states this way."""
+def test_mamba_states_in_one_uniform_group_are_a_mamba_group():
+    """vLLM wraps GLM-5.3-Flash's KDA states this way, and Qwen3.8-Flash-
+    Next's. Beside DeepSeek-V4.1's group of MLA caches alone they are still
+    refused, as GLM-5.3-Flash is."""
     names = ["layers.0.kda", "layers.1.kda"]
     states = UniformTypeKVCacheSpecs(
         block_size=DSV41_BLOCK, kv_cache_specs={n: _mamba_spec() for n in names}
     )
     config = dsv41_config()
     config.kv_cache_groups[5] = KVCacheGroupSpec(names, states)
-    with pytest.raises(ValueError, match="UniformTypeKVCacheSpecs"):
+    group = describe_kv_groups(config)[5]
+    assert (group.kind, group.state_bytes) == (GROUP_MAMBA, TINY_STATE)
+    assert (group.slot_bytes, group.mamba_cache_mode) == (TINY_SLOT, "align")
+    with pytest.raises(ValueError, match="Mamba-type and an MLA .* GLM-5.3-Flash"):
         _check_dsv41(config)
 
 
@@ -885,6 +1040,39 @@ def test_dsv41_layerwise_stores_each_layer_and_then_marks_the_chunk(per):
     assert worker._page_size_bytes == per * DSV41_BLOCK * max(DSV41_MEMBERS.values())
 
 
+def test_dsv41_layerwise_chunk_gets_back_a_marker_that_alone_was_deleted():
+    """The scheduler finds a layerwise chunk by its marker. With the marker
+    deleted and every layer left, the marker is registered again the second
+    time the chunk is computed (the worker learns of a delete after the step
+    that skipped the key), and no layer is copied again."""
+    worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=LAYERWISE)
+    worker._handler.batch_exists.side_effect = lambda keys, strict=False: [
+        key in store for key in keys
+    ]
+    tokens = list(range(80))
+    meta = _store_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_A), 0, 64)
+
+    def step():
+        worker.wait_for_save(meta)
+        worker.confirm_skipped_stores()  # As get_finished() does after a step.
+
+    step()
+    stored = _dsv41_keys(tokens, 32, 2, layerwise=True)
+    assert set(store) == stored
+    marker = _mla_key(_chunk_keys(tokens, 32)[0], DSV41_GROUP, 32) + "_DONE"
+    del store[marker]  # Another client deletes the first chunk's marker.
+    worker._handler.batch_store.reset_mock()
+
+    step()
+    assert marker not in store
+    worker._handler.batch_store.assert_not_called()
+
+    step()
+    assert set(store) == stored
+    assert [c.args[0] for c in worker._handler.batch_store.call_args_list] == [[marker]]
+    worker.shutdown()
+
+
 @DSV41_FORMATS
 def test_dsv41_chunk_without_all_its_blocks_is_not_stored(extra):
     worker, store = _dsv41_storing_worker(_dsv41_shared(), extra_config=extra)
@@ -1007,15 +1195,15 @@ def _dsv41_loading_worker(store, chunk=2 * DSV41_BLOCK, **kwargs):
 
 @DSV41_FORMATS
 @pytest.mark.parametrize("per", [1, 2, 4], ids=["1-block", "2-blocks", "4-blocks"])
-def test_dsv41_parked_load_restores_the_blocks(per, extra):
+def test_dsv41_async_load_restores_the_blocks(per, extra):
     chunk = per * DSV41_BLOCK
     stored, store = _dsv41_stored(chunk, extra_config=extra)
     assert set(store) == _dsv41_keys(list(range(80)), chunk, 64 // chunk, bool(extra))
     worker = _dsv41_loading_worker(store, chunk, extra_config=extra)
     meta = _load_meta(
-        list(range(80)), _dsv41_blocks(DSV41_BLOCKS_B), 64 // chunk, deferred_load=True
+        list(range(80)), _dsv41_blocks(DSV41_BLOCKS_B), 64 // chunk, async_load=True
     )
-    worker.start_load_kv(_FORWARD, meta)  # no CUDA here: loads inline
+    worker.start_load_kv(_FORWARD, meta)  # no CUDA here: loads synchronously
     for a, b in zip(DSV41_BLOCKS_A, DSV41_BLOCKS_B, strict=True):
         assert _block_bytes(worker, b) == _block_bytes(stored, a)
     assert worker.take_failed_load_blocks() == set()
@@ -1036,7 +1224,7 @@ def test_dsv41_load_skips_blocks_vllms_cache_holds(per, extra):
         _dsv41_blocks(DSV41_BLOCKS_B),
         64 // chunk,
         computed=16,
-        deferred_load=True,
+        async_load=True,
         load_start_token=16,
     )
     worker.start_load_kv(_FORWARD, meta)
@@ -1058,11 +1246,11 @@ def test_dsv41_load_fails_when_it_starts_inside_a_block(extra):
         _dsv41_blocks(DSV41_BLOCKS_B),
         64 // chunk,
         computed=8,
-        deferred_load=True,
+        async_load=True,
         load_start_token=8,
     )
     worker.start_load_kv(_FORWARD, meta)
-    # A parked load of several groups fails by its request, not its blocks.
+    # An async load of several groups fails by its request, not its blocks.
     assert _reported_failures(worker) == (set(), {"b"}, {"b"})
 
 
@@ -1080,7 +1268,7 @@ def test_dsv41_load_fails_on_an_object_of_another_size(change, extra):
         store[key] = data[:change] if change < 0 else data + bytes(change)
     worker = _dsv41_loading_worker(store, chunk, extra_config=extra)
     meta = _load_meta(
-        list(range(80)), _dsv41_blocks(DSV41_BLOCKS_B), 64 // chunk, deferred_load=True
+        list(range(80)), _dsv41_blocks(DSV41_BLOCKS_B), 64 // chunk, async_load=True
     )
     worker.start_load_kv(_FORWARD, meta)
     assert _reported_failures(worker) == (set(), {"b"}, {"b"})
@@ -1113,7 +1301,7 @@ def test_dsv41_every_rank_loads_the_writers_blocks(extra):
             chunk,
             extra_config=extra,
         )
-        meta = _load_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_B), 2, deferred_load=True)
+        meta = _load_meta(tokens, _dsv41_blocks(DSV41_BLOCKS_B), 2, async_load=True)
         worker.start_load_kv(_FORWARD, meta)
         assert worker.take_failed_load_blocks() == set()
         for a, b in zip(DSV41_BLOCKS_A, DSV41_BLOCKS_B, strict=True):
@@ -1357,7 +1545,7 @@ def test_dsv41_unbounded_load_restores_the_window_at_the_hit_end(extra):
     _serve(worker, store)
     held = [0] * 14 + [17, 18]
     meta = _load_meta(
-        list(range(80)), _unbounded_blocks(DSV41_BLOCKS_B, held), 2, deferred_load=True
+        list(range(80)), _unbounded_blocks(DSV41_BLOCKS_B, held), 2, async_load=True
     )
     worker.start_load_kv(_FORWARD, meta)
     assert _reported_failures(worker) == (set(), {"b"}, set())
@@ -1389,7 +1577,7 @@ def test_dsv41_unbounded_load_skips_blocks_a_long_window_left_behind(extra):
     _serve(worker, store)
     held = [0] * 6 + [17, 18, 19, 1, 2, 5, 7, 9, 10, 11]
     meta = _load_meta(
-        list(range(80)), _unbounded_blocks(DSV41_BLOCKS_B, held), 2, deferred_load=True
+        list(range(80)), _unbounded_blocks(DSV41_BLOCKS_B, held), 2, async_load=True
     )
     worker.start_load_kv(_FORWARD, meta)
     assert _reported_failures(worker) == (set(), {"b"}, set())
@@ -1437,7 +1625,7 @@ def test_dsv41_unbounded_every_rank_loads_the_writers_windows(extra):
         assert _registered_keys(worker) == set()
         held = [0] * 14 + [17, 18]
         meta = _load_meta(
-            tokens, _unbounded_blocks(DSV41_BLOCKS_B, held), 2, deferred_load=True
+            tokens, _unbounded_blocks(DSV41_BLOCKS_B, held), 2, async_load=True
         )
         worker.start_load_kv(_FORWARD, meta)
         assert _reported_failures(worker) == (set(), {"b"}, set())
@@ -1481,14 +1669,14 @@ def _check(
     block_size,
     use_layerwise=False,
     speculative_method=None,
-    inline_loads=False,
+    sync_loads=False,
 ):
     check_multi_group_support(
         groups,
         block_size=block_size,
         use_layerwise=use_layerwise,
         speculative_method=speculative_method,
-        inline_loads=inline_loads,
+        sync_loads=sync_loads,
     )
 
 
@@ -1747,7 +1935,7 @@ def _one_group_config():
 
 
 @pytest.mark.parametrize(
-    ("kv_cache_config", "extra", "parked"),
+    ("kv_cache_config", "extra", "is_async"),
     [
         (gpt_oss_config, {}, True),
         (gpt_oss_config, {"maru_async_load": True}, True),
@@ -1756,18 +1944,18 @@ def _one_group_config():
         (_one_group_config, {}, False),
     ],
 )
-def test_several_groups_park_every_load(kv_cache_config, extra, parked):
-    """vLLM 0.31+ stops the engine on a failed inline load of a model with
+def test_several_groups_load_every_hit_async(kv_cache_config, extra, is_async):
+    """vLLM 0.31+ stops the engine on a failed sync load of a model with
     several groups (#126), and vLLM 0.30 recomputes one into wrong output
-    under "recompute" (vllm-project/vllm#49250). Such a model parks its
-    loads unless told otherwise, and inline loads are refused; one group
-    keeps the inline default."""
+    under "recompute" (vllm-project/vllm#49250). Such a model loads
+    every hit async unless told otherwise, and sync loads are refused; one group
+    keeps the sync default."""
     config = _connector_config(16, **extra)
-    if parked is not None:
+    if is_async is not None:
         connector = MaruKVConnector(
             config, KVConnectorRole.SCHEDULER, kv_cache_config()
         )
-        assert connector._scheduler._deferred_loading is parked
+        assert connector._scheduler._async_loading is is_async
         return
     for role in (KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER):
         with pytest.raises(ValueError, match="maru_async_load=false") as refusal:
@@ -1803,10 +1991,10 @@ def test_request_finished_all_groups_answers_per_request():
         True,
         None,
     )
-    # A parked request: vLLM already keeps its blocks for the receive.
-    connector._scheduler._awaiting_deferred_recv.add("r2")
-    parked = SimpleNamespace(request_id="r2")
-    assert connector.request_finished_all_groups(parked, ([5], [6])) == (False, None)
+    # vLLM already keeps r2's blocks until its async load completes.
+    connector._scheduler._awaiting_async_load_recv.add("r2")
+    is_async = SimpleNamespace(request_id="r2")
+    assert connector.request_finished_all_groups(is_async, ([5], [6])) == (False, None)
 
 
 # =============================================================================
@@ -1837,7 +2025,7 @@ def _step(sched, scheduled, **kwargs):
 
 
 def _load_and_store(sched, scheduled, **kwargs):
-    """The load and the store metadata of a step that loads ``r1`` inline."""
+    """The load and the store metadata of a step that loads ``r1`` synchronously."""
     meta = sched.build_connector_meta(
         fake_scheduler_output(num_scheduled_tokens={"r1": scheduled}, **kwargs)
     )
@@ -1892,7 +2080,7 @@ def test_single_group_leaves_group_block_ids_empty():
     assert req.group_block_ids == ()
 
 
-def test_deferred_load_carries_every_group():
+def test_async_load_carries_every_group():
     sched = _two_group_scheduler({"maru_async_load": True})
     request = SimpleNamespace(request_id="r1", prompt_token_ids=list(range(64)))
     blocks = MagicMock()
@@ -1900,7 +2088,7 @@ def test_deferred_load_carries_every_group():
     sched.update_state_after_alloc(request, blocks, 32)
 
     req = sched.build_connector_meta(fake_scheduler_output()).requests[0]
-    assert req.deferred_load
+    assert req.async_load
     assert req.block_ids == [1, 2]
     assert req.group_block_ids == ([1, 2], [11, 12])
 
@@ -2150,7 +2338,7 @@ def test_a_later_request_asks_maru_again_only_after_a_reported_failure(report):
     """Under the default "fail" the failed request ends in an error and vLLM
     never asks about it again; a later request with the prefix must not get
     the same failing hit. A failure comes by its blocks, or by its request
-    for a parked load of several groups. Without one the known keys stand."""
+    for an async load of several groups. Without one the known keys stand."""
     a = list(range(1200))
     sched = _qwen35_scheduler(_stored_by(a, QWEN35_BLOCK, [3], [0, 1, 2], [1]))
     first = SimpleNamespace(request_id="b", prompt_token_ids=a)
@@ -2214,9 +2402,9 @@ def test_a_request_waiting_for_blocks_asks_maru_once():
     assert len(sched._handler.queries) == 2
 
 
-def test_a_failed_parked_load_computes_without_maru():
-    """vLLM calls update_state_after_alloc again, with no tokens, when a parked
-    load is done; that call does not hide a failure vLLM asks about later."""
+def test_a_failed_async_load_computes_without_maru():
+    """vLLM calls update_state_after_alloc with no tokens when an async load
+    finishes. A later lookup must still see the load failure."""
     a = list(range(1200))
     sched = make_scheduler(
         QWEN35_BLOCK,
@@ -2233,7 +2421,7 @@ def test_a_failed_parked_load_computes_without_maru():
 
 def test_layerwise_done_markers_are_asked_for_again():
     a = list(range(1200))
-    keys = _chunk_keys(a, 256)
+    keys = cxl_object_keys(a, 256)
     sched = make_scheduler(16, 256, {"maru_use_layerwise": True})
     sched._handler = _Store(f"{k}_DONE" for k in keys)
     request = SimpleNamespace(request_id="b", prompt_token_ids=a)
@@ -2257,30 +2445,30 @@ def test_node_mode_computes_without_maru_after_a_failed_load():
 
 
 def test_a_failed_layerwise_overlap_load_is_not_activated():
-    """A parked layerwise-overlap load that failed has nothing to activate when
+    """An async layerwise-overlap load that failed has nothing to activate when
     the request is given blocks to compute."""
     a = list(range(1200))
     sched = make_scheduler(
         16, 256, {"maru_async_load": True, "maru_overlap_load_with_compute": True}
     )
-    sched._handler = _Store(_chunk_keys(a, 256))
+    sched._handler = _Store(cxl_object_keys(a, 256))
     request = SimpleNamespace(request_id="b", prompt_token_ids=a)
     matched, _ = sched.get_num_new_matched_tokens(request, 0)
     assert matched == 1024
     blocks = SimpleNamespace(get_block_ids=lambda: (list(range(1, 76)),))
     sched.update_state_after_alloc(request, blocks, matched)
     sched.build_connector_meta(fake_scheduler_output())
-    assert "b" in sched._deferred_layerwise_waiting
+    assert "b" in sched._async_layerwise_waiting
     sched._handler.keys.clear()
     _report_failure(sched)
     assert sched.get_num_new_matched_tokens(request, 0)[0] == 0
     sched.update_state_after_alloc(request, MagicMock(), 0)
-    assert "b" not in sched._deferred_layerwise_ready
+    assert "b" not in sched._async_layerwise_ready
 
 
 def test_a_single_group_request_asks_maru_again_after_a_failure():
     a = list(range(1200))
-    keys = _chunk_keys(a, 256)
+    keys = cxl_object_keys(a, 256)
     sched = make_scheduler(16, 256)
     sched._handler = _Store(keys)
     first = SimpleNamespace(request_id="b", prompt_token_ids=a)
@@ -3258,7 +3446,7 @@ def _state(shared, layer, block):
 
 
 @pytest.mark.parametrize("version", ["0.23", "0.30"])
-def test_an_inline_load_restores_every_group(version):
+def test_a_sync_load_restores_every_group(version):
     source, stored, store = _stored_qwen(version)
     worker, target = _loading_worker(store, version)
     # B: same 40 tokens, hit 2 chunks (32 tokens), computes 32-39 this step.
@@ -3303,12 +3491,12 @@ def test_a_load_fills_split_kernel_blocks(version):
             )
 
 
-def test_a_parked_load_writes_the_state_only_where_the_hit_ends():
+def test_an_async_load_writes_the_state_only_where_the_hit_ends():
     """vLLM copies it on to the step's block when the request resumes."""
     source, _, store = _stored_qwen()
     worker, target = _loading_worker(store)
-    meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
-    worker.start_load_kv(_FORWARD, meta)  # no CUDA here: loads inline
+    meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
+    worker.start_load_kv(_FORWARD, meta)  # no CUDA here: loads synchronously
     for g in range(3):
         assert torch.equal(
             _state(target, 0, B_BLOCKS[g][1]), _state(source, 0, QWEN_BLOCKS[g][1])
@@ -3344,7 +3532,7 @@ def test_a_sliding_window_load_writes_only_the_window():
 
 def _reported_failures(worker):
     """What one report tells vLLM of failed loads: the failed blocks, the
-    parked loads that finished, and the failed ones among them."""
+    async loads that finished, and the failed ones among them."""
     finished = worker.get_finished_loading() or set()
     return (
         worker.take_failed_load_blocks(),
@@ -3356,26 +3544,26 @@ def _reported_failures(worker):
 # Every group's real blocks over tokens 0-31: the states where the hit ends
 # (1, 3, 5) and attention 7, 8. Not the null block, nor the blocks the step
 # computes (2, 4, 6, 9).
-FAILED_INLINE = ({1, 3, 5, 7, 8}, set(), set())
+FAILED_SYNC = ({1, 3, 5, 7, 8}, set(), set())
 # vLLM 0.32 stops the engine on a block-level failure with several groups,
-# whose block ids are unique only within a group: a parked load is reported
+# whose block ids are unique only within a group: an async load is reported
 # by its request, with its completion.
-FAILED_PARKED = (set(), {"b"}, {"b"})
+FAILED_ASYNC = (set(), {"b"}, {"b"})
 
 
-def test_a_failed_parked_load_is_reported_by_its_request():
+def test_a_failed_async_load_is_reported_by_its_request():
     _, _, store = _stored_qwen()
     k1 = _chunk_keys(list(range(40)), TINY_BLOCK)[1]
     del store[group_object_key(k1, 2, TINY_BLOCK)]
     worker, target = _loading_worker(store)
-    meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+    meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
     worker.start_load_kv(_FORWARD, meta)
-    assert _reported_failures(worker) == FAILED_PARKED
+    assert _reported_failures(worker) == FAILED_ASYNC
     assert _reported_failures(worker) == (set(), set(), set())
     assert not target.any()
 
 
-def test_connector_reports_failed_parked_loads_with_their_completion():
+def test_connector_reports_failed_async_loads_with_their_completion():
     if not hasattr(KVConnectorBase_V1, "get_transfer_results"):
         pytest.skip("this vLLM reports load failures by block only")
     _, _, store = _stored_qwen()
@@ -3385,7 +3573,7 @@ def test_connector_reports_failed_parked_loads_with_their_completion():
     worker, _ = _loading_worker(store)
     connector = MaruKVConnector.__new__(MaruKVConnector)
     connector._worker = worker
-    meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+    meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
     worker.start_load_kv(_FORWARD, meta)
     results = connector.get_transfer_results(set())
     assert results.finished_recving == {"b"}
@@ -3427,15 +3615,15 @@ def test_loads_of_several_groups_carry_where_vllms_cache_ends():
     assert (req.load_start_token, req.load_end_token) == (32, 96)
 
 
-def test_nothing_to_load_unparks_the_request():
+def test_nothing_to_load_resumes_the_request():
     worker, _ = _loading_worker({})
-    meta = _load_meta(list(range(40)), B_BLOCKS, 0, deferred_load=True)
+    meta = _load_meta(list(range(40)), B_BLOCKS, 0, async_load=True)
     worker.start_load_kv(_FORWARD, meta)
     assert worker.get_finished_loading() == {"b"}
     worker._handler.batch_retrieve.assert_not_called()
 
 
-def test_inline_loads_of_several_groups_carry_their_step():
+def test_sync_loads_of_several_groups_carry_their_step():
     sched = _two_group_scheduler()
     request = SimpleNamespace(request_id="r1", prompt_token_ids=list(range(64)))
     sched.update_state_after_alloc(request, MagicMock(), 32)
@@ -3498,13 +3686,13 @@ def test_kernel_load_restores_every_group(version):
 
 
 @pytest.mark.parametrize("version", KERNEL_VERSIONS)
-def test_a_parked_load_runs_on_the_loader_thread(version):
+def test_an_async_load_runs_on_the_loader_thread(version):
     stored, store, source = _kernel_worker(version=version)
     stored.wait_for_save(_store_meta(list(range(40)), QWEN_BLOCKS, 0, 32))
     worker, target = _cuda_loading_worker(store, version)
-    meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+    meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
     worker.start_load_kv(_FORWARD, meta)
-    worker._deferred_executor.shutdown(wait=True)
+    worker._async_load_executor.shutdown(wait=True)
     torch.cuda.synchronize()
     assert worker.get_finished_loading() == {"b"}
     assert worker.take_failed_load_blocks() == set()
@@ -3577,11 +3765,11 @@ def test_vllm_scheduler_hands_every_group_to_the_connector(tmp_path):
 
     engine.add_request(Request("b", tokens, SamplingParams(max_tokens=1), None))
     output = engine.schedule()
-    # 3 whole chunks short of the last token: 96 tokens hit, parked while
-    # they load (several groups park every load).
+    # 3 whole chunks short of the last token: 96 tokens hit, waiting while
+    # they load (several groups load every hit async).
     assert "b" not in output.num_scheduled_tokens
     (req,) = output.kv_connector_metadata.requests
-    assert not req.is_store and req.deferred_load and req.num_matched_chunks == 3
+    assert not req.is_store and req.async_load and req.num_matched_chunks == 3
     assert (req.load_start_token, req.load_end_token) == (0, 96)
     swa, full = req.group_block_ids
     # vLLM gives the hit's window (tokens 64-95) real blocks, and nothing
@@ -3624,27 +3812,27 @@ def _spy_kernel_sources(worker):
 
 @pytest.mark.parametrize("version", KERNEL_VERSIONS)
 @pytest.mark.parametrize(
-    ("parked", "source"), [(False, "cpu"), (True, "cuda")], ids=["inline", "parked"]
+    ("is_async", "source"), [(False, "cpu"), (True, "cuda")], ids=["sync", "async"]
 )
-def test_only_a_parked_load_stages_slabs_before_the_kernel(parked, source, version):
-    """Inline: the kernel reads pinned CXL in place. Parked: the copy engine
+def test_only_an_async_load_stages_slabs_before_the_kernel(is_async, source, version):
+    """Sync: the kernel reads pinned CXL in place. Async: the copy engine
     moves the slab first, so the kernel does not hold SMs during the read."""
     stored, store, original = _kernel_worker(version=version)
     stored.wait_for_save(_store_meta(list(range(40)), QWEN_BLOCKS, 0, 32))
     worker, target = _cuda_loading_worker(store, version)
     _serve_pinned(worker, store)
     sources = _spy_kernel_sources(worker)
-    if parked:
-        meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+    if is_async:
+        meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
     else:
         meta = _load_meta(list(range(40)), B_BLOCKS, 2, 32, 8)
     worker.start_load_kv(_FORWARD, meta)
-    if parked:
-        worker._deferred_executor.shutdown(wait=True)
+    if is_async:
+        worker._async_load_executor.shutdown(wait=True)
     torch.cuda.synchronize()
     assert sources == [source, source]
     _check_loaded(
-        stored, worker, original, target, in_place=not parked, version=version
+        stored, worker, original, target, in_place=not is_async, version=version
     )
 
 
@@ -3703,7 +3891,7 @@ def test_connector_hands_the_models_layers_to_the_worker():
 
 
 @pytest.mark.parametrize("version", KERNEL_VERSIONS)
-def test_the_first_parked_load_uses_the_kernel_before_any_forward(version):
+def test_the_first_async_load_uses_the_kernel_before_any_forward(version):
     stored, store, original = _kernel_worker(version=version)
     stored.wait_for_save(_store_meta(list(range(40)), QWEN_BLOCKS, 0, 32))
     target = torch.zeros_like(_shared()).cuda()
@@ -3716,9 +3904,9 @@ def test_the_first_parked_load_uses_the_kernel_before_any_forward(version):
     _serve_pinned(worker, store)
     sources = _spy_kernel_sources(worker)
     worker.start_load_kv(
-        _FORWARD, _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+        _FORWARD, _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
     )
-    worker._deferred_executor.shutdown(wait=True)
+    worker._async_load_executor.shutdown(wait=True)
     torch.cuda.synchronize()
     assert sources == ["cuda", "cuda"]
     _check_loaded(stored, worker, original, target, in_place=False, version=version)
@@ -3777,16 +3965,16 @@ def _add_hit_request(engine, tokens):
 
 
 @pytest.mark.parametrize("extra", [None, {"maru_async_load": True}])
-def test_vllm_scheduler_gives_a_parked_mamba_load_the_hits_last_block(tmp_path, extra):
-    """Parked by default with several groups, or when asked for."""
+def test_vllm_scheduler_gives_an_async_mamba_load_the_hits_last_block(tmp_path, extra):
+    """Async by default with several groups, or when asked for."""
     from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 
     engine = _mamba_engine(tmp_path, extra)
     _add_hit_request(engine, list(range(100)))
     output = engine.schedule()
-    assert "b" not in output.num_scheduled_tokens  # parked while it loads
+    assert "b" not in output.num_scheduled_tokens  # waits while it loads
     (req,) = output.kv_connector_metadata.requests
-    assert req.deferred_load and req.num_matched_chunks == 6
+    assert req.async_load and req.num_matched_chunks == 6
     assert req.num_scheduled_tokens == 0  # no step to write a second block for
     mamba, full = req.group_block_ids
     assert mamba[:5] == [0] * 5 and mamba[5] and len(mamba) == 6
@@ -3854,29 +4042,29 @@ def test_kernel_sliding_window_round_trip_skips_null_blocks(version):
             )
 
 
-@pytest.mark.parametrize("parked", [False, True], ids=["inline", "parked"])
-def test_a_failure_while_placing_is_reported(parked):
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_a_failure_while_placing_is_reported(is_async):
     _, _, store = _stored_qwen()
     worker, _ = _loading_worker(store)
     worker._place_state = MagicMock(side_effect=RuntimeError("copy failed"))
-    if parked:
-        meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+    if is_async:
+        meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
     else:
         meta = _load_meta(list(range(40)), B_BLOCKS, 2, 32, 8)
     worker.start_load_kv(_FORWARD, meta)
-    assert _reported_failures(worker) == (FAILED_PARKED if parked else FAILED_INLINE)
+    assert _reported_failures(worker) == (FAILED_ASYNC if is_async else FAILED_SYNC)
 
 
-@pytest.mark.parametrize("parked", [False, True], ids=["inline", "parked"])
-def test_an_unavailable_handler_fails_the_loads(parked):
+@pytest.mark.parametrize("is_async", [False, True], ids=["sync", "async"])
+def test_an_unavailable_handler_fails_the_loads(is_async):
     """The worker has no MaruHandler (it got no CXL region, say) while the
     scheduler reported a hit: nothing fills the blocks, so they are reported."""
     _, _, store = _stored_qwen()
     worker, target = _loading_worker(store)
     worker._handler = None
     worker._handler_retry_after = time.monotonic() + 60.0
-    if parked:
-        meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+    if is_async:
+        meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
     else:
         meta = _load_meta(list(range(40)), B_BLOCKS, 2, 32, 8)
     # A store in the same step is not a failed load.
@@ -3884,51 +4072,51 @@ def test_an_unavailable_handler_fails_the_loads(parked):
         list(range(40)), QWEN_BLOCKS, 0, 32, req_ids=("a",)
     ).requests
     worker.start_load_kv(_FORWARD, meta)
-    assert _reported_failures(worker) == (FAILED_PARKED if parked else FAILED_INLINE)
+    assert _reported_failures(worker) == (FAILED_ASYNC if is_async else FAILED_SYNC)
     assert not target.any()
 
 
-def test_an_inline_load_of_a_missing_object_is_reported():
+def test_a_sync_load_of_a_missing_object_is_reported():
     _, _, store = _stored_qwen()
     k1 = _chunk_keys(list(range(40)), TINY_BLOCK)[1]
     del store[group_object_key(k1, 0, TINY_BLOCK)]
     worker, target = _loading_worker(store)
     worker.start_load_kv(_FORWARD, _load_meta(list(range(40)), B_BLOCKS, 2, 32, 8))
-    assert _reported_failures(worker) == FAILED_INLINE
+    assert _reported_failures(worker) == FAILED_SYNC
     assert not target.any()
 
 
-def test_a_failure_on_the_loader_thread_unparks_and_is_reported():
+def test_a_failure_on_the_loader_thread_resumes_and_is_reported():
     stored, store, _ = _kernel_worker()
     stored.wait_for_save(_store_meta(list(range(40)), QWEN_BLOCKS, 0, 32))
     worker, _ = _cuda_loading_worker(store)
     worker._place_state = MagicMock(side_effect=RuntimeError("copy failed"))
-    meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+    meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
     worker.start_load_kv(_FORWARD, meta)
-    worker._deferred_executor.shutdown(wait=True)
-    assert _reported_failures(worker) == FAILED_PARKED
+    worker._async_load_executor.shutdown(wait=True)
+    assert _reported_failures(worker) == FAILED_ASYNC
 
 
-def test_a_parked_load_lands_after_work_queued_before_it():
+def test_an_async_load_lands_after_work_queued_before_it():
     """Work vLLM queued on the compute stream for these blocks before the
     load (a copy-on-write, say) must not overwrite it, however late it runs."""
     stored, store, source = _kernel_worker()
     stored.wait_for_save(_store_meta(list(range(40)), QWEN_BLOCKS, 0, 32))
     worker, target = _cuda_loading_worker(store)
     _serve_pinned(worker, store)  # as CXL is: pinned copies are truly async
-    meta = _load_meta(list(range(40)), B_BLOCKS, 2, deferred_load=True)
+    meta = _load_meta(list(range(40)), B_BLOCKS, 2, async_load=True)
 
-    def parked_load():
+    def async_load():
         worker.start_load_kv(_FORWARD, meta)
-        worker._deferred_executor.shutdown(wait=True)
-        worker._deferred_executor = None
+        worker._async_load_executor.shutdown(wait=True)
+        worker._async_load_executor = None
         torch.cuda.synchronize()
         assert worker.get_finished_loading() == {"b"}
 
     # Warm up as a running server is: a first kernel launch or cudaMalloc
     # synchronizes the device and would hide a missing wait.
     target.fill_(0)
-    parked_load()
+    async_load()
     # The compute stream is busy, then overwrites every block. A stream of its
     # own, since the legacy default stream would order the load implicitly.
     compute = torch.cuda.Stream()
@@ -3936,7 +4124,7 @@ def test_a_parked_load_lands_after_work_queued_before_it():
         torch.cuda._sleep(1_500_000_000)
         target.fill_(7)
         worker.start_load_kv(_FORWARD, meta)
-    worker._deferred_executor.shutdown(wait=True)
+    worker._async_load_executor.shutdown(wait=True)
     torch.cuda.synchronize()
     assert worker.get_finished_loading() == {"b"}
     _check_loaded(stored, worker, source, target, in_place=False)
@@ -4411,3 +4599,506 @@ def test_tp_lookup_log_names_a_missing_rank_slice(caplog):
     with caplog.at_level(logging.INFO, logger="maru_vllm.connector"):
         assert _hit(_qwen35_scheduler(stored, **QWEN35_TP2), a) == 0
     assert any("a TP rank's slice" in r.getMessage() for r in caplog.records)
+
+
+# =============================================================================
+# Qwen3.8-Flash-Next
+# =============================================================================
+
+# The groups vLLM 0.32 builds for Qwen3.8-Flash-Next at tiny sizes: Gated
+# DeltaNet states, the PLE layer's conv state, the indexer's raw-key ring, and
+# the indexed-attention layers, whose KV and compressed keys (one per four
+# tokens) share a block table. The model's pages differ in size, so vLLM uses
+# a block-outermost layout: block b of every group starts at b x FN_STRIDE,
+# and a group's layers follow one another from there.
+FN_KEY_PAGE = TINY_BLOCK // 4 * 8 * 2  # 64 B: four bf16 keys of size 8
+FN_PAGE = 2 * (FN_KEY_PAGE + TINY_SLOT)  # 2,176 B: group 5's bytes per block
+FN_STRIDE = FN_PAGE  # the widest group sets vLLM's bytes per block
+FN_PLE_STATE = 3 * 16 * 2  # 96 B
+FN_NUM_BLOCKS = 16
+FN_GROUP = 5
+FN_STATES = range(4)  # three GDN groups and the PLE layer's
+FN_LAYERS = {
+    "layers.3.indexer.key": "key",
+    "layers.3.attn": "attn",
+    "layers.7.indexer.key": "key",
+    "layers.7.attn": "attn",
+}
+
+
+def _fn_key_spec(block=TINY_BLOCK):
+    if "tokens_per_state" not in {f.name for f in dataclasses.fields(MLAAttentionSpec)}:
+        pytest.skip("this vLLM keeps one state per token")
+    return MLAAttentionSpec(
+        block_size=block,
+        num_kv_heads=1,
+        head_size=8,
+        dtype=torch.bfloat16,
+        tokens_per_state=4,
+    )
+
+
+def _fn_ple_spec():
+    replicated = "tp_replicated" in {f.name for f in dataclasses.fields(MambaSpec)}
+    return MambaSpec(
+        block_size=TINY_BLOCK,
+        shapes=((3, 16),),
+        dtypes=(torch.bfloat16,),
+        page_size_padded=TINY_SLOT,
+        mamba_cache_mode="align",
+        **({"tp_replicated": True} if replicated else {}),
+    )
+
+
+def flash_next_config(side="worker", layers=FN_LAYERS, key_block=TINY_BLOCK):
+    """The worker sees every group as a UniformTypeKVCacheSpecs and the
+    scheduler its first member, as vLLM hands them over."""
+    specs = {"key": _fn_key_spec(key_block), "attn": FullAttentionSpec(**_attn_kw())}
+    groups = [
+        _group({f"layers.{i}.linear_attn": _mamba_spec() for i in gdn}, side)
+        for gdn in TINY_GDN
+    ]
+    groups.append(_group({"layers.1.ple": _fn_ple_spec()}, side))
+    groups.append(_group({f"layers.{i}.indexer.ring": _ring(4) for i in (3, 7)}, side))
+    groups.append(_group({name: specs[kind] for name, kind in layers.items()}, side))
+    return SimpleNamespace(kv_cache_groups=groups, num_blocks=FN_NUM_BLOCKS)
+
+
+def _fn_shared(rank=0):
+    return (
+        (torch.arange(FN_NUM_BLOCKS * FN_STRIDE, dtype=torch.int64) + 97 * rank)
+        .remainder(251)
+        .to(torch.uint8)
+    )
+
+
+def _fn_view(shared, dtype, shape, strides, offset):
+    """``shape`` per block at byte ``offset`` of each block; strides in bytes."""
+    size = torch.empty(0, dtype=dtype).element_size()
+    return torch.as_strided(
+        shared.view(dtype),
+        (FN_NUM_BLOCKS, *shape),
+        tuple(s // size for s in (FN_STRIDE, *strides)),
+        offset // size,
+    )
+
+
+def flash_next_kv_caches(shared):
+    """The tensors vLLM registers: states as int8 rows, the keys and the KV
+    as ``[blocks, heads, states, width]`` over memory laid out state by state."""
+    caches = {}
+    for gdn in TINY_GDN:
+        for p, i in enumerate(gdn):
+            caches[f"layers.{i}.linear_attn"] = _fn_view(
+                shared,
+                torch.int8,
+                (1, 1, TINY_STATE),
+                (TINY_STATE, TINY_STATE, 1),
+                p * TINY_SLOT,
+            )
+    caches["layers.1.ple"] = _fn_view(
+        shared, torch.int8, (1, 1, FN_PLE_STATE), (FN_PLE_STATE, FN_PLE_STATE, 1), 0
+    )
+    for p, i in enumerate((3, 7)):
+        caches[f"layers.{i}.indexer.ring"] = _fn_view(
+            shared, torch.uint8, (1, 4, 8), (8, 8, 1), p * 32
+        )
+        caches[f"layers.{i}.indexer.key"] = _fn_view(
+            shared, torch.bfloat16, (1, 4, 8), (16, 16, 2), p * FN_KEY_PAGE
+        )
+        # Two heads of a token side by side: the head axis is not outermost.
+        caches[f"layers.{i}.attn"] = _fn_view(
+            shared,
+            torch.bfloat16,
+            (2, TINY_BLOCK, 16),
+            (32, 64, 2),
+            2 * FN_KEY_PAGE + p * TINY_SLOT,
+        )
+    return caches
+
+
+def _fn_check(config, side="worker", **kwargs):
+    kwargs.setdefault("use_layerwise", False)
+    kwargs.setdefault("speculative_method", None)
+    kwargs.setdefault("sees_members", side == "worker")
+    check_multi_group_support(
+        describe_kv_groups(config),
+        block_size=TINY_BLOCK,
+        sync_loads=False,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize("side", ["worker", "scheduler"])
+def test_flash_next_groups_are_states_a_skipped_ring_and_blocks(side):
+    groups = describe_kv_groups(flash_next_config(side))
+    assert [g.kind for g in groups] == [GROUP_MAMBA] * 4 + [GROUP_SKIP, GROUP_MLA]
+    assert [g.state_bytes for g in groups] == [TINY_STATE] * 3 + [FN_PLE_STATE, 0, 0]
+    assert {g.slot_bytes for g in groups[:4]} == {TINY_SLOT}
+    assert {g.mamba_cache_mode for g in groups[:4]} == {"align"}
+    assert not groups[FN_GROUP].windowed
+    # Only the worker, which sees every member, knows a block's bytes.
+    assert groups[FN_GROUP].group_page_bytes == (FN_PAGE if side == "worker" else 0)
+
+
+def test_flash_next_sides_agree_on_every_object_key():
+    worker, scheduler = (
+        describe_kv_groups(flash_next_config(side)) for side in ("worker", "scheduler")
+    )
+    keys = [
+        [g.object_key("k", TINY_BLOCK) for g in side] for side in (worker, scheduler)
+    ]
+    assert keys[0] == keys[1]
+    assert keys[0][FN_GROUP] == f"k_c{TINY_BLOCK}_g{FN_GROUP}_b{TINY_BLOCK}"
+
+
+@pytest.mark.parametrize("side", ["worker", "scheduler"])
+def test_flash_next_passes_the_support_check(side):
+    _fn_check(flash_next_config(side), side)
+
+
+def test_flash_next_is_refused_in_the_layerwise_format():
+    with pytest.raises(ValueError, match="maru_use_layerwise=false"):
+        _fn_check(flash_next_config(), use_layerwise=True)
+
+
+@pytest.mark.parametrize("method", ["mtp", "dspark"])
+def test_flash_next_is_refused_with_speculative_decoding(method):
+    """Its Mamba-type groups rule out every method, the checkpoint's MTP too."""
+    with pytest.raises(ValueError, match="with a Mamba-type KV cache group"):
+        _fn_check(flash_next_config(), speculative_method=method)
+
+
+def test_flash_next_keys_on_other_blocks_are_refused():
+    """With a Mamba-type group a chunk is one block, which holds no whole
+    block of an MLA group with larger ones."""
+    with pytest.raises(ValueError, match="only when the MLA group uses the block"):
+        _fn_check(flash_next_config(key_block=2 * TINY_BLOCK))
+
+
+def test_indexed_attention_with_the_kv_first_is_refused():
+    """The scheduler would see the group's first member, full attention, and
+    key the group another way than the worker."""
+    layers = dict(reversed(FN_LAYERS.items()))
+    groups = describe_kv_groups(flash_next_config(layers=layers))
+    assert groups[FN_GROUP].kind == GROUP_UNSUPPORTED
+    with pytest.raises(ValueError, match="FullAttentionSpec, MLAAttentionSpec"):
+        _fn_check(flash_next_config(layers=layers))
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        {"shapes": ((3, 16),), "dtypes": (torch.bfloat16,)},
+        {"dtypes": (torch.float16, torch.float32)},
+        {"page_size_padded": 2 * TINY_SLOT},
+    ],
+    ids=["shapes", "dtypes", "page"],
+)
+def test_mamba_states_that_differ_within_one_group_are_refused(other):
+    """One state view serves every layer of a group."""
+    config = flash_next_config()
+    members = {
+        "layers.0.linear_attn": _mamba_spec(),
+        "layers.4.linear_attn": dataclasses.replace(_mamba_spec(), **other),
+    }
+    config.kv_cache_groups[0] = _group(members, "worker")
+    assert describe_kv_groups(config)[0].kind == GROUP_UNSUPPORTED
+    with pytest.raises(ValueError, match="UniformTypeKVCacheSpecs of MambaSpec"):
+        _fn_check(config)
+
+
+def test_connector_starts_with_flash_next(caplog):
+    with caplog.at_level(logging.WARNING, logger="maru_vllm.connector"):
+        connector = MaruKVConnector(
+            _connector_config(TINY_BLOCK),
+            KVConnectorRole.SCHEDULER,
+            flash_next_config("scheduler"),
+        )
+    assert connector._kv_chunk_tokens == TINY_BLOCK
+    assert connector._scheduler._multi_group
+    assert any("a Mamba group keeps" in r.getMessage() for r in caplog.records)
+
+
+def test_the_worker_role_starts_with_flash_next():
+    connector = MaruKVConnector(
+        _connector_config(TINY_BLOCK), KVConnectorRole.WORKER, flash_next_config()
+    )
+    assert connector._kv_chunk_tokens == TINY_BLOCK
+    assert [g.kind for g in connector._worker._kv_groups] == (
+        [GROUP_MAMBA] * 4 + [GROUP_SKIP, GROUP_MLA]
+    )
+
+
+def test_flash_next_hit_needs_every_block_chunk_and_the_last_states():
+    groups = describe_kv_groups(flash_next_config("scheduler"))
+
+    def has(i, g):
+        return i < 3 if g.kind == GROUP_MLA else i == 1
+
+    # The blocks reach chunk 2, the states only chunk 1.
+    assert hit_chunks(groups, 4, TINY_BLOCK, has) == (2, 3)
+
+
+def _fn_worker(shared, **kwargs):
+    worker = _worker(flash_next_config(), TINY_BLOCK, **kwargs)
+    worker.register_kv_caches(flash_next_kv_caches(shared))
+    return worker
+
+
+def _fn_block(shared, block, offset=0, size=FN_PAGE):
+    return bytes(shared[block * FN_STRIDE + offset :][:size])
+
+
+def test_flash_next_registers_states_and_one_view_of_the_blocks():
+    shared = _fn_shared()
+    worker = _fn_worker(shared)
+    assert [c.group.group_id for c in worker._group_caches] == [0, 1, 2, 3, FN_GROUP]
+    for cache in worker._group_caches[:3]:
+        assert [tuple(t.shape) for t in cache.tensors] == [
+            (FN_NUM_BLOCKS, TINY_STATE)
+        ] * 2
+        # Blocks are a whole vLLM block apart, not one layer's slot.
+        assert {t.stride() for t in cache.tensors} == {(FN_STRIDE, 1)}
+    second = worker._group_caches[0].tensors[1]
+    assert bytes(second[5]) == _fn_block(shared, 5, TINY_SLOT, TINY_STATE)
+    (ple,) = worker._group_caches[3].tensors
+    assert tuple(ple.shape) == (FN_NUM_BLOCKS, FN_PLE_STATE)
+    cache = _cache_of(worker, FN_GROUP)
+    (blocks,) = cache.tensors
+    assert tuple(blocks.shape) == (FN_NUM_BLOCKS, FN_PAGE)
+    assert blocks.stride() == (FN_STRIDE, 1)
+    # Each layer's bytes of a block, in the group's layer order.
+    assert cache.spans == (
+        (0, FN_KEY_PAGE),
+        (2 * FN_KEY_PAGE, TINY_SLOT),
+        (FN_KEY_PAGE, FN_KEY_PAGE),
+        (2 * FN_KEY_PAGE + TINY_SLOT, TINY_SLOT),
+    )
+    # The page holds the largest object: the blocks, above two state slots.
+    assert worker._page_size_bytes == FN_PAGE
+
+
+def test_flash_next_block_view_writes_reach_the_kv():
+    shared = torch.zeros(FN_NUM_BLOCKS * FN_STRIDE, dtype=torch.uint8)
+    caches = flash_next_kv_caches(shared)
+    worker = _worker(flash_next_config(), TINY_BLOCK)
+    worker.register_kv_caches(caches)
+    (blocks,) = _cache_of(worker, FN_GROUP).tensors
+    blocks[3].fill_(1)
+    for name in FN_LAYERS:
+        assert bool((caches[name][3].view(torch.uint8) == 1).all())
+        assert not bool(caches[name][2].view(torch.uint8).any())
+
+
+def test_a_state_may_not_overlap_the_next_block():
+    """Blocks nearer than a layer's slot would share bytes of a state."""
+    caches = flash_next_kv_caches(_fn_shared())
+    caches["layers.0.linear_attn"] = torch.as_strided(
+        _fn_shared().view(torch.int8),
+        (FN_NUM_BLOCKS, 1, 1, TINY_STATE),
+        (TINY_SLOT // 2, TINY_STATE, TINY_STATE, 1),
+    )
+    with pytest.raises(ValueError, match="blocks at least the 1024-byte slot apart"):
+        _worker(flash_next_config(), TINY_BLOCK).register_kv_caches(caches)
+
+
+def test_kv_kept_head_by_head_is_refused():
+    """vLLM's BLHNC layout holds a block's same bytes in another order, under
+    the same object key: an engine on it and one on the default BLNHC would
+    load each other's blocks scrambled."""
+    shared = _fn_shared()
+    caches = flash_next_kv_caches(shared)
+    for p, i in enumerate((3, 7)):
+        caches[f"layers.{i}.attn"] = _fn_view(
+            shared,
+            torch.bfloat16,
+            (2, TINY_BLOCK, 16),
+            (TINY_SLOT // 2, 32, 2),
+            2 * FN_KEY_PAGE + p * TINY_SLOT,
+        )
+    assert caches["layers.3.attn"][0].is_contiguous()
+    with pytest.raises(ValueError, match="head by head"):
+        _worker(flash_next_config(), TINY_BLOCK).register_kv_caches(caches)
+
+
+def test_one_kv_head_is_taken_in_either_order():
+    """A TP rank holding one head keeps the same bytes in both layouts."""
+    shared = _fn_shared()
+    caches = flash_next_kv_caches(shared)
+    for p, i in enumerate((3, 7)):
+        caches[f"layers.{i}.attn"] = _fn_view(
+            shared,
+            torch.bfloat16,
+            (1, 2 * TINY_BLOCK, 16),
+            (TINY_SLOT, 32, 2),
+            2 * FN_KEY_PAGE + p * TINY_SLOT,
+        )
+    worker = _worker(flash_next_config(), TINY_BLOCK)
+    worker.register_kv_caches(caches)
+    assert _cache_of(worker, FN_GROUP).tensors[0].shape == (FN_NUM_BLOCKS, FN_PAGE)
+
+
+@pytest.mark.parametrize(
+    ("shape", "strides", "fills"),
+    [
+        ((2, 16, 16), (16, 32, 1), True),  # token by token
+        ((2, 16, 16), (256, 16, 1), True),  # head by head
+        ((1, 4, 8), (8, 8, 1), True),
+        ((2, 16, 16), (16, 64, 1), False),  # a gap after each token
+        (
+            (2, 2, 2),
+            (1, 1, 5),
+            False,
+        ),  # as many elements as its span, but not each once
+    ],
+)
+def test_fills_its_span_needs_every_element_once(shape, strides, fills):
+    t = torch.as_strided(torch.zeros(4096), shape, strides)
+    assert _fills_its_span(t) is fills
+
+
+# Request A, 40 tokens whose first step ends at token 32: a state block where
+# the step ends, one ring block, and a block per chunk of group 5.
+FN_BLOCKS_A = ([0, 1], [0, 2], [0, 3], [0, 4], [5], [6, 7])
+# Request B: a state block where the hit ends, and blocks of its own.
+FN_BLOCKS_B = ([0, 8], [0, 9], [0, 10], [0, 11], [12], [13, 14, 15])
+
+
+def _fn_storing_worker(shared, **kwargs):
+    worker = _fn_worker(shared, **kwargs)
+    return worker, attach_capturing_handler(worker)
+
+
+def _fn_keys(tokens, suffix="", state_suffix=""):
+    """Request A's object keys: group 5's two chunks, the states of chunk 1."""
+    groups = describe_kv_groups(flash_next_config())
+    k0, k1 = _chunk_keys(tokens, TINY_BLOCK)
+    return {
+        "blocks": [
+            groups[FN_GROUP].object_key(k + suffix, TINY_BLOCK) for k in (k0, k1)
+        ],
+        "states": [
+            groups[g].object_key(k1 + state_suffix, TINY_BLOCK) for g in FN_STATES
+        ],
+    }
+
+
+def test_flash_next_step_stores_its_blocks_and_the_states_at_its_end():
+    shared = _fn_shared()
+    worker, store = _fn_storing_worker(shared)
+    tokens = list(range(40))
+    worker.wait_for_save(_store_meta(tokens, FN_BLOCKS_A, 0, 32))
+
+    keys = _fn_keys(tokens)
+    assert set(store) == {*keys["blocks"], *keys["states"]}
+    # Group 5: the block as vLLM lays it out, compressed keys and KV together.
+    for key, block in zip(keys["blocks"], FN_BLOCKS_A[FN_GROUP], strict=True):
+        assert store[key] == _fn_block(shared, block)
+    # A state object holds each layer's state at a stride of one slot.
+    for g, key in zip(range(3), keys["states"], strict=False):
+        assert len(store[key]) == 2 * TINY_SLOT
+        for p in range(2):
+            assert store[key][p * TINY_SLOT :][:TINY_STATE] == _fn_block(
+                shared, FN_BLOCKS_A[g][1], p * TINY_SLOT, TINY_STATE
+            )
+    ple = store[keys["states"][3]]
+    assert len(ple) == TINY_SLOT
+    assert ple[:FN_PLE_STATE] == _fn_block(shared, FN_BLOCKS_A[3][1], 0, FN_PLE_STATE)
+    assert worker._handler.batch_store.call_count == 1
+
+
+def test_flash_next_async_load_restores_the_blocks_and_the_states():
+    source = _fn_shared()
+    stored, store = _fn_storing_worker(source)
+    tokens = list(range(40))
+    stored.wait_for_save(_store_meta(tokens, FN_BLOCKS_A, 0, 32))
+
+    target = torch.zeros_like(source)
+    worker, _ = _fn_storing_worker(target)
+    _serve(worker, store)
+    worker.start_load_kv(_FORWARD, _load_meta(tokens, FN_BLOCKS_B, 2, async_load=True))
+    assert worker.take_failed_load_blocks() == set()
+
+    loaded = set()
+    for a, b in zip(FN_BLOCKS_A[FN_GROUP], FN_BLOCKS_B[FN_GROUP], strict=False):
+        assert _fn_block(target, b) == _fn_block(source, a)
+        loaded.add(b)
+    for g in FN_STATES:
+        a, b = FN_BLOCKS_A[g][1], FN_BLOCKS_B[g][1]
+        layers = len(_cache_of(worker, g).tensors)
+        size = FN_PLE_STATE if g == 3 else TINY_STATE
+        for p in range(layers):
+            assert _fn_block(target, b, p * TINY_SLOT, size) == _fn_block(
+                source, a, p * TINY_SLOT, size
+            )
+        loaded.add(b)
+    # The ring's block and the block B computes itself stay as they were.
+    for block in set(range(FN_NUM_BLOCKS)) - loaded:
+        assert not any(_fn_block(target, block))
+
+
+def test_flash_next_tp_ranks_store_and_load_their_own_blocks_and_states():
+    """TP=2 over the model's two KV heads: each rank holds one head, its own
+    bytes of the compressed keys and its part of every state."""
+    server = FirstWinsServer()
+    tokens = list(range(40))
+    sources = [_fn_shared(rank) for rank in range(2)]
+    for rank in range(2):
+        worker = _fn_worker(sources[rank], **_tp_shards(rank, 2, 2))
+        worker._handler = server.handler()
+        worker.wait_for_save(_store_meta(tokens, FN_BLOCKS_A, 0, 32))
+    expected = set()
+    for head, part in (("_h0-1", "_tp2_r0"), ("_h1-2", "_tp2_r1")):
+        keys = _fn_keys(tokens, head, part)
+        expected |= {*keys["blocks"], *keys["states"]}
+    assert set(server.objects) == expected
+
+    for rank in range(2):
+        target = torch.zeros_like(sources[rank])
+        worker = _fn_worker(target, **_tp_shards(rank, 2, 2))
+        worker._handler = server.handler()
+        worker.start_load_kv(
+            _FORWARD, _load_meta(tokens, FN_BLOCKS_B, 2, async_load=True)
+        )
+        assert worker.take_failed_load_blocks() == set()
+        for a, b in zip(FN_BLOCKS_A[FN_GROUP], FN_BLOCKS_B[FN_GROUP], strict=False):
+            assert _fn_block(target, b) == _fn_block(sources[rank], a)
+        a, b = FN_BLOCKS_A[0][1], FN_BLOCKS_B[0][1]
+        assert _fn_block(target, b, 0, TINY_STATE) == _fn_block(
+            sources[rank], a, 0, TINY_STATE
+        )
+
+
+def test_flash_next_replica_rank_loads_the_writers_blocks_and_keeps_its_states():
+    """TP=4 over two KV heads: rank 1 holds the same head as rank 0, so it
+    stores no blocks and loads rank 0's, but stores and loads its own part of
+    every state."""
+    server = FirstWinsServer()
+    tokens = list(range(40))
+    sources = [_fn_shared(rank) for rank in range(2)]
+    for rank in range(2):
+        worker = _fn_worker(sources[rank], **_tp_shards(rank, 4, 2))
+        worker._handler = server.handler()
+        worker.wait_for_save(_store_meta(tokens, FN_BLOCKS_A, 0, 32))
+        if rank == 1:
+            assert _registered_keys(worker) == set(
+                _fn_keys(tokens, "_h0-1", "_tp4_r1")["states"]
+            )
+    assert set(server.objects) == {
+        *_fn_keys(tokens, "_h0-1", "_tp4_r0")["blocks"],
+        *_fn_keys(tokens, "_h0-1", "_tp4_r0")["states"],
+        *_fn_keys(tokens, "_h0-1", "_tp4_r1")["states"],
+    }
+
+    target = torch.zeros_like(sources[1])
+    worker = _fn_worker(target, **_tp_shards(1, 4, 2))
+    worker._handler = server.handler()
+    worker.start_load_kv(_FORWARD, _load_meta(tokens, FN_BLOCKS_B, 2, async_load=True))
+    assert worker.take_failed_load_blocks() == set()
+    for a, b in zip(FN_BLOCKS_A[FN_GROUP], FN_BLOCKS_B[FN_GROUP], strict=False):
+        assert _fn_block(target, b) == _fn_block(sources[0], a)
+    a, b = FN_BLOCKS_A[0][1], FN_BLOCKS_B[0][1]
+    assert _fn_block(target, b, 0, TINY_STATE) == _fn_block(
+        sources[1], a, 0, TINY_STATE
+    )

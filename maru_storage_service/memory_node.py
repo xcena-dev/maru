@@ -7,8 +7,10 @@ from __future__ import annotations
 import mmap
 import os
 import threading
+import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,7 +22,7 @@ from maru_remote.exporter import NixlExporter
 from maru_remote.progress import ConnectProgress
 from maru_remote.transport import NixlTransport
 
-from .peer_ops import WriterLimitError, peer_node
+from .peer_ops import WriterClosedError, WriterLimitError, peer_node
 from .remote_server import TcpRemoteServer
 
 AGENTS_PER_NODE = 64
@@ -74,11 +76,14 @@ class RemoteParts:
         self.exporter = NixlExporter(self.transport)
         self.progress = ConnectProgress(self.transport)
         self.server: TcpRemoteServer | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
         self._maps: dict[str, mmap.mmap] = {}
         self._infos: list[PoolInfo] = []
         self.pool_registrations: dict[str, int] = {}
         self._writers: dict[WriteDomain, _Writer] = {}
+        # In-progress writers own their registrations until their cleanup ends.
+        self._pending: dict[WriteDomain, float] = {}
+        self._failed_writers: dict[WriteDomain, _Writer] = {}
         self._closed_domains: set[WriteDomain] = set()
         self._agents: dict[str, tuple[str, bytes]] = {}
         self._closed = False
@@ -109,44 +114,117 @@ class RemoteParts:
     def remote_pools(self) -> list[RemotePool]:
         return self._pools(self.exporter)
 
-    def writer(self, domain: WriteDomain) -> WriteAgent:
-        with self._lock:
-            if self._closed or domain in self._closed_domains:
-                raise ValueError("write domain closed")
-            entry = self._writers.get(domain)
-            if entry is None:
-                count = sum(d.node_id == domain.node_id for d in self._writers)
-                if count >= self.domains_max:
-                    raise WriterLimitError("write domain limit")
-                name = f"{self.name}-write-{uuid.uuid4().hex}"
-                transport = self._make_transport(name)
-                entry = _Writer(
-                    transport, NixlExporter(transport), ConnectProgress(transport), name
-                )
-                self._writers[domain] = entry
-                for pool_id, memory in self._maps.items():
-                    entry.exporter.attach(pool_id, memory)
-                for worker, (_, metadata) in self._agents.items():
-                    self._add(entry.transport, worker, metadata)
-                    entry.progress.expect(worker)
-            return WriteAgent(
-                domain,
-                entry.name,
-                entry.transport.metadata(),
-                self._pools(entry.exporter),
-            )
+    def _check_domain(self, domain: WriteDomain) -> None:
+        if self._closed or domain in self._closed_domains:
+            raise WriterClosedError("write domain closed")
 
-    def fence(self, domain: WriteDomain) -> None:
+    def writer(self, domain: WriteDomain, deadline: float | None = None) -> WriteAgent:
+        with self._lock:
+            self._check_domain(domain)
+            entry = self._writers.get(domain)
+            if entry is not None:
+                return self._agent(domain, entry)
+            if deadline is None:
+                raise ValueError("write registration missing")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("writer setup timed out")
+            if (
+                domain in self._pending
+                or domain in self._failed_writers
+                or sum(
+                    d.node_id == domain.node_id
+                    for d in (*self._writers, *self._pending, *self._failed_writers)
+                )
+                >= self.domains_max
+            ):
+                raise WriterLimitError("write domain limit")
+            self._pending[domain] = deadline
+        transport = None
+        try:
+            name = f"{self.name}-write-{uuid.uuid4().hex}"
+            transport = self._make_transport(name)
+            entry = _Writer(
+                transport, NixlExporter(transport), ConnectProgress(transport), name
+            )
+            for pool_id, memory in self._maps.items():
+                with self._lock:
+                    self._check_domain(domain)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("writer setup timed out")
+                entry.exporter.attach(pool_id, memory)
+            agent = self._agent(domain, entry)
+            installed = {}
+            while True:
+                with self._lock:
+                    self._check_domain(domain)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("writer setup timed out")
+                    if installed == self._agents:
+                        self._writers[domain] = entry
+                        del self._pending[domain]
+                        self._lock.notify_all()
+                        return agent
+                    agents = self._agents.copy()
+                for worker, record in installed.items():
+                    if agents.get(worker) != record:
+                        transport.remove_peer(worker)
+                for worker, record in agents.items():
+                    if installed.get(worker) != record:
+                        self._add(transport, worker, record[1])
+                        entry.progress.expect(worker)
+                installed = agents
+        except BaseException:
+            try:
+                if entry is not None:
+                    self._close_writer(entry)
+                    entry = None
+                elif transport is not None:
+                    transport.close()
+            finally:
+                with self._lock:
+                    del self._pending[domain]
+                    if entry is not None:
+                        self._failed_writers[domain] = entry
+                    self._lock.notify_all()
+            raise
+
+    def _agent(self, domain, entry):
+        return WriteAgent(
+            domain, entry.name, entry.transport.metadata(), self._pools(entry.exporter)
+        )
+
+    @contextmanager
+    def hold_writer(self, agent: WriteAgent):
+        with self._lock:
+            self._check_domain(agent.domain)
+            entry = self._writers.get(agent.domain)
+            if entry is None or entry.name != agent.agent_name:
+                raise ValueError("write registration closed")
+            yield
+
+    def fence(self, domain: WriteDomain) -> bool:
+        """False while the private setup thread still owns cleanup."""
         with self._lock:
             self._closed_domains.add(domain)
-            entry = self._writers.get(domain)
-            if entry is None:
-                return
-            for pool_id in self._maps:
-                entry.exporter.detach(pool_id)
-            entry.progress.close()
-            entry.transport.close()
-            del self._writers[domain]
+            if domain in self._pending:
+                return False
+            if domain in self._failed_writers:
+                raise RuntimeError("private write registration cleanup failed")
+            self._revoke_writer(domain)
+            return True
+
+    def _close_writer(self, entry):
+        for pool_id in self._maps:
+            entry.exporter.detach(pool_id)
+        entry.progress.close()
+        entry.transport.close()
+
+    def _revoke_writer(self, domain):
+        entry = self._writers.get(domain) or self._failed_writers.get(domain)
+        if entry is not None:
+            self._close_writer(entry)
+            self._writers.pop(domain, None)
+            self._failed_writers.pop(domain, None)
 
     @staticmethod
     def _add(transport, name, metadata) -> None:
@@ -259,16 +337,21 @@ class RemoteParts:
 
     def _revoke(self) -> None:
         self._closed = True
-        for entry in self._writers.values():
-            for pool_id in self._maps:
-                entry.exporter.detach(pool_id)
-            entry.progress.close()
-            entry.transport.close()
-        self._writers.clear()
+        # Revoke the credentials already visible to peers immediately. Private
+        # setup cannot publish after _closed and owns its in-progress cleanup.
+        for domain in list(self._writers):
+            self._revoke_writer(domain)
         for pool_id in self._maps:
             self.exporter.detach(pool_id)
         self.progress.close()
         self.transport.close()
+        while self._pending:
+            remaining = min(self._pending.values()) - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("private writer cleanup exceeded its setup deadline")
+            self._lock.wait(remaining)
+        for domain in list(self._failed_writers):
+            self._revoke_writer(domain)
 
 
 def make_remote_parts(run) -> RemoteParts:
@@ -305,6 +388,7 @@ def make_remote_parts(run) -> RemoteParts:
         hint_actions=run.role.hint_actions,
         extension_hint=run.role.hint,
         extension_reserve_hint=run.role.reserve_hint,
+        extension_write_end=run.role.write_end if run.role.write_ends else None,
         connection_closed=run.role.connection_closed,
     )
     return parts

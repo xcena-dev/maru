@@ -362,6 +362,13 @@ def capture_float32(buf: Any) -> torch.Tensor:
     return torch.frombuffer(bytes(buf), dtype=torch.float32).clone()
 
 
+def cxl_object_keys(token_ids: list[int], chunk_tokens: int) -> list[str]:
+    """Expected single-group CXL object keys for a worker holding every head."""
+    from maru_vllm.connector import _chunk_keys
+
+    return [f"{key}_c{chunk_tokens}" for key in _chunk_keys(token_ids, chunk_tokens)]
+
+
 def attach_capturing_handler(
     worker: MaruWorkerConnector,
     capture: Callable[[Any], Any] = capture_bytes,
@@ -486,15 +493,15 @@ def store_metadata(**kwargs: Any) -> MaruConnectorMetadata:
     return MaruConnectorMetadata(requests=[store_req_meta(**kwargs)])
 
 
-def deferred_req_meta(
+def load_req_meta(
     *,
     token_ids: list[int],
     block_ids: list[int],
     num_matched_chunks: int,
     req_id: str = "r1",
-    deferred_load: bool = True,
+    async_load: bool = True,
 ) -> MaruReqMeta:
-    """Load-side request metadata for a deferred (between-step) load."""
+    """Build metadata for a single load. Loads are async by default."""
     from maru_vllm.connector import MaruReqMeta
 
     return MaruReqMeta(
@@ -503,15 +510,15 @@ def deferred_req_meta(
         block_ids=block_ids,
         is_store=False,
         num_matched_chunks=num_matched_chunks,
-        deferred_load=deferred_load,
+        async_load=async_load,
     )
 
 
-def deferred_metadata(**kwargs: Any) -> MaruConnectorMetadata:
-    """Single-request load metadata; kwargs go to :func:`deferred_req_meta`."""
+def load_metadata(**kwargs: Any) -> MaruConnectorMetadata:
+    """Single-request load metadata; kwargs go to :func:`load_req_meta`."""
     from maru_vllm.connector import MaruConnectorMetadata
 
-    return MaruConnectorMetadata(requests=[deferred_req_meta(**kwargs)])
+    return MaruConnectorMetadata(requests=[load_req_meta(**kwargs)])
 
 
 # =============================================================================

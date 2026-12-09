@@ -69,11 +69,11 @@ Run `./install.sh` to install the Python package and the Resource Manager. Use `
 | Memory | `dram` | `./install.sh --no-rm` |
 | Memory | `local_cxl` | `./install.sh` |
 
-On each GPU node, install vLLM 0.16 or later for deferred loading before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>`. For a `remote` store, install the {ref}`NIXL stack <nixl-stack>` on both GPU and memory nodes. The GPU node can use the remote pool without a CXL device.
+On each GPU node, install vLLM 0.16 or later for async loads before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>`. For a `remote` store, install the {ref}`NIXL stack <nixl-stack>` on both GPU and memory nodes. The GPU node can use the remote pool without a CXL device.
 
 **Locked memory for RDMA.** With a `remote` store, the memory StorageService registers its pool and each vLLM worker registers its staging buffer with the NIC. Give the accounts running the memory StorageService and vLLM a sufficient memlock limit; with the common 8 MiB default, registration fails with `Out of memory`. For example, a `<user> - memlock unlimited` entry in `/etc/security/limits.d/maru.conf` sets both limits for login sessions. For systemd services, set `LimitMEMLOCK=infinity` in the `[Service]` section.
 
-**DRAM huge pages.** A `dram` store defaults to `"hugepage": true`. The StorageService refuses to start the store if it cannot allocate the full pool. Reserve enough free huge pages for the store or set `"hugepage": false` in its tier. For example, a node dedicated to a single 1 GiB store needs 512 pages when `Hugepagesize` in `/proc/meminfo` is 2048 kB.
+**DRAM huge pages.** A `dram` store uses ordinary memfd pages by default. To enable huge pages, set `"hugepage": true` in the tier and reserve enough free huge pages for the entire pool. For example, a node dedicated to a single 1 GiB store needs 512 pages when `Hugepagesize` in `/proc/meminfo` is 2048 kB.
 
 ```bash
 sudo sysctl -w vm.nr_hugepages=512

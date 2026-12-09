@@ -250,7 +250,7 @@ def _make(tier: TierConfig, env: TierEnv) -> DramTier:
 
 
 def _parse(raw: dict, ctx: TierContext) -> dict:
-    return {"hugepage": _bool(raw, "hugepage", ctx.what, True)}
+    return {"hugepage": _bool(raw, "hugepage", ctx.what, False)}
 
 
 SPEC = TierSpec(

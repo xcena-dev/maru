@@ -4,6 +4,8 @@
 import dataclasses
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -12,21 +14,24 @@ import maru_handler.hints as hints_module
 from maru_common.config import MaruConfig
 from maru_common.node_protocol import HintRequest, NodeMessageType
 from maru_common.remote_protocol import (
+    CancelRequest,
+    FenceDomainRequest,
+    FenceResult,
     PingRequest,
     RemoteHintRequest,
     RemoteMessageType,
     ReserveRequest,
 )
+from maru_common.serializer import op_digest
 from maru_common.storage_types import HintAction, ItemResult, Key, Status
 from maru_handler.client.maru_client import MaruClient
 from maru_handler.hints import MemoryHints
 from maru_storage_service.config import NodeConfigError, parse_node_config
 from maru_storage_service.service import StorageService
 from tests.unit.ms_node_helpers import PAGE, wait_until
-from tests.unit.test_ms_region_extension import (  # noqa: F401
-    FakeExtension,
-    extension_env,
-)
+from tests.unit.test_ms_memory_role import DOMAIN
+from tests.unit.test_ms_region_extension import FakeExtension
+from tests.unit.test_ms_region_extension import extension_env as extension_env
 
 
 class Extension(FakeExtension):
@@ -46,7 +51,7 @@ class Extension(FakeExtension):
 
 
 @pytest.fixture
-def world(extension_env, monkeypatch):  # noqa: F811
+def world(extension_env, monkeypatch):
     made = []
     from tests.unit.remote_transport_fakes import FakeTransport
 
@@ -475,6 +480,45 @@ def test_a_wait_that_runs_out_still_writes(world):
     assert w.ext.waited and read(c, ["k0"]) == [b"\x01" * PAGE]
 
 
+def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
+    w = world(write_hints=True, write_wait_ms=2000, writer_setup_timeout_s=5)
+    parts = w.env.node.role.parts
+    make = parts._make_transport
+
+    def slow(name):
+        time.sleep(4)
+        return make(name)
+
+    remote = w.gpu.store.remote
+    call = remote.connection.call
+    reserves = []
+
+    def record(code, request, timeout):
+        reply = call(code, request, timeout)
+        if code == RemoteMessageType.RESERVE:
+            reserves.append((request.hint, timeout, len(reply.credits)))
+        return reply
+
+    monkeypatch.setattr(parts, "_make_transport", slow)
+    monkeypatch.setattr(remote.connection, "call", record)
+    w.ext.release.clear()
+    c = w.client()
+    wait_until(lambda: c.credits.unused_bytes == 4 * PAGE)
+    assert w.ext.waited and reserves[0] == (HintAction.WRITE_WAIT, 8, 4)
+    w.ext.release.set()
+    assert remote._wait_retry_at == 0
+    keys = ["k0", "k1", "k2", "k3"]
+    put(c, keys)
+    wait_until(
+        lambda: any(
+            (hint, timeout) == (HintAction.WRITE_WAIT, 5)
+            for hint, timeout, _ in reserves[1:]
+        )
+    )
+    assert read(c, keys) == [bytes([i + 1]) * PAGE for i in range(4)]
+    assert not remote.connection.closed and w.gpu.ended is None
+
+
 def test_a_waiting_store_holds_up_no_other_connection(world):
     w = world(write_hints=True, write_wait_ms=3000, timeout_s=5)
     w.ext.release.clear()
@@ -496,23 +540,192 @@ def test_a_waiting_store_holds_up_no_other_connection(world):
     assert clients
 
 
+def test_reader_joins_during_a_followup_write_wait(world, monkeypatch):
+    w = world(write_hints=True, write_wait_ms=3200)
+    writer = w.client()
+    remote = w.gpu.store.remote
+    call = remote.connection.call
+    replies = []
+
+    def record(code, request, timeout):
+        reply = call(code, request, timeout)
+        if code in (RemoteMessageType.AGENTS, RemoteMessageType.RESERVE):
+            replies.append((code, timeout, reply))
+        return reply
+
+    monkeypatch.setattr(remote.connection, "call", record)
+    keys = ["k0", "k1", "k2", "k3"]
+    w.ext.release.clear()
+    try:
+        put(writer, keys)
+        wait_until(lambda: len(w.ext.waited) == 2)
+        reader = w.client(tp_rank=1, load_only=True)
+        assert [(code, timeout, r.status) for code, timeout, r in replies] == [
+            (RemoteMessageType.AGENTS, 1, Status.OK)
+        ]
+    finally:
+        w.ext.release.set()
+    wait_until(lambda: writer.credits.unused_bytes == 4 * PAGE)
+    code, _, grant = replies[1]
+    assert code == RemoteMessageType.RESERVE and grant.status == Status.OK
+    assert len(grant.credits) == 4
+    put(writer, ["next"])
+    assert read(reader, ["next"]) == [b"\x01" * PAGE]
+    assert not remote.connection.closed and w.gpu.ended is None
+
+
+def test_first_write_wait_longer_than_ttl_returns_usable_credits(world, monkeypatch):
+    w = world(write_hints=True, write_wait_ms=3300, writer_setup_timeout_s=1)
+    monkeypatch.setattr(w.env.ops, "reserve_ttl_s", 1.5)
+    w.ext.release.clear()
+    writer = w.client()
+    assert writer.credits.unused_bytes == 4 * PAGE and not w.ext.waited
+    assert [a for a, _, _ in actions(w)] == ["write_hint"]
+    put(writer, ["first"])
+    assert read(writer, ["first"]) == [b"\x01" * PAGE]
+
+
+@pytest.mark.parametrize("first_grant_waits", [False, True])
+def test_busy_write_wait_still_grants_new_and_existing_writers(
+    world, monkeypatch, first_grant_waits
+):
+    monkeypatch.setattr(
+        "maru_storage_service.peer_ops.ThreadPoolExecutor",
+        partial(ThreadPoolExecutor, max_workers=1),
+    )
+    w = world(write_hints=True, write_wait_ms=3000, writer_setup_timeout_s=2)
+    conn, _ = w.env.connect()
+    if not first_grant_waits:
+        assert w.env.reserve().credits
+    req = ReserveRequest(w.env.op(), 1, HintAction.WRITE_WAIT, 10000, domain=DOMAIN)
+    req.op = dataclasses.replace(req.op, digest=op_digest(req))
+    remote = w.gpu.store.remote
+    call = remote.connection.call
+    grants = []
+
+    def record(code, request, timeout):
+        reply = call(code, request, timeout)
+        if code == RemoteMessageType.RESERVE:
+            grants.append(
+                (request.writer_setup_timeout_s, request.hint, len(reply.credits))
+            )
+        return reply
+
+    monkeypatch.setattr(remote.connection, "call", record)
+    held = []
+    w.ext.release.clear()
+    try:
+        conn.submit(RemoteMessageType.RESERVE, req, held.append)
+        wait_until(lambda: w.ext.waited)
+        writer = w.client()
+        keys = ["k0", "k1", "k2", "k3"]
+        put(writer, keys)
+        wait_until(lambda: writer.credits.unused_bytes == 4 * PAGE)
+        assert grants == [
+            (2, HintAction.WRITE_WAIT, 4),
+            (None, HintAction.WRITE_WAIT, 4),
+        ]
+        put(writer, ["next"])
+        assert read(writer, ["next"]) == [b"\x01" * PAGE]
+        assert not held and len(w.ext.waited) == 1
+        assert sum(a == "write_hint" for a, _, _ in actions(w)) >= 2
+        assert not remote.connection.closed and w.gpu.ended is None
+    finally:
+        w.ext.release.set()
+    wait_until(lambda: held)
+    assert held[0].status == Status.OK and len(held[0].credits) == 1
+
+
+@pytest.mark.parametrize("end", ["grant", "cancel", "fence", "disconnect"])
+def test_followup_write_wait_finishes_each_waiter_once(extension_env, end):
+    ext = Extension()
+    env = extension_env(ext)
+    conn, _ = env.connect()
+    assert env.reserve().credits
+    req = ReserveRequest(env.op(), 1, HintAction.WRITE_WAIT, 5000, domain=DOMAIN)
+    req.op = dataclasses.replace(req.op, digest=op_digest(req))
+    replies = []
+    ext.release.clear()
+    try:
+        for _ in range(2):
+            conn.submit(RemoteMessageType.RESERVE, req, replies.append)
+        wait_until(lambda: len(ext.waited) == 1)
+        assert conn.call(RemoteMessageType.PING, PingRequest(), 1).status == Status.OK
+        assert not replies
+        if end == "cancel":
+            cancel = CancelRequest(env.op(), reserve_seq=req.op.seq, domain=DOMAIN)
+            assert env.send(conn, RemoteMessageType.CANCEL, cancel).freed == 1
+        elif end == "fence":
+            fence = FenceDomainRequest(env.op(), DOMAIN)
+            assert (
+                env.send(conn, RemoteMessageType.FENCE_DOMAIN, fence).result
+                == FenceResult.SUCCESS
+            )
+        elif end == "disconnect":
+            conn.close()
+            wait_until(lambda: ext.closed_conns)
+            assert DOMAIN not in env.parts._writers
+            assert len(replies) == 2 and all(
+                isinstance(r, ConnectionError) for r in replies
+            )
+            conn, _ = env.connect()
+    finally:
+        ext.release.set()
+    replay = env.send(conn, RemoteMessageType.RESERVE, req)
+    if end != "disconnect":
+        assert replies == [replay, replay]
+    assert len(ext.waited) == 1
+    if end in ("fence", "disconnect"):
+        assert replay.status == Status.REJECTED and replay.domain_fenced
+    else:
+        assert replay.status == Status.OK
+    assert len(replay.credits) == (1 if end == "grant" else 0)
+
+
+def test_followup_write_wait_must_fit_the_remaining_ttl(extension_env, monkeypatch):
+    ext = Extension()
+    env = extension_env(ext)
+    conn, _ = env.connect()
+    now = 100
+    monkeypatch.setattr(env.ops, "_clock", lambda: now)
+    monkeypatch.setattr(env.ops, "reserve_ttl_s", 5)
+    assert env.reserve().credits
+    writer = env.parts.writer
+
+    def slow(domain):
+        nonlocal now
+        now += 3
+        return writer(domain)
+
+    monkeypatch.setattr(env.parts, "writer", slow)
+    for wait_ms, expected_waits in [(2001, 0), (2000, 0), (1999, 1)]:
+        req = ReserveRequest(env.op(), 1, HintAction.WRITE_WAIT, wait_ms, domain=DOMAIN)
+        grant = env.send(conn, RemoteMessageType.RESERVE, req)
+        assert grant.status == Status.OK and len(grant.credits) == 1
+        assert len(ext.waited) == expected_waits
+        assert (
+            env.write(grant.credits, key=str(wait_ms)).items[0].result
+            == ItemResult.ADDED
+        )
+
+
 def test_without_a_wait_the_store_sends_a_write_hint(world):
     w = world(write_hints=True, write_wait_ms=0)
     put(w.client(), ["k0"])
     assert actions(w)[0][0] == "write_hint" and not w.ext.waited
 
 
-def test_the_memory_node_checks_a_write_wait(world):
-    w = world()
-    h = put(w.client(), ["k0"])[0].location
-    role = w.env.node.role
+def test_the_memory_node_checks_a_write_wait(extension_env):
+    ext = Extension()
+    env = extension_env(ext)
+    conn, _ = env.connect()
     for wait in (0, -1, 10001):
-        role.reserve_hint(
-            999, ReserveRequest(w.env.op(), 1, HintAction.WRITE_WAIT, wait), [h]
-        )
-    assert not w.ext.hints
-    role.reserve_hint(999, ReserveRequest(w.env.op(), 1, HintAction.WRITE_WAIT, 1), [h])
-    assert actions(w)[0][0] == "write_wait"
+        req = ReserveRequest(env.op(), 1, HintAction.WRITE_WAIT, wait, domain=DOMAIN)
+        assert env.send(conn, RemoteMessageType.RESERVE, req).credits
+    assert not ext.hints
+    req = ReserveRequest(env.op(), 1, HintAction.WRITE_WAIT, 1, domain=DOMAIN)
+    assert env.send(conn, RemoteMessageType.RESERVE, req).credits
+    assert len(ext.waited) == 1
 
 
 @pytest.mark.parametrize("bad", [-1, 10001, 1.5, True, "50"])
@@ -568,8 +781,11 @@ def test_hints_reuse_the_key_the_control_path_read_at_start(world, monkeypatch):
 def test_a_memory_node_whose_wait_timed_out_is_not_asked_again_for_a_while(world):
     w = world(write_hints=True, write_wait_ms=1)
     w.ext.release.clear()
-    w.client()
+    writer = w.client()
     remote = w.gpu.store.remote
+    assert remote._wait_retry_at == 0
+    put(writer, ["a", "b", "c", "d"])
+    wait_until(lambda: remote._wait_retry_at > 0)
     assert remote._wait_retry_at > time.monotonic()
     assert remote.reserve_hint() == HintAction.WRITE_HINT
 
@@ -731,3 +947,203 @@ def test_slow_read_hint_keeps_control_and_the_run_alive(
     finally:
         release.set()
         drain(w, scheduler)
+
+
+def test_a_worker_hints_each_read_batch_it_posts(world):
+    w = world()
+    c = w.client(read_batch_hints=True)
+    handles = put(c)
+    assert read(c, ["k2", "k0"]) == [b"\x03" * PAGE, b"\x01" * PAGE]
+    assert read(c, ["k1"]) == [b"\x02" * PAGE]
+    drain(w, c)
+    got = actions(w)
+    assert [(a, n) for a, _, n in got] == [
+        ("read_batch_hint", 2),
+        ("read_hint_end", 0),
+        ("read_batch_hint", 1),
+        ("read_hint_end", 0),
+    ]
+    assert got[0][1] == got[1][1] != got[2][1] == got[3][1]
+    assert [r["offset"] for r in w.ext.hints[0][2]] == [
+        handles[i].location.offset for i in (2, 0)
+    ]
+
+
+def test_a_read_batch_is_hinted_apart_from_the_request_it_belongs_to(world):
+    w = world()
+    c = w.client(read_promotes=True, read_batch_hints=True)
+    put(c)
+    scheduler = w.client(metadata_only=True, read_hints=True)
+    scheduler.hint_read("r", ["k0", "k1", "k2"])
+    wait_until(lambda: w.ext.hints)
+    c.promote_read("r")
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    scheduler.end_read_hint("r")
+    drain(w, scheduler, c)
+    got = actions(w)
+    assert [(a, n) for a, _, n in got if a.startswith("read_") and n] == [
+        ("read_hint", 3),
+        ("read_batch_hint", 1),
+    ]
+    request = got[0][1]
+    batch = next(r for a, r, _ in got if a == "read_batch_hint")
+    assert batch != request
+    assert ("read_promote", request, 0) in got
+    assert ("read_hint_end", batch, 0) in got
+
+
+@pytest.mark.parametrize("option", [None, "read_promotes"])
+def test_a_worker_hints_no_batch_without_read_batch_hints(world, option):
+    w = world()
+    c = w.client(**({option: True} if option else {}))
+    put(c, ["k0"])
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    drain(w, c)
+    assert not w.ext.hints
+
+
+class NoBatchExtension(Extension):
+    hint_actions = tuple(a for a in HintAction if a != HintAction.READ_BATCH_HINT)
+
+
+def test_read_batch_hints_stay_off_the_relay_unless_the_extension_takes_them(
+    world, monkeypatch
+):
+    w = world(NoBatchExtension())
+    relayed = []
+    hint_ranges = w.gpu.store._hints.hint_ranges
+
+    def record(request_id, groups, **kwargs):
+        relayed.append(kwargs)
+        hint_ranges(request_id, groups, **kwargs)
+
+    monkeypatch.setattr(w.gpu.store._hints, "hint_ranges", record)
+    c = w.client(read_batch_hints=True)
+    put(c, ["k0"])
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    drain(w, c)
+    assert not relayed
+    assert not w.ext.hints
+
+
+class WriteEndExtension(Extension):
+    hint_actions = (*tuple(HintAction), "write_hint_end")
+
+
+def test_a_write_hint_ends_after_the_writes_it_named(world):
+    w = world(WriteEndExtension(), write_hints=True, write_wait_ms=0)
+    c = w.client()
+    handles = put(c, ["k0", "k1"])
+    wait_until(lambda: any(a[0] == "write_hint_end" for a in actions(w)))
+    got = actions(w)
+    hinted = [r for a, r, _ in got if a == "write_hint"]
+    ends = [(r, n) for a, r, n in got if a == "write_hint_end"]
+    assert ends and all(n == 0 for _, n in ends)  # an end has no ranges
+    assert {r for r, _ in ends} <= set(hinted)
+    for request, _ in ends:
+        assert got.index(("write_hint_end", request, 0)) > next(
+            i for i, a in enumerate(got) if a[:2] == ("write_hint", request)
+        )
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    # Written pages are forgotten; credits still at hand stay hinted
+    kept = {location for location, _ in w.env.node.role._write_hinted.pages.values()}
+    assert not kept & {h.location for h in handles}
+
+
+def test_write_hint_ends_go_only_to_an_extension_that_takes_them(world):
+    w = world(write_hints=True, write_wait_ms=0)
+    c = w.client()
+    put(c, ["k0", "k1"])
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
+    assert not any(a[0] == "write_hint_end" for a in actions(w))
+    assert not w.env.node.role.write_ends
+
+
+def test_a_cancel_ends_the_write_hint_of_the_pages_it_returns(extension_env):
+    ext = WriteEndExtension()
+    env = extension_env(ext)
+    conn, _ = env.connect()
+    assert env.reserve().credits
+    req = ReserveRequest(env.op(), 2, HintAction.WRITE_HINT, 0, domain=DOMAIN)
+    assert len(env.send(conn, RemoteMessageType.RESERVE, req).credits) == 2
+    token = f"{req.op.origin}:{req.op.seq}"
+    wait_until(lambda: ("write_hint", token) in hint_names(ext))
+    cancel = CancelRequest(env.op(), reserve_seq=req.op.seq, domain=DOMAIN)
+    assert env.send(conn, RemoteMessageType.CANCEL, cancel).freed == 2
+    wait_until(lambda: ("write_hint_end", token) in hint_names(ext))
+    assert hint_names(ext).count(("write_hint_end", token)) == 1
+    assert not env.node.role._write_hinted.pages
+
+
+def hint_names(ext):
+    return [(m["action"], m["request"]) for _, m, _ in ext.hints]
+
+
+def page(offset, generation=1):
+    return SimpleNamespace(pool_id="p", offset=offset, generation=generation)
+
+
+def write_end_node():
+    from maru_storage_service.memory import service as memory_service
+
+    node = memory_service.MemoryNode()
+    node.extension = WriteEndExtension()
+    node.write_ends = True
+    node.run = SimpleNamespace(node_epoch="e")
+    node._ranges = lambda credits: []
+    return node
+
+
+def write_hint(node, seq, credits, conn=7):
+    request = SimpleNamespace(
+        hint=HintAction.WRITE_HINT, op=SimpleNamespace(origin="o", seq=seq), wait_ms=0
+    )
+    node.reserve_hint(conn, request, credits)
+
+
+def test_the_write_hinted_pages_a_connection_keeps_are_bounded(monkeypatch):
+    from maru_storage_service.memory import service as memory_service
+
+    monkeypatch.setattr(memory_service, "MAX_WRITE_HINTED_PAGES", 2)
+    node = write_end_node()
+    a, b, c = page(0), page(1), page(2)
+    write_hint(node, 1, [a, b, c])
+    assert list(node._write_hinted.pages) == [("p", 1), ("p", 2)]
+    node.write_end(7, [a, b, c])
+    assert hint_names(node.extension) == [
+        ("write_hint", "o:1"),
+        ("write_hint_end", "o:1"),
+    ]
+    write_hint(node, 2, [a])
+    node.connection_closed(7)
+    assert not node._write_hinted.pages and not node._write_hinted.requests
+    assert hint_names(node.extension)[-1] == ("write_hint", "o:2")  # no end
+
+
+def test_a_page_credited_again_ends_the_write_hint_it_left():
+    # Its old credit came back without a WRITE_DONE (reserve TTL)
+    node = write_end_node()
+    write_hint(node, 1, [page(0), page(1)])
+    write_hint(node, 2, [page(0, generation=2)])
+    assert ("write_hint_end", "o:1") not in hint_names(node.extension)
+    write_hint(node, 3, [page(1, generation=2)])
+    assert hint_names(node.extension)[-2:] == [
+        ("write_hint", "o:3"),
+        ("write_hint_end", "o:1"),
+    ]
+    # A WRITE_DONE of the old credit matches nothing
+    node.write_end(7, [page(0)])
+    assert hint_names(node.extension)[-1] == ("write_hint_end", "o:1")
+    node.write_end(7, [page(0, generation=2)])
+    assert hint_names(node.extension)[-1] == ("write_hint_end", "o:2")
+    assert set(node._write_hinted.requests) == {(7, "o:3")}
+
+
+def test_a_page_credited_on_another_connection_ends_the_write_hint_it_left():
+    node = write_end_node()
+    write_hint(node, 1, [page(0)], conn=7)
+    write_hint(node, 2, [page(0, generation=2)], conn=8)
+    ends = [(c, m["request"]) for c, m, _ in node.extension.hints]
+    assert ends[-1] == (7, "o:1")  # on the connection the write hint came on
+    assert node.extension.hints[-1][1]["action"] == "write_hint_end"
+    assert set(node._write_hinted.requests) == {(8, "o:2")}

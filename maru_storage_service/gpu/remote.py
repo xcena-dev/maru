@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """One GPU run's memory-node control stream and worker credit ledger."""
 
+import errno
 import logging
 import os
+import socket
 import threading
 import time
 from collections import Counter
@@ -15,6 +17,7 @@ from maru_common.node_protocol import (
     CreditResponse,
     CreditReturnResponse,
     HintResponse,
+    PeerClosedError,
     Peers,
     ReadJoinResponse,
     WorkerStaging,
@@ -27,6 +30,7 @@ from maru_common.remote_protocol import (
     CancelRequest,
     FenceDomainRequest,
     FenceResult,
+    HelloRefusal,
     HelloRequest,
     PingRequest,
     RemoteHintRequest,
@@ -58,6 +62,22 @@ from .remote_workers import RemoteWorkers
 from .workers import WorkerOps
 
 logger = logging.getLogger(__name__)
+
+
+_RETRY_OPEN_ERRNOS = {
+    errno.ECONNABORTED,
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.EPIPE,
+    errno.EHOSTDOWN,
+    errno.EHOSTUNREACH,
+    errno.ENETDOWN,
+    errno.ENETUNREACH,
+}
+
+
+class MemoryNodeBusyError(ConnectionError):
+    """The memory node cannot accept this run's HELLO yet."""
 
 
 class RemoteControl:
@@ -99,16 +119,23 @@ class RemoteControl:
             load_key(self.options["key_file"]),
             request,
             self.options["timeout_s"],
+            interrupted=run._interrupted,
         )
         self.connection = conn
         if hello.status != Status.OK:
             conn.close()
             why = hello.refusal or hello.error or "no reason given"
-            if hello.refusal == "page_size":
+            if hello.refusal == HelloRefusal.PAGE_SIZE:
                 why += f" (this node's page_size is {run.config.page_size})"
-            raise ConnectionError(
-                f"memory node refused HELLO ({hello.status.value}): {why}"
-            )
+            elif hello.refusal == HelloRefusal.SERVER_EPOCH:
+                why += (
+                    " (check that both StorageServices use the same MaruServer, "
+                    f"GPU uses {run.config.server})"
+                )
+            reason = f"memory node refused HELLO ({hello.status.value}): {why}"
+            if hello.status == Status.BUSY:
+                raise MemoryNodeBusyError(reason)
+            raise ConnectionError(reason)
         if (
             hello.server_epoch != run.server.server_epoch
             or not hello.node_id
@@ -156,8 +183,16 @@ class RemoteControl:
             request = self.origin.stamp(request)
         try:
             timeout = self.options["timeout_s"]
-            if code == Code.RESERVE and request.hint == HintAction.WRITE_WAIT:
-                timeout = max(timeout, request.wait_ms / 1000 + 3)
+            if code == Code.RESERVE:
+                wait = (
+                    request.wait_ms / 1000
+                    if request.hint == HintAction.WRITE_WAIT
+                    else 0
+                )
+                if request.writer_setup_timeout_s is not None:
+                    timeout += request.writer_setup_timeout_s + wait
+                elif request.hint == HintAction.WRITE_WAIT:
+                    timeout = max(timeout, wait + 3)
             deadline = time.monotonic() + timeout
             answer = self.connection.call(code, request, timeout)
         except (ConnectionError, TimeoutError):
@@ -228,16 +263,32 @@ class RemoteWorkerOps(WorkerOps):
             ),
         )
         self._hints = MemoryHints(lambda keys: [], self._hint_send)
+        self._agent_lock = threading.Lock()
         self._agents = {}
         # Location -> (worker incarnation, write domain); PENDING stays charged.
         self._credits = {}
         self._reserves = {}
+        self._ready_writers = set()
         self._control_tasks = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="maru-remote-control"
         )
 
     def start_heartbeat(self):
-        self.remote.open()
+        try:
+            self.remote.open()
+        except OSError as exc:
+            unavailable = isinstance(
+                exc, (TimeoutError, PeerClosedError, MemoryNodeBusyError)
+            )
+            retry_errno = (
+                exc.errno == socket.EAI_AGAIN
+                if isinstance(exc, socket.gaierror)
+                else exc.errno in _RETRY_OPEN_ERRNOS
+            )
+            if not (unavailable or retry_errno):
+                raise
+            self.end_run(f"memory node unavailable: {exc}")
+            raise ServerStopped(self.ended) from exc
         for attempt in range(2):
             try:
                 response = self.remote.run.server.heartbeat(self.pools.usage())
@@ -260,16 +311,26 @@ class RemoteWorkerOps(WorkerOps):
             HintAction.READ_HINT,
             HintAction.READ_HINT_END,
             HintAction.READ_PROMOTE,
+            HintAction.READ_BATCH_HINT,
         ):
             return HintResponse(Status.REJECTED, error="read hints only")
         if not request.request or len(request.ranges) > MAX_HINT_RANGES:
             return HintResponse(Status.REJECTED, error="invalid hint request")
-        if request.action != HintAction.READ_HINT and request.ranges:
+        ranged = (HintAction.READ_HINT, HintAction.READ_BATCH_HINT)
+        if request.action not in ranged and request.ranges:
             return HintResponse(Status.REJECTED, error="unexpected hint ranges")
+        if (
+            request.action == HintAction.READ_BATCH_HINT
+            and HintAction.READ_BATCH_HINT not in self.remote.hint_actions
+        ):
+            # Kept off the relay queue the other hints share
+            return HintResponse(Status.REJECTED, error="hint action unsupported")
         engine = rec.ident.engine_id
         token = f"{len(engine)}:{engine}:{rec.ident.dp_index}:{request.request}"
         if request.action == HintAction.READ_HINT:
             self._hints.hint_ranges(token, [("memory", request.ranges)], append=True)
+        elif request.action == HintAction.READ_BATCH_HINT:
+            self._hints.hint_ranges(token, [("memory", request.ranges)], batch=True)
         elif request.action == HintAction.READ_HINT_END:
             self._hints.end(token)
         else:
@@ -283,7 +344,7 @@ class RemoteWorkerOps(WorkerOps):
             return False
         pools = {p.pool_id for peer in remote.peers for p in peer.pools}
         ranges = [r for r in message["ranges"] if r.pool_id in pools]
-        if action == "read_hint" and not ranges:
+        if action in ("read_hint", "read_batch_hint") and not ranges:
             return False
         if remote.connection is None:
             return False
@@ -300,7 +361,7 @@ class RemoteWorkerOps(WorkerOps):
                 conn.post_notify(notice)
 
     def read_join(self, rec, request):
-        with self.remote.lock:
+        with self._agent_lock:
             old = self._agents.get(rec.incarnation)
 
             def register():
@@ -328,6 +389,10 @@ class RemoteWorkerOps(WorkerOps):
                     Status.REJECTED, error="memory node unavailable"
                 )
 
+    def _has_agent(self, rec):
+        with self._agent_lock:
+            return rec.incarnation in self._agents
+
     def _acked(self, rec, op):
         for key in list(self._reserves):
             if key[0] == rec.incarnation and key[1] <= op.ack:
@@ -350,7 +415,7 @@ class RemoteWorkerOps(WorkerOps):
         try:
             with self.remote.lock:
                 self._acked(rec, req.op)
-                if rec.exited or rec.detached or rec.incarnation not in self._agents:
+                if rec.exited or rec.detached or not self._has_agent(rec):
                     answer = CreditResponse(Status.REJECTED, error="worker not ready")
                 else:
                     rec.worker_session = req.worker_session
@@ -380,15 +445,21 @@ class RemoteWorkerOps(WorkerOps):
             return CreditResponse(Status.REJECTED, error="worker has ended")
         # Keep the worker op paired with the RESERVE sequence before sending.
         hint = self.remote.reserve_hint()
+        options = self.remote.options
         request = self.remote.origin.stamp(
             ReserveRequest(
                 PLACEHOLDER_OP,
                 pages,
                 hint=hint,
-                wait_ms=self.remote.options["write_wait_ms"]
+                wait_ms=options["write_wait_ms"]
                 if hint == HintAction.WRITE_WAIT
                 else 0,
                 domain=domain,
+                writer_setup_timeout_s=max(
+                    options["timeout_s"], options["writer_setup_timeout_s"]
+                )
+                if domain not in self._ready_writers
+                else None,
             )
         )
         key = (rec.incarnation, seq)
@@ -404,6 +475,7 @@ class RemoteWorkerOps(WorkerOps):
         finally:
             if (
                 hint == HintAction.WRITE_WAIT
+                and request.writer_setup_timeout_s is None
                 and time.monotonic() - started >= request.wait_ms / 1000
             ):
                 self.remote._wait_retry_at = time.monotonic() + 5.0
@@ -413,6 +485,7 @@ class RemoteWorkerOps(WorkerOps):
             if got.write_agent is None or got.write_agent.domain != domain:
                 self.remote.connection.close()
                 raise ConnectionError("invalid write agent")
+            self._ready_writers.add(domain)
             self._credits.update((c, (rec.incarnation, domain)) for c in got.credits)
             if not self.workers.grant(rec, domain):
                 # Only unexposed pages of a still-open domain can be cancelled.
@@ -571,6 +644,7 @@ class RemoteWorkerOps(WorkerOps):
         self._forget_fenced(domain)
 
     def _forget_fenced(self, domain):
+        self._ready_writers.discard(domain)
         for credit, (_, held_domain) in list(self._credits.items()):
             if held_domain == domain:
                 del self._credits[credit]
@@ -586,9 +660,10 @@ class RemoteWorkerOps(WorkerOps):
             try:
                 for domain in domains:
                     self._fence(domain)
-                name = self._agents.pop(rec.incarnation, None)
-                if name is not None:
-                    self.remote.call(Code.AGENTS, AgentsRequest(remove=[name]))
+                with self._agent_lock:
+                    name = self._agents.pop(rec.incarnation, None)
+                    if name is not None:
+                        self.remote.call(Code.AGENTS, AgentsRequest(remove=[name]))
             except (ConnectionError, TimeoutError):
                 pass
             self._forget_released(rec)
@@ -603,7 +678,7 @@ class RemoteWorkerOps(WorkerOps):
     def _forget_released(self, rec):
         if (
             rec.staging_released
-            and rec.incarnation not in self._agents
+            and not self._has_agent(rec)
             and all(owner != rec.incarnation for owner, _ in self._credits.values())
             and all(owner != rec.incarnation for owner, _ in self._reserves)
         ):
