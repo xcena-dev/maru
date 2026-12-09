@@ -29,6 +29,7 @@ from .storage_types import (
     WriteDomain,
 )
 
+OP_WINDOW_FULL = "op window full"
 REMOTE_WIRE_VERSION = 1
 # Before the key proof carried frame_version, both endpoints used frame version 1.
 LEGACY_FRAME_VERSION = 1
@@ -241,6 +242,7 @@ class ReserveRequest:
     wait_ms: int = 0
     domain: WriteDomain | None = None
     writer_setup_timeout_s: float | None = None
+    unmapped_pools: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -254,6 +256,7 @@ class ReserveResponse:
     limit: RoomLimit | None = None
     write_agent: WriteAgent | None = None
     domain_fenced: bool = False  # the memory node confirmed revocation
+    space_limited: bool = False
 
 
 @dataclass

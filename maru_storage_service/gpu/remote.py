@@ -24,6 +24,7 @@ from maru_common.node_protocol import (
     WriteDoneResponse,
 )
 from maru_common.remote_protocol import (
+    OP_WINDOW_FULL,
     REMOTE_WIRE_VERSION,
     AgentMetadata,
     AgentsRequest,
@@ -223,10 +224,9 @@ class RemoteControl:
     def _ping(self):
         while not self.stopping.wait(min(1.0, self.options["timeout_s"])):
             try:
-                with self.lock:
-                    if self.call(Code.PING, PingRequest()).status != Status.OK:
-                        self.connection.close()
-                        return
+                if self.call(Code.PING, PingRequest()).status != Status.OK:
+                    self.connection.close()
+                    return
             except (ConnectionError, TimeoutError):
                 return
 
@@ -265,10 +265,14 @@ class RemoteWorkerOps(WorkerOps):
         self._hints = MemoryHints(lambda keys: [], self._hint_send)
         self._agent_lock = threading.Lock()
         self._agents = {}
-        # Location -> (worker incarnation, write domain); PENDING stays charged.
+        # Check ownership of each exposed grant on WRITE_DONE and CANCEL.
         self._credits = {}
         self._reserves = {}
         self._ready_writers = set()
+        self._reserving = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="maru-reserve"
+        )
+        self._writes = ThreadPoolExecutor(thread_name_prefix="maru-write-done")
         self._control_tasks = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="maru-remote-control"
         )
@@ -398,6 +402,9 @@ class RemoteWorkerOps(WorkerOps):
             if key[0] == rec.incarnation and key[1] <= op.ack:
                 del self._reserves[key]
 
+    def request_credit(self, rec, decoded, reply):
+        self._reserving.submit(lambda: reply(self.credit(rec, decoded)))
+
     def credit(self, rec, decoded):
         req = decoded.request
         if req.want_bytes <= 0 or not req.worker_session or "kind" in decoded.payload:
@@ -411,35 +418,26 @@ class RemoteWorkerOps(WorkerOps):
         )
         if not isinstance(entry, LedgerEntry):
             return entry
-        answer = CreditResponse(Status.REJECTED, error="memory node unavailable")
         try:
             with self.remote.lock:
                 self._acked(rec, req.op)
-                if rec.exited or rec.detached or not self._has_agent(rec):
-                    answer = CreditResponse(Status.REJECTED, error="worker not ready")
-                else:
-                    rec.worker_session = req.worker_session
-                    budgets = self.remote.run.config.budgets
-                    held = sum(
-                        owner == rec.incarnation for owner, _ in self._credits.values()
-                    )
-                    pages = min(
-                        MAX_BATCH,
-                        (req.want_bytes + self.pools.page_size - 1)
-                        // self.pools.page_size,
-                        budgets.credit_max_bytes // self.pools.page_size - held,
-                        budgets.credit_total_max_bytes // self.pools.page_size
-                        - len(self._credits),
-                    )
-                    if pages <= 0:
-                        answer = CreditResponse(Status.OK)
-                    else:
-                        answer = self._reserve(rec, req.op.seq, pages)
+            if rec.exited or rec.detached or not self._has_agent(rec):
+                answer = CreditResponse(Status.REJECTED, error="worker not ready")
+            else:
+                rec.worker_session = req.worker_session
+                pages = min(
+                    MAX_BATCH,
+                    (req.want_bytes + self.pools.page_size - 1) // self.pools.page_size,
+                )
+                answer = self._reserve(rec, req.op.seq, pages, req.unmapped_pools)
         except (ConnectionError, TimeoutError):
-            pass
+            answer = CreditResponse(Status.BUSY, error="RESERVE result unknown")
+        except Exception:
+            logger.exception("remote credit request failed")
+            answer = CreditResponse(Status.REJECTED, error="credit request failed")
         return self._finish_op(rec, entry, answer)
 
-    def _reserve(self, rec, seq, pages):
+    def _reserve(self, rec, seq, pages, unmapped):
         domain = self.workers.reserve_domain(rec)
         if domain is None:
             return CreditResponse(Status.REJECTED, error="worker has ended")
@@ -450,6 +448,7 @@ class RemoteWorkerOps(WorkerOps):
             ReserveRequest(
                 PLACEHOLDER_OP,
                 pages,
+                unmapped_pools=unmapped,
                 hint=hint,
                 wait_ms=options["write_wait_ms"]
                 if hint == HintAction.WRITE_WAIT
@@ -464,11 +463,8 @@ class RemoteWorkerOps(WorkerOps):
         )
         key = (rec.incarnation, seq)
         locations = []
-        self._reserves[key] = (
-            request.op.seq,
-            domain,
-            locations,
-        )
+        with self.remote.lock:
+            self._reserves[key] = request.op.seq, domain, locations
         started = time.monotonic()
         try:
             got = self.remote.call(Code.RESERVE, request)
@@ -480,39 +476,56 @@ class RemoteWorkerOps(WorkerOps):
             ):
                 self.remote._wait_retry_at = time.monotonic() + 5.0
         self.remote.origin.resolved(request.op.seq)
-        locations.extend(got.credits)
         if got.status == Status.OK and got.credits:
-            if got.write_agent is None or got.write_agent.domain != domain:
+            if (
+                got.write_agent is None
+                or got.write_agent.domain != domain
+                or len(got.credits) > pages
+                or len(set(got.credits)) != len(got.credits)
+            ):
                 self.remote.connection.close()
-                raise ConnectionError("invalid write agent")
-            self._ready_writers.add(domain)
-            self._credits.update((c, (rec.incarnation, domain)) for c in got.credits)
-            if not self.workers.grant(rec, domain):
-                # Only unexposed pages of a still-open domain can be cancelled.
-                self._cancel(rec, got.credits)
+                raise ConnectionError("invalid write grant")
+            with self.remote.lock:
+                if self.workers.domains.get(domain.instance) != domain:
+                    return CreditResponse(Status.REJECTED, error="write domain ended")
+                locations.extend(got.credits)
+                self._ready_writers.add(domain)
+                self._credits.update(
+                    (c, (rec.incarnation, domain)) for c in got.credits
+                )
+                eligible = not any(c.pool_id in unmapped for c in got.credits)
+                if eligible and self.workers.grant(rec, domain):
+                    return CreditResponse(
+                        Status.OK, credits=got.credits, write_agent=got.write_agent
+                    )
+            self._cancel(rec, got.credits)
+            with self.remote.lock:
                 if not any(c in self._credits for c in got.credits):
                     self._reserves.pop(key, None)
-                    if self.workers.withdraw_unissued(domain):
-                        self._fence(domain)
-                return CreditResponse(Status.REJECTED, error="write domain ended")
-        else:
+            if self.workers.withdraw_unissued(domain):
+                self._fence(domain)
+            return CreditResponse(
+                Status.REJECTED, error="write grant no longer eligible"
+            )
+        with self.remote.lock:
             self._reserves.pop(key, None)
             if got.domain_fenced:
                 self.workers.withdraw(domain)
                 self._forget_fenced(domain)
         return CreditResponse(
-            got.status,
+            Status.REJECTED
+            if got.status == Status.BUSY and got.error != OP_WINDOW_FULL
+            else got.status,
             error=got.error,
-            credits=got.credits,
-            write_agent=got.write_agent,
+            space_limited=got.space_limited,
         )
 
     def _cancel(self, rec, credits):
         if not credits or len(credits) > MAX_BATCH:
             return [ItemOutcome(ItemResult.REJECTED)] * len(credits)
         outcomes = []
-        with self.remote.lock:
-            for credit in credits:
+        for credit in credits:
+            with self.remote.lock:
                 owner = self._credits.get(credit)
                 if (
                     owner is None
@@ -521,26 +534,25 @@ class RemoteWorkerOps(WorkerOps):
                 ):
                     outcomes.append(ItemOutcome(ItemResult.REJECTED))
                     continue
-                try:
-                    got = self.remote.call(
-                        Code.CANCEL,
-                        CancelRequest(
-                            PLACEHOLDER_OP,
-                            locations=[credit],
-                            domain=owner[1],
-                        ),
-                        op=True,
-                    )
-                    ok = got.status == Status.OK and got.freed == 1
-                except (ConnectionError, TimeoutError):
-                    ok = False
-                if ok:
+            try:
+                got = self.remote.call(
+                    Code.CANCEL,
+                    CancelRequest(
+                        PLACEHOLDER_OP,
+                        locations=[credit],
+                        domain=owner[1],
+                    ),
+                    op=True,
+                )
+                ok = got.status == Status.OK and got.freed == 1
+            except (ConnectionError, TimeoutError):
+                ok = False
+            if ok:
+                with self.remote.lock:
                     self.workers.while_current(
                         owner[1], partial(self._credits.pop, credit, None)
                     )
-                outcomes.append(
-                    ItemOutcome(ItemResult.OK if ok else ItemResult.REJECTED)
-                )
+            outcomes.append(ItemOutcome(ItemResult.OK if ok else ItemResult.REJECTED))
         return outcomes
 
     def credit_return(self, rec, req):
@@ -566,7 +578,7 @@ class RemoteWorkerOps(WorkerOps):
 
     def write_done(self, rec, decoded, reply, waiter=None):
         # COMMIT may block. The UDS reader remains available for DETACH.
-        self._control_tasks.submit(self._write_done, rec, decoded, reply)
+        self._writes.submit(self._write_done, rec, decoded, reply)
 
     def _write_done(self, rec, decoded, reply):
         req = decoded.request
@@ -581,27 +593,27 @@ class RemoteWorkerOps(WorkerOps):
             reply(entry)
             return
         outcomes = [ItemOutcome(ItemResult.REJECTED)] * len(req.items)
+        group = []
         try:
             with self.remote.lock:
                 self._acked(rec, req.op)
-                if 0 < len(req.items) <= MAX_BATCH:
+                domain = self.workers.domains.get(rec.ident.instance)
+                if domain is not None and 0 < len(req.items) <= MAX_BATCH:
                     counts = Counter(i.credit for i in req.items)
-                    groups = {}
                     for index, item in enumerate(req.items):
-                        domain = item.domain
                         if (
                             counts[item.credit] == 1
-                            and domain is not None
+                            and item.domain == domain
                             and self._credits.get(item.credit)
                             == (rec.incarnation, domain)
-                            and self.workers.domains.get(domain.instance) == domain
                         ):
-                            groups.setdefault(domain, []).append((index, item))
-                    for domain, group in groups.items():
-                        self._write_group(domain, group, outcomes)
+                            group.append((index, item))
+            if group and not self._write_group(domain, group, outcomes):
+                answer = WriteDoneResponse(Status.BUSY, error=OP_WINDOW_FULL)
+            else:
+                answer = WriteDoneResponse(Status.OK, items=outcomes)
         except (ConnectionError, TimeoutError):
-            pass
-        answer = WriteDoneResponse(Status.OK, items=outcomes)
+            answer = WriteDoneResponse(Status.BUSY, error="WRITE_DONE result unknown")
         reply(self._finish_op(rec, entry, answer))
 
     def _write_group(self, domain, group, outcomes):
@@ -614,7 +626,14 @@ class RemoteWorkerOps(WorkerOps):
             ),
             op=True,
         )
-        if got.status == Status.OK and len(got.items) == len(group):
+        if got.status == Status.BUSY and got.error == OP_WINDOW_FULL:
+            return False
+        if got.status == Status.BUSY or (
+            got.status == Status.OK and len(got.items) != len(group)
+        ):
+            self.remote.connection.close()
+            raise ConnectionError("WRITE_DONE result unknown")
+        if got.status == Status.OK:
             consumed = set(got.consumed)
             for (index, _), outcome in zip(group, got.items, strict=True):
                 outcomes[index] = outcome
@@ -628,20 +647,30 @@ class RemoteWorkerOps(WorkerOps):
                     ):
                         self._credits.pop(item.credit, None)
 
-            self.workers.while_current(domain, settle)
+            with self.remote.lock:
+                self.workers.while_current(domain, settle)
         if any(
             i.end == TransferEnd.UNKNOWN for _, i in group
         ) and self.workers.withdraw(domain):
-            self._fence(domain)
+            try:
+                self._fence(domain)
+            except (ConnectionError, TimeoutError):
+                # WRITE_DONE was answered. Only revocation is unconfirmed.
+                pass
+        return True
 
     def _fence(self, domain):
         answer = self.remote.call(
             Code.FENCE_DOMAIN, FenceDomainRequest(PLACEHOLDER_OP, domain), op=True
         )
+        if answer.status == Status.BUSY and answer.error == OP_WINDOW_FULL:
+            # This domain stays withdrawn with its grants held.
+            return
         if answer.status != Status.OK or answer.result != FenceResult.SUCCESS:
             self.remote.connection.close()
             return
-        self._forget_fenced(domain)
+        with self.remote.lock:
+            self._forget_fenced(domain)
 
     def _forget_fenced(self, domain):
         self._ready_writers.discard(domain)
@@ -656,33 +685,35 @@ class RemoteWorkerOps(WorkerOps):
         self._control_tasks.submit(self._end_worker, rec, domains)
 
     def _end_worker(self, rec, domains):
-        with self.remote.lock:
-            try:
-                for domain in domains:
-                    self._fence(domain)
-                with self._agent_lock:
-                    name = self._agents.pop(rec.incarnation, None)
-                    if name is not None:
-                        self.remote.call(Code.AGENTS, AgentsRequest(remove=[name]))
-            except (ConnectionError, TimeoutError):
-                pass
-            self._forget_released(rec)
+        try:
+            for domain in domains:
+                self._fence(domain)
+            with self._agent_lock:
+                name = self._agents.pop(rec.incarnation, None)
+                if name is not None:
+                    self.remote.call(Code.AGENTS, AgentsRequest(remove=[name]))
+        except (ConnectionError, TimeoutError):
+            pass
+        self._forget_released(rec)
 
     def _finish_op(self, rec, entry, answer):
-        self.ledger.finish(rec.incarnation, entry, answer)
-        if rec.staging_released:
-            with self.remote.lock:
-                self._forget_released(rec)
+        self.ledger.finish(
+            rec.incarnation,
+            entry,
+            answer,
+            retryable=answer.status == Status.BUSY and answer.error == OP_WINDOW_FULL,
+        )
+        self._forget_released(rec)
         return answer
 
     def _forget_released(self, rec):
-        if (
-            rec.staging_released
-            and not self._has_agent(rec)
-            and all(owner != rec.incarnation for owner, _ in self._credits.values())
-            and all(owner != rec.incarnation for owner, _ in self._reserves)
-        ):
-            self.workers.forget_released(rec)
+        if not rec.staging_released or self._has_agent(rec):
+            return
+        with self.remote.lock:
+            if all(
+                owner != rec.incarnation for owner, _ in self._credits.values()
+            ) and all(owner != rec.incarnation for owner, _ in self._reserves):
+                self.workers.forget_released(rec)
 
     def stats(self):
         result = super().stats()
@@ -698,5 +729,7 @@ class RemoteWorkerOps(WorkerOps):
     def stop(self):
         self.remote.close()
         self._hints.close(timeout_s=1, end_open=False)
+        self._reserving.shutdown(wait=True)
+        self._writes.shutdown(wait=True)
         self._control_tasks.shutdown(wait=True)
         super().stop()

@@ -471,7 +471,12 @@ class LocalServer:
             else:
                 conn.respond(header, hint(rec, request))
         elif code == NodeMessageType.CREDIT:
-            conn.respond(header, manager.credit(rec, decoded))
+            if hasattr(manager, "request_credit"):
+                manager.request_credit(
+                    rec, decoded, lambda response: conn.post_response(header, response)
+                )
+            else:
+                conn.respond(header, manager.credit(rec, decoded))
         elif code == NodeMessageType.CREDIT_RETURN:
             conn.respond(header, manager.credit_return(rec, request))
         elif code == NodeMessageType.WRITE_DONE:

@@ -705,6 +705,7 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch):
     assert writer.batch_exists(["kv"]) == [True]
 
 
+@pytest.mark.parametrize("pair", ["dram", "local_cxl"], indirect=True)
 def test_credit_replay_and_return_use_the_same_reservation(pair):
     worker, _ = pair.raw()
     request = worker.stamp(CreditRequest(PLACEHOLDER_OP, "session", PAGE))
@@ -720,6 +721,18 @@ def test_credit_replay_and_return_use_the_same_reservation(pair):
     assert response.items[0].result == ItemResult.OK
     assert not pair.gpu.store._credits
     assert pair.memory.pools.bytes_in(PageState.CREDITED) == 0
+
+    pools = pair.memory.pools.pool_ids()
+    # Leave FREE pages only in pools this worker cannot map.
+    if len(pools) > 1:
+        held = worker.credit(4 * PAGE).credits
+        assert len(held) == 4 and all(c.pool_id == pools[0] for c in held)
+        excluded = pools[1:]
+    else:
+        excluded = pools
+    request = worker.stamp(CreditRequest(PLACEHOLDER_OP, "session", PAGE, excluded))
+    denied = worker.credit(PAGE, stamped=request)
+    assert not denied.credits and not denied.space_limited
 
 
 def test_rejected_catalog_commits_release_the_worker_credit_budget(pair, monkeypatch):
@@ -1329,7 +1342,7 @@ def test_reserve_reply_loss_cancels_by_sequence_and_keeps_the_gpu_run_closed(
         NodeMessageType.CREDIT,
         CreditRequest(PLACEHOLDER_OP, "session", PAGE),
     )
-    assert result.credits == []
+    assert result.status == Status.BUSY and result.credits == []
     assert seen
     assert any(
         code == RemoteMessageType.CANCEL and request.reserve_seq == seen[0]
@@ -1520,7 +1533,7 @@ def test_lost_credit_reply_disables_same_run_without_replay(pair, monkeypatch):
     from maru_storage_service.gpu.local_server import Connection
 
     grants = []
-    respond = Connection.respond
+    respond = Connection.post_response
 
     def lose_credit(conn, header, response, *args):
         if header.msg_type == NodeMessageType.CREDIT and response.credits:
@@ -1530,7 +1543,7 @@ def test_lost_credit_reply_disables_same_run_without_replay(pair, monkeypatch):
                 return False
         return respond(conn, header, response, *args)
 
-    monkeypatch.setattr(Connection, "respond", lose_credit)
+    monkeypatch.setattr(Connection, "post_response", lose_credit)
     worker = pair.client()
     wait_until(lambda: not worker.storage_connected)
     assert len(grants) == 1 and not worker.credits.unused_bytes
@@ -1685,7 +1698,11 @@ def test_dispatched_request_cannot_recreate_terminal_worker(pair, monkeypatch, c
         request = worker.stamp(request)
     method = "_write_done" if code == NodeMessageType.WRITE_DONE else code.name.lower()
     replies = []
-    send_name = "post_response" if code == NodeMessageType.WRITE_DONE else "respond"
+    send_name = (
+        "post_response"
+        if code in (NodeMessageType.CREDIT, NodeMessageType.WRITE_DONE)
+        else "respond"
+    )
     endpoint = rec.conn
     send = getattr(endpoint, send_name)
 
@@ -2257,7 +2274,8 @@ client.connect()
             resume.set()
             if child.poll() is None:
                 child.kill()
-    assert len(set(cancelled)) == 4
+    wait_until(lambda: len(set(cancelled)) == 4)
+    wait_until(lambda: domain in parts._closed_domains)
     assert not service._credits
     assert pair.memory.pools.bytes_in(PageState.CREDITED) == 0
     assert domain in parts._closed_domains and not parts._writers

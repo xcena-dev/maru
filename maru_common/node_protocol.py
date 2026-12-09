@@ -239,6 +239,7 @@ class CreditResponse:
     error: str | None = None
     credits: list[Location] = field(default_factory=list)
     write_agent: WriteAgent | None = None
+    space_limited: bool = False
 
 
 @dataclass

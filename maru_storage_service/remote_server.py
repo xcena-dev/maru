@@ -21,6 +21,7 @@ from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
 from maru_common.remote_protocol import (
     LEDGER_CODES,
     LEGACY_FRAME_VERSION,
+    OP_WINDOW_FULL,
     REMOTE_MESSAGE_CLASSES,
     REMOTE_WIRE_VERSION,
     AgentsResponse,
@@ -689,7 +690,7 @@ class TcpRemoteServer(RemoteServer):
                     else Status.BUSY,
                     error="op digest conflict"
                     if verdict == Verdict.CONFLICT
-                    else "op window full",
+                    else OP_WINDOW_FULL,
                 ),
             )
             return

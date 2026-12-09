@@ -228,17 +228,31 @@ class PoolManager:
         within each tier, keeping its transfer reserve. Empty when credit is
         stopped or commit-pending bytes reach their cap. A short grant counts
         its cause in ``credit_short``."""
+        credits, _ = self.grant(
+            holder, want_bytes, tiers, unmapped_pools=unmapped_pools
+        )
+        return credits
+
+    def grant(
+        self,
+        holder: str,
+        want_bytes: int,
+        tiers: str | Sequence[str] | None = None,
+        *,
+        unmapped_pools: Set[str] = frozenset(),
+    ) -> tuple[list[Location], str | None]:
+        """Allocate pages and report the limiting resource under the same lock."""
         if want_bytes <= 0:
-            return []
+            return [], None
         ps = self.page_size
         want = math.ceil(want_bytes / ps)
         with self._lock:
             if self._credit_stopped is not None or self._epoch_seq is None:
                 self._short("stopped", want)
-                return []
+                return [], "stopped"
             if self._write_pending() >= self.budgets.commit_pending_max_bytes:
                 self._short("pending", want)
-                return []
+                return [], "pending"
             rooms, space, worker_room, node_room = self._rooms(
                 holder, tiers, unmapped_pools
             )
@@ -248,18 +262,27 @@ class PoolManager:
             self._note_waiting(
                 holder, (uncapped - granted) * ps, held + granted * ps, ps
             )
+            cause = None
             if granted < want:
                 limits = {
                     "space": space,
                     "worker_cap": worker_room,
                     "node_cap": node_room,
                 }
-                self._short(min(limits, key=limits.__getitem__), want - granted)
+                cause = min(limits, key=limits.__getitem__)
+                if not any(tables for tables, _ in rooms):
+                    cause = "ineligible"
+                elif cause == "space" and not space and unmapped_pools:
+                    # Tier eviction cannot supply a specific mapped pool.
+                    if any(room for _, room in self._credit_tiers(tiers, frozenset())):
+                        cause = "unmapped"
+                self._short(cause, want - granted)
             if granted <= 0:
-                return []
+                return [], cause
             left = GENERATION_COUNTER_MAX - self._counter + 1
             if granted > left:
-                self._short("stopped", granted - max(left, 0))
+                cause = "stopped"
+                self._short(cause, granted - max(left, 0))
                 granted = left
                 if granted <= 0:
                     self._credit_stopped = (
@@ -267,7 +290,7 @@ class PoolManager:
                         "StorageService"
                     )
                     logger.error("New credit stopped: %s", self._credit_stopped)
-                    return []
+                    return [], cause
             out: list[Location] = []
             for tables, room in rooms:
                 target = min(granted, len(out) + room)
@@ -281,7 +304,7 @@ class PoolManager:
                         out.append(table.location(page))
                 if len(out) >= granted:
                     break
-            return out
+            return out, cause
 
     def credit_room(self, holder: str, tiers: str | Sequence[str] | None = None) -> int:
         """The bytes credit() would give ``holder`` now, at most."""

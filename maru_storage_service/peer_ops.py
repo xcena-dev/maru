@@ -293,10 +293,18 @@ class PeerOps:
             return ReserveResponse(Status.OK)
         if entry is not None and entry.state != "open":
             return self._closed_reply(entry)
-        credits = self.pools.credit(origin, request.pages * self.page_size)
+        credits, cause = self.pools.grant(
+            origin,
+            request.pages * self.page_size,
+            unmapped_pools=set(request.unmapped_pools),
+        )
+        if cause == "space":
+            self.manager.wake_eviction()
         if not credits:
-            room, limit = self._room(origin)
-            return ReserveResponse(Status.OK, room=room, limit=limit)
+            return ReserveResponse(
+                Status.OK,
+                space_limited=cause in ("space", "worker_cap", "node_cap", "pending"),
+            )
         if entry is None:
             entry = self._domains[domain] = _Domain(
                 f"write:{next(self._tags)}", "preparing"
@@ -477,6 +485,9 @@ class PeerOps:
                     RemoteWriteDoneResponse(
                         Status.OK, items=items, consumed=list(pages)
                     )
+                ),
+                on_unknown=lambda: done(
+                    RemoteWriteDoneResponse(Status.BUSY, error="COMMIT result unknown")
                 ),
             )
 

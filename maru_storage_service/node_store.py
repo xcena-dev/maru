@@ -41,6 +41,8 @@ class _WriteDone:
     finish: Callable[[list[ItemOutcome]], None]
     outcomes: list[ItemOutcome | None]
     remaining: int
+    on_unknown: Callable[[], None] | None
+    unknown: bool = False
 
 
 @dataclass(eq=False)
@@ -157,11 +159,18 @@ class NodeStore:
         outcomes: list[ItemOutcome | None],
         pages: dict[int, tuple[PageRef, CommitItem]],
         finish: Callable[[list[ItemOutcome]], None],
+        *,
+        on_unknown: Callable[[], None] | None = None,
     ) -> None:
         """COMMIT written PENDING pages, by item index, in the next batches;
         ``finish`` gets every item's outcome once all are known (``outcomes``
         holds those of the other items)."""
-        wd = _WriteDone(finish=finish, outcomes=list(outcomes), remaining=len(pages))
+        wd = _WriteDone(
+            finish=finish,
+            outcomes=list(outcomes),
+            remaining=len(pages),
+            on_unknown=on_unknown,
+        )
         tickets = [
             _Ticket(ref=ref, item=item, write_done=wd, index=i)
             for i, (ref, item) in pages.items()
@@ -177,7 +186,10 @@ class NodeStore:
         items = [o for o in wd.outcomes if o is not None]
         assert len(items) == len(wd.outcomes)  # every item has its outcome
         try:
-            wd.finish(items)
+            if wd.unknown and wd.on_unknown is not None:
+                wd.on_unknown()
+            else:
+                wd.finish(items)
         except Exception:
             logger.exception("finishing a WRITE_DONE failed")
 
@@ -276,8 +288,12 @@ class NodeStore:
             return outcome, False
         # Unknown whether the location is in the Catalog: the page stays
         # PENDING and goes with the run
+        ticket.write_done.unknown = True
         self.end_run(f"COMMIT of page {ticket.ref} answered {result}")
         return ItemOutcome(ItemResult.REJECTED), False
+
+    def wake_eviction(self) -> None:
+        self._evict_wake.set()
 
     def _evict_loop(self) -> None:
         while True:

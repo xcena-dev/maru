@@ -105,7 +105,28 @@ def test_wrong_domain_and_wrong_allocation_do_not_release_credit(memory):
     assert state(memory, credit) == PageState.CREDITED
 
 
-def test_write_done_answers_only_after_catalog_commit(memory):
+@pytest.mark.parametrize("stopping", [False, True])
+def test_write_done_answers_only_after_catalog_commit(memory, monkeypatch, stopping):
+    from maru_storage_service.ports import ReplyError
+
+    store = memory.node.store
+    committed, stopping_now = threading.Event(), threading.Event()
+    if stopping:
+        commit = store.metadata.commit
+        stop = store.metadata.stop
+
+        def lose_reply(items):
+            commit(items)
+            committed.set()
+            assert stopping_now.wait(5)
+            raise ReplyError("COMMIT result unknown")
+
+        def stop_metadata():
+            stopping_now.set()
+            stop()
+
+        monkeypatch.setattr(store.metadata, "commit", lose_reply)
+        monkeypatch.setattr(store.metadata, "stop", stop_metadata)
     (credit,) = memory.reserve().credits
     memory.fake.pause()
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -116,8 +137,15 @@ def test_write_done_answers_only_after_catalog_commit(memory):
             assert not memory.fake.by_loc
         finally:
             memory.fake.resume()
-        assert future.result(5).items[0].result == ItemResult.ADDED
-    assert state(memory, credit) == PageState.READY
+        if stopping:
+            assert committed.wait(5)
+            store.stop()
+            response = future.result(5)
+            assert response.status == Status.BUSY and not response.items
+            assert state(memory, credit) == PageState.PENDING
+        else:
+            assert future.result(5).items[0].result == ItemResult.ADDED
+            assert state(memory, credit) == PageState.READY
 
 
 def test_cancel_locations_and_reserve_sequence_return_only_never_posted(memory):
