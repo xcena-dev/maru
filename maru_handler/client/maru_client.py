@@ -804,6 +804,7 @@ class MaruClient:
             close_fds(fds)
             conn.close()
             raise
+        old_ops = None
         with self._lock:
             self._attaching_epoch = None
             # close() sets _closing under this lock: it sees what is installed
@@ -819,6 +820,7 @@ class MaruClient:
                             response.node_epoch,
                         )
                     self.node_epoch = response.node_epoch
+                    old_ops = self._ops
                     self._ops = OpTracker(
                         self.identity.incarnation, response.node_epoch
                     )
@@ -829,6 +831,7 @@ class MaruClient:
                 self._storage = conn
                 self._count("attach")
                 self._cv.notify_all()
+        self._end_unresolved_writes(old_ops)
         if closed:
             conn.close()
             for pool_id in added:
@@ -957,13 +960,14 @@ class MaruClient:
             self.node_epoch = None
             if self._rdma is not None:
                 self._rdma.connection_lost(storage)
-            self._ops = None
+            old_ops, self._ops = self._ops, None
             self.attach_info = None
             for handle in self._handles:
                 if handle not in kept:
                     handle.buf = RELEASED_VIEW
             self._handles.clear()
             self._cv.notify_all()
+        self._end_unresolved_writes(old_ops)
         if storage is not None:
             storage.close()
         if server is not None:
@@ -1052,9 +1056,8 @@ class MaruClient:
         wait_s: float = 0.0,
         retry_later: bool = False,
     ) -> CreditHandle:
-        """A credit page for ``size`` bytes, without an RPC; with ``wait_s``
-        it waits that long for the refill when no credit is at hand.
-        ``retry_later``: a miss is counted as deferred, not as a skip."""
+        """Take a mapped page or a remote staging slot. Only a background
+        caller supplies a staging wait. Count a retry_later miss as deferred."""
         if self.off is not None:
             self._count("store_skipped_off")
             if self._staged_store:
@@ -1269,28 +1272,31 @@ class MaruClient:
                 self._own(handle)
                 if handle.state != "writing":
                     raise ValueError("The allocation was already submitted")
+            if self._closing.is_set() or self.off is not None:
+                raise StorageUnavailableError("worker unavailable")
             for handle in handles:
                 handle.state = "submitted"
-            if handles and all(h.location is None for h in handles):
-                if self._closing.is_set() or self.off is not None:
-                    raise StorageUnavailableError("remote worker unavailable")
-                deadline = time.monotonic() + self.config.store_timeout_s
-                for handle in handles:
-                    handle.grant_deadline = deadline
-                chunks = [(i, Future()) for i in range(len(handles))]
-                self._staged.extend(
-                    (key, h, f)
-                    for key, h, (_, f) in zip(keys, handles, chunks, strict=True)
-                )
-                self._refill_wake.set()
-                return chunks
-        chunks = []
-        for i in range(0, len(keys), MAX_BATCH):
-            future: Future = Future()
-            chunks.append((i, future))
-            self._queue_store(
-                keys[i : i + MAX_BATCH], handles[i : i + MAX_BATCH], future
-            )
+            chunks = []
+            for staged, group in itertools.groupby(
+                enumerate(handles), key=lambda item: item[1].location is None
+            ):
+                items = list(group)
+                if staged:
+                    deadline = time.monotonic() + self.config.store_timeout_s
+                    for i, handle in items:
+                        handle.grant_deadline = deadline
+                        future = Future()
+                        self._staged.append((keys[i], handle, future))
+                        chunks.append((i, future))
+                    self._refill_wake.set()
+                else:
+                    start = items[0][0]
+                    end = start + len(items)
+                    for i in range(start, end, MAX_BATCH):
+                        stop = min(i + MAX_BATCH, end)
+                        future = Future()
+                        chunks.append((i, future))
+                        self._queue_store(keys[i:stop], handles[i:stop], future)
         return chunks
 
     def _queue_store(self, keys, handles, future: Future) -> None:
@@ -1303,6 +1309,14 @@ class MaruClient:
                     future.set_result([False] * len(keys))
 
         if not self._post(send):
+            if not self._stopped.is_set():
+                with self._lock:
+                    unused = [
+                        h.location for h in handles if h.node_epoch == self.node_epoch
+                    ]
+                    for handle in handles:
+                        self._finish_handle(handle, "freed")
+                self._return_credits(unused)
             future.set_result([False] * len(keys))
 
     def _post(self, task: Callable[[], object]) -> bool:
@@ -1401,14 +1415,30 @@ class MaruClient:
             for i in live:
                 self._finish_handle(handles[i], "done")
 
+        def complete(values=None):
+            nonlocal future
+            with self._lock:
+                target, future = future, None
+            if target is None or self._stopped.is_set():
+                return
+            if values is None:
+                self._count("write_done_unknown")
+                values = [False] * len(keys)
+            target.set_result(values)
+
         def on_result(response, _storage) -> None:
+            if response is None:
+                complete()
+                return
             if response.status != Status.OK:
                 logger.error(
                     "WRITE_DONE refused: %s %s", response.status, response.error
                 )
                 self._abort(abortable)
-                if not future.done():
-                    future.set_result(results)
+                complete(results)
+                return
+            if len(response.items) != len(live):
+                complete()
                 return
             rejected = [
                 credit
@@ -1419,16 +1449,14 @@ class MaruClient:
             if rejected:
                 self._abort(rejected)
 
-            if response.status == Status.OK and len(response.items) == len(live):
-                for i, outcome in zip(live, response.items, strict=True):
-                    results[i] = ends.get(
-                        i, TransferEnd.DONE
-                    ) == TransferEnd.DONE and outcome.result in (
-                        ItemResult.ADDED,
-                        ItemResult.DUPLICATE,
-                    )
-            if not future.done():
-                future.set_result(results)
+            for i, outcome in zip(live, response.items, strict=True):
+                results[i] = ends.get(
+                    i, TransferEnd.DONE
+                ) == TransferEnd.DONE and outcome.result in (
+                    ItemResult.ADDED,
+                    ItemResult.DUPLICATE,
+                )
+            complete(results)
 
         reply = self._send_op(NodeMessageType.WRITE_DONE, request, on_result, ops)
         # The node no longer counts these pages against our credit
@@ -1439,9 +1467,7 @@ class MaruClient:
             try:
                 f.result()
             except Exception:
-                self._count("write_done_unknown")
-                if not future.done():
-                    future.set_result(results)
+                complete()
                 return
 
         reply.add_done_callback(done)
@@ -1520,6 +1546,13 @@ class MaruClient:
 
         reply.add_done_callback(done)
         return reply
+
+    def _end_unresolved_writes(self, ops):
+        if ops is None or self._stopped.is_set():
+            return
+        for code, request, on_result in ops.unresolved():
+            if code == NodeMessageType.WRITE_DONE and ops.resolved(request.op.seq):
+                on_result(None, None)
 
     def _resend_unresolved(self) -> None:
         with self._lock:
@@ -1788,7 +1821,7 @@ class MaruClient:
                 and agent is not None
                 and all(
                     c.pool_id not in unmapped and c.length >= h.size
-                    for c, (_, h, _) in zip(credits, batch)
+                    for c, (_, h, _) in zip(credits, batch, strict=False)
                 )
             )
             bound = valid and self._rdma.bind_credits(
@@ -1811,8 +1844,8 @@ class MaruClient:
                     future.set_result([result])
 
             written.add_done_callback(complete)
-            self._send_write_done(keys, handles, written)
             del batch[: len(credits)]
+            self._queue_store(keys, handles, written)
         elif batch:
             self._count("store_grant_space_limited")
         self._retry_staged(batch, wait=not credits)

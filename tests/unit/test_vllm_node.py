@@ -65,6 +65,7 @@ from tests.unit.ms_node_helpers import (
     start_node,
     wait_until,
 )
+from tests.unit.test_ms_gpu_remote import pair as remote_pair  # noqa: F401
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
@@ -4197,6 +4198,47 @@ def test_chunks_waiting_for_credit_are_bounded_in_all(monkeypatch):
     drain_behind(worker)
     assert worker._credit_wait_bytes == 0
     worker.shutdown()
+
+
+@pytest.mark.parametrize("end", ["close", "new_run"])
+def test_uncertain_write_releases_the_connector_key(monkeypatch, remote_pair, end):  # noqa: F811
+    from maru_common.node_protocol import WriteDoneResponse
+    from maru_handler import MaruHandler
+
+    client = remote_pair.client()
+    worker, _, _, _ = wait_worker(monkeypatch)
+    handler = MaruHandler(client.config)
+    handler._cpu = client
+    worker._handler = handler
+    busy = threading.Event()
+
+    def unresolved(rec, decoded, reply, waiter=None):
+        reply(WriteDoneResponse(Status.BUSY))
+        busy.set()
+
+    monkeypatch.setattr(remote_pair.gpu.store, "write_done", unresolved)
+    try:
+        results = []
+        worker._publish_on_node(
+            ["retry"], [client.alloc(PAGE)], lambda _, ok: results.extend(ok)
+        )
+        assert busy.wait(3) and worker._store_pending("retry")
+        if end == "close":
+            client.close()
+        else:
+            remote_pair.gpu.stop()
+            remote_pair.gpu = remote_pair.start_gpu()
+            wait_until(lambda: client.node_epoch == remote_pair.gpu.node_epoch)
+        worker._wait_node_stores(3)
+        assert results == [False] and not worker._store_pending("retry")
+        if end == "new_run":
+            worker._publish_on_node(
+                ["retry"], [client.alloc(PAGE)], lambda _, ok: results.extend(ok)
+            )
+            worker._wait_node_stores(3)
+            assert results == [False, True] and client.batch_exists(["retry"]) == [True]
+    finally:
+        worker.shutdown()
 
 
 def test_a_write_behind_step_completing_a_long_prompt_fits_its_credit(monkeypatch):

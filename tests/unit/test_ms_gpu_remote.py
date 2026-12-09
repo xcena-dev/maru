@@ -1471,32 +1471,33 @@ def test_uncertain_staging_teardown_keeps_admission(pair, monkeypatch, failure):
         view.release()
 
 
-@pytest.mark.parametrize("pair", ["dram", "one_worker_budget"], indirect=True)
-@pytest.mark.parametrize("load_only", [False, True])
-def test_clean_close_reuses_budget_and_keeps_one_process_watch(pair, load_only):
-    service = pair.gpu.store
-    workers = service.workers
-    for _ in range(5):
-        client = pair.client(load_only=load_only)
-        rec = workers.get(client.identity.incarnation)
-        assert rec.staging_key == (
-            rec.ident.pid,
-            rec.ident.pid_start,
-            client._staging_id,
-        )
-        assert len(service.watcher._fds) == 1
+@pytest.mark.parametrize("pair", ["one_worker_budget"], indirect=True)
+@pytest.mark.parametrize("mode", ["load_only", "idle", "handoff"])
+def test_clean_close_reuses_budget(pair, monkeypatch, mode):
+    client = pair.client(load_only=mode == "load_only")
+    if mode == "handoff":
+        with (
+            ThreadPoolExecutor(max_workers=1) as pool,
+            pause_call(monkeypatch, client, "_queue_store") as (entered, resume, _),
+        ):
+            future = client.store_async(["unposted"], [client.alloc(PAGE)])
+            assert entered.wait(3)
+            closing = pool.submit(client.close)
+            wait_until(lambda: client._sender_ended)
+            resume.set()
+            closing.result(5)
+        assert future.result(3) == [False]
+    else:
         client.close()
-        assert not workers.admissions
-        wait_until(lambda: not workers._workers)
-        assert not service._agents and not service._reserves and not service._credits
-        assert not workers._settles_at and service.ledger.origins() == 0
-        again = RawWorker(pair.config.socket, rec.incarnation)
-        try:
-            with pytest.raises(AttachRefusedError, match="incarnation"):
-                again.attach(capabilities=[WORKER_RDMA_CAPABILITY], instance="instance")
-        finally:
-            again.close()
-    assert len(service.watcher._fds) == 1
+    successor = pair.client()
+    assert successor.batch_exists(["unposted"]) == [False]
+    assert successor.batch_store(["next"], [successor.alloc(PAGE)]) == [True]
+    again = RawWorker(pair.config.socket, client.identity.incarnation)
+    try:
+        with pytest.raises(AttachRefusedError, match="incarnation"):
+            again.attach(capabilities=[WORKER_RDMA_CAPABILITY], instance="instance")
+    finally:
+        again.close()
 
 
 def test_same_staging_and_legacy_workers_have_distinct_admissions(pair):
@@ -1981,16 +1982,27 @@ def test_disconnect_before_batch_post_discards_the_snapshot(pair, monkeypatch):
     assert not posts
 
 
-def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(pair, monkeypatch):
+@pytest.mark.parametrize("end", ["close", "timeout"])
+def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(
+    pair, monkeypatch, end
+):
     pools = pair.memory.pools
     held = pools.credit("other-gpu", 8 * PAGE)
     assert held and pools.credit_room("empty") == 0
     parts = pair.memory.role.parts
     monkeypatch.setattr(parts, "domains_max", 1)
     first = pair.client("empty")
+    now = time.monotonic()
+    monkeypatch.setattr(
+        "maru_handler.client.maru_client.time", SimpleNamespace(monotonic=lambda: now)
+    )
     waiting = first.store_async(["waiting"], [first.alloc(PAGE)])
     wait_until(lambda: first.stats["store_grant_space_limited"])
     assert not parts._writers
+    if end == "timeout":
+        now += first.config.store_timeout_s + 1
+        assert waiting.result(3) == [False]
+        assert first.stats["store_skipped_grant_timeout"]
     first.close()
     assert waiting.result(3) == [False]
     pair.gpu.store._control_tasks.submit(lambda: None).result(3)

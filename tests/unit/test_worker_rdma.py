@@ -118,8 +118,41 @@ def take(env, request=None):
     return request.result()
 
 
-def test_slot_stays_until_the_gpu_copy_ends(env):
-    read = take(env)
+@pytest.fixture
+def with_slot_contention(env, monkeypatch):
+    lock = threading.Lock()
+    contended = threading.Event()
+
+    class ObservedLock:
+        def acquire(self, blocking=True):
+            if lock.acquire(False):
+                return True
+            contended.set()
+            return blocking and lock.acquire()
+
+        __enter__ = acquire
+        release = lock.release
+        locked = lock.locked
+
+        def __exit__(self, *args):
+            lock.release()
+
+    monkeypatch.setattr(
+        env.reader, "_slot_available", threading.Condition(ObservedLock())
+    )
+
+    def run(fn, *args):
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with lock:
+                pending = executor.submit(fn, *args)
+                assert contended.wait(5)
+            return pending.result(5)
+
+    return run
+
+
+def test_slot_stays_until_the_gpu_copy_ends(env, with_slot_contention):
+    read = take(env, with_slot_contention(env.start))
     assert bytes(read.view) == b"a" * PAGE
     assert env.reader.capacity() == 3
     assert len(env.unpins) == 1
@@ -842,6 +875,8 @@ def test_post_holds_the_gate_lock_from_check_to_post(env, monkeypatch):
     posting.start()
     assert entered.wait(1)
     assert not env.reader.gate.acquire(False)
+    buffer = env.reader.alloc_write(None, PAGE)
+    assert buffer is not None
     busy = env.reader.start(env.outcome(), 0, env.unpins.extend)
     assert busy.done() and busy.result() is None
     advancing = threading.Thread(target=env.reader.advance)
@@ -852,6 +887,7 @@ def test_post_holds_the_gate_lock_from_check_to_post(env, monkeypatch):
     advancing.join(2)
     assert not posting.is_alive() and not advancing.is_alive()
     assert take(env, requests[0]) is None
+    env.reader.release_write(buffer)
 
 
 def test_cuda_error_during_post_must_not_disappear(env, monkeypatch):
@@ -1094,9 +1130,10 @@ def writer(env):
     transport.close()
 
 
-def test_a_write_is_published_after_done(env, writer):
+def test_a_write_is_published_after_done(env, writer, with_slot_contention):
     _, _, agent, credit = writer
-    buffer = env.reader.alloc_write(credit, PAGE)
+    buffer = with_slot_contention(env.reader.alloc_write, credit, PAGE)
+    assert buffer is not None
     buffer.view[:] = b"w" * PAGE
     assert env.reader.write(buffer) == TransferEnd.DONE
     assert env.memory[:PAGE] == b"w" * PAGE

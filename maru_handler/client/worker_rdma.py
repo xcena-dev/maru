@@ -20,6 +20,7 @@ from maru_common.storage_types import (
     PoolKind,
     ReadPeer,
     StorageLocation,
+    StorageUnavailableError,
     WriteAgent,
 )
 from maru_handler.storage.cpu import CpuReadLease
@@ -134,7 +135,8 @@ class WorkerRdma:
     ):
         self.config = config
         self.gate = threading.Lock()
-        self._slot_available = threading.Condition(self.gate)
+        # Slot bookkeeping is independent of RDMA posting and progress.
+        self._slot_available = threading.Condition()
         self._wait_slots = True
         self.generation = 0
         self.stopped = threading.Event()
@@ -220,14 +222,20 @@ class WorkerRdma:
         if not self.gate.acquire(False):
             return {"slots": self.slot_count, "busy": True}
         try:
+            if not self._slot_available.acquire(False):
+                return {"slots": self.slot_count, "busy": True}
+            try:
+                free_slots, write_slots = len(self._free), len(self._writing)
+            finally:
+                self._slot_available.release()
             kept = sum(f.state == "kept" for f in self._flights)
             return {
                 "slots": self.slot_count,
-                "free_slots": len(self._free),
+                "free_slots": free_slots,
                 "kept_slots": kept,
                 "kept_bytes": kept * self.staging.slot_bytes,
                 "consumers": sum(len(f.consumers) for f in self._flights),
-                "write_slots": len(self._writing),
+                "write_slots": write_slots,
             }
         finally:
             self.gate.release()
@@ -276,12 +284,17 @@ class WorkerRdma:
         if not self.gate.acquire(False):
             return True
         try:
-            return bool(
-                self._flights
-                or self._writing
-                or self._write_pending
-                or self.stopped.is_set()
-            )
+            if not self._slot_available.acquire(False):
+                return True
+            try:
+                return bool(
+                    self._flights
+                    or self._writing
+                    or self._write_pending
+                    or self.stopped.is_set()
+                )
+            finally:
+                self._slot_available.release()
         finally:
             self.gate.release()
 
@@ -467,20 +480,25 @@ class WorkerRdma:
                 flight.waiters.append(request)
                 return request
             kept = sum(f.state == "kept" for f in self._flights)
-            if kept >= self.kept_limit or not self._free:
-                request.reason = "kept_limit" if kept >= self.kept_limit else "no_slot"
+            if kept >= self.kept_limit:
+                request.reason = "kept_limit"
                 self.stats[request.reason] += 1
-                log_kept_limit = (
-                    request.reason == "kept_limit" and self.stats[request.reason] == 1
-                )
+                log_kept_limit = self.stats[request.reason] == 1
                 request.ready.set()
                 return request
+            with self._slot_available:
+                if not self._free:
+                    request.reason = "no_slot"
+                    self.stats[request.reason] += 1
+                    request.ready.set()
+                    return request
+                slot = self._free.popleft()
             flight = Flight(
                 loc,
                 outcome.pool_registration,
                 peer,
                 generation,
-                self._free.popleft(),
+                slot,
                 current,
             )
             request.flight = flight
@@ -654,8 +672,9 @@ class WorkerRdma:
             return
         self._remove_join(flight)
         self._flights.discard(flight)
-        self._free.append(flight.slot)
-        self._slot_available.notify_all()
+        with self._slot_available:
+            self._free.append(flight.slot)
+            self._slot_available.notify_all()
 
     def finish(self, request):
         if request.decided:
@@ -830,14 +849,7 @@ class WorkerRdma:
             self._slot_available.notify_all()
 
     def alloc_write(self, credit, size, wait_s=0.0):
-        if not self.gate.acquire(timeout=min(wait_s, _GATE_WAIT_S)):
-            return None
-        try:
-            agent = self._credit_agents.get(credit)
-            if credit is not None and (
-                agent is None or agent.domain in self._retired_domains
-            ):
-                return None
+        with self._slot_available:
             reserve = int(self.slot_count * self.config.rdma_load_reserve)
 
             def room():
@@ -845,10 +857,24 @@ class WorkerRdma:
 
             if wait_s > 0:
                 self._slot_available.wait_for(
-                    lambda: room() or not self._wait_slots or self.stopped.is_set(),
+                    lambda: (
+                        room()
+                        or not self._wait_slots
+                        or self.stopped.is_set()
+                        or self.closed
+                    ),
                     wait_s,
                 )
-            if self.stopped.is_set() or self.closed or not room():
+            if self.stopped.is_set() or self.closed:
+                if credit is None:
+                    raise StorageUnavailableError("remote staging closed")
+                return None
+            agent = self._credit_agents.get(credit)
+            if credit is not None and (
+                agent is None or agent.domain in self._retired_domains
+            ):
+                return None
+            if not room():
                 return None
             slot = self._free.popleft()
             buffer = WriteBuffer(
@@ -856,8 +882,6 @@ class WorkerRdma:
             )
             self._writing.add(buffer)
             return buffer
-        finally:
-            self.gate.release()
 
     def release_write(self, buffer):
         with self.gate:
@@ -926,17 +950,19 @@ class WorkerRdma:
             return end
 
     def release_write_unlocked(self, buffer):
-        if not buffer.released and not self.stopped.is_set():
-            buffer.released = True
-            buffer.view = RELEASED_VIEW
-            self._writing.discard(buffer)
-            self._free.append(buffer.slot)
-            self._slot_available.notify_all()
+        with self._slot_available:
+            if not buffer.released and not self.stopped.is_set():
+                buffer.released = True
+                buffer.view = RELEASED_VIEW
+                self._writing.discard(buffer)
+                self._free.append(buffer.slot)
+                self._slot_available.notify_all()
 
     def close(self):
         self.advance(drop_credits=not self.stopped.is_set())
-        with self.gate:
+        with self.gate, self._slot_available:
             self.closed = True
+            self._slot_available.notify_all()
             keep = bool(
                 self.stopped.is_set()
                 or self._flights
