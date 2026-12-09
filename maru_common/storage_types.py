@@ -191,6 +191,10 @@ class HintAction(StrEnum):
     READ_HINT = "read_hint"
     READ_HINT_END = "read_hint_end"
     READ_PROMOTE = "read_promote"
+    # A worker's READ batch: the ranges one retrieve reads, in read order,
+    # under the batch's own request (ended by read_hint_end). Sent only to an
+    # extension whose hint_actions lists it.
+    READ_BATCH_HINT = "read_batch_hint"
     WRITE_HINT = "write_hint"
     WRITE_WAIT = "write_wait"
 

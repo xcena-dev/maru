@@ -76,12 +76,16 @@ class MemoryHints:
         groups: list[tuple[str, list[dict | Location]]],
         *,
         append: bool = False,
+        batch: bool = False,
     ) -> None:
-        """Queue known ranges; append retains chunks of a relayed hint."""
+        """Queue known ranges; append retains chunks of a relayed hint.
+
+        ``batch`` sends them as a ``read_batch_hint`` (appended as well): a
+        worker's READ batch, ended by :meth:`end` like a read hint.
+        """
         if request_id and groups:
-            self._queue_hint(
-                ("append_ranges" if append else "ranges", request_id, groups)
-            )
+            kind = "batch_ranges" if batch else "append_ranges" if append else "ranges"
+            self._queue_hint((kind, request_id, groups))
 
     def write_hint(
         self, token: str, groups: list[tuple[str, list[dict | Location]]]
@@ -204,6 +208,10 @@ class MemoryHints:
                     self._give(request_id, payload)
                 elif kind == "append_ranges":
                     self._give(request_id, payload, append=True)
+                elif kind == "batch_ranges":
+                    self._give(
+                        request_id, payload, append=True, action="read_batch_hint"
+                    )
                 elif kind == "write":
                     self._send_all("write_hint", request_id, payload)
                 elif kind == "promote":
@@ -225,10 +233,11 @@ class MemoryHints:
         groups: list[tuple[str, list[dict | Location]]],
         *,
         append: bool = False,
+        action: str = "read_hint",
     ) -> None:
         if request_id in self._agents and not append:
             return  # hinted already
-        reached = self._send_all("read_hint", request_id, groups)
+        reached = self._send_all(action, request_id, groups)
         agents = self._agents.setdefault(request_id, [])
         agents.extend(agent for agent in reached if agent not in agents)
         while len(self._agents) > MAX_OPEN_HINTS:

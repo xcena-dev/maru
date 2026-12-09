@@ -311,16 +311,26 @@ class RemoteWorkerOps(WorkerOps):
             HintAction.READ_HINT,
             HintAction.READ_HINT_END,
             HintAction.READ_PROMOTE,
+            HintAction.READ_BATCH_HINT,
         ):
             return HintResponse(Status.REJECTED, error="read hints only")
         if not request.request or len(request.ranges) > MAX_HINT_RANGES:
             return HintResponse(Status.REJECTED, error="invalid hint request")
-        if request.action != HintAction.READ_HINT and request.ranges:
+        ranged = (HintAction.READ_HINT, HintAction.READ_BATCH_HINT)
+        if request.action not in ranged and request.ranges:
             return HintResponse(Status.REJECTED, error="unexpected hint ranges")
+        if (
+            request.action == HintAction.READ_BATCH_HINT
+            and HintAction.READ_BATCH_HINT not in self.remote.hint_actions
+        ):
+            # Kept off the relay queue the other hints share
+            return HintResponse(Status.REJECTED, error="hint action unsupported")
         engine = rec.ident.engine_id
         token = f"{len(engine)}:{engine}:{rec.ident.dp_index}:{request.request}"
         if request.action == HintAction.READ_HINT:
             self._hints.hint_ranges(token, [("memory", request.ranges)], append=True)
+        elif request.action == HintAction.READ_BATCH_HINT:
+            self._hints.hint_ranges(token, [("memory", request.ranges)], batch=True)
         elif request.action == HintAction.READ_HINT_END:
             self._hints.end(token)
         else:
@@ -334,7 +344,7 @@ class RemoteWorkerOps(WorkerOps):
             return False
         pools = {p.pool_id for peer in remote.peers for p in peer.pools}
         ranges = [r for r in message["ranges"] if r.pool_id in pools]
-        if action == "read_hint" and not ranges:
+        if action in ("read_hint", "read_batch_hint") and not ranges:
             return False
         if remote.connection is None:
             return False

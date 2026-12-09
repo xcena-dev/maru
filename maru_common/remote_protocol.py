@@ -299,9 +299,9 @@ class CancelResponse:
 @dataclass
 class RemoteHintRequest:
     """HINT (0x1A) - A read hint for the region extension, among the HELLO's
-    hint_actions; advice, with no op. ``read_hint`` names ``ranges`` in this
-    memory node's pools, in read order; ``read_hint_end`` and
-    ``read_promote`` name the request only."""
+    hint_actions; advice, with no op. ``read_hint`` and ``read_batch_hint``
+    name ``ranges`` in this memory node's pools, in read order;
+    ``read_hint_end`` and ``read_promote`` name the request only."""
 
     action: HintAction
     request: str

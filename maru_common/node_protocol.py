@@ -290,8 +290,10 @@ class AbortResponse:
 class HintRequest:
     """HINT (0x1B) - Read hints for the memory nodes, hint_v1 only; advice,
     answered before it is passed on. ``read_hint`` names ``ranges`` (memory
-    node locations from PROBE with_locations) in read order;
-    ``read_hint_end`` and ``read_promote`` name the request only. The write
+    node locations from PROBE with_locations) in read order, and
+    ``read_batch_hint`` the ranges of one READ batch in read order (REJECTED
+    unless the memory node takes it); ``read_hint_end`` and ``read_promote``
+    name the request only. The write
     actions are REJECTED here (they ride on RESERVE)."""
 
     action: HintAction
