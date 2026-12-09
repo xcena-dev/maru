@@ -76,6 +76,7 @@ from tests.unit.ssd_harness import attached as attached
 from tests.unit.ssd_harness import pool_file as pool_file
 from tests.unit.test_ms_gpu_remote import pair as remote_pair  # noqa: F401
 from tests.unit.test_ms_gpu_remote import pause_call
+from tests.unit.test_ms_gpu_remote import ssd_pair as ssd_pair
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
@@ -5407,8 +5408,10 @@ def test_ssd_loader_misses_without_waiting_for_gpu(monkeypatch, window, slots):
     assert released(worker) == reads
 
 
-def test_ssd_mixed_batch_never_issues_copy(monkeypatch):
+@pytest.mark.parametrize("remote", [False, True])
+def test_ssd_mixed_batch_copies_only_the_remote_prefix(monkeypatch, remote):
     worker, stream, log, reads = async_loader(monkeypatch, pipeline=3)
+    worker._handler.remote_ssd = remote
     worker._handler.ssd_load_timeout = 3
     worker._handler.get_chunk_size.return_value = 4096
 
@@ -5422,10 +5425,63 @@ def test_ssd_mixed_batch_never_issues_copy(monkeypatch):
     worker._handler.start_retrieve.side_effect = partial
     meta = async_meta("mix", chunks=3)
     worker._async_load_job(meta, [("layer", torch.zeros(1), 0)], torch.device("cpu"))
-    assert not stream.events and not any(entry.startswith("copy") for entry in log)
-    assert (
-        worker.take_failed_load_blocks() and [r for r in released(worker) if r] == reads
-    )
+    if remote:
+        (copy,) = stream.events
+        assert reads[0] not in released(worker) and reads[1] in released(worker)
+        copy.ended = True
+        assert worker.get_finished_loading() == {"mix"}
+    else:
+        assert not stream.events
+    first_failed = CHUNK // BLOCK if remote else 0
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[first_failed:])
+    assert {id(r) for r in released(worker) if r} == {id(r) for r in reads}
+
+
+def test_remote_ssd_frame_copies_the_hit_prefix_before_a_miss(monkeypatch, ssd_pair):
+    """A Catalog MISS inside one SSD frame recomputes only the blocks after it."""
+    from maru_handler import MaruHandler
+
+    writer = ssd_pair.client()
+    handle = writer.alloc(1)
+    handle.buf[0] = ord("a")
+    assert writer.batch_store(["a"], [handle]) == [True]
+    writer.close()
+    reader = ssd_pair.client("reader", load_only=True)
+    worker, stream, _, _ = async_loader(monkeypatch, pipeline=None)
+    handler = MaruHandler(reader.config)
+    handler._cpu = reader
+    worker._handler = handler
+    worker._num_layers = 1
+    worker._kv_caches = {"layer": SimpleNamespace(device=torch.device("cuda"))}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    stream.record_event = Done
+    worker._slice_chunk_keys = lambda req, group=None: req.token_ids[::CHUNK]
+    targets = {}
+
+    def copy(layers, entries, attn, **kwargs):
+        req, _, _, infos = entries[0]
+        for i, read in enumerate(infos, req.load_start_token // CHUNK):
+            targets[req.block_ids[i * CHUNK // BLOCK]] = bytes(read.view)
+        return set()
+
+    worker._load_packed = copy
+    pins = ssd_pair.catalog.server.ms_service.pins
+    req = async_meta("split", chunks=3)
+    req.token_ids = [key for key in ("gpu", "a", "absent") for _ in range(CHUNK)]
+    # The first chunk already belongs to the GPU prefix.
+    req.load_start_token = CHUNK
+    try:
+        assert handler.remote_ssd and handler.ssd_max_frame_items >= 2
+        assert worker._try_submit_async_load(req)
+        wait_until(lambda: worker.get_finished_loading() == {"split"})
+        per_chunk = CHUNK // BLOCK
+        assert targets == {per_chunk: b"a"}
+        assert worker.take_failed_load_blocks() == set(
+            range(2 * per_chunk, 3 * per_chunk)
+        )
+        wait_until(lambda: not len(pins))
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.parametrize("prior_copy", [False, True])
@@ -5512,12 +5568,18 @@ def test_ssd_async_connector_load_hits_all_stored_keys(attached, monkeypatch):
     assert copied == values
 
 
-def test_ssd_chunk_batches_leave_room_for_a_copying_batch(monkeypatch):
-    """Two READs in flight and one batch copying fit in staging, so a load
-    longer than staging never finds its own slots taken."""
+@pytest.mark.parametrize(
+    "remote,width,depth", [(False, 32, 2), (True, 4, 2), (True, 3, 1)]
+)
+def test_ssd_chunk_batches_leave_room_for_a_copying_batch(
+    monkeypatch, remote, width, depth
+):
+    """Outstanding READs fit the frame budget and leave staging for a copy."""
     worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=8)
     monkeypatch.setattr(connector_module, "_LOAD_PIPELINE_CHUNKS", 8)
     handler = worker._handler
+    handler.remote_ssd = remote
+    handler.ssd_max_frame_items = width
     handler.ssd_load_timeout = 2.0
     handler.ssd_staging_pages = 8
     handler.get_chunk_size.return_value = 4096
@@ -5525,6 +5587,7 @@ def test_ssd_chunk_batches_leave_room_for_a_copying_batch(monkeypatch):
     monkeypatch.setattr(Copies, "query", lambda self: True)
     (meta,) = submit(worker, "r1", chunks=16)
     run(worker, meta)
+    assert log.index("wait f0") == depth
     assert [len(f.reads) for f in fetches] == [2] * 8
     for event in stream.events:
         event.ended = True
@@ -5607,17 +5670,37 @@ def test_ssd_sync_capacity_loss_recomputes_only_the_uncopied_range(monkeypatch):
     assert worker.take_failed_load_blocks() == set(range(6, 10))
 
 
-def test_ssd_write_behind_skips_gather_after_alloc_refusal(monkeypatch):
-    worker, kernel, _, published = wait_worker(monkeypatch)
-    worker._handler.ssd_load_timeout = 2.0
-    gather = MagicMock()
+@pytest.mark.parametrize("remote", [False, True], ids=["gpu-ssd", "memory-ssd"])
+def test_ssd_write_behind_with_full_worker_staging(monkeypatch, request, remote):
+    from maru_handler import MaruHandler
+
+    if remote:
+        client = request.getfixturevalue("ssd_pair").client()
+        handler = MaruHandler(client.config)
+        handler._cpu = client
+    else:
+        local = request.getfixturevalue("attached")
+        client, handler = local.client, local.handler
+        wait_until(lambda: client.credits.unused_bytes >= 2 * SSD_PAGE)
+    client.config.rdma_load_reserve = 0.9  # Leave one slot for writes.
+    worker, kernel, _, _ = wait_worker(monkeypatch)
+    worker._handler = handler
+    gather = MagicMock(wraps=kernel[0].multi_layer_kv_transfer)
     kernel[0].multi_layer_kv_transfer = gather
-    worker._store_packed_slabs_write_behind(kernel, behind_meta("r1", tokens=8))
-    drain_behind(worker)
-    gather.assert_not_called()
-    assert not published
-    assert worker.get_finished_saving({"r1"}) == {"r1"}
-    worker.shutdown()
+    try:
+        held = handler.alloc(1)
+        try:
+            worker._store_packed_slabs_write_behind(kernel, behind_meta("r1", tokens=8))
+            assert client.stats["store_deferred_no_staging"] == int(remote)
+            assert gather.called == remote
+        finally:
+            handler.free(held)
+        drain_behind(worker)
+        worker._wait_node_stores(5)
+        assert client.batch_exists(_chunk_keys(list(range(8)), 8)) == [remote]
+        assert worker.get_finished_saving({"r1"}) == {"r1"}
+    finally:
+        worker.shutdown()
 
 
 @pytest.mark.parametrize("offthread", [False, True])

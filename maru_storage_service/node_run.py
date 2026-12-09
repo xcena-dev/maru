@@ -58,7 +58,7 @@ DRAM_LOG_S = 30.0
 
 SERVED_TIERS = {
     "gpu": (["dram"], ["local_cxl"], ["remote"], ["ssd"]),
-    "memory": (["dram"], ["local_cxl"]),
+    "memory": (["dram"], ["local_cxl"], ["ssd"]),
 }
 
 
@@ -142,6 +142,7 @@ class NodeRun:
         self._owns_ownership = True
         self.ssd_file = SsdFile(self._ownership)
         self.staging_ledger = None
+        self.staging_regions = None
         # Pools taken over from the run before: adopted or claimed from the RM
         self.adopted: list[str] = []
         self._credit_tiers: set[str] = set()
@@ -494,6 +495,8 @@ class NodeRun:
             with self._lifecycle:  # a start still running gives up first
                 self._teardown(mode)
                 if self._owns_ownership and self.ssd_file.close():
+                    if self.staging_regions is not None:
+                        self.staging_regions.close()
                     if self.staging_ledger:
                         self.staging_ledger.close()
                     self._ownership.close()

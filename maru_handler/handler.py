@@ -26,6 +26,7 @@ from concurrent.futures import Future
 from typing import cast
 
 from maru_common import BatchLookupKVResponse, LookupResult, MaruConfig
+from maru_common.storage_types import SSD_STAGE_CAPABILITY
 from maru_shm import MaruHandle
 from maru_shm.client import is_unix_rm_address
 
@@ -1829,18 +1830,34 @@ class MaruHandler:
     @property
     def ssd_staging_pages(self) -> int:
         info = getattr(self._cpu, "attach_info", None)
-        return info.ssd.size // info.page_size if info and info.ssd else 0
+        staging = info.ssd_load_staging if info else None
+        return staging.size // info.page_size if staging else 0
+
+    @property
+    def local_ssd_store(self) -> bool:
+        info = getattr(self._cpu, "attach_info", None)
+        return info is not None and SSD_STAGE_CAPABILITY in info.capabilities
+
+    @property
+    def remote_ssd(self) -> bool:
+        info = getattr(self._cpu, "attach_info", None)
+        return bool(info and info.remote_stage)
+
+    def remote_ssd_request(self):
+        return self._cpu._rdma.stages.load()
 
     @property
     def ssd_max_frame_items(self) -> int:
         info = getattr(self._cpu, "attach_info", None)
+        if info and info.remote_stage:
+            return info.ssd_frame_items
         return info.ssd.max_frame_items if info and info.ssd else 1
 
     @property
     def ssd_load_timeout(self):
         info = getattr(self._cpu, "attach_info", None)
-        if info and getattr(info, "ssd", None):
-            return info.ssd.timeout_s
+        if info and (staging := info.ssd_load_staging):
+            return staging.timeout_s
         return 0.0 if getattr(self._cpu, "_ssd_drained", False) is True else None
 
     def start_retrieve(

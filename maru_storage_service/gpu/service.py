@@ -14,6 +14,7 @@ from maru_common.storage_types import (
     POOL_GROWTH_CAPABILITY,
     REMOTE_CAPABILITY,
     SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     SSD_STAGE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
@@ -49,7 +50,11 @@ class GpuNode:
     def capabilities(self) -> list[str]:
         if self.ssd:
             return [SSD_CAPABILITY]
-        return [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY] if self.remote else []
+        return (
+            [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, SSD_REMOTE_CAPABILITY]
+            if self.remote
+            else []
+        )
 
     def make_store(
         self, run: NodeRun, placement: PlacementPolicy, traits: dict[str, TierTraits]
@@ -105,7 +110,11 @@ class GpuNode:
                     self.local.capabilities |= {GRANT_PROGRESS_CAPABILITY}
             else:
                 self.local.transfer_defaults.async_store = False
-        if run.dynamic and not self.ssd:
+        if (
+            run.dynamic
+            and not self.ssd
+            and (not self.remote or run.store.remote.dynamic)
+        ):
             self.local.capabilities |= {POOL_GROWTH_CAPABILITY}
             if not self.remote:
                 self.local.capabilities |= {LOCAL_CREDIT_CAPABILITY}

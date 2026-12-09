@@ -41,6 +41,7 @@ from maru_common.storage_types import (
     POOL_KINDS,
     REMOTE_CAPABILITY,
     SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     AccessHints,
     BlockRequest,
@@ -73,6 +74,7 @@ NODE_CAPABILITIES = frozenset(
         REMOTE_CAPABILITY,
         MEMORY_CAPABILITY,
         SSD_CAPABILITY,
+        SSD_REMOTE_CAPABILITY,
         WORKER_RDMA_CAPABILITY,
         POOL_GROWTH_CAPABILITY,
     }
@@ -325,6 +327,7 @@ class NodeRegistry:
             can_map=lambda pool: (
                 self.can_map(worker, pool)
                 or self.can_read_ssd(worker, pool, now)
+                or self.can_stage_ssd(worker, pool, now)
                 or self.can_rdma(worker, pool, now)
             ),
             online=lambda node_id: self.node_online(node_id, now),
@@ -361,6 +364,28 @@ class NodeRegistry:
                     and pool.since_epoch_seq <= worker.node_epoch_seq
                 )
             )
+        )
+
+    def can_stage_ssd(self, worker, pool, now):
+        if (
+            not POOL_KINDS[pool.kind].service_io
+            or pool.state != PoolState.ACTIVE
+            or pool.node_id == worker.node_id
+        ):
+            return False
+        gpu = self._live_session(worker.node_id, now)
+        memory = self._live_session(pool.node_id, now)
+        return (
+            gpu is not None
+            and memory is not None
+            and (
+                worker.role == SessionRole.PROBE or worker.node_epoch == gpu.node_epoch
+            )
+            and gpu.memory_peer == memory.creator
+            and {SSD_REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, REMOTE_CAPABILITY}
+            <= set(gpu.capabilities)
+            and {SSD_CAPABILITY, SSD_REMOTE_CAPABILITY, MEMORY_CAPABILITY}
+            <= set(memory.capabilities)
         )
 
     def can_rdma(self, worker: WorkerSession, pool: PoolRecord, now: float) -> bool:

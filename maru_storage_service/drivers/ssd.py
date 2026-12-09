@@ -29,7 +29,7 @@ from ..ownership import NodeOwnership
 from ..pool_manager import PoolManager
 from ..ports import ServerStopped
 from ..tiers import Level, Tier
-from .dram import default_huge_page_size
+from .dram import _meminfo, default_huge_page_size
 from .ssd_alignment import DioAlignment, aligned_buffer, direct_alignment, round_up
 from .ssd_extents import SsdExtents
 from .ssd_fs import birth_time, check_filesystem
@@ -275,8 +275,11 @@ class SsdTier(Tier):
         opts = config.options
         self.file = None
         self.extents = None
+        io_bytes = opts["io_inflight_max_bytes"]
         self.executor = SsdExecutor(
-            opts["io_threads"], opts["io_inflight_max_bytes"] // env.page_size
+            opts["io_threads"],
+            io_bytes // env.page_size,
+            max_writes=opts.get("write_staging_size", io_bytes) // env.page_size,
         )
 
     def open_run(self, owner, pools):
@@ -321,56 +324,98 @@ def ssd_staging_size(options, page, slots, *, hugepage=False):
     return min(limit, round_up(max(2, slots) * page, alignment))
 
 
+def _default_write_staging_size(page: int, hugepage: bool) -> int:
+    minimum = 4 * max(16 * page, round_up(512 << 20, page))
+    info = _meminfo()
+    if "MemTotal" not in info:
+        logging.getLogger(__name__).warning(
+            "MemTotal unavailable in /proc/meminfo, using %d bytes for write_staging_size",
+            minimum,
+        )
+        return minimum
+    target = min(32 << 30, info["MemTotal"] // 4)
+    alignment = math.lcm(page, info.get("Hugepagesize") or page) if hugepage else page
+    return max(minimum, target // alignment * alignment)
+
+
 def _parse(raw, ctx):
     page = ctx.page_size
     path = _str(raw, "path", ctx.what)
     if not os.path.isabs(path) or ctx.size < 2 * page:
         raise NodeConfigError("SSD requires an absolute path and at least two pages")
-    size = parse_size(
-        raw.get("staging_size", ssd_staging_size({}, page, 0)), "staging_size"
-    )
-    total = (
-        parse_size(raw["staging_max_bytes"], "staging_max_bytes")
-        if "staging_max_bytes" in raw
-        else None
-    )
     threads = raw.get("io_threads", 8)
     if type(threads) is not int or threads < 1:
         raise NodeConfigError("io_threads must be a positive integer")
     io = parse_size(
         raw.get("io_inflight_max_bytes", 4 * threads * page), "io_inflight_max_bytes"
     )
-    instance = parse_size(
-        raw.get("instance_inflight_max_bytes", total or io),
-        "instance_inflight_max_bytes",
-    )
     timeout = _number(raw, "timeout_s", ctx.what, 30)
     huge = _bool(raw, "hugepage", ctx.what, False)
-    if huge:
-        alignment = default_huge_page_size()
-        if not alignment or size % alignment:
-            raise NodeConfigError("staging_size must contain whole huge pages")
-    if (
-        size % page
-        or size < 2 * page
-        or (total is not None and total < (size if "staging_size" in raw else 2 * page))
-        or min(instance, io) < page
-        or timeout <= 0
-    ):
-        raise NodeConfigError("invalid SSD staging size, timeout or I/O budget")
-    return {
-        "size": ctx.size // page * page,
-        "hugepage": huge,
-        "options": {
-            "path": path,
+    if io < page or timeout <= 0:
+        raise NodeConfigError("invalid SSD timeout or I/O budget")
+    opts = {
+        "path": path,
+        "io_threads": threads,
+        "io_inflight_max_bytes": io,
+        "timeout_s": timeout,
+    }
+    if ctx.role == "memory":
+        forbidden = {"staging_size", "staging_max_bytes", "instance_inflight_max_bytes"}
+        read = parse_size(
+            raw.get("read_staging_size", round_up(2 * io, page)), "read_staging_size"
+        )
+        peer = parse_size(raw.get("peer_read_max_bytes", io), "peer_read_max_bytes")
+        write = (
+            parse_size(raw["write_staging_size"], "write_staging_size")
+            if "write_staging_size" in raw
+            else _default_write_staging_size(page, hugepage=huge)
+        )
+        if read % page or write % page or write < page or not page <= peer <= read:
+            raise NodeConfigError("invalid SSD staging size or peer budget")
+        sizes = [read, write]
+        opts.update(
+            read_staging_size=read, peer_read_max_bytes=peer, write_staging_size=write
+        )
+    else:
+        forbidden = {"read_staging_size", "peer_read_max_bytes", "write_staging_size"}
+        size = parse_size(
+            raw.get("staging_size", max(round_up(1 << 30, page), 64 * page)),
+            "staging_size",
+        )
+        total = (
+            parse_size(raw["staging_max_bytes"], "staging_max_bytes")
+            if "staging_max_bytes" in raw
+            else None
+        )
+        instance = parse_size(
+            raw.get("instance_inflight_max_bytes", total or io),
+            "instance_inflight_max_bytes",
+        )
+        if (
+            size % page
+            or size < 2 * page
+            or (
+                total is not None
+                and total < (size if "staging_size" in raw else 2 * page)
+            )
+            or instance < page
+        ):
+            raise NodeConfigError("invalid SSD staging size or I/O budget")
+        sizes = [size]
+        opts.update(
             **({"staging_size": size} if "staging_size" in raw else {}),
             **({"staging_max_bytes": total} if total is not None else {}),
-            "io_threads": threads,
-            "instance_inflight_max_bytes": instance,
-            "io_inflight_max_bytes": io,
-            "timeout_s": timeout,
-        },
-    }
+            instance_inflight_max_bytes=instance,
+        )
+    if forbidden.intersection(raw):
+        raise NodeConfigError(
+            f"{ctx.what}: unknown keys {sorted(forbidden.intersection(raw))}"
+        )
+    if huge:
+        alignment = default_huge_page_size()
+        if not alignment or any(size % alignment for size in sizes):
+            raise NodeConfigError("staging_size must contain whole huge pages")
+    return {"size": ctx.size // page * page, "hugepage": huge, "options": opts}
 
 
 SPEC = TierSpec(
@@ -378,12 +423,14 @@ SPEC = TierSpec(
     level=Level.L2,
     local=True,
     kind=PoolKind.SSD,
-    gpu_only=True,
     keys=frozenset(
         {
             "store",
             "path",
             "size",
+            "read_staging_size",
+            "write_staging_size",
+            "peer_read_max_bytes",
             "staging_size",
             "staging_max_bytes",
             "hugepage",

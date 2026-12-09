@@ -471,7 +471,7 @@ def test_served_stores_are_explicit_per_role():
     assert list(TIERS) == ["dram", "local_cxl", "remote", "ssd"]
     assert SERVED_TIERS == {
         "gpu": (["dram"], ["local_cxl"], ["remote"], ["ssd"]),
-        "memory": (["dram"], ["local_cxl"]),
+        "memory": (["dram"], ["local_cxl"], ["ssd"]),
     }
     c = parse_node_config(GPU_NODE)
     with pytest.raises(NotServableError):
@@ -705,11 +705,58 @@ def test_ssd_hugepage_requires_whole_huge_pages(monkeypatch):
 
 
 SSD_NODE = with_tier(GPU_NODE, 0, store="ssd", path="/mnt/nvme0/maru")
+MEMORY_SSD_NODE = edit(
+    MEMORY_NODE,
+    tiers=SSD_NODE["tiers"],
+    remote_server={"listen": "localhost:5600", "key_file": "/key"},
+)
 
 
-def test_ssd_config_rejects_memory_role():
-    raw = edit(MEMORY_NODE, tiers=copy.deepcopy(SSD_NODE["tiers"]))
-    rejects(raw, "a memory node cannot have a ssd tier", role="memory")
+def test_memory_ssd_config():
+    raw = MEMORY_SSD_NODE
+    rejects(edit(raw, remote_server=None), "requires remote_server", role="memory")
+    config = parse_node_config(raw, role="memory")
+    opts = config.top.options
+    assert opts["read_staging_size"] == 2 * opts["io_inflight_max_bytes"]
+    assert opts["peer_read_max_bytes"] == opts["io_inflight_max_bytes"]
+    assert not config.traits()["ssd"].evicts
+    for key in ("read_staging_size", "write_staging_size", "peer_read_max_bytes"):
+        rejects(with_tier(SSD_NODE, 0, **{key: G}), "unknown keys")
+    for key in ("staging_size", "staging_max_bytes", "instance_inflight_max_bytes"):
+        rejects(with_tier(raw, 0, **{key: G}), "unknown keys", role="memory")
+
+
+@pytest.mark.parametrize(
+    "mem_total,page,tier,expected",
+    [
+        (64 * G, 32 * M, {}, 16 * G),
+        (256 * G, 32 * M, {}, 32 * G),
+        (256 * G, 3 * M, {}, 32766 * M),
+        (G, 12 * M, {}, 4 * 516 * M),
+        (None, 32 * M, {}, 2 * G),
+        (None, 32 * M, {"write_staging_size": "256MiB"}, 256 * M),
+        (64 * G, 3 * M, {"hugepage": True}, 16380 * M),
+    ],
+)
+def test_memory_ssd_write_staging(
+    tmp_path, monkeypatch, caplog, mem_total, page, tier, expected
+):
+    from maru_storage_service.drivers import dram
+
+    meminfo = tmp_path / "meminfo"
+    if mem_total is not None:
+        meminfo.write_text(f"MemTotal: {mem_total >> 10} kB\nHugepagesize: 2048 kB\n")
+    monkeypatch.setattr(dram, "_MEMINFO", meminfo)
+    raw = edit(with_tier(MEMORY_SSD_NODE, 0, **tier), page_size=page)
+    config = parse_node_config(raw, role="memory")
+    assert config.top.options["write_staging_size"] == expected
+    assert config.budgets.credit_total_max_bytes == expected
+    assert config.budgets.commit_pending_max_bytes == expected
+    assert config.remote_server.quarantine_max == expected
+    assert config.remote_server.peer_quarantine_max == 2 * expected
+    assert ("MemTotal" in caplog.text) == (
+        mem_total is None and "write_staging_size" not in tier
+    )
 
 
 @pytest.mark.parametrize(

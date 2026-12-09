@@ -15,11 +15,18 @@ from maru_common.remote_protocol import (
     FenceDomainRequest,
     FenceResult,
     PingRequest,
+    ReaderExitRequest,
     RemoteMessageType,
     RemoteWriteDoneRequest,
     ReserveRequest,
     RoomLimit,
+    StageEnd,
+    StageItem,
+    StageRequest,
     TransferEnd,
+    Unstaged,
+    UnstageEnd,
+    UnstageRequest,
     Written,
     peer_origin,
 )
@@ -30,6 +37,7 @@ from maru_storage_service.pool_manager import PageRef, PageState
 from tests.unit.ms_node_helpers import PAGE, wait_until
 from tests.unit.remote_fakes import FakeNixlAgent
 from tests.unit.remote_transport_fakes import FakeTransport, mapped
+from tests.unit.ssd_harness import pool_file as pool_file
 from tests.unit.test_ms_gpu_remote import pause_call
 from tests.unit.test_ms_memory_role import DOMAIN, A, call
 from tests.unit.test_ms_memory_role import memory as memory
@@ -281,6 +289,29 @@ def test_first_reserve_uses_ranges_registered_before_domain_setup(
         info.pool_id,
         added.pool_id,
     }
+
+
+@pytest.mark.parametrize("memory", ["ssd"], indirect=True)
+def test_unconfirmed_ssd_writer_registration_keeps_staging(
+    memory, refill_done, monkeypatch
+):
+    import time
+    from types import SimpleNamespace
+
+    from maru_common.remote_protocol import DEFAULT_WRITER_SETUP_TIMEOUT_S
+
+    now = time.monotonic()
+    monkeypatch.setattr(
+        "maru_storage_service.memory_node.time", SimpleNamespace(monotonic=lambda: now)
+    )
+    mapping = memory.node.staging_regions.write.mapping
+    with pause_call(monkeypatch, FakeTransport, "register") as (registering, _, _):
+        assert memory.reserve().credits and registering.wait(5)
+        now += DEFAULT_WRITER_SETUP_TIMEOUT_S
+        memory.node.stop()
+        assert memory.node.teardown_failed and not mapping.closed
+    assert refill_done.wait(5)
+    assert not mapping.closed
 
 
 @pytest.mark.parametrize("pages", [0, -1, MAX_BATCH + 1])
@@ -550,6 +581,7 @@ def test_a_capped_reserve_retires_only_strides_that_cannot_grow(
     assert bool(retired) is not can_grow
 
 
+@pytest.mark.parametrize("memory", ["dram", "ssd"], indirect=True)
 def test_unknown_fences_the_entire_domain_but_preserves_accepted_done(memory):
     credits = memory.reserve(2).credits
     request = RemoteWriteDoneRequest(
@@ -562,9 +594,16 @@ def test_unknown_fences_the_entire_domain_but_preserves_accepted_done(memory):
     )
     response = call(memory.ops.write_done, A, request)
     assert [i.result for i in response.items] == [ItemResult.ADDED, ItemResult.OK]
-    assert state(memory, credits[0]) == PageState.READY
-    assert state(memory, credits[1]) == PageState.FREE
-    assert memory.ops.quarantined[DOMAIN.node_id] == 0
+    if memory.config.top.store == "ssd":
+        assert response.consumed == [0]
+        assert (
+            memory.reserve(domain=dataclasses.replace(DOMAIN, number=2)).credits == []
+        )
+        assert memory.node.pools.bytes_in(PageState.FREE) == 15 * PAGE
+    else:
+        assert state(memory, credits[0]) == PageState.READY
+        assert state(memory, credits[1]) == PageState.FREE
+        assert memory.ops.quarantined[DOMAIN.node_id] == 0
 
 
 @pytest.mark.parametrize("trigger", ["lost", "retired", "ttl"])
@@ -712,7 +751,36 @@ def test_writer_setup_starts_credit_ttl_at_completion(memory, monkeypatch, setup
     assert not answer.credits or memory.reserve().domain_fenced
 
 
-def test_grant_rechecks_global_quarantine_after_setup(memory, monkeypatch):
+@pytest.mark.parametrize("memory", ["dram", "ssd_two_kept"], indirect=True)
+def test_grant_rechecks_quarantine_after_setup(memory, monkeypatch):
+    if memory.config.top.store == "ssd":
+        assert memory.reserve().credits
+        successor = memory.successor()
+        memory.node.stop()
+        successor.start()
+        memory.node, memory.parts, memory.ops = (
+            successor,
+            successor.role.parts,
+            successor.role.ops,
+        )
+        other = dataclasses.replace(DOMAIN, instance="other")
+        assert memory.reserve(domain=other).credits
+        writer = memory.parts.writer
+
+        def fence_during_setup(domain, deadline):
+            agent = writer(domain, deadline)
+            assert fence(memory, other).result == FenceResult.SUCCESS
+            return agent
+
+        monkeypatch.setattr(memory.parts, "writer", fence_during_setup)
+        reply = memory.reserve(2)
+        assert reply.limit == RoomLimit.QUARANTINE and not reply.credits
+        assert memory.node.staging_regions.stats()["write_kept_bytes"] == {
+            DOMAIN.node_id: 2 * PAGE
+        }
+        assert memory.node.pools.bytes_in(PageState.FREE) == 16 * PAGE
+        return
+
     old = dataclasses.replace(DOMAIN, instance="old")
     (issued,) = memory.reserve(domain=old).credits
     other = dataclasses.replace(DOMAIN, node_id="gpu-b")
@@ -1132,3 +1200,210 @@ def test_write_done_cannot_cross_a_fence_in_progress(memory, monkeypatch, full):
         ).freed
         assert during.wait(5)
         assert ask_progress(memory, other, "during", 1, lambda error=None: None).credits
+
+
+@pytest.mark.parametrize(
+    "memory,evidence",
+    [
+        ("ssd", UnstageEnd.DONE),
+        ("ssd", UnstageEnd.NOT_POSTED),
+        ("ssd", "exit"),
+        ("ssd_read_pair", "held"),
+    ],
+    indirect=["memory"],
+)
+def test_ssd_read_page_needs_matching_evidence(memory, evidence):
+    conn, hello = memory.connect()
+    key = Key("ns", "k0")
+    assert memory.write(memory.reserve().credits).items[0].result == ItemResult.ADDED
+    loc = memory.fake.server.ms_service.catalog.locations(key)[0].location
+    req = StageRequest(
+        1, "reader", hello.stage.ssd_registration, [StageItem(key, loc)], 5000
+    )
+    ready = conn.call(RemoteMessageType.STAGE, req, 3).items[0]
+    assert ready.end == StageEnd.READY
+    release = Unstaged(hello.node_epoch, ready.lease, ready.offset, UnstageEnd.DONE)
+    if evidence == "held":
+        frame = dataclasses.replace(req, seq=2, items=req.items * 2, worker_pages=2)
+        reply = conn.call(RemoteMessageType.STAGE, frame, 3)
+        first, last = reply.items
+        assert reply.status == Status.OK and first.end == StageEnd.READY
+        assert first.offset != ready.offset
+        assert last.end == StageEnd.CANCELLED and last.reason == "read_budget"
+        return
+    if evidence == UnstageEnd.DONE:
+        for wrong in (
+            dataclasses.replace(release, epoch="old"),
+            dataclasses.replace(release, offset=-1),
+        ):
+            conn.call(RemoteMessageType.UNSTAGE, UnstageRequest("reader", [wrong]), 3)
+        conn.call(RemoteMessageType.UNSTAGE, UnstageRequest("other", [release]), 3)
+        other, _ = memory.connect(node_id="other")
+        other.call(RemoteMessageType.UNSTAGE, UnstageRequest("reader", [release]), 3)
+        assert (
+            conn.call(
+                RemoteMessageType.STAGE, dataclasses.replace(req, seq=2), 3
+            ).status
+            == Status.BUSY
+        )
+        renewed = conn.call(
+            RemoteMessageType.STAGE,
+            dataclasses.replace(req, seq=3, unstage=[release]),
+            3,
+        )
+        assert renewed.items[0].end == StageEnd.READY
+        return
+    if evidence == "exit":
+        conn.call(RemoteMessageType.READER_EXIT, ReaderExitRequest("reader"), 3)
+        assert (
+            conn.call(
+                RemoteMessageType.STAGE, dataclasses.replace(req, seq=3), 3
+            ).status
+            == Status.REJECTED
+        )
+    else:
+        conn.call(
+            RemoteMessageType.UNSTAGE,
+            UnstageRequest("reader", [dataclasses.replace(release, end=evidence)]),
+            3,
+        )
+    assert (
+        conn.call(
+            RemoteMessageType.STAGE, dataclasses.replace(req, worker="next", seq=4), 3
+        )
+        .items[0]
+        .end
+        == StageEnd.READY
+    )
+
+
+@pytest.mark.parametrize("memory", ["ssd"], indirect=True)
+@pytest.mark.parametrize("fault", ["exit", "read_error"])
+def test_ssd_pread_keeps_charge_until_io_finishes(memory, monkeypatch, fault):
+    from maru_storage_service.drivers import ssd_extents
+
+    conn, hello = memory.connect()
+    key = Key("ns", "k0")
+    assert memory.write(memory.reserve().credits).items[0].result == ItemResult.ADDED
+    loc = memory.fake.server.ms_service.catalog.locations(key)[0].location
+    req = StageRequest(
+        1, "worker", hello.stage.ssd_registration, [StageItem(key, loc)], 5000
+    )
+    with ThreadPoolExecutor() as threads, monkeypatch.context() as patch:
+        if fault == "read_error":
+
+            def fail(*args, **kwargs):
+                raise OSError("read failed")
+
+            patch.setattr(ssd_extents, "transfer", fail)
+        with pause_call(monkeypatch, ssd_extents, "transfer") as (entered, _, _):
+            first = threads.submit(conn.call, RemoteMessageType.STAGE, req, 3)
+            assert entered.wait(2)
+            if fault == "exit":
+                conn.call(RemoteMessageType.READER_EXIT, ReaderExitRequest("worker"), 3)
+            next_req = dataclasses.replace(req, seq=2, worker="other")
+            assert conn.call(RemoteMessageType.STAGE, next_req, 3).status == Status.BUSY
+        assert first.result(3).items[0].end == (
+            StageEnd.CANCELLED if fault == "exit" else StageEnd.ERR
+        )
+    assert (
+        conn.call(RemoteMessageType.STAGE, dataclasses.replace(next_req, seq=3), 3)
+        .items[0]
+        .end
+        == StageEnd.READY
+    )
+
+
+@pytest.mark.parametrize(
+    "memory,persist_pages", [("ssd", 2), ("ssd", 4)], indirect=["memory"]
+)
+def test_ssd_grant_reserves_persist_until_write_finishes(
+    memory, monkeypatch, persist_pages
+):
+    from maru_storage_service.drivers import ssd_extents
+    from tests.unit.ssd_harness import pause_call as pause_writes
+
+    first = memory.reserve(1)
+    assert len(first.credits) == 1 and first.room == 3 * PAGE
+    short = memory.reserve(4)
+    assert len(short.credits) == 3 and short.space_limited
+    full = memory.reserve(1)
+    assert not full.credits and full.space_limited
+    entered, resume = pause_writes(monkeypatch, ssd_extents, "transfer")
+    with ThreadPoolExecutor() as threads:
+        new = (first.credits + short.credits)[:persist_pages]
+        write = threads.submit(memory.write, new)
+        try:
+            assert entered.wait(2)
+            changed = threading.Event()
+            previous = memory.op().seq
+            short = ask_progress(
+                memory, DOMAIN, "waiting", 1, lambda error=None: changed.set()
+            )
+            assert short.waiting and not short.credits
+            stale = CancelRequest(memory.op(), worker="waiting", progress_seq=previous)
+            assert call(memory.ops.cancel, A, stale).status == Status.OK
+            cancel = CancelRequest(memory.op(), locations=new, domain=DOMAIN)
+            assert call(memory.ops.cancel, A, cancel).freed == 0
+            if persist_pages == 2:
+                assert fence(memory).result == FenceResult.SUCCESS
+                assert changed.is_set()
+        finally:
+            resume.set()
+        assert changed.wait(3)
+        results = [item.result for item in write.result(3).items]
+        assert results == [ItemResult.ADDED] * persist_pages
+        if persist_pages == 4:
+            assert ask_progress(
+                memory, DOMAIN, "waiting", 1, lambda error=None: None
+            ).credits
+
+
+@pytest.mark.parametrize("memory", ["ssd"], indirect=True)
+@pytest.mark.parametrize("fault", ["write", "commit", "publish"])
+def test_ssd_persist_failure_reports_only_known_outcomes(memory, monkeypatch, fault):
+    from maru_storage_service.drivers import ssd_extents
+    from maru_storage_service.ports import ReplyError
+
+    conn, _ = memory.connect()
+    grant = memory.send(
+        conn, RemoteMessageType.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
+    )
+    req = RemoteWriteDoneRequest(
+        memory.op(),
+        [Written(Key("ns", "bad"), grant.credits[0], 100, TransferEnd.DONE)],
+        DOMAIN,
+    )
+    if fault == "commit":
+
+        def fail(*args):
+            raise ReplyError("unknown result")
+
+        monkeypatch.setattr(memory.node.server, "commit", fail)
+    elif fault == "publish":
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("publication uncertain")
+
+        monkeypatch.setattr(memory.node.tier("ssd").executor, "submit_batch", fail)
+    else:
+
+        def fail(*args, **kwargs):
+            raise OSError("write failed")
+
+        monkeypatch.setattr(ssd_extents, "transfer", fail)
+    if fault == "write":
+        reply = memory.send(conn, RemoteMessageType.WRITE_DONE, req)
+        assert reply.items[0].result == ItemResult.REJECTED and reply.consumed == [0]
+        assert memory.node.pools.bytes_in(PageState.FREE) == 16 * PAGE
+    else:
+        with pytest.raises(ConnectionError):
+            memory.send(conn, RemoteMessageType.WRITE_DONE, req)
+        assert memory.node.wait_finished(3)
+        held = PageState.PENDING if fault == "commit" else PageState.TRANSFER
+        assert memory.node.pools.bytes_in(held) == PAGE
+        if fault == "publish":
+            assert (
+                memory.node.staging_regions.stats()["write_kept_bytes"][DOMAIN.node_id]
+                == PAGE
+            )

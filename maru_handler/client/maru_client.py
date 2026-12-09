@@ -53,6 +53,7 @@ from maru_common.storage_types import (
     MAX_BATCH,
     MS_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     SSD_STAGE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
@@ -689,6 +690,7 @@ class MaruClient:
                 POOL_GROWTH_CAPABILITY,
                 STAGED_STORE_CAPABILITY,
                 SSD_STAGE_CAPABILITY,
+                SSD_REMOTE_CAPABILITY,
                 GRANT_PROGRESS_CAPABILITY,
             ]
             + ([LOCAL_CREDIT_CAPABILITY] if self._writes else []),
@@ -759,6 +761,25 @@ class MaruClient:
         return conn, response, fds
 
     def _prepare_attach(self, conn, response, fds):
+        staged = [p for p in response.peers if p.stage]
+        if (
+            bool(staged) != (SSD_REMOTE_CAPABILITY in response.capabilities)
+            or (staged and STAGED_STORE_CAPABILITY not in response.capabilities)
+        ) and self.role == SessionRole.WORKER:
+            raise AttachRefusedError("invalid remote SSD capability")
+        if staged and (
+            len(response.peers) != 1
+            or response.ssd
+            or response.pools
+            or staged[0].pools
+            or not staged[0].node_epoch
+            or not staged[0].boot
+            or not staged[0].generation_known
+            or not staged[0].agent_metadata
+            or not staged[0].stage.valid(response.page_size)
+            or not 0 <= response.ssd_frame_items <= staged[0].stage.frame_width(1, 0)
+        ):
+            raise AttachRefusedError("invalid remote SSD ATTACH")
         desc = response.ssd
         if desc:
             if (
@@ -1640,7 +1661,7 @@ class MaruClient:
                     if staged:
                         deadline = (
                             float("inf")
-                            if self.grant_progress
+                            if self.grant_progress and not self.attach_info.remote_stage
                             else time.monotonic() + self.config.store_timeout_s
                         )
                         for i, handle in items:
@@ -2390,15 +2411,19 @@ class MaruClient:
                 if self._staged:
                     self._refill_wake.set()
 
-    def _grant_staged(self, batch, storage, ops, session, info, unmapped):
-        now = time.monotonic()
+    def _expire_staged(self, batch, now):
         expired = [item for item in batch if item[1].grant_deadline <= now]
         if expired:
             self._count("store_skipped_grant_timeout", len(expired))
             self._finish_staged(expired)
             batch[:] = [item for item in batch if item[1].grant_deadline > now]
-            if not batch:
-                return
+
+    def _grant_staged(self, batch, storage, ops, session, info, unmapped):
+        self._expire_staged(batch, time.monotonic())
+        if not batch:
+            if self.grant_progress:
+                self._withdraw_grant(storage, self._grant_notice[0])
+            return
         installed_domain, installed = self._rdma.installed
         request = ops.origin.stamp(
             CreditRequest(
@@ -2517,8 +2542,9 @@ class MaruClient:
         if not batch:
             return
         if response.waiting:
+            deadline = min(h.grant_deadline for _, h, _ in batch)
             with self._cv:
-                self._cv.wait_for(
+                ready = self._cv.wait_for(
                     lambda: (
                         self._grant_notice[0] == request.op.seq
                         or self._closing.is_set()
@@ -2526,7 +2552,10 @@ class MaruClient:
                         or self.off
                         or storage is not self._storage
                         or storage.closed
-                    )
+                    ),
+                    timeout=max(0, deadline - time.monotonic())
+                    if math.isfinite(deadline)
+                    else None,
                 )
                 seq, error = self._grant_notice
                 if (
@@ -2535,21 +2564,27 @@ class MaruClient:
                     or storage.closed
                     or self.off
                 ):
-                    if not storage.closed and not self._stopped.is_set():
-                        storage.submit(
-                            NodeMessageType.CREDIT_RETURN,
-                            CreditReturnRequest([], grant_seq=request.op.seq),
-                        )
+                    self._withdraw_grant(storage, request.op.seq)
                     return
-                if seq != request.op.seq or error:
-                    self._refused_staged(error or "unavailable", len(batch))
-                    return
+            now = time.monotonic()
+            if not ready or now >= deadline:
+                self._withdraw_grant(storage, request.op.seq)
+                self._expire_staged(batch, max(deadline, now))
+            elif seq != request.op.seq or error:
+                self._refused_staged(error or "unavailable", len(batch))
+                return
         elif not response.write_agent or (
             credits and response.short_reason not in (None, "mapping", "turn")
         ):
             self._refused_staged(response.short_reason or "space", len(batch))
             return
         self._retry_staged(batch, wait=False)
+
+    def _withdraw_grant(self, storage, seq):
+        if seq and not storage.closed and not self._stopped.is_set():
+            storage.submit(
+                NodeMessageType.CREDIT_RETURN, CreditReturnRequest([], grant_seq=seq)
+            )
 
     def _refused_staged(self, reason, count):
         self._count("store_skipped_grant_refused", count)
@@ -2716,6 +2751,19 @@ class MaruClient:
         pending = PendingRetrieve(self)
         self._retrieve_local.misses = pending.misses
         ssd = self._ssd
+        info = self.attach_info
+        staged = self._rdma is not None and info and info.remote_stage
+        deadline = None
+        if staged:
+            if not offthread:
+                pending._chunks.append(_ChunkRead([None] * len(keys)))
+                pending.misses["sync_unsupported"] += len(keys)
+                return pending
+            ssd = self._rdma
+            load = ssd.stages.current_load
+            deadline = (
+                load.deadline if load else time.monotonic() + self.config.rdma_timeout_s
+            )
         rdma = ssd or self._rdma
         server = self._server
         generation = None
@@ -2723,6 +2771,7 @@ class MaruClient:
             self.off is not None
             or self._stopped.is_set()
             or self._ssd_drained
+            or (staged and (not info.ssd_frame_items or time.monotonic() >= deadline))
             or (server is not None and server.session_node_epoch != self.node_epoch)
             or (
                 rdma is not None
@@ -2753,6 +2802,7 @@ class MaruClient:
                         offthread,
                         ssd_flights,
                         pending.batch_hint_id,
+                        deadline,
                     )
                 )
             if ssd_flights:
@@ -2766,18 +2816,31 @@ class MaruClient:
         return pending
 
     def _start_chunk(
-        self, keys, generation, ssd, offthread, ssd_flights, batch_hint_id=""
+        self,
+        keys,
+        generation,
+        ssd,
+        offthread,
+        ssd_flights,
+        batch_hint_id="",
+        deadline=None,
     ):
         server = self._server
         if not keys or server is None or not self.storage_connected:
             self._count("retrieve_unavailable", len(keys))
             return _ChunkRead([None] * len(keys))
         query = [Key(self.identity.namespace, k) for k in keys]
-        answered = (
-            server.lookup_and_pin(query, with_session=True)
-            if ssd
-            else server.lookup_and_pin(query)
-        )
+        if deadline is not None:
+            if time.monotonic() >= deadline:
+                self._note_miss("reader:timeout", len(keys))
+                return _ChunkRead([None] * len(keys))
+            answered = server.lookup_and_pin(
+                query, with_session=True, deadline=deadline
+            )
+        elif ssd:
+            answered = server.lookup_and_pin(query, with_session=True)
+        else:
+            answered = server.lookup_and_pin(query)
         if answered is None:
             self._count("retrieve_unavailable", len(keys))
             self._note_miss("lookup:unavailable", len(keys))
@@ -2812,6 +2875,7 @@ class MaruClient:
                         lambda pins: server.unpin(pins, epoch=epoch),
                         key=Key(self.identity.namespace, key),
                         batch=ssd_flights,
+                        deadline=deadline,
                         session=session,
                         offthread=offthread,
                         current=lambda: (
@@ -3129,6 +3193,12 @@ class MaruClient:
         reader = self._ssd
         if reader:
             reader.invalidate_reads()
+        if (
+            self._rdma
+            and self.attach_info
+            and any(p.stage for p in self.attach_info.peers)
+        ):
+            self._rdma.invalidate_reads()
 
     def _server_epoch_changed(self, old: str, new: str) -> None:
         with self._lock:

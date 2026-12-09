@@ -1,6 +1,6 @@
 # Node StorageService
 
-The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backend node`). MaruServer keeps the Catalog of the node backend: published keys, their locations and pins. The GPU StorageService (`maru-storage --role gpu`) serves one `dram`, `local_cxl`, `remote` or `ssd` store. The memory StorageService (`maru-storage --role memory`) owns one `dram` or `local_cxl` tier. The directly mapped `cxl` backend runs MaruServer (`maru-server --backend cxl`) with a separate key registry.
+The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backend node`). MaruServer keeps the Catalog of the node backend: published keys, their locations and pins. The GPU StorageService (`maru-storage --role gpu`) serves one `dram`, `local_cxl`, `remote` or `ssd` store. The memory StorageService (`maru-storage --role memory`) owns one `dram`, `local_cxl` or `ssd` store. The directly mapped `cxl` backend runs MaruServer (`maru-server --backend cxl`) with a separate key registry.
 
 ## Processes and data paths
 
@@ -8,17 +8,17 @@ The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backe
 |---|---|
 | MaruServer | Catalog, node and worker sessions, publication, pins and retirement |
 | `maru-storage --role gpu` | GPU-node pools, worker attachment, credit, memory-node control and SSD direct I/O |
-| `maru-storage --role memory` | Memory-node pools, RDMA registrations, publication and shared LRU eviction |
+| `maru-storage --role memory` | Pool and staging registrations, SSD I/O, publication and DRAM/CXL eviction |
 | vLLM worker | GPU copies and, with `remote`, direct RDMA READ and WRITE |
 | Resource Manager | CXL region ownership and holds; needed for `local_cxl` |
 
 ![Remote workers look up and pin keys in the Catalog, then transfer KV between their staging and the registered memory-node pool over RDMA. The GPU StorageService relays worker grants from the memory node. The memory StorageService commits keys and evicts eligible unpinned keys under capacity pressure.](../image/node_remote.png)
 
-The figure shows `remote`. For `dram` and `local_cxl`, workers map the node-owned pool and copy directly between that mapping and GPU memory. With `remote`, the GPU service carries control messages; KV bytes move through each worker's own staging. Workers and their GPU service must share a PID namespace so the service can verify process identity and exit. With `ssd`, the GPU service reads and writes the SSD file directly to and from each worker's staging, and the worker copies between staging and GPU memory.
+The figure shows a remote DRAM or CXL store. A memory-node SSD uses separate read and write staging in the memory node's DRAM. In both cases the GPU service carries control messages and KV bytes move through each worker's own staging. Workers and their GPU service share a PID namespace so the service can verify process identity and exit. With GPU-local `dram` or `local_cxl`, workers map the pool and copy directly between that mapping and GPU memory. With GPU-local `ssd`, the GPU service transfers file bytes to and from each worker's staging.
 
 ## Stores and reads
 
-At ATTACH the GPU service recommends async loads for `remote`. It also recommends async stores if it negotiated staged stores with the memory node during HELLO. For GPU-local `ssd`, it recommends async loads and synchronous stores. For `dram` and `local_cxl`, it recommends synchronous transfers. Set `maru_async_store` in the connector to override the store default.
+At ATTACH the GPU service recommends async loads for `remote`. It also recommends async stores if it negotiated staged stores with the memory node during HELLO. Memory-node SSD requires staged stores. For GPU-local `ssd`, it recommends async loads and synchronous stores. For `dram` and `local_cxl`, it recommends synchronous transfers. Set `maru_async_store` in the connector to override the store default.
 
 Engines on the same GPU node can share local keys when their namespace and KV geometry match. To store a key, the worker obtains credit, fills its page and reports write completion. The service publishes the key through Catalog COMMIT after the payload write completes. A local read pins the Catalog location and uses the mapped page until its GPU copy completes.
 
@@ -61,7 +61,7 @@ sequenceDiagram
 
 The GPU service reports its connected memory node's ID and epoch to MaruServer on each heartbeat, starting before workers attach. For both PROBE and LOOKUP_AND_PIN, a remote HIT requires a committed copy in an active pool of that memory-node run and live sessions on both nodes. If a key has several copies, MaruServer selects a readable location from the Catalog.
 
-For a remote read, the worker performs LOOKUP_AND_PIN and validates the pool registration and generation. It issues RDMA READ directly into its staging, then copies the bytes to the GPU. Reads already in progress for the same location can be joined within one worker. Different workers use separate staging and READs. Read bytes are never published or retained as cached copies.
+For a remote DRAM or CXL read, the worker performs LOOKUP_AND_PIN and validates the pool registration and generation. It issues RDMA READ directly into its staging, then copies the bytes to the GPU. Reads already in progress for the same location can be joined within one worker. Different workers use separate staging and READs. Read bytes are never published or retained as cached copies.
 
 ```mermaid
 sequenceDiagram
@@ -75,13 +75,15 @@ sequenceDiagram
     W->>W: GPU copy, then return the staging slot
 ```
 
+For a remote SSD read, the Catalog returns an SSD file location and pin. The GPU service relays STAGE to the memory node, which reads the file into its shared RDMA read region and returns READY with a lease and offset. After the frame answer the worker queues UNPIN once per pinned request. It validates the READY and session, then issues RDMA READ into worker staging. A successful transfer permits UNSTAGE(DONE). The worker checks the session and run again before handing the bytes to the GPU. Busy staging, a lost answer or an uncertain transfer produces a MISS.
+
 Unavailable keys, stale locations and failed READs produce a MISS and recomputation. The read path does not retry a failed read. A READ misses when it reaches the `timeout_s` of the GPU node's `remote` tier (30 s by default).
 
-Synchronous loads use the same direct reader on the engine thread. A synchronous load with no free staging slot misses at once. After its READ is posted, the engine step waits for that READ until it completes or reaches its deadline.
+A synchronous remote SSD load returns MISS before Catalog lookup. Enable async loading to read this peer. The loader uses the GPU remote tier’s timeout and worker slot count, and the per-worker frame width the GPU service derives from the memory node’s limits. Synchronous remote DRAM and CXL loads use the direct reader on the engine thread. A synchronous load with no free staging slot misses at once. After its READ is posted, the engine step waits for that READ until it completes or reaches its deadline.
 
-Async loads run on the loader thread while vLLM keeps the request waiting. For chunk loads, `maru_load_read_depth` limits the number of READ batches in flight across requests on that thread. The loader consumes each request's results in batch order. When staging is short, it waits for an earlier READ to finish or reach its deadline, or for an earlier batch's GPU copies to free slots. It then reads as many chunks as fit. With no free slot, the load misses and vLLM recomputes the request.
+Async loads run on the loader thread while vLLM keeps the request waiting. For chunk loads, `maru_load_read_depth` limits the number of READ batches in flight across requests on that thread. The loader consumes each request's results in batch order. For direct DRAM and CXL reads, when staging is short, it waits for an earlier READ to finish or reach its deadline, or for an earlier batch's GPU copies to free slots. It then reads as many chunks as fit. With no free slot, the load misses and vLLM recomputes the request.
 
-If a batch fails, the loader cancels that load's later READs and vLLM recomputes from the first unconfirmed batch. Cancelling a posted READ removes it from the window. Its pin and staging slot stay held until the worker confirms a successful transfer.
+If a batch fails, the loader cancels that load's later READs and vLLM recomputes from the first unconfirmed batch. Cancelling a posted READ removes it from the window. A direct DRAM/CXL READ retains its pin and destination slot until the worker confirms a successful transfer. An SSD READ retains its destination slot under the same rule. Its source pin covers the STAGE operation.
 
 For loads with multiple KV cache groups, the loader retrieves each batch and submits its copies before starting the next READ. It reports the load after its last copy event completes.
 
@@ -98,10 +100,11 @@ In remote worker staging, writes can hold up to the slot count minus the read re
 | GPU `dram` | GPU node | Skip new stores; keep existing keys |
 | GPU `ssd` | Local GPU node through sealed staging | Skip new stores when full |
 | GPU `local_cxl` | GPU node | Skip new stores; keep existing keys |
-| GPU `remote` | Memory node | Shared memory-node LRU |
+| GPU `remote` | Connected memory node | Uses the capacity policy of its store |
 | Memory-node `dram` or `local_cxl` | Memory node | Shared memory-node LRU |
+| Memory-node `ssd` | Memory node | Skip new stores when file slots or write staging run out |
 
-The memory node evicts eligible keys in LRU order across all writers. Pins and MaruServer's preserve policy protect keys. A reservation short of free pages wakes the eviction loop. The high and low watermarks govern eviction. The memory node can also evict below the high watermark to make space for the transfer reserve and one credit page.
+A DRAM or CXL memory node evicts eligible keys in LRU order across all writers. Pins and MaruServer's preserve policy protect keys. A reservation short of free pages wakes the eviction loop. The high and low watermarks govern eviction. The memory node can also evict below the high watermark to make space for the transfer reserve and one credit page.
 
 A timed-out remote read immediately misses. A running worker continues tracking its transfer. A worker stopped by a CUDA error returns no resources.
 
@@ -109,8 +112,11 @@ A timed-out remote read immediately misses. A running worker continues tracking 
 |---|---|
 | Worker WRITE source slot | After D2H finishes, the worker releases the slot once it knows the WRITE was never posted or the transfer handle has finished, including a finished failure. An unfinished handle keeps its slot even after `UNKNOWN`. |
 | Page awaiting COMMIT | Readers can see it as soon as the Catalog publishes it. An added result keeps it; a rejected or duplicate result frees it. If MaruServer cannot confirm the outcome, the page stays pending and the node run ends. |
-| Memory-node write credit | Acceptance of WRITE_DONE releases the GPU node’s credit charge. The page stays PENDING with its COMMIT ticket. ADDED makes it READY. A confirmed duplicate or rejection releases the new page. Unused credit can be safely cancelled. `UNKNOWN` retires the write domain. Its unconfirmed pages stay quarantined until registration revocation succeeds or a memory-node restart is verified. |
+| Memory-node DRAM/CXL write credit | Acceptance of WRITE_DONE releases the GPU node’s credit charge. The page stays PENDING with its COMMIT ticket. ADDED makes it READY. A confirmed duplicate or rejection releases the new page. Unused credit can be safely cancelled. `UNKNOWN` retires the write domain. Its unconfirmed pages stay quarantined until registration revocation succeeds or a memory-node restart is verified. |
 | Catalog pin on the remote READ source | The worker unpins if no READ was posted or once it confirms a successful READ, including a late success after a MISS. A posted READ whose success remains unconfirmed keeps the pin. |
+| SSD write credit and paired file slot | A grant reserves a write staging page, one file slot and one persist queue entry together. Known cancellation releases all three. For a valid WRITE_DONE, a closed executor or a definite persist failure releases the resources and lists the item index in `consumed`. Rejection for invalid fields, repeated credits in one request, or an ownership mismatch preserves the original ownership and omits those items from `consumed`. Persist completion releases staging. A successful write hands the file slot to COMMIT. An uncertain or fenced credit keeps its staging page until memory process restart and returns the paired file slot. |
+| Catalog pin on a staged SSD read | The worker queues one UNPIN for the lookup epoch when STAGE ends, including a refusal or lost answer. |
+| Memory-node SSD read staging | One shared read registration. The node reuses an exposed page after matching DONE or NOT_POSTED, verified reader exit, or memory process restart. A page still in file I/O stays charged until that I/O ends. |
 | Worker READ destination slot | A posted READ must succeed, all waiters must have taken or discarded their results, and all GPU consumers must finish. A late success permits release. If success remains unconfirmed, the slot stays held until process exit. |
 | Orphan source pin after a GPU-service run change | The old worker releases it or its exit is verified. |
 | CXL region hold | Its mapping or NIC registration is safely removed. |
@@ -119,7 +125,7 @@ Each vLLM instance has a separate write domain within a GPU-node run. Ranks of t
 
 A worker exit, stopped worker, uncertain write, lost control connection or `reserve_ttl_s` without a control request triggers revocation. While a write domain is being prepared, the memory node skips idle expiry for that GPU-node run. FENCE_DOMAIN revokes only the affected domain. Pages awaiting COMMIT stay with their tickets. A successful WRITE_DONE response follows the Catalog COMMIT result.
 
-Time alone is not a fence. At `peer_quarantine_max` the memory node stops granting credit to that GPU node. The limit counts quarantined pages across all its runs. Failed service teardown retains mappings and prevents another run in that process.
+Elapsed time supplies no proof of transfer completion. At `peer_quarantine_max` the memory node stops granting credit to that GPU node. For SSD, both reservation and grant count retained staging bytes across memory-node runs, against the per-GPU-node and global limits. Failed service teardown retains mappings and prevents another run in that process.
 
 A memory node accepts up to 64 worker NIXL agents per GPU node, with at most 1 MiB of metadata each, and up to 64 outstanding write registrations per GPU node, including registrations whose revocation failed.
 
@@ -161,7 +167,7 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 | `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address as `host:port` or `unix:/path`. Use `unix:/absolute/path/to/rm.sock` for FD regions. |
 | `local_cxl.visibility` | `coherent` | `coherent` or `flush` |
 | `local_cxl.dax_path` | Any device the RM serves | A DAX device path, or a list of them. New regions come from the listed devices in order: the next one is used once a device has no room. Regions taken over from the previous run keep their device. |
-| `high_watermark`, `low_watermark` | `0.9`, `0.8` | Memory nodes only; `0 < low < high <= 1` |
+| `high_watermark`, `low_watermark` | `0.9`, `0.8` | DRAM and CXL memory stores only, `0 < low < high <= 1` |
 
 GPU-local and memory-node DRAM and CXL begin preparing whole regions in the background as soon as the service is available. DRAM allocates and maps up to the configured tier `size` from startup. CXL obtains this memory from the RM at startup. The node limits ownership to 4,096 regions, including unconfirmed allocations. A memory node registers each prepared range for READ. It registers a region for active WRITE domains and the spare writer when it assigns the region, before granting credit from it. A failed spare registration schedules a replacement.
 
@@ -196,21 +202,25 @@ Size an explicit `staging_max_bytes` for the number of simultaneous workers, inc
 
 The SSD file uses the configured page stride and registers once in the opening manifest. Its worker link uses fixed geometry.
 
-`ssd` is GPU-only and accepts these keys in its tier object:
+`ssd` accepts the following tier keys. Staging sizes count DRAM bytes.
 
-| Key | Default | Rule |
+| Key | Role | Default and rule |
 |---|---|---|
-| `path` | Required | Absolute directory for `pool.data` on a supported local SSD (see {ref}`ssd-requirements`) |
-| `size` | Required | At least two pages; capacity uses whole pages |
-| `staging_size` | Derived at ATTACH from store and load slots at the file stride | Per worker; at least two whole pages and a multiple of `page_size` |
-| `staging_max_bytes` | Unlimited | Node-wide cap for live and retired staging; at least `staging_size` |
-| `hugepage` | `false` | Back staging with default huge pages; `staging_size` must then hold whole huge pages |
-| `io_threads` | `8` | Positive integer; service threads issuing direct reads and writes |
-| `instance_inflight_max_bytes` | Explicit `staging_max_bytes`, otherwise `io_inflight_max_bytes` | Read admission counts the outstanding bytes of all workers in the instance. Each worker is also limited to its `staging_size`. |
-| `io_inflight_max_bytes` | `4 * io_threads * page_size` | Each of the read and persist queues has this capacity. They share the I/O threads. |
-| `timeout_s` | `30` | Read deadline and maximum startup drain wait, in seconds. While an SSD write has been outstanding this long, the service grants no new credit. |
+| `path`, `size` | Both | Required. Use an absolute directory on a supported local SSD and at least two file pages. See {ref}`ssd-requirements`. |
+| `io_threads` | Both | 8 direct I/O threads. Must be positive. |
+| `io_inflight_max_bytes` | Both | `4 * io_threads * page_size`, at least one page. Sets the read queue capacity on both roles and the persist queue capacity on GPU nodes, in whole pages. The queues share the I/O threads. |
+| `timeout_s` | Both | 30 seconds. Bounds reads and the startup drain wait. An outstanding write older than this stops new credit grants. |
+| `hugepage` | Both | `false`. When enabled, each staging region must contain whole default huge pages. |
+| `staging_size` | GPU | Derived at ATTACH from store and load slots at the file stride. Workers without a store estimate use the larger of 1 GiB and 64 pages rounded up to whole pages. At least two whole pages per worker. |
+| `staging_max_bytes` | GPU | Unlimited by default. Caps live and retired worker buffers. |
+| `instance_inflight_max_bytes` | GPU | Explicit `staging_max_bytes`, otherwise `io_inflight_max_bytes`. Read admission counts outstanding bytes across the instance’s workers. Each worker is also limited by its staging size. |
+| `read_staging_size` | Memory | `2 * io_inflight_max_bytes`, rounded up to whole pages. Must be a multiple of the page size and be at least `peer_read_max_bytes`. |
+| `peer_read_max_bytes` | Memory | `io_inflight_max_bytes`. Between one page and `read_staging_size`. Caps all read leases of one GPU node across its runs. |
+| `write_staging_size` | Memory | `min(32 GiB, MemTotal / 4)` rounded down to whole pages (also whole huge pages when enabled), with the minimum described below. An explicit value must be a positive multiple of the page size. |
 
-`remote_server` accepts `listen` and `key_file` (both required), `rdma_device` (empty by default), `reserve_ttl_s` (positive, default `60`; how long a GPU node run may send no control request before its open write domains are fenced), `peer_quarantine_max` (positive bytes, default twice the **memory node's** derived `credit_max_bytes`) and `quarantine_max` (positive bytes, default `max(page_size, tier size / 8)` for dynamic pools). Configure it on a memory node to serve remote workers.
+The default write staging minimum is `4 × max(16, ceil(512 MiB / page_size))` pages. If the memory node cannot read `MemTotal` from `/proc/meminfo`, it logs a warning and uses this minimum. An explicit `write_staging_size` takes precedence.
+
+`remote_server` accepts `listen` and `key_file` (both required), `rdma_device` (empty by default), `reserve_ttl_s` (positive, default `60`; how long a GPU node run may send no control request before its open write domains are fenced), `peer_quarantine_max` (positive bytes, default twice the **memory node's** derived `credit_max_bytes`) and `quarantine_max` (positive bytes, default `write_staging_size` for SSD or `max(page_size, tier size / 8)` for DRAM/CXL). With SSD defaults the per-GPU-node threshold exceeds the global threshold. Set `peer_quarantine_max` below the global limit to cap individual GPU nodes. A memory-node SSD requires this section. Its boolean `ssd_write_qualified` defaults to `false`.
 
 `region_extension` requires a memory-node `local_cxl` store. Its keys are `name` (required), `config` (empty string), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`) and `hint_requests_max` (`4096`). Both intervals and the integer request limit must be positive.
 
@@ -224,13 +234,15 @@ The SSD file uses the configured page stride and registers once in the opening m
 | `credit_refill_low` | 25% of high |
 | `commit_pending_max_bytes` | Node total |
 
+For a memory-node SSD, `credit_total_max_bytes` defaults to `write_staging_size` and cannot exceed it. Actual grants require free write staging, file slots and persist queue entries. A short grant reports `space_limited` to the background sender. The pending-write cap defaults to the total credit budget.
+
 For a GPU SSD, the node credit total is one quarter of the file capacity, capped at the larger of 16 pages and 512 MiB, with a minimum of one page.
 
-Workers with directly mapped GPU-node pools refill credit in advance. Remote workers use credit in advance when the worker, GPU service or memory node lacks `staged_store_v1`. The memory node advertises support in HELLO and the GPU service negotiates it with the worker at ATTACH. With `staged_store_v1`, the GPU service tracks the worker, write domain and operation for each remote grant. The memory node sets the destination capacity for all writers. Its shared credit budget, pending-write threshold, quarantine limits and eligible free pages above the transfer reserve govern grants. Each object uses one whole page at the negotiated stride, including TP slices smaller than that page. PENDING pages remain exclusively owned until the COMMIT result is known.
+Workers with directly mapped GPU-node pools refill credit in advance. Remote DRAM/CXL workers use credit in advance when the worker, GPU service or memory node lacks `staged_store_v1`. The memory node advertises support in HELLO and the GPU service negotiates it with the worker at ATTACH. With `staged_store_v1`, the GPU service tracks the worker, write domain and operation for each remote grant. The memory node sets the destination capacity for all writers. Its shared credit budget, pending-write threshold, quarantine limits and eligible free pages above the transfer reserve govern grants. Each object uses one whole page at the negotiated stride, including TP slices smaller than that page. PENDING pages remain exclusively owned until the COMMIT result is known.
 
-`transfer_reserve_bytes` defaults to zero and accepts a byte size or a map keyed by `dram` or `local_cxl`. Credit excludes these bytes. Memory nodes copy no KV data themselves; they retain this setting and evict as needed to make one credit page available beyond the reserve. Memory nodes reject the worker-only `credit_max_bytes`, `credit_refill_low` and `credit_refill_high` keys.
+`transfer_reserve_bytes` defaults to zero and accepts a byte size or a map keyed by `dram` or `local_cxl`. An `ssd` store has no transfer reserve and ignores this setting. Credit excludes these bytes. DRAM and CXL memory nodes expose their pools directly and evict as needed to leave one credit page beyond the reserve. An SSD memory node transfers KV bytes between its file and staging. Memory nodes reject the worker-only `credit_max_bytes`, `credit_refill_low` and `credit_refill_high` keys.
 
-Validation requires `credit_refill_low <= credit_refill_high <= credit_max_bytes <= credit_total_max_bytes`, at least one page of worker credit, and, for a sized local store, total credit plus pending writes plus transfer reserve no greater than capacity. Sizes accept integer bytes or binary suffixes such as `M`, `MiB`, `G` and `GiB`.
+Validation requires `credit_refill_low <= credit_refill_high <= credit_max_bytes <= credit_total_max_bytes`, at least one page of worker credit, and, for GPU SSD and DRAM/CXL stores, total credit plus pending writes plus transfer reserve no greater than capacity. Sizes accept integer bytes or binary suffixes such as `M`, `MiB`, `G` and `GiB`.
 
 ### GPU DRAM
 
@@ -297,7 +309,46 @@ Memory-node DRAM configuration:
 }
 ```
 
-Use matching page sizes for the stores and workers. Run the same software release on MaruServer, services and workers. The memory-node endpoint checks the wire version and required capabilities. Use a shared key on GPU services and memory nodes; MaruServer does not need that key. Remote processes default to `UCX_TLS=rc,dc,cuda_copy` and `UCX_RCACHE_ENABLE=n`; explicit settings must preserve checked RC/DC transports and disable registration caching. See {doc}`../getting_started/installation` and {ref}`deployment key setup <quickstart-deployment-key>`.
+Use matching page sizes for the stores and workers. Run the same software release on MaruServer, services and workers. The memory-node endpoint checks the wire version and required capabilities. GPU services and memory nodes share a deployment key. Remote processes default to `UCX_TLS=rc,dc,cuda_copy` and `UCX_RCACHE_ENABLE=n`. Explicit settings must use checked RC/DC transports with registration caching off. See {doc}`../getting_started/installation` and {ref}`deployment key setup <quickstart-deployment-key>`.
+
+## Memory-node SSD
+
+Configure the GPU service with the `remote` tier above. The memory service owns the SSD file and its two DRAM staging regions. Both services negotiate `ssd_remote_v1`, and a worker must advertise it at ATTACH. The GPU service relays control messages. KV bytes move between worker and memory-node staging over RDMA.
+
+Remote SSD requires `staged_store_v1` at HELLO and worker ATTACH. The background sender requests destination slots only after the worker stages the source. It withdraws an outstanding grant wait at the source’s `store_timeout_s` deadline. A stalled pool refuses new grants immediately. The persist queue has one entry per page of `write_staging_size`. The memory node issues each credit with a new generation and reserves one queue entry, one staging page and one file slot together. After the worker reports RDMA WRITE completion, the memory node accepts WRITE_DONE once and queues the write. The I/O threads zero the direct-I/O padding and persist the bytes to the paired file slot. Only a successful Catalog COMMIT publishes that location. A definite I/O failure returns the resources and fails the store. An unknown COMMIT outcome ends the run with the slot pending.
+
+HELLO advertises the wire frame limit, the per-GPU held-page limit, the shared read staging capacity and the read executor depth. At ATTACH the GPU service divides the available page budget among its connected workers and caps each share at the wire limit. An attach or disconnect updates the other workers’ widths. The relay forwards the current width with STAGE so concurrent loads of one worker also stay within its share. For example, two ranks sharing 32 pages each read 17 objects in frames of 16 and 1.
+
+STAGE can carry DONE and NOT_POSTED returns from this worker, including returns from an earlier load. The worker and GPU relay send outstanding returns separately with UNSTAGE. The memory node applies the returns before reserving pages for the frame. When only a prefix fits, it stages that prefix and cancels the rest with `read_budget`. A full budget yields BUSY. One absolute deadline covers the entire load, including Catalog lookups and all its frames. Any item that is not READY ends the remaining reads. A single KV group keeps its confirmed prefix. Multi-group loads follow the scheduler’s reported HIT boundary. Worker slots remain occupied through the last waiter and GPU copy.
+
+A GPU service restart or fenced write domain leaves its outstanding write-credit pages held until the memory **process** restarts. With a per-peer quarantine threshold below the global limit, reaching it stops new grants to that GPU node. At the global threshold, it grants zero to every GPU node. Credits already issued can take retained bytes above the per-peer threshold. The physical limit is `write_staging_size`. Live read leases also survive run replacement. A worker can return an old lease through a new GPU run using the original memory epoch, lease number and offset. Memory process restart creates fresh staging and can adopt committed file locations on the same boot and Catalog.
+
+Set `remote_server.ssd_write_qualified` to `true` only after verifying that subsequent SSD I/O sees the acknowledged RDMA WRITE bytes on this hardware and single RC path. Use `UCX_TLS=rc,cuda_copy` for the remote processes. The SSD memory node defaults `UCX_IB_PCI_RELAXED_ORDERING` to `no` for write staging and refuses to start with any other value. On the memory node, set `remote_server.rdma_device` to one physical device and port whose PCI function owns the IPv4 `listen` address. The service pins the TCP listener to that netdev with `SO_BINDTODEVICE` and uses the matching RDMA port. With the qualification key absent or `false`, RESERVE grants zero credits even on a pinned RC path. An unpinned path, failed socket binding or transport configuration allowing DC closes writes. RESERVE grants zero credits and staged reads remain available.
+
+This configuration serves a qualified memory node with 32 MiB pages. With 64 GiB of host memory it uses 16 GiB for write staging. With 256 GiB it uses 32 GiB.
+
+```json
+{
+  "node_id": "memory-ssd",
+  "server": "tcp://192.0.2.1:5556",
+  "page_size": "32MiB",
+  "tiers": [{
+    "store": "ssd",
+    "path": "/mnt/nvme/maru",
+    "size": "1TiB",
+    "read_staging_size": "2GiB",
+    "peer_read_max_bytes": "1GiB"
+  }],
+  "remote_server": {
+    "listen": "192.0.2.10:9871",
+    "key_file": "/etc/maru/maru.key",
+    "rdma_device": "mlx5_0:1",
+    "ssd_write_qualified": true
+  }
+}
+```
+
+The file and filesystem must meet the same {ref}`SSD requirements <ssd-requirements>` as a GPU-local SSD.
 
 ## Local SSD store
 

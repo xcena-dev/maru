@@ -2,12 +2,14 @@
 """Memory-node lifetime, registration and worker-direct data access."""
 
 import dataclasses
+import errno
 import os
 import socket
 import tempfile
 import threading
 import time
 from contextlib import ExitStack, closing
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -20,6 +22,9 @@ from maru_common.remote_protocol import (
     HelloRequest,
     RemoteWriteDoneRequest,
     ReserveRequest,
+    StageEnd,
+    StageItem,
+    StageRequest,
     TransferEnd,
     Written,
     peer_origin,
@@ -31,6 +36,7 @@ from maru_common.serializer import op_digest
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     Key,
@@ -42,20 +48,23 @@ from maru_remote.auth import load_key, write_key
 from maru_remote.transport import TransferState
 from maru_shm.ipc import GetAccessResp
 from maru_shm.types import AccessType
-from maru_storage_service.config import RemoteServerConfig
+from maru_storage_service.config import RemoteServerConfig, parse_node_config
 from maru_storage_service.remote_client import RemoteConnection
 from maru_storage_service.service import StorageService
 from tests.unit.ms_fake_server import FakeMaruServer
 from tests.unit.ms_node_helpers import (
     PAGE,
     FakeRm,
+    MetadataServer,
     free_port,
     node_config,
     remove_tree,
     short_tmpdir,
+    wait_until,
 )
 from tests.unit.remote_fakes import reset_fake_agents
 from tests.unit.remote_transport_fakes import FakeTransport, mapped
+from tests.unit.ssd_harness import pool_file as pool_file
 
 A = peer_origin("gpu-a", "run-a")
 DOMAIN = WriteDomain("gpu-a", "run-a", "instance", 1)
@@ -75,13 +84,22 @@ def call(fn, origin, req):
 
 
 class MemoryEnv:
-    def __init__(self):
+    def __init__(
+        self,
+        ssd_directory=None,
+        rdma_device="",
+        peer_limit=PAGE,
+        qualified=True,
+        read_limit=PAGE,
+    ):
         self.directory = short_tmpdir()
-        self.fake = FakeMaruServer()
+        self.fake = MetadataServer() if ssd_directory else FakeMaruServer()
         self.key_path = f"{self.directory}/maru.key"
         write_key(self.key_path)
         config = node_config(
-            self.fake.url, f"{self.directory}/unused.sock", role="memory"
+            self.fake.address if ssd_directory else self.fake.url,
+            f"{self.directory}/unused.sock",
+            role="memory",
         )
         self.config = dataclasses.replace(
             config,
@@ -89,6 +107,38 @@ class MemoryEnv:
                 f"127.0.0.1:{free_port()}", self.key_path, 2 * PAGE, 8 * PAGE
             ),
         )
+        if ssd_directory:
+            self.config = parse_node_config(
+                {
+                    "node_id": "memory",
+                    "page_size": PAGE,
+                    "state_dir": self.directory,
+                    "server": self.fake.address,
+                    "tiers": [
+                        {
+                            "store": "ssd",
+                            "size": 16 * PAGE,
+                            "path": str(ssd_directory),
+                            "read_staging_size": 2 * PAGE,
+                            "peer_read_max_bytes": read_limit,
+                            "io_inflight_max_bytes": 2 * PAGE,
+                            "write_staging_size": 4 * PAGE,
+                        }
+                    ],
+                    "remote_server": {
+                        "listen": self.config.remote_server.listen,
+                        "key_file": self.key_path,
+                        "peer_quarantine_max": peer_limit,
+                        "rdma_device": rdma_device,
+                        **(
+                            {"ssd_write_qualified": qualified}
+                            if qualified is not None
+                            else {}
+                        ),
+                    },
+                },
+                role="memory",
+            )
         self.nodes, self.clients = [], []
         self.seq = 0
         self.node = self.start()
@@ -96,9 +146,13 @@ class MemoryEnv:
         self.parts = self.node.role.parts
 
     def start(self, **options):
+        def transport(name, device):
+            assert device == self.config.remote_server.rdma_device
+            return FakeTransport(name)
+
         node = StorageService(
             self.config,
-            make_transport=lambda name, device: FakeTransport(name),
+            make_transport=transport,
             rpc_timeout_s=0.15,
             evict_interval_s=100,
             **options,
@@ -106,6 +160,18 @@ class MemoryEnv:
         self.nodes.append(node)
         node.start()
         return node
+
+    def successor(self):
+        old = self.node
+        new = StorageService(self.config, make_transport=old.make_transport)
+        new._ownership, new.ssd_file, new.staging_regions = (
+            old._ownership,
+            old.ssd_file,
+            old.staging_regions,
+        )
+        self.nodes.append(new)
+        old._owns_ownership = False
+        return new
 
     def op(self, origin=A):
         self.seq += 1
@@ -148,6 +214,8 @@ class MemoryEnv:
             1,
             [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY],
         )
+        if self.config.top.store == "ssd":
+            req.capabilities.extend([SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY])
         req = dataclasses.replace(req, **changes)
         conn, answer = RemoteConnection.open(
             self.parts.server.address, load_key(self.key_path), req, 3
@@ -170,6 +238,46 @@ class MemoryEnv:
         remove_tree(self.directory)
 
 
+def fake_rdma_port(root, monkeypatch, gids, *, same_pci):
+    from maru_storage_service import memory_node
+
+    sysfs = root / "sys"
+    ib = sysfs / "class/infiniband/rdma0"
+    ndevs = ib / "ports/1/gid_attrs/ndevs"
+    ndevs.mkdir(parents=True)
+    errors = {}
+    for index, value in enumerate(gids):
+        entry = ndevs / str(index)
+        if isinstance(value, int):
+            entry.touch()
+            errors[entry] = value
+        else:
+            entry.write_text(value)
+    read_text = Path.read_text
+
+    def read_entry(path, *args, **kwargs):
+        if path in errors:
+            raise OSError(errors[path], "cannot read GID netdev")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read_entry)
+    pci = sysfs / "bus/pci"
+    pci.mkdir(parents=True)
+    first = sysfs / "devices/first"
+    second = sysfs / "devices/second"
+    for fn in (first, second):
+        fn.mkdir(parents=True)
+        (fn / "subsystem").symlink_to(pci)
+    (ib / "device").symlink_to(first)
+    net = sysfs / "class/net/lo"
+    net.mkdir(parents=True)
+    (net / "device").symlink_to(first if same_pci else second)
+    monkeypatch.setattr(
+        memory_node, "Path", lambda path: sysfs / Path(path).relative_to("/sys")
+    )
+    return "rdma0:1"
+
+
 @pytest.fixture
 def refill_done(memory, monkeypatch):
     done = threading.Event()
@@ -186,9 +294,40 @@ def refill_done(memory, monkeypatch):
 
 
 @pytest.fixture
-def memory():
+def memory(request, monkeypatch):
     reset_fake_agents()
-    env = MemoryEnv()
+    root = None
+    profile = getattr(request, "param", "")
+    device = ""
+    if profile.startswith("ssd"):
+        root = request.getfixturevalue("pool_file")[1]
+        if profile in (
+            "ssd",
+            "ssd_two_kept",
+            "ssd_read_pair",
+            "ssd_default",
+            "ssd_optout",
+        ):
+            monkeypatch.setattr(
+                "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
+            )
+        elif profile != "ssd_readonly":
+            gids = {
+                "ssd_mismatch": ["lo"],
+                "ssd_sparse": [errno.EINVAL] * 6 + ["lo", "\n", "lo"],
+                "ssd_ambiguous": ["lo", "other0"],
+                "ssd_gid_error": ["lo", errno.EIO],
+            }[profile]
+            device = fake_rdma_port(
+                root, monkeypatch, gids, same_pci=profile != "ssd_mismatch"
+            )
+    env = MemoryEnv(
+        root,
+        device,
+        2 * PAGE if profile == "ssd_two_kept" else PAGE,
+        read_limit=2 * PAGE if profile == "ssd_read_pair" else PAGE,
+        qualified=None if profile == "ssd_default" else profile != "ssd_optout",
+    )
     yield env
     env.close()
     reset_fake_agents()
@@ -293,6 +432,31 @@ def test_failed_fd_region_registration_aborts_start(tmp_path, fail_revoke, monke
         fake.close()
 
 
+@pytest.mark.parametrize(
+    "memory, expected_credits",
+    [
+        ("ssd_default", 0),
+        ("ssd_optout", 0),
+        ("ssd_readonly", 0),
+        ("ssd_mismatch", 0),
+        ("ssd_sparse", 1),
+        ("ssd_ambiguous", 0),
+        ("ssd_gid_error", 0),
+    ],
+    indirect=["memory"],
+)
+def test_ssd_advertises_read_staging_and_grants_only_qualified_writes(
+    memory, expected_credits
+):
+    conn, hello = memory.connect()
+    assert hello.status == Status.OK and SSD_REMOTE_CAPABILITY in hello.capabilities
+    assert hello.stage and not hello.pools
+    grant = memory.send(
+        conn, Code.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
+    )
+    assert grant.status == Status.OK and len(grant.credits) == expected_credits
+
+
 def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
     node, parts = memory.node, memory.parts
     assert node.local is None
@@ -312,7 +476,8 @@ def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
     assert not conn.closed
 
 
-def test_workers_write_and_read_directly_through_separate_registrations(memory):
+@pytest.mark.parametrize("memory", ["dram", "ssd"], indirect=True)
+def test_workers_write_and_read_through_separate_registrations(memory):
     conn, hello = memory.connect()
     gpu = FakeTransport("worker")
     source, addr = mapped(PAGE, 7)
@@ -347,12 +512,34 @@ def test_workers_write_and_read_directly_through_separate_registrations(memory):
         ),
     )
     assert result.items[0].result == "ADDED"
-    reader = gpu.add_peer(hello.pools[0].metadata)
+    if hello.stage:
+        assert hello.pools == []
+        read_pool = hello.stage.staging
+        assert read_pool.pool_id != pool.pool_id == credit.pool_id
+        req = StageRequest(
+            1,
+            "worker",
+            hello.stage.ssd_registration,
+            [
+                StageItem(
+                    Key("ns", "data"),
+                    memory.fake.server.ms_service.catalog.locations(Key("ns", "data"))[
+                        0
+                    ].location,
+                )
+            ],
+            1000,
+        )
+        ready = conn.call(Code.STAGE, req, 3)
+        assert ready.items[0].end == StageEnd.READY
+        offset = ready.items[0].offset
+    else:
+        read_pool = hello.pools[0]
+        offset = credit.offset
+    reader = gpu.add_peer(read_pool.metadata)
     source[:] = bytes(PAGE)
     assert (
-        gpu.post(
-            "READ", reader, [(addr, hello.pools[0].base + credit.offset, PAGE)]
-        ).poll_state()
+        gpu.post("READ", reader, [(addr, read_pool.base + offset, PAGE)]).poll_state()
         == TransferState.DONE
     )
     assert source[:] == bytes([7]) * PAGE
@@ -360,15 +547,42 @@ def test_workers_write_and_read_directly_through_separate_registrations(memory):
     source.close()
 
 
-def test_unchecked_transport_is_refused_before_an_agent_is_created(memory, monkeypatch):
+@pytest.mark.parametrize(
+    "memory, tls, ordering, expected",
+    [
+        ("dram", "tcp", None, None),
+        ("dram", "rc", "yes", "yes"),
+        ("ssd_default", "rc", "yes", None),
+        ("ssd_default", "rc", None, "no"),
+    ],
+    indirect=["memory"],
+)
+def test_memory_transport_settings_at_startup(
+    memory, monkeypatch, tls, ordering, expected
+):
     from maru_remote.checked import UncheckedTransportError
 
     memory.node.stop()
-    monkeypatch.setenv("UCX_TLS", "tcp")
+    setting = "UCX_IB_PCI_RELAXED_ORDERING"
+    monkeypatch.setenv("UCX_TLS", tls)
+    if ordering is None:
+        monkeypatch.delenv(setting, raising=False)
+    else:
+        monkeypatch.setenv(setting, ordering)
+
+    def transport(name, **kwargs):
+        assert expected is not None and os.environ.get(setting) == expected
+        return FakeTransport(name, **kwargs)
+
+    monkeypatch.setattr("maru_storage_service.memory_node.NixlTransport", transport)
     node = StorageService(memory.config)
-    with pytest.raises(UncheckedTransportError):
+    memory.nodes.append(node)
+    if expected is None:
+        with pytest.raises(UncheckedTransportError):
+            node.start()
+        assert node.wait_finished(0) and node.teardown_failed is None
+    else:
         node.start()
-    assert node.wait_finished(0) and node.teardown_failed is None
 
 
 def test_listener_failure_does_not_open_a_catalog_session(memory):
@@ -574,6 +788,7 @@ def test_write_domain_agent_limit_counts_failed_registrations(memory, monkeypatc
     assert memory.reserve(domain=other).credits
 
 
+@pytest.mark.parametrize("memory", ["dram", "ssd"], indirect=True)
 def test_hint_is_explicitly_unsupported_and_old_capabilities_are_refused(memory):
     from maru_common.remote_protocol import RemoteHintRequest
     from maru_common.storage_types import HintAction
@@ -584,7 +799,10 @@ def test_hint_is_explicitly_unsupported_and_old_capabilities_are_refused(memory)
         conn.call(Code.HINT, RemoteHintRequest(HintAction.READ_HINT, "r"), 3).status
         == Status.REJECTED
     )
-    _, refused = memory.connect(capabilities=[REMOTE_CAPABILITY, "stage_v1"])
+    caps = [REMOTE_CAPABILITY, "stage_v1"]
+    if memory.config.top.store == "ssd":
+        caps = [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, SSD_REMOTE_CAPABILITY]
+    _, refused = memory.connect(capabilities=caps)
     assert refused.status == Status.REJECTED and refused.pools == []
 
 
@@ -629,3 +847,61 @@ def test_add_failure_after_native_install_ends_the_run(memory, monkeypatch):
         assert call(memory.ops.agents, A, request).status == Status.REJECTED
         assert memory.node.wait_finished(5) and memory.node.new_run
         assert not agent.regs
+
+
+@pytest.mark.parametrize("memory", ["ssd"], indirect=True)
+def test_ssd_peer_control_preserves_reader_progress_and_cleanup_order(
+    memory, monkeypatch
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from maru_common.remote_protocol import (
+        HelloRefusal,
+        PingRequest,
+        Unstaged,
+        UnstageEnd,
+        UnstageRequest,
+    )
+    from tests.unit.test_ms_gpu_remote import pause_call
+
+    conn, hello = memory.connect()
+    key = Key("ns", "k0")
+    assert memory.write(memory.reserve().credits).items[0].result == "ADDED"
+    loc = memory.fake.server.ms_service.catalog.locations(key)[0].location
+    req = StageRequest(
+        1, "w", hello.stage.ssd_registration, [StageItem(key, loc)], 2000
+    )
+    ready = conn.call(Code.STAGE, req, 2).items[0]
+    assert ready.end == StageEnd.READY
+    with ThreadPoolExecutor() as threads:
+        with pause_call(monkeypatch, memory.parts, "agents") as (entered, _, _):
+            adding = threads.submit(conn.call, Code.AGENTS, AgentsRequest(), 3)
+            assert entered.wait(2)
+            reserve = ReserveRequest(memory.op(), 1, domain=DOMAIN)
+            reserve.op = dataclasses.replace(reserve.op, digest=op_digest(reserve))
+            conn.submit(Code.RESERVE, reserve, lambda _: None)
+            assert conn.call(Code.PING, PingRequest(), 2).status == Status.OK
+            refused = conn.call(Code.STAGE, dataclasses.replace(req, seq=2), 2)
+            assert refused.status == Status.BUSY
+            conn.close()
+            _, blocked = memory.connect(node_epoch="next")
+            assert (blocked.status, blocked.refusal) == (
+                Status.BUSY,
+                HelloRefusal.NOT_READY,
+            )
+        with pytest.raises(ConnectionError):
+            adding.result(3)
+
+    def reconnect():
+        successor, greeting = memory.connect(node_epoch="next")
+        return successor if greeting.status == Status.OK else None
+
+    successor = wait_until(reconnect)
+    assert not memory.node.staging_regions.stats()["write_kept_bytes"]
+    assert successor.call(Code.STAGE, req, 2).status == Status.BUSY
+    ended = Unstaged(hello.node_epoch, ready.lease, ready.offset, UnstageEnd.DONE)
+    successor.call(Code.UNSTAGE, UnstageRequest("w", [ended]), 2)
+    assert (
+        successor.call(Code.STAGE, dataclasses.replace(req, seq=2), 2).items[0].end
+        == StageEnd.READY
+    )

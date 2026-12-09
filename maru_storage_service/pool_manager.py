@@ -110,10 +110,14 @@ class GrantChanges:
                 if owner[3] == domain:
                     del self._waiting[owner]
 
-    def cancel(self, origin, worker=None):
+    def cancel(self, origin, worker=None, seq=None):
         with self._lock:
             for owner in list(self._waiting):
-                if owner[0] == origin and worker in (None, owner[1]):
+                if (
+                    owner[0] == origin
+                    and worker in (None, owner[1])
+                    and seq in (None, owner[2])
+                ):
                     del self._waiting[owner]
 
 
@@ -831,6 +835,7 @@ class PoolManager:
             table, page = self._page(ref, PageState.CREDITED)
             table.move(page, PageState.CREDITED, PageState.TRANSFER)
             self._held[page.holder] -= table.page_size
+            self.grant_changes.changed("credit", ("credit", page.holder))
             page.holder = None
             self._ssd_writes[ref] = time.monotonic()
             page.location = write_location
@@ -848,6 +853,7 @@ class PoolManager:
                     table.move(page, PageState.TRANSFER, PageState.PENDING)
                 else:
                     self._to_free(table, page, PageState.TRANSFER)
+                    self.grant_changes.changed("pending")
             self._io_refs[ref] -= 1
             if not self._io_refs[ref]:
                 del self._io_refs[ref]

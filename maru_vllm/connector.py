@@ -32,6 +32,7 @@ from array import array
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any
@@ -5612,9 +5613,10 @@ class MaruWorkerConnector:
             with self._loader_jobs_lock:
                 self._loader_jobs += 1
                 try:
-                    self._async_load_executor.submit(
-                        self._run_load_job, req_meta, job, *args
+                    run = functools.partial(
+                        self._run_load_job, read_request=self._remote_ssd_request()
                     )
+                    self._async_load_executor.submit(run, req_meta, job, *args)
                 except BaseException:
                     self._loader_jobs -= 1
                     raise
@@ -5623,11 +5625,15 @@ class MaruWorkerConnector:
             self._fail_load(req_meta, e)
 
     def _run_load_job(
-        self, req_meta: MaruReqMeta, job: Callable[..., None], *args
+        self, req_meta: MaruReqMeta, job: Callable[..., None], *args, read_request=None
     ) -> None:
         """Run one loader job and settle pending reads after the last job."""
         try:
-            job(*args)
+            with read_request or nullcontext() as load:
+                if load is not None and time.monotonic() >= load.deadline:
+                    self._handle_unavailable_kv(req_meta)
+                else:
+                    job(*args)
         except Exception as e:
             if not self._stop_if_unconfirmed(e, req_id=req_meta.req_id):
                 self._fail_load(req_meta, e)
@@ -7385,6 +7391,11 @@ class MaruWorkerConnector:
             ssd_depth = min(
                 self._load_read_depth, max(1, handler.ssd_max_frame_items // step)
             )
+        if getattr(handler, "remote_ssd", False) is True:
+            step = min(step, handler.ssd_max_frame_items)
+            if step == 0:
+                self._handle_unavailable_kv(req_meta)
+                return
         b = 0
         try:
             while b < len(chunk_keys):
@@ -7622,6 +7633,23 @@ class MaruWorkerConnector:
         pipelined = stream is not None
         if self._kept_if_stopped(infos, list(pending)):
             return False  # never queued
+        if getattr(load.handler, "remote_ssd", False) is True and len(infos) == len(
+            batch.keys
+        ):
+            prefix = next(
+                (i for i, info in enumerate(infos) if info is None), len(infos)
+            )
+            if 0 < prefix < len(infos):
+                miss = self._load_miss(infos, "chunks")
+                ct = self._kv_chunk_tokens
+                boundary = (batch.lo // ct + prefix) * ct
+                self._release(infos[prefix:], load.handler)
+                part = replace(batch, keys=batch.keys[:prefix], hi=boundary)
+                if self._issue_leased_batch(load, part, infos[:prefix]):
+                    self._fail_leased(
+                        load, replace(batch.rest, load_start_token=boundary), miss
+                    )
+                return False
         rest = batch.rest
         queued = False
         miss: _LoadMissError | None = None
@@ -9391,6 +9419,14 @@ class MaruWorkerConnector:
         missing = sum(info is None for info in infos)
         return _LoadMissError(missing, len(infos), what, reasons)
 
+    def _remote_ssd_request(self):
+        handler = self._handler
+        return (
+            handler.remote_ssd_request()
+            if getattr(handler, "remote_ssd", False) is True
+            else nullcontext()
+        )
+
     def _ssd_load(self):
         return isinstance(
             getattr(self._handler, "ssd_load_timeout", None), (int, float)
@@ -10947,7 +10983,7 @@ class MaruWorkerConnector:
                     # Room to wait for credit, if none is at hand
                     reserved = (
                         self._node_mode
-                        and not self._ssd_load()
+                        and getattr(handler, "local_ssd_store", False) is not True
                         and self._reserve_credit_wait(slab_bytes)
                     )
                     try:

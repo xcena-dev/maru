@@ -19,6 +19,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum, unique
 
+from . import remote_protocol as peer
 from .protocol import HEADER_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, MessageHeader
 from .remote_protocol import TransferEnd
 from .storage_types import (
@@ -33,6 +34,7 @@ from .storage_types import (
     PoolDescriptor,
     ReadPeer,
     SessionRole,
+    StagePeer,
     Status,
     WaitLevel,
     WriteAgent,
@@ -60,6 +62,8 @@ class NodeMessageType(IntEnum):
     READ_JOIN = 0x1C
     STAGE = 0x1D
     SSD_WRITE = 0x1E
+    REMOTE_STAGE = 0x1F
+    UNSTAGE = 0x22
     LOCAL_PIN = 0x20
     LOCAL_UNPIN = 0x21
     # 0x28: retired (DRAIN_ACK); never reuse it
@@ -159,6 +163,29 @@ class StageResponse:
     op: SsdOp | None = None
     error: str | None = None
     items: list[StageAnswer] = field(default_factory=list)
+
+
+@dataclass
+class RemoteStageRequest:
+    seq: int
+    items: list[peer.StageItem]
+    registration: int
+    budget_ms: int
+    unstage: list[peer.Unstaged] = field(default_factory=list)
+
+
+@dataclass
+class RemoteStageResponse:
+    status: Status
+    error: str | None = None
+    op: int = 0
+    known: bool = True
+    items: list[peer.StageAnswer] = field(default_factory=list)
+
+
+@dataclass
+class UnstageRequest:
+    items: list[peer.Unstaged]
 
 
 @dataclass
@@ -277,6 +304,15 @@ class AttachResponse:
     initial_pool_cursor: int = 0
     local_refill_low: int | None = None
     ssd: SsdStaging | None = None
+    ssd_frame_items: int = 0
+
+    @property
+    def remote_stage(self) -> StagePeer | None:
+        return next((p.stage for p in self.peers if p.stage), None)
+
+    @property
+    def ssd_load_staging(self) -> SsdStaging | WorkerStaging | None:
+        return self.ssd or (self.staging if self.remote_stage else None)
 
 
 @dataclass
@@ -492,6 +528,7 @@ class Notify:
     cursor: int = 0
     grant_seq: int = 0
     error: str | None = None
+    ssd_frame_items: int = 0
 
 
 @dataclass
@@ -512,6 +549,8 @@ class NotifyAck:
 
 
 NODE_MESSAGE_CLASSES = {
+    NodeMessageType.REMOTE_STAGE: (RemoteStageRequest, RemoteStageResponse),
+    NodeMessageType.UNSTAGE: (UnstageRequest, peer.UnstageResponse),
     NodeMessageType.STAGE: (StageRequest, StageResponse),
     NodeMessageType.SSD_WRITE: (SsdWriteRequest, SsdWriteResponse),
     NodeMessageType.READ_JOIN: (ReadJoinRequest, ReadJoinResponse),
@@ -583,8 +622,8 @@ def send_frame(sock: socket.socket, frame: bytes, fds: Sequence[int] = ()) -> No
 
 def send_frame_nowait(sock: socket.socket, frame: bytes) -> int:
     """Send what a socket with no timeout takes of one encoded message now
-    (no descriptors); returns the bytes sent, 0 if it would wait. Hold the
-    send lock until the rest is sent."""
+    (no descriptors); returns the bytes sent, 0 if it would wait. Reserve
+    the stream until the rest is sent."""
     _check_frame(frame)
     try:
         return sock.send(frame, socket.MSG_DONTWAIT)
@@ -592,10 +631,12 @@ def send_frame_nowait(sock: socket.socket, frame: bytes) -> int:
         return 0
 
 
-def send_frame_until(sock: socket.socket, frame: bytes, deadline: float) -> None:
-    """Send one frame by the monotonic deadline. Hold the send lock."""
+def send_frame_until(
+    sock: socket.socket, frame: bytes, deadline: float, *, sent: int = 0
+) -> None:
+    """Finish sending a frame by the monotonic deadline. Keep ownership of the stream."""
     _check_frame(frame)
-    view = memoryview(frame)
+    view = memoryview(frame)[sent:]
     with selectors.PollSelector() as writable:
         writable.register(sock, selectors.EVENT_WRITE)
         while view:

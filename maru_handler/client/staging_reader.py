@@ -9,8 +9,10 @@ import threading
 import time
 from collections import Counter, deque
 from collections.abc import Callable
+from concurrent.futures import wait
 from dataclasses import dataclass, field
 from functools import partial
+from itertools import batched
 
 from maru_common.storage_types import ItemOutcome, Location, StorageLocation
 from maru_handler.storage.cpu import CpuReadLease
@@ -37,6 +39,7 @@ class ReadRequest:
     unpin: Callable[[list[str]], None]
     deadline: float
     offthread: bool = True
+    pin_released: bool = False
     flight: Flight | None = None
     reason: str = ""
     decided: bool = False
@@ -106,8 +109,10 @@ class StagingReader:
         self._pin_lock = threading.Lock()
         self._pins_ended = False
         self._writing = set()
-        self._write_pending = {}
         self._wake = threading.Event()
+
+    def _joined(self, flight, request):
+        pass
 
     def _post_group(self, flight):
         return id(flight.peer)
@@ -177,6 +182,18 @@ class StagingReader:
         """Invalidate reads before a lifecycle operation drops their pins."""
         with self.gate:
             self._advance()
+
+    def invalidate_reads(self):
+        if self.gate.acquire(False):
+            try:
+                for flight in self._flights:
+                    if not self._valid(flight):
+                        for request in flight.waiters:
+                            request._decision.setdefault("reason", "generation")
+                            request.ready.set()
+            finally:
+                self.gate.release()
+        self._wake.set()
 
     def _advance(self):
         self.generation += 1
@@ -269,6 +286,7 @@ class StagingReader:
                 request.deadline = flight.waiters[0].deadline
             request.flight = flight
             flight.waiters.append(request)
+            self._joined(flight, request)
             return False
         if kept >= self.kept_limit:
             request.reason = "kept_limit"
@@ -321,6 +339,45 @@ class StagingReader:
             self.gate.release()
         self._wake.set()
 
+    @staticmethod
+    def post_frames(batch, limit, post, offthread, conn):
+        if len(batch) <= limit:
+            post(batch)
+            return
+        frames = batched(batch, limit)
+        posted = 0
+
+        def post_frames(_=None):
+            nonlocal posted
+            for frame in frames:
+                posted += len(frame)
+                post(frame)
+                if frame[-1] is batch[-1]:
+                    return
+                # Only the preceding frame of this lookup can delay the next.
+                flight = next((f for f in frame if f.pending), None)
+                if flight is None or (conn is not None and conn.closed):
+                    continue
+                sent = flight.pending.answer
+                if sent.done():
+                    continue
+                deadline = sent.deadline
+                if offthread:
+                    # Unsent frames can wait only for this outstanding answer.
+                    for later in batch[posted:]:
+                        for request in later.waiters:
+                            request.deadline = deadline
+                    sent.add_done_callback(post_frames)
+                    return
+                if not wait([sent], timeout=max(0, deadline - time.monotonic())).done:
+                    for later in batch[posted:]:
+                        for request in later.waiters:
+                            request.reason = "timeout"
+                            request.ready.set()
+                    return
+
+        post_frames()
+
     def _post_reads(self, flights):
         valid = []
         for flight in flights:
@@ -372,62 +429,55 @@ class StagingReader:
                     if request.reason:
                         request.ready.set()
 
+    def _advance_reads(self):
+        active = False
+        unpins = []
+        for flight in list(self._flights):
+            if flight.consumers:
+                continue
+            pending = flight.pending
+            if pending is not None and pending.finished:
+                flight.state = "done" if self._ended(flight) else "kept"
+            if flight.state != "reading":
+                self._remove_join(flight)
+            for request in flight.waiters:
+                if request.decided:
+                    continue
+                if not self._valid(flight):
+                    request.reason = "generation"
+                elif not request.reason and time.monotonic() >= request.deadline:
+                    request.reason = "timeout"
+                elif flight.state == "kept":
+                    request.reason = "io_error"
+                if request.reason or flight.state == "done":
+                    request.ready.set()
+            self._reclaim(flight)
+            active = active or (pending is not None and not pending.finished)
+        for _ in range(len(self._pin_waiters)):
+            request = self._pin_waiters.popleft()
+            flight = request.flight
+            if flight is None or flight.pending is None or self._ended(flight):
+                unpins.append(request)
+            else:
+                self._pin_waiters.append(request)
+        return active, unpins
+
     def progress(self):
         if self.stopped.is_set() or not (
-            self._flights or self._releases or self._write_pending or self._pin_waiters
+            self._flights or self._releases or self._pin_waiters
         ):
             return False
         if not self.gate.acquire(False):
             return True
-        active = False
         try:
-            polled = set()
             for _ in range(len(self._releases)):
-                release = self._releases.popleft()
-                release()
-            for flight in list(self._flights):
-                if flight.consumers:
-                    continue
-                pending = flight.pending
-                if (
-                    pending is not None
-                    and not pending.finished
-                    and id(pending) not in polled
-                ):
-                    self.transport.poll_nowait(pending)
-                    polled.add(id(pending))
-                if pending is not None and pending.finished:
-                    flight.state = "done" if self._ended(flight) else "kept"
-                if flight.state != "reading":
-                    self._remove_join(flight)
-                for request in flight.waiters:
-                    if request.decided:
-                        continue
-                    if not self._valid(flight):
-                        request.reason = "generation"
-                    elif time.monotonic() >= request.deadline:
-                        request.reason = "timeout"
-                    elif flight.state == "kept":
-                        request.reason = "io_error"
-                    if request.reason or flight.state == "done":
-                        request.ready.set()
-                self._reclaim(flight)
-                active = active or (pending is not None and not pending.finished)
-            for _ in range(len(self._pin_waiters)):
-                request = self._pin_waiters.popleft()
-                flight = request.flight
-                if flight is None or flight.pending is None or self._ended(flight):
-                    if not self.stopped.is_set():
-                        request.unpin([request.outcome.pin_id])
-                else:
-                    self._pin_waiters.append(request)
-            for buffer, pending in list(self._write_pending.items()):
-                if self.transport.poll_nowait(pending):
-                    del self._write_pending[buffer]
-                    self.release_write_unlocked(buffer)
-            return active or bool(self._write_pending)
+                self._releases.popleft()()
+            active, unpins = self._advance_reads()
         finally:
             self.gate.release()
+        for request in unpins:
+            self.release_pin(request)
+        return active
 
     def _remove_join(self, flight):
         key = Flight.join_key(
@@ -442,7 +492,8 @@ class StagingReader:
 
     def _reclaim(self, flight):
         if (
-            self.stopped.is_set()
+            flight not in self._flights
+            or self.stopped.is_set()
             or flight.consumers
             or any(not r.decided for r in flight.waiters)
         ):
@@ -520,18 +571,29 @@ class StagingReader:
                     defer_pin = flight.pending is not None and not self._ended(flight)
             finally:
                 self.gate.release()
-        if not self.stopped.is_set() and request.outcome.pin_id:
+        if (
+            not self.stopped.is_set()
+            and request.outcome.pin_id
+            and not request.pin_released
+        ):
             if defer_pin:
                 self._defer_unpin(request)
             else:
                 try:
-                    request.unpin([request.outcome.pin_id])
+                    self.release_pin(request)
                 except BaseException:
                     # The caller never received this lease to release it.
                     if result is not None:
                         result.release()
                     raise
         return None if self.stopped.is_set() else result
+
+    def release_pin(self, request):
+        with self._pin_lock:
+            if request.pin_released or self.stopped.is_set():
+                return
+            request.pin_released = True
+        request.unpin([request.outcome.pin_id])
 
     def _defer_unpin(self, request):
         with self._pin_lock:
@@ -543,7 +605,7 @@ class StagingReader:
         # ended; one whose send failed keeps its pin
         flight = request.flight
         if flight is None or flight.pending is None or self._ended(flight):
-            request.unpin([request.outcome.pin_id])
+            self.release_pin(request)
 
     def release(self, read):
         if self.stopped.is_set() or read._released:

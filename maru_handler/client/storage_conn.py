@@ -19,6 +19,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any
 
+from maru_common import remote_protocol as peer
 from maru_common.ms_rpc import OpOrigin
 from maru_common.node_protocol import (
     MAX_NODE_FDS,
@@ -35,6 +36,7 @@ from maru_common.node_protocol import (
     recv_frame_payload,
     send_frame,
     send_frame_nowait,
+    send_frame_until,
 )
 from maru_common.protocol import HEADER_SIZE, MessageHeader
 from maru_common.serializer import RESPONSE_BIT, MessageDecodeError, Serializer
@@ -317,7 +319,9 @@ class StorageConn:
         when the send lock or the socket is busy, or the frame could go out in
         part, so the caller can queue it.
         """
-        if not self._send_lock.acquire(blocking=not (nowait or inline)):
+        bounded_send = code == NodeMessageType.UNSTAGE and deadline is not None
+        timeout = max(0, deadline - time.monotonic()) if bounded_send else -1
+        if not self._send_lock.acquire(timeout=0 if nowait or inline else timeout):
             return SSD_BUSY if inline else None
         pending = None
         try:
@@ -327,7 +331,8 @@ class StorageConn:
             frame = self._serializer.encode(code, request)
             seq = MessageHeader.unpack(frame).sequence
             future = Future()
-            future.ssd_request = request
+            if code != NodeMessageType.UNSTAGE:
+                future.ssd_request = request
             with self._lock:
                 if (
                     self.closed
@@ -348,6 +353,8 @@ class StorageConn:
                         return SSD_BUSY if inline else None
                     if sent != len(frame):
                         raise OSError("partial SSD frame")
+                elif bounded_send:
+                    send_frame_until(sock, frame, deadline)
                 else:
                     send_frame(sock, frame)
             except (OSError, ValueError):
@@ -409,6 +416,20 @@ class StorageConn:
                         and not notify.peers
                     ):
                         self.peers_withdrawn = True
+                    if (
+                        isinstance(notify, Notify)
+                        and notify.kind == NotifyKind.SSD_READ_FRAME
+                    ):
+                        attach = self.attach_response
+                        if (
+                            not attach.remote_stage
+                            or not 0
+                            <= notify.ssd_frame_items
+                            <= attach.remote_stage.frame_width(1, 0)
+                        ):
+                            raise ValueError("invalid SSD frame width")
+                        attach.ssd_frame_items = notify.ssd_frame_items
+                        continue
                     with self._notices_cv:
                         if self.closed:
                             break
@@ -424,7 +445,9 @@ class StorageConn:
                     logger.warning(
                         "response to an unknown request (seq %d)", header.sequence
                     )
-                    if self.attach_response and self.attach_response.ssd:
+                    attach = self.attach_response
+                    if attach and (attach.ssd or attach.remote_stage):
+                        reason = f"unknown SSD response sequence {header.sequence}"
                         break
                     continue
                 code, future = entry
@@ -434,7 +457,9 @@ class StorageConn:
                 try:
                     _, response = self._serializer.decode_response(frame)
                     if hasattr(future, "ssd_request"):
-                        _check_answer(future.ssd_request, response, code)
+                        _check_answer(
+                            future.ssd_request, response, code, self.attach_response
+                        )
                 except (MessageDecodeError, ValueError) as e:
                     reason = f"bad response: {e}"
                     break
@@ -504,7 +529,28 @@ class StorageConn:
             self._on_lost(self)
 
 
-def _check_answer(request, response, code):
+def _check_answer(request, response, code, attach=None):
+    if code == NodeMessageType.REMOTE_STAGE:
+        if response.op != request.seq or not peer.valid_stage_answer(
+            response.status, response.known, response.items, len(request.items)
+        ):
+            raise ValueError("invalid remote STAGE reply")
+        ready = [i for i in response.items if i.end == peer.StageEnd.READY]
+        stage = attach.remote_stage
+        if (
+            not stage
+            or len({i.lease for i in ready}) != len(ready)
+            or len({i.offset for i in ready}) != len(ready)
+            or any(
+                i.lease <= 0
+                or i.offset < 0
+                or i.offset % attach.page_size
+                or i.offset > stage.staging.capacity - attach.page_size
+                for i in ready
+            )
+        ):
+            raise ValueError("invalid READY lease")
+        return
     if response.op != request.op or len(response.items) != len(request.items):
         raise ValueError("mismatched SSD answer")
     refused = response.status in (Status.REJECTED, Status.BUSY)
