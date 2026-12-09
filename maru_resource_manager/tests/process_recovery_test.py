@@ -1161,6 +1161,18 @@ class ProcessRecoveryTest(unittest.TestCase):
                 self.assertIn("--socket needs an absolute path", self.log.read_text())
                 self.assertFalse((self.state / "rm.conf").exists())
 
+    def test_unix_socket_group_must_be_a_name_or_plain_digits(self):
+        gid = os.getgid()
+        for group in (f" {gid}", f"+{gid}", f"{gid} ", ""):
+            with self.subTest(group=group):
+                self.start(
+                    socket_name="state/rm.sock",
+                    socket_group=group,
+                    expected_failure=True,
+                )
+                self.assertIn("unknown socket-group", self.log.read_text())
+                self.assertFalse((self.state / "rm.sock").exists())
+
     def test_unix_socket_rejects_line_breaks_before_writing_config(self):
         for separator in ("\r", "\n"):
             with self.subTest(separator=separator):

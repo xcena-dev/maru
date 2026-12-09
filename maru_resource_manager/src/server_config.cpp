@@ -116,28 +116,36 @@ void printUsage(const char *prog) {
 
 static constexpr size_t kMaxGroupEntryBytes = 1 << 20;
 
-static int lookupGroup(const char *name, std::optional<gid_t> &gid) {
-    char *end = nullptr;
-    errno = 0;
-    const unsigned long long id = std::strtoull(name, &end, 10);
-    if (errno == 0 && end != name && *end == '\0' && name[0] != '-' &&
-        id < static_cast<unsigned long long>(static_cast<gid_t>(-1))) {
-        gid = static_cast<gid_t>(id);
-        return 0;
+static std::optional<gid_t> parseGid(const char *text) {
+    if (*text == '\0') return std::nullopt;
+    unsigned long long id = 0;
+    for (const char *digit = text; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9') return std::nullopt;
+        id = id * 10 + static_cast<unsigned>(*digit - '0');
+        if (id >= static_cast<gid_t>(-1)) return std::nullopt;
     }
+    return static_cast<gid_t>(id);
+}
+
+static int lookupGroup(const char *name, std::optional<gid_t> &gid) {
     std::vector<char> buf(16384);
+    int rc = 0;
     for (;;) {
         struct group entry{};
         struct group *found = nullptr;
-        const int rc = ::getgrnam_r(name, &entry, buf.data(), buf.size(), &found);
+        rc = ::getgrnam_r(name, &entry, buf.data(), buf.size(), &found);
         if (rc == ERANGE && buf.size() < kMaxGroupEntryBytes) {
             buf.resize(buf.size() * 2);
             continue;
         }
-        if (rc != 0) return rc;
-        if (found) gid = found->gr_gid;
-        return 0;
+        if (rc == 0 && found) {
+            gid = found->gr_gid;
+            return 0;
+        }
+        break;
     }
+    gid = parseGid(name);
+    return gid ? 0 : rc;
 }
 
 int resolveSocketGroup(ServerConfig &cfg) {
