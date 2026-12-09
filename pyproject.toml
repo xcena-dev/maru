@@ -34,6 +34,8 @@ dev = [
     "mypy>=1.0.0",
     "ruff>=0.1.0",
     "pre-commit>=3.0.0",
+    # case files of the model KV verification in tests/e2e/kv
+    "pyyaml>=6.0",
 ]
 # NIXL for worker RDMA and memory nodes
 rdma = [

@@ -81,11 +81,13 @@ class MaruConfig:
     rdma_device: str = ""  # RDMA NIC for NIXL/UCX, e.g. "mlx5_0:1"; empty = default
     rdma_staging_size: int | None = None  # Host staging buffer; None = derived
     rdma_timeout_s: float = 30.0  # Deadline of one RDMA batch
-    # Share of staging slots that stores leave free for loads; set when loads
-    # and stores run on separate threads (asynchronous transfers)
+    # Share of worker staging slots reserved for concurrent loads.
     rdma_load_reserve: float = 0.0
     read_hints: bool = False
     read_promotes: bool = False
+    # maru_node worker: hint each retrieve's READ batch (read_batch_hint) to
+    # region extensions that take it
+    read_batch_hints: bool = False
     # UDS of this node's StorageService; set, the handler uses MaruClient
     maru_node: str | None = None
     # maru_node: how long store/batch_store wait for publication

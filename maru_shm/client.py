@@ -12,6 +12,7 @@ import mmap as mmap_module
 import os
 import re
 import socket
+import struct
 import threading
 import time
 
@@ -87,17 +88,30 @@ _NOT_RETRYABLE = (
 )
 
 _UNIX_PREFIX = "unix:"
-_UNIX_CONNECT_TIMEOUT = 5.0
+_UNIX_CONNECT_TIMEOUT = 5
+# struct timeval for SO_SNDTIMEO.
+_UNIX_CONNECT_WAIT = struct.pack("ll", _UNIX_CONNECT_TIMEOUT, 0)
 
 
 def is_unix_rm_address(address: str | None) -> bool:
-    """Whether the address selects an absolute, local Unix socket."""
-    return address is not None and address.startswith(_UNIX_PREFIX + "/")
+    """Whether the address selects a local Unix socket (``unix:``, any case)."""
+    return address is not None and address[: len(_UNIX_PREFIX)].lower() == _UNIX_PREFIX
 
 
 def _unix_path(address: str) -> str | None:
-    """The socket path of a ``unix:/path`` address, else None (TCP)."""
-    return address.removeprefix(_UNIX_PREFIX) if is_unix_rm_address(address) else None
+    """The socket path of a ``unix:/path`` address, else None (TCP).
+
+    Raises:
+        ValueError: a ``unix:`` address whose path is not absolute.
+    """
+    if not is_unix_rm_address(address):
+        return None
+    path = address[len(_UNIX_PREFIX) :]
+    if not path.startswith("/"):
+        raise ValueError(
+            f"Resource manager Unix socket path must be absolute: {address!r}"
+        )
+    return path
 
 
 def _connect_unix(path: str) -> socket.socket:
@@ -106,7 +120,10 @@ def _connect_unix(path: str) -> socket.socket:
         raise ValueError(f"Invalid resource manager Unix socket path: {path!r}")
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock.settimeout(_UNIX_CONNECT_TIMEOUT)
+        # A blocking connect waits for room in a full accept queue, up to
+        # SO_SNDTIMEO; a non-blocking one fails at once with EAGAIN.
+        sock.settimeout(None)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, _UNIX_CONNECT_WAIT)
         sock.connect(path)
     except OSError as e:
         sock.close()

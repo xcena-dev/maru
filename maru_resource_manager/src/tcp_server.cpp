@@ -154,6 +154,7 @@ void TcpServer::stop() {
         ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
     }
+    if (unixListener_.fd() >= 0) ::shutdown(unixListener_.fd(), SHUT_RDWR);
     if (eventTh_.joinable()) {
         eventTh_.join();
     }

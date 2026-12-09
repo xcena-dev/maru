@@ -30,6 +30,9 @@ from .storage_types import (
 )
 
 REMOTE_WIRE_VERSION = 1
+# Before the key proof carried frame_version, both endpoints used frame version 1.
+LEGACY_FRAME_VERSION = 1
+DEFAULT_WRITER_SETUP_TIMEOUT_S = 30.0
 
 
 def peer_origin(node_id: str, node_epoch: str) -> str:
@@ -64,7 +67,7 @@ class TransferEnd(StrEnum):
 
 @unique
 class HelloRefusal(StrEnum):
-    """Why a HELLO was refused (BUSY: not_ready, server_epoch; else REJECTED)."""
+    """Optional reason for a refused HELLO; BUSY can also arrive without one."""
 
     VERSION = "version"
     SERVER_EPOCH = "server_epoch"
@@ -228,7 +231,8 @@ class ReserveRequest:
     ``hint``: ``write_hint`` or ``write_wait``, among the HELLO's
     hint_actions: the region extension hears the credited pages in write
     order. With ``write_wait`` the reply waits for its answer, at most
-    ``wait_ms``; the sender writes either way.
+    ``wait_ms``. If the wait thread is busy or credit would expire, the
+    extension receives write advice with a zero wait. The sender writes either way.
     """
 
     op: OpRef
@@ -236,6 +240,7 @@ class ReserveRequest:
     hint: HintAction | None = None
     wait_ms: int = 0
     domain: WriteDomain | None = None
+    writer_setup_timeout_s: float | None = None
 
 
 @dataclass
@@ -294,9 +299,9 @@ class CancelResponse:
 @dataclass
 class RemoteHintRequest:
     """HINT (0x1A) - A read hint for the region extension, among the HELLO's
-    hint_actions; advice, with no op. ``read_hint`` names ``ranges`` in this
-    memory node's pools, in read order; ``read_hint_end`` and
-    ``read_promote`` name the request only."""
+    hint_actions; advice, with no op. ``read_hint`` and ``read_batch_hint``
+    name ``ranges`` in this memory node's pools, in read order;
+    ``read_hint_end`` and ``read_promote`` name the request only."""
 
     action: HintAction
     request: str

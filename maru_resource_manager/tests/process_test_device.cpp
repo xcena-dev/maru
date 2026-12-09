@@ -91,6 +91,10 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back("--allocator-plugin-config");
         args.push_back(config);
     }
+    if (const char *argument = std::getenv("MARU_TEST_SOCKET_ARGUMENT")) {
+        args.push_back("--socket");
+        args.push_back(argument);
+    }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);

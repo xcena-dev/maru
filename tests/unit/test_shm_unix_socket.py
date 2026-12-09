@@ -5,7 +5,9 @@
 import errno
 import os
 import socket
+import struct
 import threading
+import time
 from unittest.mock import Mock
 
 import pytest
@@ -65,9 +67,16 @@ def fake_rm(tmp_path):
 class TestUnixAddress:
     def test_only_unix_addresses_have_a_path(self):
         assert _unix_path("unix:/run/maru/rm.sock") == "/run/maru/rm.sock"
+        assert _unix_path("UNIX:/run/maru/rm.sock") == "/run/maru/rm.sock"
         assert _unix_path("127.0.0.1:9850") is None
-        assert _unix_path("unix:9850") is None
-        assert RealShmClient._parse_address("unix:9850") == ("unix", 9850)
+
+    @pytest.mark.parametrize(
+        "address", ["unix:9850", "unix:rm.sock", "unix:./rm.sock", "Unix:", "unix:"]
+    )
+    @pytest.mark.parametrize("method", ["is_running", "stats"])
+    def test_a_relative_unix_address_is_refused(self, address, method):
+        with pytest.raises(ValueError, match="must be absolute"):
+            getattr(RealShmClient(address=address), method)()
 
     def test_an_rpc_goes_over_the_unix_socket(self, fake_rm):
         client = RealShmClient(address=f"unix:{fake_rm.path}")
@@ -105,8 +114,37 @@ class TestUnixAddress:
         with pytest.raises(ConnectionError, match=message) as failed:
             getattr(client, method)()
         assert failed.value.__cause__ is error
-        sock.settimeout.assert_called_once_with(5.0)
+        sock.settimeout.assert_called_once_with(None)
+        sock.setsockopt.assert_called_once_with(
+            socket.SOL_SOCKET, socket.SO_SNDTIMEO, struct.pack("ll", 5, 0)
+        )
         sock.close.assert_called_once_with()
+
+    def test_a_full_accept_queue_is_waited_for(self, tmp_path):
+        path = str(tmp_path / "rm.sock")
+        queued = []
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as rm:
+            rm.bind(path)
+            rm.listen(0)
+            while True:
+                waiting = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                waiting.setblocking(False)
+                try:
+                    waiting.connect(path)
+                except BlockingIOError:
+                    waiting.close()
+                    break
+                queued.append(waiting)
+            accepter = threading.Timer(0.3, lambda: rm.accept()[0].close())
+            accepter.start()
+            try:
+                started = time.monotonic()
+                assert RealShmClient(address=f"unix:{path}").is_running()
+                assert time.monotonic() - started >= 0.2
+            finally:
+                accepter.join()
+                for waiting in queued:
+                    waiting.close()
 
     @pytest.mark.parametrize("method", ["is_running", "stats"])
     def test_an_invalid_unix_socket_path_is_reported(self, tmp_path, method):

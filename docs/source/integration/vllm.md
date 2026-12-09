@@ -8,7 +8,7 @@
 
 This is an interface minimum. Check the selected store's model and transfer restrictions below. A remote store on the node backend (selected by `maru_node`) also needs a compatible NIXL/UCX runtime; see {ref}`nixl-stack`.
 
-**Deferred loading requires vLLM v0.16.0+** (`maru_async_load`, also named `maru_enable_deferred_loading` in older configurations). Older versions do not retain GPU blocks when a request is cancelled while waiting for a KV load. Maru rejects deferred loading during initialization on those versions; upgrade vLLM or disable that option. Synchronous loading remains available on v0.14+.
+**Async loading requires vLLM v0.16.0+** (`maru_async_load`, also named `maru_enable_deferred_loading` in older configurations). Older versions do not retain GPU blocks when a request is cancelled while waiting for a KV load. Maru rejects async loading during initialization on those versions; upgrade vLLM or disable that option. Synchronous loading remains available on v0.14+.
 
 **vLLM v0.29+** resolves one KV cache layout per model in the engine core (`VLLM_KV_CACHE_LAYOUT` selects it; `NHD` and `HND` are aliases for `LBNHC` and `LBHNC`) and hands every layer the logical page `[blocks, KV heads, tokens, K|V]`, whatever the physical order. Maru reads the resolved layout from the engine and splits each head's row into its K and V halves, so for dense attention a chunk object holds the same K/V-major bytes as a rank-5 cache of vLLM v0.25 and earlier. Chunk transfers place these pages with a `maru_kv_ops` kernel that reads the page's strides, so every physical order takes the kernel path. Pages whose content does not split into two heads (MLA, uneven K/V widths, inline quantization scales) use per-layer copies.
 
@@ -120,7 +120,7 @@ sequenceDiagram
 
 The CXL mmap region is pinned via `cudaHostRegister` by MaruHandler's DaxMapper, so `.to(device)` triggers a direct DMA transfer from CXL to GPU memory without any intermediate CPU copy.
 
-If CUDA registration fails for a region, the packed connector checks each slab's actual pin status before passing a host pointer to the placement kernel. Inline loads copy an unpinned slab to the GPU and run the placement kernel on that copy, as deferred loads already do for every slab. Stores gather into one reusable GPU slab and copy it to CXL before publishing the keys. Pinned slabs keep the direct kernel path, including in batches that also contain unpinned slabs. This preserves caching when pinning fails, at reduced transfer performance.
+If CUDA registration fails for a region, the packed connector checks each slab's actual pin status before passing a host pointer to the placement kernel. Sync loads copy an unpinned slab to the GPU and run the placement kernel on that copy, as async loads already do for every slab. Stores gather into one reusable GPU slab and copy it to CXL before publishing the keys. Pinned slabs keep the direct kernel path, including in batches that also contain unpinned slabs. This preserves caching when pinning fails, at reduced transfer performance.
 
 ### Chunk-Based Storage
 
@@ -131,7 +131,7 @@ Prompt: [tok0..tok255 | tok256..tok511 | tok512..tok767 | tok768..tok900]
          chunk 0        chunk 1          chunk 2          (incomplete, not stored)
 ```
 
-Each chunk key = `kv_{hash(tok0..end)}_L{layer}` — a rolling prefix hash that encodes the full context up to that chunk, enabling partial prefix reuse.
+The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_c<chunk_tokens>` with DSpark off and `kv_<hash>_dspark_<digest>_c<chunk_tokens>` with DSpark on. Layerwise storage appends `_L<layer>` to that key.
 
 ### Partial Prefix Reuse
 
@@ -262,7 +262,7 @@ Choose a service page size that holds the largest chunk or group object. Set cap
 
 For remote storage, start `maru-storage --role memory --config memory.json` on the memory host and configure GPU `remote.url` and `key_file`. Workers READ and WRITE directly through their own registered staging. `staging_size` defaults to `max(1GiB, 64 * page_size)`, rounded up to a multiple of `page_size`, per worker; `staging_max_bytes` defaults to that amount for the node. For several workers, set `staging_max_bytes` to that per-worker size times the number of workers. Remote nodes reject layerwise format and overlapped loads. Workers and the GPU service must share a PID namespace.
 
-Both node transfer defaults are `false`. Async scheduling automatically enables deferred loads; an explicit `maru_async_load=false` then requires `--no-async-scheduling`. TP > 1 or multiple KV groups require deferred loads. Store credit waits default to zero (`maru_credit_wait_ms`), and lookup timeout defaults to 100 ms (`maru_lookup_timeout_ms`). `maru_load_read_depth` defaults to 2 and must be at least 1.
+Both node transfer defaults are `false`. Async scheduling automatically enables async loads; an explicit `maru_async_load=false` then requires `--no-async-scheduling`. TP > 1 or multiple KV groups require async loads. Store credit waits default to zero (`maru_credit_wait_ms`), and lookup timeout defaults to 100 ms (`maru_lookup_timeout_ms`). `maru_load_read_depth` defaults to 2 and must be at least 1.
 
 Remote keys become visible after memory-node COMMIT. Workers discard read copies after use. See {doc}`../getting_started/deployments/memory_node` for setup and {doc}`../design_doc/node_storage_service` for service configuration, capacity and recovery.
 
@@ -281,9 +281,9 @@ Remote keys become visible after memory-node COMMIT. Workers discard read copies
 | Several memory endpoints per GPU service | No; one `url` |
 | Several memory nodes mapping the same region | No; each memory node owns its regions |
 | Multiple MaruServer instances per deployment | No |
-| TP, DP, multiple KV groups | Yes; TP > 1 or multiple groups require deferred loads |
+| TP, DP, multiple KV groups | Yes; TP > 1 or multiple groups require async loads |
 | Synchronous load | Yes with one group and TP=1, with async scheduling off |
-| Deferred load and asynchronous store | Yes; deferred load requires vLLM 0.16+ |
+| Async load and async store | Yes; async load requires vLLM 0.16+ |
 | Layerwise format and overlapped load | `dram` and `local_cxl` only; remote rejects both at startup |
 | CUDA graphs | Yes |
 | Pipeline or context parallelism | Rejected |
@@ -350,9 +350,9 @@ These three knobs were renamed to name the axis a deployer chooses. The former n
 
 By default both the cache-hit load and the populate store run to completion inside the model worker's forward pass. The two settings below move that work off the critical path; they are independent and can be enabled separately.
 
-`maru_async_load` parks a cache-hit request while a background thread performs the Maru lookup and the CXL→GPU transfer, then reports completion through a CUDA event. The forward pass no longer waits on the retrieve RPC. This is the mechanism vLLM itself calls an asynchronous load: the request waits in `WAITING_FOR_REMOTE_KVS`.
+`maru_async_load` holds a cache-hit request in `WAITING_FOR_REMOTE_KVS` while a background thread performs the Maru lookup and the CXL→GPU transfer, then reports completion through a CUDA event. The forward pass no longer waits on the retrieve RPC. This is the mechanism vLLM itself calls an asynchronous load: the request waits in `WAITING_FOR_REMOTE_KVS`.
 
-A parked request initially holds blocks for its loaded prefix. It needs room for the rest of its prompt and any speculative lookahead before it can run. On vLLM < 0.23, Maru budgets this full requirement for parked requests and earlier waiters, capped at the model's maximum length. A request that does not fit stays in `WAITING` and keeps its place until vLLM gives it blocks. The first request in line is admitted on its own; vLLM sizes the cache to fit one maximum-length request.
+A request waiting for KV initially holds blocks for its loaded prefix. It needs room for the rest of its prompt and any speculative lookahead before it can run. On vLLM < 0.23, Maru budgets this full requirement for requests waiting for KV and earlier waiters, capped at the model's maximum length. A request that does not fit stays in `WAITING` and keeps its place until vLLM gives it blocks. The first request in line is admitted on its own; vLLM sizes the cache to fit one maximum-length request.
 
 On vLLM 0.23+ without speculative lookahead, Maru uses vLLM's reservation for
 in-flight prefills without adding its own block budget. This allows loads to
@@ -385,11 +385,30 @@ the chunkwise format, whose chunk is one object of every layer, stores the
 chunk. A load that overlaps compute (`maru_overlap_load_with_compute`) is
 also awaited for every layer before the drafter runs, so the draft layers do
 not depend on their per-layer hooks to wait for it.
-Engines that share a Maru pool must all run with DSpark or all without it,
-also across restarts. Object keys do not record the draft layers, so a chunk
-stored with one setting is found with the other even though it holds another
-set of layers, and its load can fail. Use a fresh or separate pool when
-switching.
+
+DSpark object keys identify the ordered KV layer groups. With a compatible
+pool, switching DSpark on or off computes any KV missing for the new layout.
+
+**Sharing KV.** Pin the same target checkpoint revision on every engine.
+DSpark readers and writers must also use the same draft checkpoint revision
+and draft quantization settings. For example, changing only draft quantization
+from unquantized to FP8 can change the KV values while leaving both the object
+keys and the node namespace unchanged. When either checkpoint revision or the
+draft quantization settings differ, use distinct `maru_cache_namespace` values
+on the node backend or separate CXL pools.
+
+**Upgrading an existing deployment.** On the node backend, DSpark engines that
+predate layout-specific keys can read or write the same keys as an upgraded
+engine with DSpark off. The same risk applies to multi-group models on `cxl`.
+For a single group on `cxl`, the upgraded engine appends `_c<chunk_tokens>`
+and misses the old keys. To share a cache across DSpark ON/OFF restarts, take
+both steps below.
+
+1. Upgrade every participating DSpark reader and writer to a version that
+   uses layout-specific keys.
+2. Start the upgraded deployment with a new `maru_cache_namespace` on the
+   node backend or a fresh CXL pool.
+
 Other speculative decoding methods store only from the per-layer hooks, as
 without speculative decoding. A method whose draft layers call none, as DFlash's
 likely do since vLLM runs its draft step the way it runs DSpark's, is not
@@ -401,15 +420,15 @@ positive value only if you need request-level backpressure.
 
 ### Storage granularity and overlap
 
-`maru_use_layerwise` selects how a request's KV is grouped into CXL objects. The two layouts differ throughout the store and load paths:
+`maru_use_layerwise` selects how a request's KV is grouped into CXL objects. The two layouts differ throughout the store and load paths. `<object_key>` is a chunk's complete object key, with the suffixes listed under {ref}`vllm-tensor-parallelism`:
 
 | | chunkwise (`false`, default) | layerwise (`true`) |
 |---|---|---|
 | One CXL object holds | every layer of one chunk | one (chunk, layer) pair |
-| Key | `<chunk_key>` | `<chunk_key>_L<layer_idx>` |
+| Key | `<object_key>` | `<object_key>_L<layer_idx>` |
 | Keys per request | chunks | chunks x layers |
 | CXL page size | per-layer size x layers | per-layer size |
-| Completion marker | the chunk key itself, registered once every layer is written | a separate `_DONE` key |
+| Completion marker | the object key itself, registered once every layer is written | a separate `<object_key>_DONE` key |
 | Store | one gathered D2H per chunk | one write per layer |
 | Load | whole slab per chunk, contiguous pages coalesced | one retrieve per (layer, chunk) |
 
@@ -421,7 +440,7 @@ Both layouts store MLA models. A chunkwise MLA object holds one latent plane per
 
 ![Layerwise overlap: without overlap compute waits for the whole transfer; with overlap it starts once layer 1 has arrived, so compute fits inside the transfer and the transfer time is what remains as the floor; giving each request its own stream splits the bandwidth and raises that floor](../image/layerwise_overlap_concept.png)
 
-The loader thread queues the per-layer copies while the request is still parked. The load is reported complete — which is what lets vLLM schedule the request — once `maru_overlap_release_after_layers` of them have landed, one layer by default, so the request's prefill compute runs while the remaining layers arrive rather than after them. A cache-hit request computes only the tokens left over past its cached chunks, so one layer of compute is shorter than one layer of transfer: the compute fits inside the transfer and the transfer time is what sets time to first token. All parked-request transfers share one stream. That keeps each at full CXL bandwidth — splitting them across streams makes each transfer take as many times longer as there are loading requests, raising that floor — and it means a later request's first layer only lands once the earlier one has finished, so requests take their turn without any extra admission mechanism.
+The loader thread queues the per-layer copies while the request waits for KV. The load is reported complete — which is what lets vLLM schedule the request — once `maru_overlap_release_after_layers` of them have landed, one layer by default, so the request's prefill compute runs while the remaining layers arrive rather than after them. A cache-hit request computes only the tokens left over past its cached chunks, so one layer of compute is shorter than one layer of transfer: the compute fits inside the transfer and the transfer time is what sets time to first token. All async-load transfers share one stream. That keeps each at full CXL bandwidth — splitting them across streams makes each transfer take as many times longer as there are loading requests, raising that floor — and it means a later request's first layer only lands once the earlier one has finished, so requests take their turn without any extra admission mechanism.
 
 The knob therefore applies at any concurrency. On a 16k prompt it lowered cache-hit TTFT by 24%, 25% and 17% at 2, 4 and 8 concurrent requests, and raised throughput throughout; per-token generation time rose 4-5% at 4 and 8 concurrent requests, which is the cost of every request starting earlier.
 
@@ -465,6 +484,8 @@ Controls how many tokens per chunk when storing KV cache:
 - **Default 256**: Good balance for most use cases
 - **Auto-aligned**: Automatically adjusted to a multiple of vLLM `block_size`
 
+Single-group `cxl` keys include the chunk length. Upgraded engines miss objects stored under older keys. If MaruServer keeps running, those objects still occupy CXL pages, and new stores can fail when the pool fills. Stop all engines that share the MaruServer, restart it or switch to a fresh pool, then start the upgraded engines.
+
 ### maru_pool_size
 
 For `cxl`, memory an instance gets at a time: its first allocation and each expansion when full. Node stores instead use service `size`; remote capacity belongs to the memory node. The estimate below sizes one `cxl` allocation. Under TP it applies to each rank that stores, and `num_kv_heads` is one rank's share: the model's KV heads divided by the TP size, and at least 1 (see {ref}`vllm-tensor-parallelism`):
@@ -484,15 +505,15 @@ Example (Llama 7B, fp16):
 
 The `cxl` and node backends support tensor parallelism for the KV cache structures listed in {ref}`Supported Models <vllm-model-support>`. vLLM starts one connector per TP worker, and each worker stores and loads only the KV it holds. Every rank hashes a prompt to the same chunk keys, so a key must also name the slice: if all ranks registered their heads under one key, MaruServer would keep the first and every other rank would load heads that are not its own.
 
-Chunk keys therefore name a slice by what it holds:
+For a single KV cache group, the `cxl` backend appends the effective chunk length after the slice name. The node backend's namespace includes the configured chunk length and the block size, so its single-group keys omit `_c<chunk_tokens>`. With DSpark enabled, insert `_dspark_<digest>` immediately after `kv_<hash>` in each example below.
 
-| A worker holds | Chunk key | Example |
+| A worker holds | `cxl` object key | Example |
 |---|---|---|
-| Every KV head: TP=1, or an MLA latent that each rank holds in full | `kv_<hash>` | Unchanged from earlier releases |
-| KV heads `[a, b)` | `kv_<hash>_h<a>-<b>` | Llama-3.1-8B (8 KV heads) at TP=2: `_h0-4` on rank 0, `_h4-8` on rank 1 |
-| Rank `r`'s part of a slice named by rank: each Mamba-type state, and the attention KV of sliding-window and full layers when TP exceeds the KV heads (below) | `kv_<hash>_tp<TP>_r<r>`, then `_c<chunk_tokens>_g<group_id>` with several KV cache groups | Qwen3.5-0.8B at TP=2: `_tp2_r0_c544_g0` on rank 0 |
+| Every KV head: TP=1, or an MLA latent that each rank holds in full | `kv_<hash>_c<chunk_tokens>` | `kv_<hash>_c256` for 256-token chunks |
+| KV heads `[a, b)` | `kv_<hash>_h<a>-<b>_c<chunk_tokens>` | Llama-3.1-8B (8 KV heads) at TP=2 with 256-token chunks uses `_h0-4_c256` on rank 0 and `_h4-8_c256` on rank 1 |
+| Rank `r`'s part of a slice named by rank: each Mamba-type state, and the attention KV of sliding-window and full layers when TP exceeds the KV heads (below) | `kv_<hash>_tp<TP>_r<r>_c<chunk_tokens>`, followed by `_g<group_id>` with several KV cache groups | Qwen3.5-0.8B at TP=2: `_tp2_r0_c544_g0` on rank 0 |
 
-The layerwise format appends its `_L<layer>` and `_DONE` suffixes after the slice. A model with several KV cache groups (see {ref}`vllm-hybrid-models`) appends `_c<chunk_tokens>_g<group_id>`, followed for an MLA group by `_b<block_size>`, since its objects keep vLLM's block layout (see {ref}`vllm-deepseek-v41`). It names the KV heads of each attention group, full or sliding window, as above: Qwen3.5-0.8B at TP=2 stores `kv_<hash>_h0-1_c544_g3` on rank 0.
+The layerwise format appends its `_L<layer>` and `_DONE` suffixes to the complete object key. A model with several KV cache groups (see {ref}`vllm-hybrid-models`) appends `_c<chunk_tokens>_g<group_id>` to the slice name, followed for an MLA group by `_b<block_size>`, since its objects keep vLLM's block layout (see {ref}`vllm-deepseek-v41`). It names the KV heads of each attention group, full or sliding window, as above: Qwen3.5-0.8B at TP=2 stores `kv_<hash>_h0-1_c544_g3` on rank 0.
 
 Ranks that hold identical KV share one slice name: the MLA latent, and the heads vLLM replicates when there are more TP ranks than KV heads (4 KV heads at TP=8 put each head on two ranks). The lowest of those ranks stores the slice and the others only load it. A Mamba-type state is named by rank instead: vLLM divides every state evenly over the ranks, and a rank's Gated DeltaNet conv state gathers its share of the q, k and v channels, which no head range describes. No two ranks hold the same part, so every rank stores its own, including a rank that only loads replicated heads. A model with several attention groups, such as gpt-oss, names its attention KV by rank as well at a tensor parallel size above its KV heads: vLLM then replicates each group's heads by that group's own count, which the connector cannot tell from the model's. Every rank then stores its own copy of its heads. So does a model whose sliding-window and full-attention layers vLLM keeps in one group, as it does with its hybrid KV cache manager off (`--disable-hybrid-kv-cache-manager`, or vLLM before 0.30): one rank's object holds both kinds of layer, and two ranks that share a full-attention head can hold different sliding-window heads.
 
@@ -502,7 +523,7 @@ The scheduler reports a chunk as cached only when every slice that the hit needs
 
 The ranks do not talk to each other. vLLM sends every worker the same metadata and treats a load or store as finished only once every worker reports it. A load that fails on any rank is handled for the whole request by `kv_load_failure_policy`: under vLLM's default `"fail"` the request fails; under `"recompute"` vLLM recomputes it from the first block any worker reports as failed, or from its first token for a model with several KV cache groups (see {ref}`vllm-load-failures`).
 
-Above TP=1 every load is parked (`maru_async_load=true`, which needs vLLM 0.16+). The connector turns it on unless it is set, and refuses `maru_async_load=false`. A parked load finishes on every rank, and vLLM merges every rank's result, before the request computes. An inline load runs in the step that computes its request, and a rank whose load fails is the only one that knows: the all-reduce in every layer would spread its unfilled KV to every rank, and the other ranks would store what they computed from it ([#135](https://github.com/xcena-dev/maru/issues/135)). For the same reason, a layerwise-overlap load (`maru_overlap_load_with_compute`) whose per-layer copies the loader thread cannot queue fails while the request is parked, instead of having the forward issue them as it does at TP=1.
+Above TP=1 every load is async (`maru_async_load=true`, which needs vLLM 0.16+). The connector turns it on unless it is set, and refuses `maru_async_load=false`. An async load finishes on every rank, and vLLM merges every rank's result, before the request computes. A sync load runs in the step that computes its request, and a rank whose load fails is the only one that knows: the all-reduce in every layer would spread its unfilled KV to every rank, and the other ranks would store what they computed from it ([#135](https://github.com/xcena-dev/maru/issues/135)). For the same reason, a layerwise-overlap load (`maru_overlap_load_with_compute`) whose per-layer copies the loader thread cannot queue fails while the request waits for KV, instead of having the forward issue them as it does at TP=1.
 
 Each worker process connects its own MaruHandler:
 
@@ -510,7 +531,7 @@ Each worker process connects its own MaruHandler:
 - A configured `maru_instance_id` becomes `<id>-tp<rank>`, so that MaruServer sees each rank as its own owner. With data parallelism, replica `d` > 0 adds its index, as `<id>-dp<d>-tp<rank>` (`<id>-dp<d>` at TP=1). Leaving the id unset already gives every process its own UUID.
 - On the node backend, ranks share `maru_engine_id` and attach with their TP rank and DP index. Remote workers each have dedicated staging. Only ranks of the same vLLM instance attached to the same GPU-node run share a memory-node write domain; another GPU node or run has a separate domain.
 
-Under TP the scheduler's process loads no model, and a model can change its config where a worker loads it, as vLLM's Transformers backend does with the dtype. On the node backend the scheduler looks keys up in the cache namespace that the workers report through vLLM's KV connector handshake. vLLM's `MultiConnector` passes the first handshake that any sub-connector returns to all of them, and `NixlConnector` refuses any but its own: above TP=1, list `MaruKVConnector` after `NixlConnector`. The scheduler then keeps the namespace it computes itself, and a model that changes its config where the workers load it misses every lookup.
+Under TP the scheduler's process loads no model, and a model can change its config where a worker loads it, as vLLM's Transformers backend does with the dtype. On the node backend the scheduler looks keys up in the cache namespace that the workers report through vLLM's KV connector handshake. vLLM's `MultiConnector` passes the first handshake that any sub-connector returns to all of them, and `NixlConnector` refuses any but its own: above TP=1, list `MaruKVConnector` after `NixlConnector`. The scheduler then keeps the namespace it computes itself, and a model that changes its config where the workers load it misses every lookup. The node backend uses the same handshake at TP=1 for a model with several KV cache groups: the namespace names the groups, and vLLM describes a group whose layers are packed side by side in each block (DeepSeek-V4.1, Qwen3.8-Flash-Next) to the scheduler by its first layer alone. A scheduler that keeps its own namespace misses every lookup for such a model, so do not combine it with `NixlConnector` in a `MultiConnector` on the node backend.
 
 Pipeline parallelism and decode or prefill context parallelism are refused at startup: a pipeline stage would have to address its layers locally in the slab and the placement kernel, which index them globally.
 
@@ -518,7 +539,7 @@ Pipeline parallelism and decode or prefill context parallelism are refused at st
 
 ## Hybrid models
 
-vLLM puts layers that keep different kinds of KV cache into separate KV cache groups, for example sliding-window and full-attention layers, or Gated DeltaNet (Mamba-type) and full-attention layers. On vLLM 0.30+ the connector stores each group's part of a chunk as its own CXL object, keyed `<chunk_key>_c<chunk_tokens>_g<group_id>`, and reports a hit only for chunks that every group can resume from. A model with one group is stored as before.
+vLLM puts layers that keep different kinds of KV cache into separate KV cache groups, for example sliding-window and full-attention layers, or Gated DeltaNet (Mamba-type) and full-attention layers. On vLLM 0.30+ the connector stores each group's part of a chunk as its own CXL object, keyed `<chunk_key>_c<chunk_tokens>_g<group_id>`, and reports a hit only for chunks that every group can resume from. A single-group object omits the group ID.
 
 The key names the chunk length because a chunk key hashes the prompt only up to the chunk's end. With a Mamba-type group a chunk is one vLLM block, and vLLM sizes that block from the per-rank state and attention page, so engines with different TP sizes (or KV cache dtypes) can use different chunks: Qwen3.5-0.8B has 544-token chunks at TP=2 and 272-token chunks at TP=4. Their objects for the same prompt prefix then get different keys, and neither engine loads the other's.
 
@@ -532,11 +553,11 @@ The connector refuses to start a model with several groups unless:
 - `maru_use_layerwise` is `false` (the default), unless every group the connector stores is an MLA group, as DeepSeek-V4.1's are (see {ref}`vllm-deepseek-v41`).
 - Speculative decoding is off, or is DSpark (`"method": "dspark"`) on a model without a Mamba-type group, as on DeepSeek-V4.1-Flash (see {ref}`vllm-deepseek-v41`). The connector refuses every other method. It refuses DSpark too with a Mamba-type group: in `align` mode vLLM moves a Mamba state block among the request's last blocks without telling the connector.
 - Mamba-type groups use vLLM's `align` Mamba cache mode. vLLM picks it when prefix caching is on, which is the default. Keep prefix caching on: with `--no-enable-prefix-caching`, vLLM sets the mode to `none` even if `--mamba-cache-mode align` is given, and the connector refuses the model. Do not pass `--mamba-cache-mode all`.
-- The model does not have both Mamba-type groups and MLA groups, as GLM-5.3-Flash does.
+- The model does not have both Mamba-type groups and MLA groups, as GLM-5.3-Flash does. Qwen3.8-Flash-Next is the exception: its MLA group is of full-attention layers that each keep an MLA cache, on vLLM's `block_size` (see {ref}`vllm-qwen38-flash-next`).
 - Every group uses vLLM's one `block_size`, except MLA groups, which may use other block sizes, as DeepSeek-V4.1's do; `maru_kv_chunk_tokens` is then rounded to a multiple of every group's block size. vLLM normally sets the groups up this way.
 - Every attention group has the same KV heads per rank and head size. vLLM gives groups whose heads differ different block sizes, and the connector stores every group in one shape.
 - On `cxl`, `maru_chunk_size`, if set, holds the largest (chunk, group) object. On node stores, service `page_size` must hold it.
-- Loads are parked (`maru_async_load=true`). The connector turns it on for a model with several groups unless it is set, and refuses `maru_async_load=false`: vLLM cannot take a failed inline load of such a model correctly; see {ref}`vllm-load-failures`.
+- Loads are async (`maru_async_load=true`). The connector turns it on for a model with several groups unless it is set, and refuses `maru_async_load=false`: vLLM cannot take a failed sync load of such a model correctly; see {ref}`vllm-load-failures`.
 
 ```bash
 vllm serve Qwen/Qwen3.5-0.8B \
@@ -574,11 +595,46 @@ vLLM splits the model's KV cache into several groups, how many depending on the 
 - **The sliding-window groups.** With SWA bounded replay (`--swa-bounded-replay`, the default on CUDA with vLLM's V2 model runner), vLLM keeps them out of its prefix cache and, after a hit, recomputes the hit's last 128 tokens to rebuild them; Maru does not store them. With bounded replay off (`--no-swa-bounded-replay`, the V1 model runner, or ROCm), vLLM prefix-caches them, and Maru stores for each chunk the window blocks that a hit at the chunk's end needs.
 - **The KV compressor's circular buffer** is not stored, since vLLM does not prefix-cache it.
 
-Both formats work on `cxl` and node-local stores; remote stores use chunkwise format. The model calls no per-layer connector method, so the layerwise format also stores after the forward and loads before it, without overlapping transfers with compute. With bounded replay on, a 256-token chunk takes one 467,712-byte page on SM120 in the chunkwise format, and about 2.9 times that in the layerwise format, which gives each KV cache and the `_DONE` marker a page of their own. With bounded replay off, each chunk also keeps the sliding windows' last blocks, several times the bytes of the MLA group's. Speculative decoding works with the DSpark draft layers in the model's checkpoint (`--speculative-config '{"method": "dspark", "num_speculative_tokens": 5}'`; vLLM 0.33.0 does not start without `num_speculative_tokens`); the connector refuses every other speculative decoding method. Each draft layer keeps a sliding window like the target's, and vLLM deals the draft windows into the target's sliding-window groups, splitting the windows into one more group, so Maru skips or stores them with the target's windows. The groups then hold other layers under the same group ids, and object keys do not tell the two layouts apart: run every engine that shares a Maru pool with the same speculative decoding setting.
+Both formats work on `cxl` and node-local stores; remote stores use chunkwise format. The model calls no per-layer connector method, so the layerwise format also stores after the forward and loads before it, without overlapping transfers with compute. With bounded replay on, a 256-token chunk takes one 467,712-byte page on SM120 in the chunkwise format, and about 2.9 times that in the layerwise format, which gives each KV cache and the `_DONE` marker a page of their own. With bounded replay off, each chunk also keeps the sliding windows' last blocks, several times the bytes of the MLA group's. Speculative decoding works with the DSpark draft layers in the model's checkpoint (`--speculative-config '{"method": "dspark", "num_speculative_tokens": 5}'`; vLLM 0.33.0 does not start without `num_speculative_tokens`); the connector refuses every other speculative decoding method. Each draft layer keeps a sliding window like the target's, and vLLM deals the draft windows into the target's sliding-window groups, splitting the windows into one more group, so Maru skips or stores them with the target's windows. The DSpark key digest includes this grouping, even for groups with equal-sized objects.
 
 ```bash
 vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1017 \
     --tensor-parallel-size 4 --enable-expert-parallel --language-model-only \
+    --kv-transfer-config '{
+        "kv_connector": "MaruKVConnector",
+        "kv_connector_module_path": "maru_vllm",
+        "kv_role": "kv_both",
+        "kv_load_failure_policy": "recompute",
+        "kv_connector_extra_config": {
+            "maru_server_url": "tcp://localhost:5555",
+            "maru_pool_size": "32G"
+        }
+    }'
+```
+
+(vllm-qwen38-flash-next)=
+### Qwen3.8-Flash-Next
+
+Use vLLM 0.32.0, the version it was tested with. vLLM splits the model's KV cache into several groups, and the connector handles them as follows:
+
+- **The Gated DeltaNet groups and the PLE layer's group** are Mamba-type. Maru stores each layer's state at the chunks where a prefill step ended, as for Qwen3.5 (see "What differs from a model with one group" above).
+- **The indexed-attention group** holds each attention layer's KV and the compressed keys of its indexer, one key per four tokens. vLLM gives the two one block table, so they are one group. Maru copies it block by block, keeping the layout vLLM gives each block, as it copies DeepSeek-V4.1's MLA group: the object key names the block size, and a load of an object of another size, such as one stored with another KV cache dtype, fails and vLLM recomputes the request. Keep vLLM's default KV cache layout for the model (BLNHC): with `VLLM_KV_CACHE_LAYOUT=BLHNC` a block holds the KV of its heads in another order under the same key, and the connector refuses to start at TP=1, where a rank holds both KV heads.
+- **The indexer's raw-key ring**, which holds the keys of the four tokens being compressed, is not stored, since vLLM does not prefix-cache it. A hit ends at a block end, where no group of four is open.
+
+With a Mamba-type group a chunk is one vLLM block: 1,568 tokens at TP=1 and TP=2 and 784 at TP=4, with `maru_kv_chunk_tokens` overridden. Each chunk takes one page for the indexed-attention group, 3,311,616 bytes per attention layer at TP=1, and a chunk where a prefill step ended also takes one page per Mamba-type group. The settings in "Required settings" apply: the chunkwise format only, and no speculative decoding, the MTP head in the model's checkpoint included.
+
+vLLM's attention backend for the model declares that it does not support KV connectors (`supports_kv_connector()` returns false), but vLLM 0.32.0 does not act on it for this model, and the tests below found nothing wrong. A later vLLM may refuse the connector.
+
+The model was tested with its own weights, all 48 layers, at TP=4 on four 96 GB GPUs. vLLM keeps the PLE embedding tables, 95 GiB of the checkpoint's 335 GiB, in pinned CPU memory by default, so each GPU held 60 GiB of weights. After a load, every block and state of the hit held, on every rank, the bytes the storing request had held there. The ranks held different Gated DeltaNet states, and of the two ranks that hold each KV head, one stored the head's blocks and the other loaded them. The next chunk computed on the loaded blocks matched a computation from scratch as closely as two computations from scratch match each other. vLLM's computation of this model is not bitwise repeatable: the same request with `temperature` 0, computed twice from scratch, can give different tokens after the first few. The output was therefore compared against that spread, over 54 prompts: the first generated token was that of a computation from scratch in 45 prompts with the prefix loaded, in 46 with the prefix computed again, and in 32 with another prefix.
+
+It was also tested with its own weights at TP=2 on two 140 GiB GPUs (H200), with `--gpu-memory-utilization 0.95`: each GPU held 119 GiB of weights, which left 13 GiB per GPU for the KV cache, 379,562 tokens. Over 8 prompts every block and state of the hit was restored byte for byte on both ranks, and the first generated token was that of a computation from scratch in 6 prompts with the prefix loaded, in 6 with the prefix computed again, and in 3 with another prefix. The requests were computed one block per step (`--max-num-batched-tokens 1568`), like the TP=4 requests: the model's result also varies with the number of tokens a step computes, so a request that loads its prefix and one that computes the whole prompt in one step differ by more than two identical requests do.
+
+The same TP=2 run was repeated on the node backend (`maru_node`) with a `dram` store on the GPU node, with the same result: 8 of 8 hits restored byte for byte on both ranks, and the first generated token that of a computation from scratch in 8 prompts with the prefix loaded, in 8 with the prefix computed again, and in none with another prefix. A `local_cxl` store and a remote memory node were not run. At TP=1 the node backend was run with the 8-layer model with randomly initialized weights described below: both prompts hit, and the restored blocks and states held the bytes that were stored.
+
+It was also run at TP=1 and TP=2 with randomly initialized weights (`--load-format dummy`) and 8 of its 48 layers, which keep the model's pattern of three Gated DeltaNet layers and one indexed-attention layer, with the same check of the KV cache on the GPU.
+
+```bash
+vllm serve Qwen/Qwen3.8-Flash-Next \
     --kv-transfer-config '{
         "kv_connector": "MaruKVConnector",
         "kv_connector_module_path": "maru_vllm",
@@ -600,7 +656,7 @@ vLLM's `kv_load_failure_policy` decides what happens to a request whose KV load 
 - `fail` (vLLM's default) ends the request with an error.
 - `recompute` computes the request again; with several groups vLLM restarts it from the first token.
 
-With several groups every load is parked, and Maru reports a failed parked load by its request. An inline load could be reported only by its blocks: vLLM 0.31 and later stop the engine on a block-level failure of a model with several groups, whatever the policy, since block ids are unique only within a group ([#126](https://github.com/xcena-dev/maru/issues/126)), and under `recompute` vLLM 0.30's V2 model runner resumes the recomputed request from the wrong position and can return wrong output ([vllm-project/vllm#49250](https://github.com/vllm-project/vllm/issues/49250)). The connector therefore turns `maru_async_load` on for such a model and refuses `maru_async_load=false`.
+With several groups every load is async, and Maru reports a failed async load by its request. A sync load could be reported only by its blocks: vLLM 0.31 and later stop the engine on a block-level failure of a model with several groups, whatever the policy, since block ids are unique only within a group ([#126](https://github.com/xcena-dev/maru/issues/126)), and under `recompute` vLLM 0.30's V2 model runner resumes the recomputed request from the wrong position and can return wrong output ([vllm-project/vllm#49250](https://github.com/vllm-project/vllm/issues/49250)). The connector therefore turns `maru_async_load` on for such a model and refuses `maru_async_load=false`.
 
 After a failure is reported, the scheduler checks keys with MaruServer again instead of trusting earlier lookups. When vLLM asks again about a request whose load failed, the request is computed without Maru, with every backend.
 

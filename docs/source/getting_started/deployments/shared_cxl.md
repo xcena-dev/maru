@@ -7,7 +7,7 @@ With the `cxl` backend, vLLM engines on nodes attached to the same CXL memory ma
 | {ref}`Single node <quickstart-single-host>` | One x86 node with a CXL DEV_DAX device and two NVIDIA GPUs | Both on the same node |
 | {ref}`Multiple nodes <quickstart-multi-host>` | Two x86 nodes connected to shared CXL memory through a CXL switch/fabric, each with an NVIDIA GPU | Engine 1 on Node A, engine 2 on Node B |
 
-Complete {doc}`../bios_setup`. On each GPU node, install vLLM 0.16 or later for deferred loading before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>` and {doc}`../installation`. Activate the Maru environment in each terminal. Install one Resource Manager on the node that owns the shared CXL pool. Both clients reach that Resource Manager on port `9850` and MaruServer (`maru-server --backend cxl`) on port `5555`.
+Complete {doc}`../bios_setup`. On each GPU node, install vLLM 0.16 or later for async loads before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>` and {doc}`../installation`. Activate the Maru environment in each terminal. Install one Resource Manager on the node that owns the shared CXL pool. Both clients reach that Resource Manager on port `9850` and MaruServer (`maru-server --backend cxl`) on port `5555`.
 
 ## 1. Start the services
 

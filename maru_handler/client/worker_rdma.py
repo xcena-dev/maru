@@ -23,6 +23,7 @@ from maru_common.storage_types import (
     WriteAgent,
 )
 from maru_handler.storage.cpu import CpuReadLease
+from maru_handler.storage.lease import RELEASED_VIEW
 from maru_handler.storage.staging import StagingBuffer
 from maru_remote.transport import NixlTransport
 
@@ -719,7 +720,13 @@ class WorkerRdma:
                 self._pin_waiters.append(request)
                 self._wake.set()
             else:
-                request.unpin([request.outcome.pin_id])
+                try:
+                    request.unpin([request.outcome.pin_id])
+                except BaseException:
+                    # The caller never received this lease to release it.
+                    if result is not None:
+                        result.release()
+                    raise
         return None if self.stopped.is_set() else result
 
     def release(self, read):
@@ -738,7 +745,7 @@ class WorkerRdma:
         if self.stopped.is_set() or read._released:
             return
         read._released = True
-        read.view.release()
+        read.view = RELEASED_VIEW
         read.flight.consumers.discard(read)
         self._reclaim(read.flight)
 
@@ -816,7 +823,8 @@ class WorkerRdma:
                 or self.closed
                 or agent is None
                 or agent.domain in self._retired_domains
-                or len(self._free) <= reserve
+                or not self._free
+                or len(self._writing) >= self.slot_count - reserve
             ):
                 return None
             slot = self._free.popleft()
@@ -830,16 +838,8 @@ class WorkerRdma:
 
     def release_write(self, buffer):
         with self.gate:
-            if (
-                self.stopped.is_set()
-                or buffer.released
-                or buffer in self._write_pending
-            ):
-                return
-            buffer.released = True
-            buffer.view.release()
-            self._writing.discard(buffer)
-            self._free.append(buffer.slot)
+            if buffer not in self._write_pending:
+                self.release_write_unlocked(buffer)
 
     def write(self, buffer):
         """Called after D2H completion; UNKNOWN pages require domain fencing."""
@@ -904,7 +904,7 @@ class WorkerRdma:
     def release_write_unlocked(self, buffer):
         if not buffer.released and not self.stopped.is_set():
             buffer.released = True
-            buffer.view.release()
+            buffer.view = RELEASED_VIEW
             self._writing.discard(buffer)
             self._free.append(buffer.slot)
 
@@ -925,8 +925,7 @@ class WorkerRdma:
             if not keep and not self.stopped.is_set():
                 try:
                     self.transport.close()
-                    self.staging.close()
-                    return True
+                    return self.staging.close()
                 except Exception:
                     logger.exception("RDMA staging cleanup failed")
         _KEPT_UNTIL_EXIT.append(self)

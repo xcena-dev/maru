@@ -100,6 +100,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         hold_grace=None,
         socket_group=None,
         socket_name=None,
+        socket_argument=None,
         deny_socket_probe=False,
         umask=-1,
         expect_tcp_bind=False,
@@ -130,6 +131,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_SOCKET_NAME", None)
         if socket_name is not None:
             env["MARU_TEST_SOCKET_NAME"] = socket_name
+        env.pop("MARU_TEST_SOCKET_ARGUMENT", None)
+        if socket_argument is not None:
+            env["MARU_TEST_SOCKET_ARGUMENT"] = socket_argument
         env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
         if deny_socket_probe:
             env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
@@ -1523,12 +1527,36 @@ class ProcessRecoveryTest(unittest.TestCase):
         if inherited is not None:
             self.assertEqual(sock.st_gid, inherited)
         self.stop()
-        for group in (gid, grp.getgrgid(gid).gr_name):
+        groups = [gid]
+        try:
+            groups.append(grp.getgrgid(gid).gr_name)
+        except KeyError:
+            pass  # A gid without a group entry, as under docker run --user uid:gid.
+        for group in groups:
             self.start(socket_name="state/rm.sock", socket_group=group, umask=0)
             sock = os.lstat(self.state / "rm.sock")
             self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660, group)
             self.assertEqual(sock.st_gid, gid, group)
             self.stop()
+
+    def test_unix_socket_needs_an_absolute_path(self):
+        for argument in ("rm.sock", "./rm.sock", "state/rm.sock", ""):
+            with self.subTest(argument=argument):
+                self.start(socket_argument=argument, expected_failure=True)
+                self.assertIn("--socket needs an absolute path", self.log.read_text())
+                self.assertFalse((self.state / "rm.conf").exists())
+
+    def test_unix_socket_group_must_be_a_name_or_plain_digits(self):
+        gid = os.getgid()
+        for group in (f" {gid}", f"+{gid}", f"{gid} ", ""):
+            with self.subTest(group=group):
+                self.start(
+                    socket_name="state/rm.sock",
+                    socket_group=group,
+                    expected_failure=True,
+                )
+                self.assertIn("unknown socket-group", self.log.read_text())
+                self.assertFalse((self.state / "rm.sock").exists())
 
     def test_unix_socket_rejects_line_breaks_before_writing_config(self):
         for separator in ("\r", "\n"):
@@ -1570,6 +1598,21 @@ class ProcessRecoveryTest(unittest.TestCase):
             self.assertFalse(path.exists())
         finally:
             os.close(directory)
+
+    def test_unix_socket_removes_a_stage_left_by_a_killed_rm(self):
+        path = self.root / "custom.sock"
+        stage = self.root / ".maru-socket-stage-dead00"
+        stage.mkdir(mode=0o700)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as left:
+            left.bind(str(stage / "socket"))
+        self.start(socket_name=path.name)
+        self.assertFalse(stage.exists())
+        self.assertEqual(
+            sorted(entry.name for entry in self.root.glob(".maru-socket-*")),
+            [".maru-socket-locks"],
+        )
+        self.stop()
+        self.assertFalse(path.exists())
 
     def test_unix_socket_refuses_a_public_lock_directory(self):
         path = self.root / "custom.sock"

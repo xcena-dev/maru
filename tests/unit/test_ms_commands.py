@@ -223,7 +223,10 @@ def test_command_restarts_and_stops_on_signal(role, setup, tmp_path, sig):
         server.restart()
         wait_until(
             lambda: (
-                len(server.requests(MessageType.NODE_OPEN)) >= 2
+                any(
+                    r.node_epoch != first
+                    for r in server.requests(MessageType.NODE_OPEN)
+                )
                 or proc.poll() is not None
             )
         )

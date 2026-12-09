@@ -260,12 +260,12 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--num-workers`, `-w` | `32` | Worker thread pool size |
 | `--grace-period`, `-g` | `30` | Seconds to wait before reaping a disconnected remote client's allocations |
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
-| `--socket` | Off in DAX mode. `<state-dir>/rm.sock` in plugin mode. | Enable the client Unix socket at this path. Mode 0600 by default. |
+| `--socket` | Off in DAX mode. `<state-dir>/rm.sock` in plugin mode. | Enable the client Unix socket at this absolute path. Mode 0600 by default. |
 | `--socket-group` | (none) | Set the enabled client socket's group (name or gid) and mode 0660. With the socket off, the RM logs a warning. |
 | `--allocator-plugin` | Automatic discovery | Select `NAME.so` by name, or use `none` to force DAX |
 | `--allocator-plugin-config` | Plugin settings | Pass an override string to the selected plugin's `open()` |
 
-TCP and the admin socket start in both modes. With a selected plugin, the client socket defaults to `<state-dir>/rm.sock`. In DAX mode, including `--allocator-plugin=none`, the client socket opens only when `--socket PATH` is given. Startup fails if an enabled client socket cannot be opened. Socket paths cannot contain line breaks.
+TCP and the admin socket start in both modes. With a selected plugin, the client socket defaults to `<state-dir>/rm.sock`. In DAX mode, including `--allocator-plugin=none`, the client socket opens only when `--socket PATH` is given. Startup fails if an enabled client socket cannot be opened. The `--socket` path must be absolute. Socket paths cannot contain line breaks.
 
 Use an existing client socket parent directory owned by root or the RM user with no group or other write permission. The RM needs write and search permission on that directory and keeps a private `.maru-socket-locks` directory there. The state directory holds `admin.sock` and needs read permission for recovery. The RM binds and listens on `admin.sock` before plugin discovery and starts serving admin requests after pool recovery.
 

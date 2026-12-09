@@ -18,6 +18,7 @@ import time
 import weakref
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
+from fractions import Fraction
 from types import SimpleNamespace
 from unittest import mock
 from unittest.mock import MagicMock, Mock
@@ -50,7 +51,6 @@ from maru_vllm.connector import (
     _LoadMissError,
     _node_engine_config,
     _node_transfer_defaults,
-    _req_chunk_keys,
     _UnconfirmedCopyError,
     _validate_storage_config,
 )
@@ -67,6 +67,7 @@ from tests.unit.ms_node_helpers import (
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
+    DSV41_BLOCK,
     QWEN_BLOCKS,
     TINY_BLOCK,
     _check_loaded,
@@ -76,6 +77,8 @@ from tests.unit.test_vllm_kv_groups import (
     _state,
     _store_meta,
     _token_rows,
+    dsv41_config,
+    flash_next_config,
     gpt_oss_config,
     tiny_config,
     tiny_kv_caches,
@@ -349,12 +352,62 @@ def test_a_failed_load_must_be_recomputed():
         _node_engine_config(config.kv_transfer_config.kv_connector_extra_config, config)
 
 
+def test_a_model_with_mamba_and_mla_groups_is_accepted():
+    """Qwen3.8-Flash-Next keeps Mamba states beside an MLA group of its
+    indexed attention; its groups are part of the namespace."""
+    groups = describe_kv_groups(flash_next_config("scheduler"))
+    config = engine_config()
+    plain = _node_engine_config(node_extra(), config)["maru_cache_namespace"]
+    assert _node_engine_config(node_extra(), config, groups)[
+        "maru_cache_namespace"
+    ] not in ("", plain)
+
+
+@pytest.mark.parametrize(
+    ("kv_config", "block"),
+    [(flash_next_config, TINY_BLOCK), (dsv41_config, DSV41_BLOCK)],
+)
+def test_the_scheduler_takes_the_worker_namespace_with_several_groups(
+    monkeypatch, kv_config, block
+):
+    """vLLM describes a group to the scheduler by its first layer alone, so
+    at TP=1 too the two compute different namespaces from the groups."""
+    advise(monkeypatch, TransferDefaults(False, False))
+    config = node_vllm_config()
+    config.cache_config.block_size = block
+    worker = MaruKVConnector(config, KVConnectorRole.WORKER, kv_config(side="worker"))
+    scheduler = MaruKVConnector(
+        config, KVConnectorRole.SCHEDULER, kv_config(side="scheduler")
+    )
+    stored = worker._worker._extra_config["maru_cache_namespace"]
+    assert scheduler._scheduler._extra_config["maru_cache_namespace"] != stored
+    scheduler.set_xfer_handshake_metadata({0: worker.get_handshake_metadata()})
+    assert scheduler._scheduler._extra_config["maru_cache_namespace"] == stored
+
+
+def test_one_group_at_tp1_sends_no_handshake(monkeypatch):
+    advise(monkeypatch, TransferDefaults(False, False))
+    worker = MaruKVConnector(node_vllm_config(), KVConnectorRole.WORKER)
+    assert worker.get_handshake_metadata() is None
+
+
 def test_namespace_tracks_tp_size():
     config = engine_config()
     tp1 = _node_engine_config(node_extra(), config)["maru_cache_namespace"]
     assert tp1 == _node_engine_config(node_extra(), config)["maru_cache_namespace"]
     config.parallel_config.tensor_parallel_size = 2
     assert _node_engine_config(node_extra(), config)["maru_cache_namespace"] != tp1
+
+
+def test_node_namespace_tracks_chunk_length():
+    config = engine_config()
+    namespaces = {
+        _node_engine_config(node_extra(maru_kv_chunk_tokens=size), config)[
+            "maru_cache_namespace"
+        ]
+        for size in (64, 128)
+    }
+    assert len(namespaces) == 2
 
 
 def test_namespace_tracks_revision_and_kv_dtype():
@@ -527,20 +580,20 @@ def test_ranks_keep_the_engine_id_and_name_their_ranks(monkeypatch):
     assert s["_maru_dp_index"] == 1 and "_maru_tp_rank" not in s
     assert worker._worker._kv_shard.suffix == "_h4-8"
     assert scheduler._scheduler._shard_suffixes == ("_h0-4", "_h4-8")
-    assert scheduler._scheduler._deferred_loading  # TP parks every load
+    assert scheduler._scheduler._async_loading  # TP makes every load async
     assert worker._worker._layerwise_overlap
     # The scheduler loads no model under TP: it takes the workers' namespace
     meta = worker.get_handshake_metadata()
     assert meta.cache_namespace == w["maru_cache_namespace"]
 
 
-def test_tp_parks_loads_whatever_the_node_advises(monkeypatch):
+def test_tp_makes_loads_async_whatever_the_node_advises(monkeypatch):
     advise(monkeypatch, TransferDefaults(async_load=False, async_store=False))
     monkeypatch.setattr(connector_module, "_tp_rank", lambda: 0)
     config = node_vllm_config(2)
     config.kv_transfer_config.kv_connector_extra_config = node_extra()
     scheduler = MaruKVConnector(config, KVConnectorRole.SCHEDULER)._scheduler
-    assert scheduler._deferred_loading and not scheduler._write_behind
+    assert scheduler._async_loading and not scheduler._write_behind
 
 
 def test_several_kv_cache_groups_are_taken(monkeypatch):
@@ -549,7 +602,7 @@ def test_several_kv_cache_groups_are_taken(monkeypatch):
     config.cache_config.block_size = 16
     connector = MaruKVConnector(config, KVConnectorRole.SCHEDULER, gpt_oss_config())
     assert connector._scheduler._multi_group
-    assert connector._scheduler._deferred_loading
+    assert connector._scheduler._async_loading
 
 
 @pytest.mark.parametrize("layerwise", [False, True])
@@ -996,11 +1049,11 @@ def test_any_read_lease_is_released_whatever_its_class():
     ]
 
 
-def test_a_finished_parked_load_releases_its_reads():
+def test_a_finished_async_load_releases_its_reads():
     worker = pinning_worker()
     read = lease("a")
-    worker._deferred_events["r1"] = Done()
-    worker._deferred_refs["r1"] = [[read], torch.zeros(1)]
+    worker._async_load_events["r1"] = Done()
+    worker._async_load_refs["r1"] = [[read], torch.zeros(1)]
     assert worker.get_finished_loading() == {"r1"}
     assert released(worker) == [read]
 
@@ -1008,7 +1061,7 @@ def test_a_finished_parked_load_releases_its_reads():
 def test_a_reclaimed_request_releases_reads_never_copied():
     worker = pinning_worker()
     retained = {0: [lease("l0")], 1: [lease("l1")]}
-    worker._deferred_layerwise_loads["r1"] = ("meta", 1, torch.zeros(1), retained)
+    worker._async_layerwise_loads["r1"] = ("meta", 1, torch.zeros(1), retained)
     worker._drain_layerwise_copies({"r1"}, report=False)
     assert released(worker) == retained[0] + retained[1]
 
@@ -1018,8 +1071,8 @@ def test_shutdown_releases_every_held_read_before_closing():
     handler = worker._handler
     reads = [lease(str(i)) for i in range(3)]
     worker._active_load_refs = [(Pending(), [[reads[0]]])]
-    worker._deferred_refs["r1"] = [[reads[1]]]
-    worker._deferred_layerwise_loads["r2"] = ("meta", 1, None, [reads[2]])
+    worker._async_load_refs["r1"] = [[reads[1]]]
+    worker._async_layerwise_loads["r2"] = ("meta", 1, None, [reads[2]])
     order = []
     handler.release_retrieved.side_effect = lambda infos: order.append("release")
     handler.close.side_effect = lambda: order.append("close")
@@ -1097,14 +1150,14 @@ def test_chunks_waiting_for_credit_stay_with_an_unconfirmed_batch():
     """Their slabs were gathered by the same copies: the slabs, their room and
     their requests' blocks are kept too."""
     worker = write_behind_worker()
-    worker._release_deferred = MagicMock()
+    worker._release_credit_wait = MagicMock()
     wait_on(worker, "r", "k")
     wait_on(worker, "r2", "d")
     slab = torch.zeros(4)
     worker._finish_write_behind_store(FailedWait(), ["k"], [page()], [], [("d", slab)])
     assert "r" in worker._request_pending_store_keys
     assert "r2" in worker._request_pending_store_keys
-    worker._release_deferred.assert_not_called()
+    worker._release_credit_wait.assert_not_called()
     assert holds(worker, slab)
     assert stopped(worker, UNCONFIRMED)
 
@@ -1116,17 +1169,17 @@ def test_a_batch_without_a_handler_still_waits_for_its_copies(ended):
     worker = write_behind_worker()
     wait_on(worker, "r", "k", "d")
     handler, worker._handler = worker._handler, None
-    deferred = [("d", torch.zeros(4))]
+    credit_waiting = [("d", torch.zeros(4))]
     worker._finish_write_behind_store(
-        Done() if ended else FailedWait(), ["k"], [page()], [], deferred
+        Done() if ended else FailedWait(), ["k"], [page()], [], credit_waiting
     )
     worker._handler = handler
     if ended:
         assert worker.get_finished_saving({"r"}) == {"r"}
-        assert not deferred  # given up
+        assert not credit_waiting  # given up
     else:
         assert "r" in worker._request_pending_store_keys
-        assert deferred and stopped(worker, UNCONFIRMED)
+        assert credit_waiting and stopped(worker, UNCONFIRMED)
 
 
 def test_a_failed_shutdown_wait_keeps_reads_and_mappings():
@@ -1254,7 +1307,9 @@ def test_no_credit_is_an_expected_skip():
 # =============================================================================
 
 
-def test_async_scheduling_parks_loads_whatever_the_node_advises(monkeypatch, caplog):
+def test_async_scheduling_makes_loads_async_whatever_the_node_advises(
+    monkeypatch, caplog
+):
     calls = advise(monkeypatch, TransferDefaults(async_load=False, async_store=False))
     with caplog.at_level("INFO", logger="maru_vllm.connector"):
         out = _node_transfer_defaults(node_extra(), async_scheduling=True)
@@ -1263,7 +1318,7 @@ def test_async_scheduling_parks_loads_whatever_the_node_advises(monkeypatch, cap
     assert "overriding the node's advice" in caplog.text
 
 
-def test_async_scheduling_refuses_explicit_inline_loads(monkeypatch):
+def test_async_scheduling_refuses_explicit_sync_loads(monkeypatch):
     advise(monkeypatch, TransferDefaults(False, False))
     for name in ("maru_async_load", "maru_enable_deferred_loading"):
         with pytest.raises(ValueError, match="--no-async-scheduling"):
@@ -1288,7 +1343,7 @@ def test_the_connector_follows_vllm_async_scheduling(monkeypatch, async_load):
             MaruKVConnector(config, KVConnectorRole.SCHEDULER)
         return
     scheduler = MaruKVConnector(config, KVConnectorRole.SCHEDULER)._scheduler
-    assert scheduler._deferred_loading
+    assert scheduler._async_loading
 
 
 def absent_worker(sockdir, **extra):
@@ -1322,7 +1377,7 @@ def test_no_engine_step_waits_for_an_absent_node(fake):
             )
             assert created.call_count == 1
             wait_until(lambda: worker._handler._cpu.credits.unused_bytes >= 2 * PAGE)
-            # A new request: r1 computed over a failed inline load stores nothing
+            # A new request: r1 computed over a failed sync load stores nothing
             save_step(worker, kv, [store_meta("r2", 0)])
             drain(worker)
             assert len(fake.keys()) == 2
@@ -1629,7 +1684,7 @@ def forward_of(dst) -> SimpleNamespace:
     )
 
 
-def external_meta(parked: bool, **kwargs) -> MaruReqMeta:
+def external_meta(is_async: bool, **kwargs) -> MaruReqMeta:
     """vLLM's prefix cache holds block 0; the prompt ends on a chunk, so the
     last block is computed, not loaded, and was not allocated for the load."""
     return MaruReqMeta(
@@ -1640,7 +1695,7 @@ def external_meta(parked: bool, **kwargs) -> MaruReqMeta:
         num_matched_chunks=2,
         load_start_token=BLOCK,
         load_end_token=PROMPT - BLOCK,
-        deferred_load=parked,
+        async_load=is_async,
         **kwargs,
     )
 
@@ -1674,7 +1729,7 @@ def test_partial_load_failures_preserve_prefix(start, end, failure):
         load_start_token=start,
         load_end_token=end,
     )
-    keys = _req_chunk_keys(meta, 8, "")
+    keys = _chunk_keys(meta.token_ids, 8)
     slabs = [
         torch.arange(16, dtype=torch.float32).reshape(2, 1, 8, 1) + i * 100
         for i in range(2)
@@ -1803,7 +1858,7 @@ def test_failed_load_preserves_shared_prefix(tmp_path, other_running, monkeypatc
         load_start_token=4,
         load_end_token=12,
     )
-    worker._fail_deferred_load(meta)
+    worker._handle_unavailable_kv(meta)
     affected, _, _ = engine._update_requests_with_invalid_blocks(
         [decoding, loading] if other_running else [loading],
         worker.take_failed_load_blocks(),
@@ -1815,17 +1870,19 @@ def test_failed_load_preserves_shared_prefix(tmp_path, other_running, monkeypatc
 
 
 @pytest.mark.parametrize("layerwise", [False, True])
-@pytest.mark.parametrize("parked", [False, True])
-def test_a_load_writes_only_the_external_range(fake, node, workers, layerwise, parked):
+@pytest.mark.parametrize("is_async", [False, True])
+def test_a_load_writes_only_the_external_range(
+    fake, node, workers, layerwise, is_async
+):
     extra = {"maru_use_layerwise": True} if layerwise else {}
     writer, reader = workers(**extra), workers(**extra)
     kv = rank_kv(1, 2)
     store(writer, kv)
     dst = sentinel_kv()
     reader.start_load_kv(
-        forward_of(dst), MaruConnectorMetadata(requests=[external_meta(parked)])
+        forward_of(dst), MaruConnectorMetadata(requests=[external_meta(is_async)])
     )
-    if parked:
+    if is_async:
         assert reader.get_finished_loading() == {"r1"}
     assert reader.take_failed_load_blocks() == set()
     assert_only_external_blocks(dst, kv)
@@ -1859,10 +1916,8 @@ def test_an_overlap_activation_writes_only_the_external_range(
         if layerwise
         else infos
     )
-    reader._deferred_layerwise_loads["r1"] = (meta, len(keys), slots, payload)
-    reader._schedule_deferred_layerwise_loads(
-        layers, {"r1"}, make_flash_attn_metadata()
-    )
+    reader._async_layerwise_loads["r1"] = (meta, len(keys), slots, payload)
+    reader._schedule_async_layerwise_loads(layers, {"r1"}, make_flash_attn_metadata())
     assert reader.take_failed_load_blocks() == set()
     assert_only_external_blocks(dst, kv)
     assert reads_held(reader) == 0
@@ -1883,15 +1938,13 @@ def test_a_failed_overlap_activation_reports_its_external_blocks_once(
         for i, (name, layer) in enumerate(zip(LAYER_NAMES, dst, strict=True))
     ]
     infos = reader._batch_retrieve_all(keys)
-    reader._deferred_layerwise_loads["r1"] = (meta, len(keys), slots, infos)
+    reader._async_layerwise_loads["r1"] = (meta, len(keys), slots, infos)
 
     def boom(*args, **kwargs):
         raise RuntimeError("inject failed")
 
     monkeypatch.setattr(reader, "_inject_kv_into_layer", boom)
-    reader._schedule_deferred_layerwise_loads(
-        layers, {"r1"}, make_flash_attn_metadata()
-    )
+    reader._schedule_async_layerwise_loads(layers, {"r1"}, make_flash_attn_metadata())
     # The external blocks only, and no second load-finished report
     assert reader.take_failed_load_blocks() == {1, 2}
     assert reader.get_finished_loading() is None
@@ -1912,17 +1965,17 @@ def test_a_failed_overlap_activation_on_cuda_reports_its_external_blocks_once(
     ]
     meta = external_meta(True, layerwise_load=True)
     slots = worker._build_slot_mapping(meta.block_ids, PROMPT - BLOCK)
-    worker._deferred_layerwise_loads["r1"] = (meta, 2, slots, [lease("a"), lease("b")])
+    worker._async_layerwise_loads["r1"] = (meta, 2, slots, [lease("a"), lease("b")])
 
     def boom(*args, **kwargs):
         raise RuntimeError("copy failed")
 
     monkeypatch.setattr(worker, "_copy_chunkwise_layer_to_device", boom)
     worker._num_layers = NUM_LAYERS
-    worker._schedule_deferred_layerwise_loads(layers, {"r1"}, None)
+    worker._schedule_async_layerwise_loads(layers, {"r1"}, None)
     assert worker.take_failed_load_blocks() == {1, 2}
-    with worker._deferred_lock:
-        assert "r1" not in worker._deferred_done
+    with worker._async_load_lock:
+        assert "r1" not in worker._async_load_done
     assert "r1" in worker._unsound_kv_req_ids
 
 
@@ -1937,7 +1990,7 @@ def test_an_overlap_activation_that_cannot_be_drained_stops_the_worker(monkeypat
     ]
     meta = external_meta(True, layerwise_load=True)
     slots = worker._build_slot_mapping(meta.block_ids, PROMPT - BLOCK)
-    worker._deferred_layerwise_loads["r1"] = (meta, 2, slots, [lease("a"), lease("b")])
+    worker._async_layerwise_loads["r1"] = (meta, 2, slots, [lease("a"), lease("b")])
     worker._load_stream_device = dst[0].device
     worker._load_stream = FailingSyncStream(torch.cuda.Stream(dst[0].device))
 
@@ -1946,7 +1999,7 @@ def test_an_overlap_activation_that_cannot_be_drained_stops_the_worker(monkeypat
 
     monkeypatch.setattr(worker, "_copy_chunkwise_layer_to_device", boom)
     worker._num_layers = NUM_LAYERS
-    worker._schedule_deferred_layerwise_loads(layers, {"r1"}, None)
+    worker._schedule_async_layerwise_loads(layers, {"r1"}, None)
     worker._handler.release_retrieved.assert_not_called()
     assert not worker._failed_load_blocks
     assert stopped(worker, "req r1")
@@ -2017,13 +2070,13 @@ def group_meta(**kwargs) -> MaruReqMeta:
     )
 
 
-@pytest.mark.parametrize("parked", [True, False], ids=["parked", "layerwise"])
-def test_copies_that_cannot_be_asked_about_stop_the_worker(parked):
+@pytest.mark.parametrize("is_async", [True, False], ids=["async", "layerwise"])
+def test_copies_that_cannot_be_asked_about_stop_the_worker(is_async):
     worker = pinning_worker()
     read = lease("a")
-    if parked:
-        worker._deferred_events["r1"] = FailedQuery()
-        worker._deferred_refs["r1"] = [[read]]
+    if is_async:
+        worker._async_load_events["r1"] = FailedQuery()
+        worker._async_load_refs["r1"] = [[read]]
     else:
         worker._active_load_refs = [(FailedQuery(), [[read]])]
     with pytest.raises(_UnconfirmedCopyError):
@@ -2032,7 +2085,7 @@ def test_copies_that_cannot_be_asked_about_stop_the_worker(parked):
     worker._write_behind = True
     worker._queued_store_batches = [("kernel", MaruConnectorMetadata())]
     worker._store_packed_slabs_write_behind = MagicMock()
-    assert stopped(worker, "req r1" if parked else UNCONFIRMED)
+    assert stopped(worker, "req r1" if is_async else UNCONFIRMED)
     # Nor does a stopped worker issue the stores the step queued
     with pytest.raises(_UnconfirmedCopyError):
         worker.get_finished_saving({"r1"})
@@ -2044,13 +2097,13 @@ def test_an_undrained_copy_into_reclaimed_blocks_stops_the_worker():
     only once its copies are known to have ended."""
     worker = pinning_worker()
     worker._layerwise_overlap = True
-    worker._deferred_layerwise_events["r1"] = {"layer": FailedWait()}
-    worker._deferred_events["r1"] = Pending()
-    worker._deferred_refs["r1"] = [[lease("a")]]
+    worker._async_layerwise_events["r1"] = {"layer": FailedWait()}
+    worker._async_load_events["r1"] = Pending()
+    worker._async_load_refs["r1"] = [[lease("a")]]
     with pytest.raises(_UnconfirmedCopyError, match="req r1"):
         worker.handle_preemptions(MaruConnectorMetadata(finished_req_ids={"r1"}))
     worker._handler.release_retrieved.assert_not_called()
-    assert "r1" not in worker._deferred_done
+    assert "r1" not in worker._async_load_done
     assert stopped(worker, "req r1")
 
 
@@ -2078,7 +2131,7 @@ def test_a_group_batch_whose_copies_cannot_be_waited_for_keeps_its_reads(
 
 
 @pytest.mark.parametrize("drained", [True, False])
-def test_a_failed_parked_group_load_is_recomputed_only_once_drained(
+def test_a_failed_async_group_load_is_recomputed_only_once_drained(
     monkeypatch, drained
 ):
     """A load that failed before its copies, or whose copies ended, is a plain
@@ -2086,17 +2139,17 @@ def test_a_failed_parked_group_load_is_recomputed_only_once_drained(
     worker = pinning_worker()
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
-    worker._deferred_stream = Done() if drained else FailedWait()
-    worker._deferred_stream.wait_event = lambda event: None
-    worker._deferred_stream_device = torch.device("cpu")
+    worker._async_load_stream = Done() if drained else FailedWait()
+    worker._async_load_stream.wait_event = lambda event: None
+    worker._async_load_stream_device = torch.device("cpu")
     worker._load_group_leased = MagicMock(side_effect=RuntimeError("copy failed"))
-    worker._group_load_job(group_meta(deferred_load=True), torch.device("cpu"), Done())
+    worker._group_load_job(group_meta(async_load=True), torch.device("cpu"), Done())
     if drained:
         assert worker._failed_recv_req_ids == {"r1"}
-        assert worker._deferred_done == {"r1"}
+        assert worker._async_load_done == {"r1"}
         assert worker._stopped is None
     else:
-        assert not worker._failed_recv_req_ids and not worker._deferred_done
+        assert not worker._failed_recv_req_ids and not worker._async_load_done
         assert stopped(worker, "req r1")
 
 
@@ -2137,13 +2190,13 @@ def test_a_stop_leaves_the_later_group_loads_of_the_step_unread():
     assert stopped(worker, "req r1")
 
 
-def test_an_inline_parked_group_load_is_done_once_its_batches_ended():
+def test_an_async_group_load_run_in_place_is_done_once_its_batches_ended():
     worker = pinning_worker()
     worker._group_caches = [SimpleNamespace(tensors=[torch.zeros(1)])]
     worker._load_group_leased = MagicMock(return_value=(1, 2))
-    meta = group_meta(deferred_load=True)
+    meta = group_meta(async_load=True)
     worker._start_group_loads(MaruConnectorMetadata(requests=[meta]))
-    assert worker._deferred_done == {"r1"}
+    assert worker._async_load_done == {"r1"}
 
 
 def test_a_queued_load_job_reads_nothing_once_the_worker_stopped():
@@ -2151,12 +2204,12 @@ def test_a_queued_load_job_reads_nothing_once_the_worker_stopped():
     worker._stop_if_unconfirmed(cuda_error(), req_id="r0")
     worker._batch_retrieve_all = MagicMock()
     worker._load_group_leased = MagicMock()
-    worker._inflight_deferred_req_ids.add("r1")
-    worker._deferred_load_job(external_meta(True), [], torch.device("cpu"))
-    worker._group_load_job(group_meta(deferred_load=True), torch.device("cpu"), Done())
+    worker._inflight_async_load_req_ids.add("r1")
+    worker._async_load_job(external_meta(True), [], torch.device("cpu"))
+    worker._group_load_job(group_meta(async_load=True), torch.device("cpu"), Done())
     worker._batch_retrieve_all.assert_not_called()
     worker._load_group_leased.assert_not_called()
-    assert not worker._inflight_deferred_req_ids and not worker._deferred_done
+    assert not worker._inflight_async_load_req_ids and not worker._async_load_done
 
 
 def test_a_group_load_stopped_during_retrieve_keeps_its_reads_unplaced(monkeypatch):
@@ -2205,10 +2258,10 @@ def test_a_load_stopped_during_admission_keeps_its_reads_unsubmitted(monkeypatch
     worker._node_mode = worker._leased_mode = False
     worker._load_admission_window = 1
     worker._packed_store_kernel_ctx = lambda attn: None
-    worker._deferred_stream = Done()
-    worker._deferred_stream_device = torch.device("cpu")
+    worker._async_load_stream = Done()
+    worker._async_load_stream_device = torch.device("cpu")
     worker._inject_slab_layers = MagicMock()
-    worker._inflight_deferred_req_ids.add("r1")
+    worker._inflight_async_load_req_ids.add("r1")
     entered, resume = threading.Event(), threading.Event()
 
     class Admission:
@@ -2222,7 +2275,7 @@ def test_a_load_stopped_during_admission_keeps_its_reads_unsubmitted(monkeypatch
             assert resume.wait(5)
             self.ended = True
 
-    worker._deferred_events["other"] = Admission()
+    worker._async_load_events["other"] = Admission()
     monkeypatch.setattr(torch.cuda, "set_device", lambda device: None)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: contextlib.nullcontext())
     event = MagicMock()
@@ -2238,7 +2291,7 @@ def test_a_load_stopped_during_admission_keeps_its_reads_unsubmitted(monkeypatch
     monkeypatch.setattr(worker, "_batch_retrieve_all", retrieve)
     with ThreadPoolExecutor(max_workers=1) as executor:
         load = executor.submit(
-            worker._deferred_load_job,
+            worker._async_load_job,
             external_meta(True),
             [("layer", torch.zeros(1), 0)],
             torch.device("cpu"),
@@ -2255,13 +2308,13 @@ def test_a_load_stopped_during_admission_keeps_its_reads_unsubmitted(monkeypatch
     assert holds(worker, reads[0])
     worker._inject_slab_layers.assert_not_called()
     event.assert_not_called()
-    assert "r1" not in worker._deferred_events and "r1" not in worker._deferred_refs
-    assert not worker._inflight_deferred_req_ids and not worker._deferred_done
+    assert "r1" not in worker._async_load_events and "r1" not in worker._async_load_refs
+    assert not worker._inflight_async_load_req_ids and not worker._async_load_done
     assert not worker._failed_load_blocks and not worker._failed_recv_req_ids
 
 
 # =============================================================================
-# A parked load does not hold the loader thread for its copies
+# An async load does not hold the loader thread for its copies
 # =============================================================================
 
 
@@ -2303,7 +2356,7 @@ class LoaderStream:
             event.synchronize()
 
 
-def parked_loader(
+def async_loader(
     monkeypatch, slots: int | None = None, window: int = 0, pipeline: int | None = 1
 ):
     """A maru_node worker with fake copies; ``slots`` bounds its held reads,
@@ -2349,36 +2402,37 @@ def parked_loader(
     return worker, stream, log, reads
 
 
-def parked_meta(req_id: str) -> MaruReqMeta:
-    """A parked load of two whole chunks."""
+def async_meta(req_id: str, chunks: int = 2) -> MaruReqMeta:
+    """An async load of whole chunks."""
+    tokens = chunks * CHUNK
     return MaruReqMeta(
         req_id=req_id,
-        token_ids=list(range(PROMPT)),
-        block_ids=list(range(NUM_BLOCKS)),
+        token_ids=list(range(tokens)),
+        block_ids=list(range(tokens // BLOCK)),
         is_store=False,
-        num_matched_chunks=2,
-        load_end_token=PROMPT,
-        deferred_load=True,
+        num_matched_chunks=chunks,
+        load_end_token=tokens,
+        async_load=True,
     )
 
 
-def park(worker, req_id: str) -> MaruReqMeta:
-    """Run the parked load of ``req_id`` as the loader thread does."""
-    meta = parked_meta(req_id)
-    worker._deferred_load_job(meta, [("layer", torch.zeros(1), 0)], torch.device("cpu"))
+def run_async_load(worker, req_id: str) -> MaruReqMeta:
+    """Run the async load of ``req_id`` as the loader thread does."""
+    meta = async_meta(req_id)
+    worker._async_load_job(meta, [("layer", torch.zeros(1), 0)], torch.device("cpu"))
     return meta
 
 
-def test_the_next_parked_load_starts_while_the_copies_of_the_last_run(monkeypatch):
-    worker, stream, log, reads = parked_loader(monkeypatch)
-    park(worker, "r1")
-    park(worker, "r2")
+def test_the_next_async_load_starts_while_the_copies_of_the_last_run(monkeypatch):
+    worker, stream, log, reads = async_loader(monkeypatch)
+    run_async_load(worker, "r1")
+    run_async_load(worker, "r2")
     # Nothing waited for r1's copies before r2 was read and copied
     assert log == [
         *("read 0", "copy r1", "read 1", "copy r1"),
         *("read 2", "copy r2", "read 3", "copy r2"),
     ]
-    assert not worker._deferred_done
+    assert not worker._async_load_done
     worker._handler.release_retrieved.assert_not_called()
     for event in stream.events:
         event.ended = True
@@ -2386,10 +2440,10 @@ def test_the_next_parked_load_starts_while_the_copies_of_the_last_run(monkeypatc
     assert released(worker) == reads
 
 
-def test_a_parked_load_waits_for_no_more_slots_than_one_batch(monkeypatch):
+def test_an_async_load_waits_for_no_more_slots_than_one_batch(monkeypatch):
     """It reads _LOAD_PIPELINE_CHUNKS (1 here) at a time: no capacity check
     waits for room for the whole request."""
-    worker, _, _, _ = parked_loader(monkeypatch, slots=4)
+    worker, _, _, _ = async_loader(monkeypatch, slots=4)
     capacity = worker._handler.retrieve_capacity.side_effect
     asked: list[int | None] = []
 
@@ -2398,14 +2452,14 @@ def test_a_parked_load_waits_for_no_more_slots_than_one_batch(monkeypatch):
         return capacity(wanted)
 
     worker._handler.retrieve_capacity.side_effect = recorded
-    park(worker, "r1")
+    run_async_load(worker, "r1")
     assert asked and all(wanted == 1 for wanted in asked)
 
 
-def test_a_parked_load_gives_back_each_batch_once_its_copies_end(monkeypatch):
+def test_an_async_load_gives_back_each_batch_once_its_copies_end(monkeypatch):
     """And is reported, its chunks loaded, once its last batch's copies did."""
-    worker, stream, log, reads = parked_loader(monkeypatch)
-    meta = park(worker, "r1")
+    worker, stream, log, reads = async_loader(monkeypatch)
+    meta = run_async_load(worker, "r1")
     first, last = stream.events
     first.ended = True
     assert worker.get_finished_loading() is None
@@ -2415,15 +2469,15 @@ def test_a_parked_load_gives_back_each_batch_once_its_copies_end(monkeypatch):
     assert worker.get_finished_loading() == {"r1"}
     assert released(worker) == reads
     assert worker._loaded_request_keys["r1"][1] == set(worker._slice_chunk_keys(meta))
-    assert not worker._parked_loads
+    assert not worker._copying_async_loads
 
 
-def test_a_load_short_of_slots_waits_for_the_oldest_parked_batch(monkeypatch):
+def test_a_load_short_of_slots_waits_for_the_oldest_async_batch(monkeypatch):
     """Two slots: each batch of r2 is read once a batch of r1 gave its slot
     back, and r1 is reported once its last one did."""
-    worker, stream, log, reads = parked_loader(monkeypatch, slots=2)
-    park(worker, "r1")
-    park(worker, "r2")
+    worker, stream, log, reads = async_loader(monkeypatch, slots=2)
+    run_async_load(worker, "r1")
+    run_async_load(worker, "r2")
     assert log[4:] == [
         *("wait e0", "release [0]", "read 2", "copy r2"),
         *("wait e1", "release [1]", "read 3", "copy r2"),
@@ -2433,13 +2487,13 @@ def test_a_load_short_of_slots_waits_for_the_oldest_parked_batch(monkeypatch):
 
 
 @pytest.mark.parametrize("asked", ["query", "wait"])
-def test_a_parked_batch_whose_copies_cannot_be_confirmed_stops_the_worker(
+def test_an_async_batch_whose_copies_cannot_be_confirmed_stops_the_worker(
     monkeypatch, asked
 ):
     """Asked about by vLLM's poll, or waited for by the next load short of
     slots: r1's batches keep their reads and r1 is not reported."""
-    worker, stream, log, reads = parked_loader(monkeypatch, slots=2)
-    park(worker, "r1")
+    worker, stream, log, reads = async_loader(monkeypatch, slots=2)
+    run_async_load(worker, "r1")
     first, _ = stream.events
     if asked == "query":
         first.error = cuda_error()
@@ -2447,43 +2501,43 @@ def test_a_parked_batch_whose_copies_cannot_be_confirmed_stops_the_worker(
             worker.get_finished_loading()
     else:
         first.wait_error = cuda_error()
-        park(worker, "r2")
+        run_async_load(worker, "r2")
         assert "wait e0" in log and "read 2" not in log
     worker._handler.release_retrieved.assert_not_called()
     assert holds(worker, reads[0])
-    # The parked load keeps both batches, popped by none
-    assert [batch for _, batch, _ in worker._parked_loads["r1"][1]] == [
+    # The async load keeps both batches, popped by none
+    assert [batch for _, batch, _ in worker._copying_async_loads["r1"][1]] == [
         reads[:1],
         reads[1:],
     ]
-    assert not worker._deferred_done and not worker._failed_load_blocks
+    assert not worker._async_load_done and not worker._failed_load_blocks
     assert stopped(worker, "req r1")
 
 
-def test_a_parked_batch_whose_wait_fails_otherwise_is_recomputed_from_it(
+def test_an_async_batch_whose_wait_fails_otherwise_is_recomputed_from_it(
     monkeypatch,
 ):
     """Not a CUDA error: as a leased batch's failed wait, the load is
     recomputed from that batch and its batches keep their slots."""
-    worker, stream, log, reads = parked_loader(monkeypatch, slots=2)
-    park(worker, "r1")
+    worker, stream, log, reads = async_loader(monkeypatch, slots=2)
+    run_async_load(worker, "r1")
     first, _ = stream.events
     first.wait_error = RuntimeError("wait failed")
-    park(worker, "r2")
-    assert worker._stopped is None and "r1" not in worker._parked_loads
+    run_async_load(worker, "r2")
+    assert worker._stopped is None and "r1" not in worker._copying_async_loads
     assert "r1" not in [r for r in log if r.startswith("release")]
     worker._handler.release_retrieved.assert_not_called()
-    assert worker._deferred_done >= {"r1"}
+    assert worker._async_load_done >= {"r1"}
     assert worker.take_failed_load_blocks() == set(range(NUM_BLOCKS))
 
 
-def test_a_request_aborted_while_parked_keeps_its_reads_until_its_copies_end(
+def test_a_request_aborted_while_waiting_for_kv_keeps_its_reads_until_its_copies_end(
     monkeypatch,
 ):
     """vLLM frees its blocks once its load is reported, after the copies
     writing them ended."""
-    worker, stream, log, reads = parked_loader(monkeypatch)
-    park(worker, "r1")
+    worker, stream, log, reads = async_loader(monkeypatch)
+    run_async_load(worker, "r1")
     worker.handle_preemptions(MaruConnectorMetadata(finished_req_ids={"r1"}))
     assert worker.get_finished_loading() is None
     worker._handler.release_retrieved.assert_not_called()
@@ -2495,11 +2549,11 @@ def test_a_request_aborted_while_parked_keeps_its_reads_until_its_copies_end(
 
 
 @pytest.mark.parametrize("drained", [True, False])
-def test_shutdown_gives_back_parked_reads_only_once_their_copies_drained(
+def test_shutdown_gives_back_async_reads_only_once_their_copies_drained(
     monkeypatch, drained
 ):
-    worker, stream, log, reads = parked_loader(monkeypatch)
-    park(worker, "r1")
+    worker, stream, log, reads = async_loader(monkeypatch)
+    run_async_load(worker, "r1")
     handler = worker._handler
     if not drained:
         stream.events[-1].wait_error = cuda_error()
@@ -2510,18 +2564,18 @@ def test_shutdown_gives_back_parked_reads_only_once_their_copies_drained(
     else:
         handler.release_retrieved.assert_not_called()
         handler.close.assert_not_called()
-        parked = worker._parked_loads["r1"][1]
-        assert [batch for _, batch, _ in parked] == [reads[:1], reads[1:]]
+        batches = worker._copying_async_loads["r1"][1]
+        assert [batch for _, batch, _ in batches] == [reads[:1], reads[1:]]
         assert is_kept(worker)
 
 
 @pytest.mark.parametrize("window", [0, 1, 2])
-def test_an_admission_window_bounds_the_parked_loads_in_flight(monkeypatch, window):
-    """A load starts once fewer than ``window`` parked loads are copying, the
+def test_an_admission_window_bounds_the_async_loads_in_flight(monkeypatch, window):
+    """A load starts once fewer than ``window`` async loads are copying, the
     oldest one's batches waited for first; 0 never waits."""
-    worker, stream, log, reads = parked_loader(monkeypatch, window=window)
+    worker, stream, log, reads = async_loader(monkeypatch, window=window)
     for req_id in ("r1", "r2", "r3"):
-        park(worker, req_id)
+        run_async_load(worker, req_id)
     r1, r2, r3 = (
         [f"read {i}", f"copy {r}", f"read {i + 1}", f"copy {r}"]
         for i, r in ((0, "r1"), (2, "r2"), (4, "r3"))
@@ -2534,14 +2588,14 @@ def test_an_admission_window_bounds_the_parked_loads_in_flight(monkeypatch, wind
         2: [*r1, *r2, *drain_r1, *r3],
     }
     assert log == expected[window]
-    assert worker._deferred_done == [set(), {"r1", "r2"}, {"r1"}][window]
+    assert worker._async_load_done == [set(), {"r1", "r2"}, {"r1"}][window]
 
 
 def test_the_loader_and_vllms_poll_give_back_each_batch_once(monkeypatch):
     """vLLM's poll gives back r1's batches while the loader waits for the
     oldest one: no batch goes back twice, and r1 is reported once."""
-    worker, stream, log, reads = parked_loader(monkeypatch, slots=2)
-    park(worker, "r1")
+    worker, stream, log, reads = async_loader(monkeypatch, slots=2)
+    run_async_load(worker, "r1")
     first, last = stream.events
     waiting, resume = threading.Event(), threading.Event()
     wait = first.synchronize
@@ -2552,7 +2606,7 @@ def test_the_loader_and_vllms_poll_give_back_each_batch_once(monkeypatch):
         wait()
 
     first.synchronize = held_wait
-    loader = threading.Thread(target=park, args=(worker, "r2"))
+    loader = threading.Thread(target=run_async_load, args=(worker, "r2"))
     loader.start()
     try:
         assert waiting.wait(5)
@@ -2578,6 +2632,8 @@ def kept_reads(worker) -> list[CpuReadLease]:
     def walk(item) -> None:
         if isinstance(item, CpuReadLease):
             found.append(item)
+        elif isinstance(item, connector_module._LeasedLoad):
+            walk(item.pending)
         elif isinstance(item, list | tuple | deque):
             for each in item:
                 walk(each)
@@ -2586,45 +2642,45 @@ def kept_reads(worker) -> list[CpuReadLease]:
                 walk(each)
 
     walk(kept_by(worker))
-    walk(worker._parked_loads)
+    walk(worker._copying_async_loads)
     walk([fetch.load.pending for fetch in worker._node_reads])
     return found
 
 
-@pytest.mark.parametrize("r2", ["loading", "parked"])
-def test_a_failed_parked_batch_keeps_the_reads_of_the_loads_behind_it(monkeypatch, r2):
+@pytest.mark.parametrize("r2", ["loading", "async"])
+def test_a_failed_async_batch_keeps_the_reads_of_the_loads_behind_it(monkeypatch, r2):
     """r2's batches are queued behind r1's on the stream: once r1's copies
     cannot be confirmed ended, neither can r2's."""
-    worker, stream, log, reads = parked_loader(
+    worker, stream, log, reads = async_loader(
         monkeypatch, slots=3 if r2 == "loading" else None
     )
-    park(worker, "r1")
+    run_async_load(worker, "r1")
     first, _ = stream.events
     if r2 == "loading":
         # r2 copies a batch on the free slot, then waits for r1's oldest
         first.wait_error = cuda_error()
-        park(worker, "r2")
+        run_async_load(worker, "r2")
         assert log[4:] == ["read 2", "copy r2", "wait e0"]
     else:
-        park(worker, "r2")
+        run_async_load(worker, "r2")
         first.error = cuda_error()
         with pytest.raises(_UnconfirmedCopyError, match="req r1"):
             worker.get_finished_loading()
     worker._handler.release_retrieved.assert_not_called()
     assert {id(r) for r in kept_reads(worker)} == {id(r) for r in reads}
-    assert not worker._deferred_done
+    assert not worker._async_load_done
     assert stopped(worker, "req r1")
 
 
 # =============================================================================
-# A parked group load does not hold the loader thread for its copies
+# An async group load does not hold the loader thread for its copies
 # =============================================================================
 
 
 def group_loader(monkeypatch, slots: int | None = None, pipeline: int | None = 1):
-    """``parked_loader``'s worker on a model with several groups: a load
+    """``async_loader``'s worker on a model with several groups: a load
     reads two objects, in one batch unless ``slots`` are short."""
-    worker, stream, log, reads = parked_loader(
+    worker, stream, log, reads = async_loader(
         monkeypatch, slots=slots, pipeline=pipeline
     )
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
@@ -2645,20 +2701,24 @@ def group_loader(monkeypatch, slots: int | None = None, pipeline: int | None = 1
     return worker, stream, log, reads
 
 
-def park_group(worker, req_id: str) -> None:
-    """Run the parked group load of ``req_id`` as the loader thread does."""
-    meta = dataclasses.replace(group_meta(deferred_load=True), req_id=req_id)
+def run_async_group_load(worker, req_id: str) -> None:
+    """Run the async group load of ``req_id`` as the loader thread does."""
+    meta = dataclasses.replace(group_meta(async_load=True), req_id=req_id)
     worker._group_load_job(meta, torch.device("cpu"), Done())
 
 
-def test_a_parked_group_load_is_reported_once_its_copies_end(monkeypatch):
+def test_an_async_group_load_is_reported_once_its_copies_end(monkeypatch):
     """The loader goes on to the next load; a load's reads go back, and it is
     reported, once its own copies ended."""
     worker, stream, log, reads = group_loader(monkeypatch)
-    park_group(worker, "r1")
-    park_group(worker, "r2")
+    for meta in submit(worker, "r1", "r2"):
+        meta.group_block_ids = [meta.block_ids, meta.block_ids.copy()]
+        worker._run_load_job(
+            meta, worker._group_load_job, meta, torch.device("cpu"), Done()
+        )
     assert log == ["read 0", "copy r1", "read 2", "copy r2"]
-    assert set(worker._parked_loads) == {"r1", "r2"}
+    worker._handler.start_retrieve.assert_not_called()
+    assert set(worker._copying_async_loads) == {"r1", "r2"}
     assert worker.get_finished_loading() is None
     worker._handler.release_retrieved.assert_not_called()
     first, last = stream.events
@@ -2668,36 +2728,36 @@ def test_a_parked_group_load_is_reported_once_its_copies_end(monkeypatch):
     last.ended = True
     assert worker.get_finished_loading() == {"r2"}
     assert released(worker) == reads
-    assert not worker._parked_loads
+    assert not worker._copying_async_loads
     assert not worker._failed_recv_req_ids and not worker._failed_load_blocks
 
 
-def test_only_the_last_group_batch_parks(monkeypatch):
+def test_only_the_last_group_batch_is_left_copying(monkeypatch):
     """One slot: a load's first batch waits for its copies and gives its read
-    back before the next is read, and the next load waits for the parked one
+    back before the next is read, and the next load waits for the copying one
     first."""
     worker, stream, log, reads = group_loader(monkeypatch, slots=1)
-    park_group(worker, "r1")
+    run_async_group_load(worker, "r1")
     assert log == ["read 0", "copy r1", "release [0]", "read 1", "copy r1"]
-    park_group(worker, "r2")
+    run_async_group_load(worker, "r2")
     assert log[5:] == [
         *("wait e0", "release [1]"),
         # The first batch's wait covers the whole stream
         *("read 2", "copy r2", "wait e0", "release [2]", "read 3", "copy r2"),
     ]
-    assert worker._deferred_done == {"r1"}
-    assert set(worker._parked_loads) == {"r2"}
-    assert worker._parked_loads["r2"][3] == 2  # batches
+    assert worker._async_load_done == {"r1"}
+    assert set(worker._copying_async_loads) == {"r2"}
+    assert worker._copying_async_loads["r2"][3] == 2  # batches
 
 
 @pytest.mark.parametrize("asked", ["query", "wait"])
-def test_a_parked_group_load_whose_copies_cannot_be_confirmed_stops_the_worker(
+def test_an_async_group_load_whose_copies_cannot_be_confirmed_stops_the_worker(
     monkeypatch, asked
 ):
     """Asked about by vLLM's poll, or waited for by the next load short of
     slots: r1 keeps its reads and is not reported, and r2 reads nothing."""
     worker, stream, log, reads = group_loader(monkeypatch, slots=2)
-    park_group(worker, "r1")
+    run_async_group_load(worker, "r1")
     (event,) = stream.events
     if asked == "query":
         event.error = cuda_error()
@@ -2705,22 +2765,22 @@ def test_a_parked_group_load_whose_copies_cannot_be_confirmed_stops_the_worker(
             worker.get_finished_loading()
     else:
         event.wait_error = cuda_error()
-        park_group(worker, "r2")
+        run_async_group_load(worker, "r2")
         assert log[-1] == "wait e0" and "read 2" not in log
     worker._handler.release_retrieved.assert_not_called()
     assert {id(r) for r in kept_reads(worker)} == {id(r) for r in reads}
-    assert set(worker._parked_loads) == {"r1"} and not worker._deferred_done
+    assert set(worker._copying_async_loads) == {"r1"} and not worker._async_load_done
     assert not worker._failed_recv_req_ids and not worker._failed_load_blocks
     assert stopped(worker, "req r1")
 
 
-def test_a_group_load_aborted_while_parked_keeps_its_reads_until_its_copies_end(
+def test_a_group_load_aborted_while_waiting_for_kv_keeps_its_reads_until_its_copies_end(
     monkeypatch,
 ):
     """vLLM frees its blocks once its load is reported, after the copies
     writing them ended."""
     worker, stream, log, reads = group_loader(monkeypatch)
-    park_group(worker, "r1")
+    run_async_group_load(worker, "r1")
     worker.handle_preemptions(MaruConnectorMetadata(finished_req_ids={"r1"}))
     assert worker.get_finished_loading() is None
     worker._handler.release_retrieved.assert_not_called()
@@ -2730,9 +2790,9 @@ def test_a_group_load_aborted_while_parked_keeps_its_reads_until_its_copies_end(
 
 
 @pytest.mark.parametrize("drained", [True, False])
-def test_shutdown_gives_back_parked_group_reads_only_once_drained(monkeypatch, drained):
+def test_shutdown_gives_back_async_group_reads_only_once_drained(monkeypatch, drained):
     worker, stream, log, reads = group_loader(monkeypatch)
-    park_group(worker, "r1")
+    run_async_group_load(worker, "r1")
     handler = worker._handler
     if not drained:
         stream.events[0].wait_error = cuda_error()
@@ -2743,22 +2803,22 @@ def test_shutdown_gives_back_parked_group_reads_only_once_drained(monkeypatch, d
     else:
         handler.release_retrieved.assert_not_called()
         handler.close.assert_not_called()
-        parked = worker._parked_loads["r1"][1]
-        assert [batch[0] for _, batch, _ in parked] == [reads]
+        batches = worker._copying_async_loads["r1"][1]
+        assert [batch[0] for _, batch, _ in batches] == [reads]
         assert is_kept(worker)
 
 
 def test_a_group_miss_fails_only_its_own_request(monkeypatch):
     """r2's object is gone: r2 is recomputed, reported by its id as vLLM 0.32
-    wants of a parked load with several groups, and r1 still loads."""
+    wants of an async load with several groups, and r1 still loads."""
     worker, stream, log, reads = group_loader(monkeypatch)
-    park_group(worker, "r1")
+    run_async_group_load(worker, "r1")
     retrieve = worker._handler.batch_retrieve.side_effect
     worker._handler.batch_retrieve.side_effect = lambda keys, **route: [
         *retrieve(keys[:1]),
         None,
     ]
-    park_group(worker, "r2")
+    run_async_group_load(worker, "r2")
     assert "copy r2" not in log
     assert worker.get_finished_loading() == {"r1", "r2"}
     assert worker.take_failed_recv_req_ids({"r1", "r2"}) == {"r2"}
@@ -2768,7 +2828,7 @@ def test_a_group_miss_fails_only_its_own_request(monkeypatch):
 
 
 # =============================================================================
-# A parked load's FETCH stays in flight while the next load starts
+# An async load's FETCH stays in flight while the next load starts
 # =============================================================================
 
 
@@ -2792,40 +2852,76 @@ class Fetch:
             raise self.error
         return self.reads
 
+    def cancel(self) -> None:
+        self.log.append(f"cancel {self.name}")
 
-def fetching_loader(monkeypatch, depth: int = 2, **kwargs):
-    """parked_loader whose requests read their two chunks in one batch from
-    a node that answers a FETCH once it is waited for; ``depth`` is its
-    ``maru_load_read_depth``.
 
-    Returns:
-        The worker, its loader stream, the log, every read in order, and
-        every FETCH in order.
-    """
-    worker, stream, log, reads = parked_loader(monkeypatch, **kwargs)
-    monkeypatch.setattr(connector_module, "_LOAD_PIPELINE_CHUNKS", 2)
+@pytest.fixture(params=["node", "pool"])
+def fetch_factory(request):
+    if request.param == "node":
+        yield Fetch
+        return
+
+    gates = []
+    with ThreadPoolExecutor(max_workers=4) as pool:
+
+        class PoolFetch(Fetch):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.gate = threading.Event()
+                gates.append(self.gate)
+                self.future = pool.submit(self.receive)
+
+            def receive(self):
+                self.gate.wait()
+                if self.error is not None:
+                    raise self.error
+                return self.reads
+
+            def done(self):
+                return self.future.done()
+
+            def result(self):
+                self.log.append(f"wait {self.name}")
+                self.gate.set()
+                return self.future.result(5)
+
+            def cancel(self):
+                super().cancel()
+                self.future.cancel()
+                self.gate.set()
+
+        try:
+            yield PoolFetch
+        finally:
+            for gate in gates:
+                gate.set()
+
+
+def fetching_loader(monkeypatch, depth: int = 2, factory=Fetch, **kwargs):
+    """A loader posting two chunks per READ to a controlled handler."""
+    worker, stream, log, reads = async_loader(monkeypatch, pipeline=2, **kwargs)
     worker._load_read_depth = depth
     fetches: list[Fetch] = []
 
     def start(keys, **route):
         log.append(f"read {len(reads)}")
         reads.extend(lease(key) for key in keys)
-        fetches.append(Fetch(log, f"f{len(fetches)}", reads[-len(keys) :]))
+        fetches.append(factory(log, f"f{len(fetches)}", reads[-len(keys) :]))
         return fetches[-1]
 
     worker._handler.start_retrieve.side_effect = start
     return worker, stream, log, reads, fetches
 
 
-def submit(worker, *req_ids: str) -> list[MaruReqMeta]:
-    """Queue the parked loads of ``req_ids`` as _try_submit_deferred_load
-    does; run() runs them."""
-    metas = [parked_meta(req_id) for req_id in req_ids]
+def submit(worker, *req_ids: str, chunks: int = 2) -> list[MaruReqMeta]:
+    """Queue async loads for run() as _try_submit_async_load does."""
+    metas = [async_meta(req_id, chunks) for req_id in req_ids]
     with worker._loader_jobs_lock:
         worker._loader_jobs += len(metas)
-    with worker._deferred_lock:
+    with worker._async_load_lock:
         for meta in metas:
-            worker._inflight_deferred_req_ids.add(meta.req_id)
+            worker._inflight_async_load_req_ids.add(meta.req_id)
             worker._loaded_request_keys[meta.req_id] = (meta, set())
     return metas
 
@@ -2835,7 +2931,7 @@ def run(worker, *metas: MaruReqMeta) -> None:
     for meta in metas:
         worker._run_load_job(
             meta,
-            worker._deferred_load_job,
+            worker._async_load_job,
             meta,
             [("layer", torch.zeros(1), 0)],
             torch.device("cpu"),
@@ -2864,10 +2960,10 @@ def test_the_next_load_sends_its_fetch_before_the_last_is_answered(monkeypatch):
     r1, r2 = submit(worker, "r1", "r2")
     run(worker, r1)
     assert log == ["read 0"] and in_flight(worker) == ["r1"]
-    assert "r1" in worker._inflight_deferred_req_ids
+    assert "r1" in worker._inflight_async_load_req_ids
     run(worker, r2)
     assert log == ["read 0", "read 2", "wait f0", "copy r1", "wait f1", "copy r2"]
-    assert not worker._node_reads and not worker._inflight_deferred_req_ids
+    assert not worker._node_reads and not worker._inflight_async_load_req_ids
     for event in stream.events:
         event.ended = True
     assert worker.get_finished_loading() == {"r1", "r2"}
@@ -2890,6 +2986,335 @@ def test_at_most_depth_loads_have_a_fetch_in_flight(monkeypatch, depth):
     assert log == expected[depth]
 
 
+def test_read_window_posts_the_next_batch_before_copying(monkeypatch, fetch_factory):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, factory=fetch_factory)
+    run(worker, *submit(worker, "r1", chunks=6))
+    assert log == [
+        "read 0",
+        "read 2",
+        "wait f0",
+        "copy r1",
+        "read 4",
+        "wait f1",
+        "copy r1",
+        "wait f2",
+        "copy r1",
+    ]
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3, 4])
+def test_read_window_bounds_batches_across_loads(monkeypatch, depth):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, depth=depth)
+    first, second = submit(worker, "r1", "r2", chunks=10)
+    run(worker, first)
+    assert in_flight(worker) == (["r1"] if depth > 1 else [])
+    assert log.count("copy r1") == (4 if depth > 1 else 5)
+    assert log[:depth] == [f"read {2 * i}" for i in range(depth)]
+    run(worker, second)
+    outstanding = peak = 0
+    for action in log:
+        if action.startswith("read "):
+            outstanding += 1
+            peak = max(peak, outstanding)
+        elif action.startswith("wait f"):
+            outstanding -= 1
+    assert outstanding == 0 and peak == depth
+    assert [entry for entry in log if entry.startswith("wait f")] == [
+        f"wait f{i}" for i in range(10)
+    ]
+    assert (log.index("read 10") < log.index("wait f4")) == (depth > 1)
+
+
+@pytest.mark.parametrize("failure", ["miss", "result", "copy"])
+def test_read_window_cancels_after_the_first_failed_batch(
+    monkeypatch, fetch_factory, failure
+):
+    worker, stream, log, _, fetches = fetching_loader(
+        monkeypatch, depth=3, factory=fetch_factory
+    )
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if fetch.name == "f1":
+            if failure == "miss":
+                fetch.reads[-1] = None
+            if failure == "result":
+                fetch.error = StorageUnavailableError("read failed")
+        return fetch
+
+    def copy(layers, entries, attn, **kwargs):
+        part = entries[0][0]
+        log.append(f"copy {part.load_start_token}")
+        if failure == "copy" and part.load_start_token == 2 * CHUNK:
+            return {part.req_id}
+        return set()
+
+    worker._load_packed = copy
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=10)
+    run(worker, meta)
+    assert len(fetches) == 4
+    assert [x for x in log if x.startswith("cancel ")] == ["cancel f2", "cancel f3"]
+    assert [x for x in log if x.startswith("copy ")] == (
+        ["copy 0", f"copy {2 * CHUNK}"] if failure == "copy" else ["copy 0"]
+    )
+    assert stream.events[0].ended
+    assert log.index("wait e0") < log.index("release [0, 1]")
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[2 * CHUNK // BLOCK :])
+    assert worker.get_finished_loading() == {"r1"}
+
+
+def test_read_window_keeps_fetch_whose_cancel_raises(monkeypatch):
+    worker, _, log, _, fetches = fetching_loader(monkeypatch, depth=3)
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if fetch.name == "f1":
+            fetch.reads[-1] = None
+        if fetch.name == "f2":
+            fetch.cancel = Mock(side_effect=RuntimeError("cancel failed"))
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=10)
+    run(worker, meta)
+    fetches[2].cancel.assert_called_once_with()
+    assert holds(worker, fetches[2])
+    assert "cancel f3" in log
+    assert log.count("copy r1") == 1
+    assert all(r not in released(worker) for r in fetches[2].reads)
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[2 * CHUNK // BLOCK :])
+    assert worker.get_finished_loading() == {"r1"}
+
+
+def test_stop_during_cancel_keeps_the_remaining_read_window(monkeypatch):
+    worker, _, log, _, fetches = fetching_loader(monkeypatch, depth=3)
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if fetch.name == "f0":
+            fetch.reads[-1] = None
+        if fetch.name == "f1":
+            fetch.cancel = Mock(
+                side_effect=lambda: worker._stop_if_unconfirmed(cuda_error())
+            )
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    run(worker, *submit(worker, "r1", chunks=6))
+    fetches[1].cancel.assert_called_once_with()
+    load = next(
+        obj for obj in kept_by(worker) if isinstance(obj, connector_module._LeasedLoad)
+    )
+    assert [started for _, started in load.window] == fetches[1:]
+    assert "cancel f2" not in log and "wait f2" not in log
+    assert not worker._async_load_done and not worker._failed_load_blocks
+
+
+@pytest.mark.parametrize("first_misses", [False, True])
+def test_read_window_settles_earlier_batches_on_post_error(monkeypatch, first_misses):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, depth=3)
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        if "read 2" in log:
+            log.append("post failed")
+            raise StorageUnavailableError("post failed")
+        fetch = start(keys)
+        if first_misses:
+            if fetch.name == "f0":
+                fetch.reads[-1] = None
+            else:
+                fetch.answered = True
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=8)
+    run(worker, meta)
+    assert log.index("post failed") < log.index("wait f0")
+    assert log.count("copy r1") == (0 if first_misses else 2)
+    assert ("cancel f1" in log) == first_misses
+    first_block = 0 if first_misses else 4 * CHUNK // BLOCK
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[first_block:])
+
+
+@pytest.mark.parametrize("last_batch", [False, True])
+def test_read_window_fails_the_batch_whose_ready_check_raises(monkeypatch, last_batch):
+    worker, _, log, _, fetches = fetching_loader(monkeypatch, depth=3)
+    chunks = 6 if last_batch else 8
+    first, next_load = submit(worker, "r1", "r2", chunks=chunks)
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if not last_batch and fetch.name == "f1":
+            fetch.done = Mock(side_effect=StorageUnavailableError("poll failed"))
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    run(worker, first)
+    if last_batch:
+        fetches[2].done = Mock(side_effect=StorageUnavailableError("poll failed"))
+    run(worker, next_load)
+    failed_batch = 2 if last_batch else 1
+    assert f"cancel f{failed_batch}" in log
+    assert log.count("copy r1") == failed_batch
+    assert log.count("copy r2") == chunks // 2
+    assert worker.take_failed_load_blocks() == set(
+        first.block_ids[failed_batch * 2 * CHUNK // BLOCK :]
+    )
+    assert not worker._inflight_async_load_req_ids and not worker._node_reads
+
+
+def test_read_window_takes_oldest_read_and_copy_for_slots(monkeypatch):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, depth=4, slots=4)
+    run(worker, *submit(worker, "r1", chunks=6))
+    assert log == [
+        "read 0",
+        "read 2",
+        "wait f0",
+        "copy r1",
+        "wait e0",
+        "release [0, 1]",
+        "read 4",
+        "wait f1",
+        "copy r1",
+        "wait f2",
+        "copy r1",
+    ]
+    assert not worker.take_failed_load_blocks()
+
+
+def test_read_window_keeps_every_pending_on_cuda_stop(monkeypatch, fetch_factory):
+    worker, _, log, _, fetches = fetching_loader(
+        monkeypatch, depth=3, factory=fetch_factory
+    )
+    worker._load_packed = MagicMock(side_effect=cuda_error())
+    (meta,) = submit(worker, "r1", chunks=8)
+    run(worker, meta)
+    assert log == ["read 0", "read 2", "read 4", "wait f0"]
+    assert stopped(worker, "req r1")
+    assert not worker._async_load_done and not worker._failed_load_blocks
+    worker._handler.release_retrieved.assert_not_called()
+
+    load = next(
+        obj for obj in kept_by(worker) if isinstance(obj, connector_module._LeasedLoad)
+    )
+    assert load.req_meta is meta
+    assert [pending for _, pending in load.window] == fetches[1:]
+
+
+def test_abort_in_read_window_waits_for_copies(monkeypatch):
+    worker, stream, log, reads, _ = fetching_loader(monkeypatch)
+    first, last = submit(worker, "r1", "r2", chunks=6)
+    start = worker._handler.start_retrieve.side_effect
+    posted, resume = threading.Event(), threading.Event()
+
+    def retrieve(keys):
+        fetch = start(keys)
+        if fetch.name == "f1":
+            posted.set()
+            assert resume.wait(5)
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(run, worker, first)
+        try:
+            assert posted.wait(5)
+            assert log == ["read 0", "read 2"]
+            worker.handle_preemptions(MaruConnectorMetadata(finished_req_ids={"r1"}))
+            assert "r1" in worker._inflight_async_load_req_ids
+            assert worker.get_finished_loading() is None
+        finally:
+            resume.set()
+        job.result(5)
+    assert "r1" in worker._inflight_async_load_req_ids and in_flight(worker) == ["r1"]
+    run(worker, last)
+    assert worker.get_finished_loading() is None and not released(worker)
+    for event in stream.events[:3]:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1"} and released(worker) == reads[:6]
+    assert "r1" not in worker._loaded_request_keys
+
+
+class ReadClock:
+    """Virtual NIC with a shared rate or an independent rate per READ."""
+
+    def __init__(self, shared):
+        self.shared = shared
+        self.now = 0
+        self.remaining = {}
+        self.posted = {}
+        self.finished = {}
+
+    def post(self, fetch, size):
+        self.posted[fetch] = self.now
+        self.remaining[fetch] = size
+
+    @property
+    def rate(self):
+        return Fraction(4, len(self.remaining) if self.shared else 1)
+
+    def advance(self, duration):
+        end = self.now + duration
+        while self.remaining and self.now < end:
+            rate = self.rate
+            elapsed = min(end - self.now, min(self.remaining.values()) / rate)
+            self.now += elapsed
+            for fetch in list(self.remaining):
+                self.remaining[fetch] -= elapsed * rate
+                if self.remaining[fetch] == 0:
+                    del self.remaining[fetch]
+                    self.finished[fetch] = self.now
+        self.now = end
+
+    def wait(self, fetch):
+        while fetch in self.remaining:
+            self.advance(min(self.remaining.values()) / self.rate)
+
+    def gaps(self):
+        busy_until = next(iter(self.posted.values()))
+        gaps = []
+        for fetch, posted in self.posted.items():
+            gaps.append(max(0, posted - busy_until))
+            busy_until = max(busy_until, self.finished[fetch])
+        return gaps[1:]
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["shared-rate", "per-read-rate"])
+@pytest.mark.parametrize("depth", [1, 2, 3, 4])
+def test_read_window_hides_host_work_between_reads(monkeypatch, depth, shared):
+    clock = ReadClock(shared)
+
+    class TimedFetch(Fetch):
+        def __init__(self, *args):
+            super().__init__(*args)
+            clock.advance(2)  # lookup and preparation
+            clock.post(self, len(self.reads) * 64)
+            clock.advance(1)  # returning from post
+
+        def done(self):
+            return self in clock.finished
+
+        def result(self):
+            clock.wait(self)
+            return self.reads
+
+    worker, _, _, _, _ = fetching_loader(monkeypatch, depth=depth, factory=TimedFetch)
+
+    def copy(*args, **kwargs):
+        clock.advance(1)
+        return set()
+
+    worker._load_packed = copy
+    run(worker, *submit(worker, "r1", chunks=12))
+    assert clock.gaps() == [3 if depth == 1 else 0] * 5
+
+
 def test_an_answered_fetch_is_taken_before_older_ones(monkeypatch):
     """r2's copies need not wait for r1's FETCH, and r2 may finish first."""
     worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=3)
@@ -2906,7 +3331,7 @@ def test_an_answered_fetch_is_taken_before_older_ones(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", ["miss", "error"])
-def test_a_failed_fetch_fails_only_its_own_request(monkeypatch, failure):
+def test_a_failed_fetch_fails_only_its_own_request(monkeypatch, failure, caplog):
     """r1's answer misses a chunk, or cannot be taken: r1 is recomputed at
     once, and r2, whose FETCH went out meanwhile, loads."""
     worker, stream, log, reads, fetches = fetching_loader(monkeypatch)
@@ -2917,9 +3342,12 @@ def test_a_failed_fetch_fails_only_its_own_request(monkeypatch, failure):
     else:
         fetches[0].error = StorageUnavailableError("UDS broke")
     run(worker, r2)
+    if failure == "error":
+        (record,) = load_failures(caplog)
+        assert record.args[1] is fetches[0].error
     taken = ["wait f0", "release [0]"] if failure == "miss" else ["wait f0"]
     assert log == ["read 0", "read 2", *taken, "wait f1", "copy r2"]
-    assert worker._deferred_done == {"r1"} and worker._failed_load_blocks
+    assert worker._async_load_done == {"r1"} and worker._failed_load_blocks
     for event in stream.events:
         event.ended = True
     assert worker.get_finished_loading() == {"r1", "r2"}
@@ -2956,16 +3384,46 @@ def test_a_stop_keeps_a_fetch_in_flight_unread(monkeypatch):
     assert any(
         f.started is fetches[0] for f in kept_by(worker) if hasattr(f, "started")
     )
-    assert not worker._node_reads and not worker._deferred_done
-    assert not worker._inflight_deferred_req_ids
+    assert not worker._node_reads and not worker._async_load_done
+    assert not worker._inflight_async_load_req_ids
 
 
-def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(monkeypatch):
+@pytest.mark.parametrize("failure", ["query", "drain"])
+def test_last_job_keeps_pending_reads_when_handler_stop_raises(monkeypatch, failure):
+    worker, stream, log, reads, _ = fetching_loader(monkeypatch, depth=3)
+    first, second, last = submit(worker, "r1", "r2", "gate")
+    run(worker, first, second)
+    pending = list(worker._node_reads)
+    assert in_flight(worker) == ["r1", "r2"]
+    worker._handler.stop.side_effect = OSError("storage close failed")
+    if failure == "query":
+        stream.record_event = FailedQuery
+        stream.synchronize = Mock(wraps=stream.synchronize)
+    else:
+        worker._end_leased_load = Mock(
+            side_effect=ValueError("could not finish async load")
+        )
+        stream.synchronize = Mock(side_effect=cuda_error())
+    worker._run_load_job(last, lambda: None)
+    assert stopped(worker, "req r1") and not worker._node_reads
+    assert all(holds(worker, fetch) for fetch in pending)
+    assert all(read in kept_reads(worker) for read in reads[:2])
+    assert "wait f1" not in log and "cancel f1" not in log
+    assert stream.synchronize.call_count == (0 if failure == "query" else 1)
+    worker._handler.release_retrieved.assert_not_called()
+    assert not worker._async_load_done and not worker._failed_recv_req_ids
+    assert not worker._failed_load_blocks
+
+
+@pytest.mark.parametrize("chunks", [2, 6])
+def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(
+    monkeypatch, chunks
+):
     """The last loader job takes it and queues its copies; shutdown gives
     the reads back once they drained, then closes the handler."""
     worker, _, log, _, _ = fetching_loader(monkeypatch)
     worker._handler.close.side_effect = lambda: log.append("close")
-    worker._deferred_executor = ThreadPoolExecutor(max_workers=1)
+    worker._async_load_executor = ThreadPoolExecutor(max_workers=1)
     hold, gate, waiting = threading.Event(), threading.Event(), threading.Event()
 
     def held() -> None:
@@ -2973,29 +3431,38 @@ def test_shutdown_takes_the_answer_of_a_fetch_in_flight_before_closing(monkeypat
         assert gate.wait(5)
 
     layers = [("layer", torch.zeros(1), 0)]
-    meta = parked_meta("r1")
-    worker._submit_load_job(parked_meta("hold"), hold.wait, 5)
+    meta = async_meta("r1", chunks)
+    worker._submit_load_job(async_meta("hold"), hold.wait, 5)
     worker._submit_load_job(
         meta,
-        worker._deferred_load_job,
+        worker._async_load_job,
         meta,
         layers,
         torch.device("cpu"),
     )
-    worker._submit_load_job(parked_meta("gate"), held)
+    worker._submit_load_job(async_meta("gate"), held)
     hold.set()
     assert waiting.wait(5)
     # r1's job ended with its FETCH in flight: the gate job follows it
-    assert log == ["read 0"] and in_flight(worker) == ["r1"]
+    assert in_flight(worker) == ["r1"]
+    assert log.count("copy r1") == chunks // 2 - 1
     closing = threading.Thread(target=worker.shutdown)
     closing.start()
     gate.set()
     closing.join(10)
     assert not closing.is_alive()
-    assert log == [
-        *("read 0", "wait f0", "copy r1"),
-        *("wait e0", "release [0, 1]", "close"),
+    last = chunks // 2 - 1
+    if chunks > 2:
+        assert log.index("read 2") < log.index("wait f0")
+    tail = [
+        f"wait f{last}",
+        "copy r1",
+        *(f"wait e{i}" for i in range(last + 1)),
+        f"release {list(range(chunks))}",
+        "close",
     ]
+    assert log[-len(tail) :] == tail
+    assert not worker._node_reads and not worker._inflight_async_load_req_ids
 
 
 def cuda_load_stream(monkeypatch, worker, stream) -> torch.device:
@@ -3031,27 +3498,27 @@ def test_a_failed_group_placement_is_reported_only_once_drained(monkeypatch, dra
 
 @pytest.mark.parametrize("drained", [True, False])
 def test_an_overlap_load_failing_after_its_copies_drains_them_first(drained):
-    """On cxl too: a parked load that fails once its layer copies are queued
+    """On cxl too: an async load that fails once its layer copies are queued
     is reported only after them."""
     worker = make_worker(BLOCK, CHUNK, {})
     worker._handler = MagicMock()
     worker._batch_retrieve_all = lambda keys, **route: [lease(k) for k in keys]
     worker._issue_layerwise_copies_offthread = lambda *a: {LAYER_NAMES[0]: Done()}
-    worker._unpark_gate_event = MagicMock(side_effect=RuntimeError("no gate"))
+    worker._async_load_gate_event = MagicMock(side_effect=RuntimeError("no gate"))
     worker._layerwise_streams = [Done() if drained else FailedWait()]
-    worker._inflight_deferred_req_ids.add("r1")
+    worker._inflight_async_load_req_ids.add("r1")
     layers = [(name, None, i) for i, name in enumerate(LAYER_NAMES)]
     meta = external_meta(True, layerwise_load=True)
-    worker._deferred_load_job(meta, layers, torch.device("cpu"))
+    worker._async_load_job(meta, layers, torch.device("cpu"))
     if drained:
-        assert worker._deferred_done == {"r1"} and worker._failed_load_blocks
+        assert worker._async_load_done == {"r1"} and worker._failed_load_blocks
     else:
-        assert not worker._deferred_done and not worker._failed_load_blocks
+        assert not worker._async_load_done and not worker._failed_load_blocks
         assert stopped(worker, "req r1")
 
 
 @pytest.mark.parametrize("cuda", [True, False], ids=["cuda", "other"])
-def test_a_failed_inline_layerwise_load_stops_only_on_a_cuda_error(cuda):
+def test_a_failed_sync_layerwise_load_stops_only_on_a_cuda_error(cuda):
     """Its copies to the device are synchronous: another error recomputes
     the request's external blocks and its reads go back; a CUDA error stops
     the worker and keeps them."""
@@ -3230,24 +3697,24 @@ def assert_external_on_cuda(reader, dst, kv) -> None:
 
 @needs_cuda
 @pytest.mark.parametrize("layerwise", [False, True])
-@pytest.mark.parametrize("parked", [False, True])
+@pytest.mark.parametrize("is_async", [False, True])
 def test_a_cuda_load_writes_only_the_external_range(
-    fake, node, workers, layerwise, parked
+    fake, node, workers, layerwise, is_async
 ):
     writer = workers(**({"maru_use_layerwise": True} if layerwise else {}))
     kv = rank_kv(1, 2)
     store(writer, kv)
     reader, dst = cuda_reader(workers, layerwise)
     reader.start_load_kv(
-        forward_of(dst), MaruConnectorMetadata(requests=[external_meta(parked)])
+        forward_of(dst), MaruConnectorMetadata(requests=[external_meta(is_async)])
     )
-    if parked:
+    if is_async:
         finished(reader)
     assert_external_on_cuda(reader, dst, kv)
 
 
 @needs_cuda
-def test_a_parked_cuda_group_load_is_reported_once_its_copies_end(fake, node):
+def test_an_async_cuda_group_load_is_reported_once_its_copies_end(fake, node):
     source = _shared()
     writer = node_group_worker(node, source)
     target = torch.zeros_like(source).cuda()
@@ -3258,10 +3725,10 @@ def test_a_parked_cuda_group_load_is_reported_once_its_copies_end(fake, node):
         tokens = list(range(40))
         writer.wait_for_save(_store_meta(tokens, QWEN_BLOCKS, 0, 32))
         drain(writer)
-        meta = _load_meta(tokens, B_BLOCKS, 2, deferred_load=True)
+        meta = _load_meta(tokens, B_BLOCKS, 2, async_load=True)
         reader.start_load_kv(_FORWARD, meta)
         finished(reader, "b")
-        # Reported by _settle_parked_loads, not by the loader thread
+        # Reported by _settle_copying_async_loads, not by the loader thread
         reader._leased_load_done.assert_called_once()
         assert reader.take_failed_recv_req_ids({"b"}) == set()
         assert reader.take_failed_load_blocks() == set()
@@ -3274,7 +3741,7 @@ def test_a_parked_cuda_group_load_is_reported_once_its_copies_end(fake, node):
 
 @needs_cuda
 @pytest.mark.parametrize("layerwise", [False, True])
-def test_overlap_copies_queued_while_parked_write_only_the_external_range(
+def test_overlap_copies_queued_while_waiting_for_kv_write_only_the_external_range(
     fake, node, workers, layerwise
 ):
     writer = workers(**({"maru_use_layerwise": True} if layerwise else {}))
@@ -3284,7 +3751,7 @@ def test_overlap_copies_queued_while_parked_write_only_the_external_range(
     meta = external_meta(True, layerwise_load=True)
     reader.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
     finished(reader)
-    assert reader._deferred_layerwise_events.get("r1")  # queued off-thread
+    assert reader._async_layerwise_events.get("r1")  # queued off-thread
     assert_external_on_cuda(reader, dst, kv)
 
 
@@ -3310,16 +3777,14 @@ def test_a_cuda_overlap_activation_writes_only_the_external_range(
         if layerwise
         else infos
     )
-    reader._deferred_layerwise_loads["r1"] = (meta, len(keys), slots, payload)
-    reader._schedule_deferred_layerwise_loads(
-        layers, {"r1"}, make_flash_attn_metadata()
-    )
+    reader._async_layerwise_loads["r1"] = (meta, len(keys), slots, payload)
+    reader._schedule_async_layerwise_loads(layers, {"r1"}, make_flash_attn_metadata())
     assert set(reader._layer_load_events) == set(LAYER_NAMES)
     assert_external_on_cuda(reader, dst, kv)
 
 
 @needs_cuda
-def test_overlap_copies_that_cannot_be_queued_fail_the_parked_load(
+def test_overlap_copies_that_cannot_be_queued_fail_the_async_load(
     fake, node, workers, monkeypatch
 ):
     writer = workers()
@@ -3329,9 +3794,9 @@ def test_overlap_copies_that_cannot_be_queued_fail_the_parked_load(
     meta = external_meta(True, layerwise_load=True)
     reader.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
     finished(reader)
-    # Failed while parked, never kept for the step that computes it
+    # Failed while waiting for KV, never kept for the step that computes it
     assert reader.take_failed_load_blocks() == {1, 2}
-    assert "r1" not in reader._deferred_layerwise_loads
+    assert "r1" not in reader._async_layerwise_loads
     assert "r1" not in reader._unsound_kv_req_ids
     wait_until(lambda: reads_held(reader) == 0, what="reads released")
 
@@ -3580,7 +4045,7 @@ def test_write_behind_waits_for_credit_off_the_engine_thread(monkeypatch):
     t0 = time.monotonic()
     worker._store_packed_slabs_write_behind(kernel, behind_meta("r1"))
     assert time.monotonic() - t0 < 1.0
-    assert worker._deferred_bytes > 0
+    assert worker._credit_wait_bytes > 0
     assert credit.waiting.wait(2)
     credit.comes.set()
     drain_behind(worker)
@@ -3589,7 +4054,7 @@ def test_write_behind_waits_for_credit_off_the_engine_thread(monkeypatch):
     for page in credit.pages:
         assert set(torch.frombuffer(page.buf, dtype=torch.float32).tolist()) == {7.0}
     assert not any(worker._store_pending(k) for k in keys)
-    assert not worker._credit_drought and worker._deferred_bytes == 0
+    assert not worker._credit_drought and worker._credit_wait_bytes == 0
     worker.shutdown()
 
 
@@ -3601,10 +4066,10 @@ def test_a_write_behind_wait_for_credit_is_bounded(monkeypatch):
     assert time.monotonic() - t0 < connector_module._STORE_CREDIT_WAIT_S + 0.5
     keys = _chunk_keys(list(range(16)), 8)
     assert published == [] and not any(worker._store_pending(k) for k in keys)
-    assert worker._credit_drought and worker._deferred_bytes == 0
+    assert worker._credit_drought and worker._credit_wait_bytes == 0
     # Until credit comes again chunks without it are skipped at once
     worker._store_packed_slabs_write_behind(kernel, behind_meta("r2", 100))
-    assert worker._deferred_bytes == 0
+    assert worker._credit_wait_bytes == 0
     assert not any(worker._store_pending(k) for k in _chunk_keys(range(100, 116), 8))
     worker.shutdown()
 
@@ -3635,7 +4100,7 @@ def test_shutdown_is_not_held_by_credit_waits(monkeypatch):
     worker.shutdown()
     # Neither the wait under way nor the queued ones hold it
     assert time.monotonic() - t0 < 1.0
-    assert worker._deferred_bytes == 0
+    assert worker._credit_wait_bytes == 0
 
 
 @pytest.mark.parametrize(
@@ -3650,7 +4115,7 @@ def test_a_reservation_is_given_back_whatever_alloc_raises(monkeypatch, error):
     worker, kernel, _, published = wait_worker(monkeypatch)
     worker._handler.alloc.side_effect = error
     worker._store_packed_slabs_write_behind(kernel, behind_meta("r1"))
-    assert worker._deferred_bytes == 0
+    assert worker._credit_wait_bytes == 0
     assert published == []
     assert not any(worker._store_pending(k) for k in _chunk_keys(range(16), 8))
     worker.shutdown()
@@ -3670,7 +4135,7 @@ def test_chunks_waiting_for_credit_stay_if_their_copies_cannot_be_tracked(
 
     monkeypatch.setattr(torch.cuda, "Event", Broken)
     worker._store_packed_slabs_write_behind(kernel, behind_meta("r1"))
-    assert worker._deferred_bytes > 0
+    assert worker._credit_wait_bytes > 0
     assert "r1" in worker._request_pending_store_keys
     slabs = [obj for obj in kept_by(worker) if isinstance(obj, torch.Tensor)]
     assert len(slabs) >= 2  # each chunk's device slab
@@ -3681,15 +4146,15 @@ def test_chunks_waiting_for_credit_stay_if_their_copies_cannot_be_tracked(
 def test_chunks_waiting_for_credit_are_bounded_in_all(monkeypatch):
     worker, kernel, credit, _ = wait_worker(monkeypatch)
     slab = 2 * 1 * 8 * 1 * 4  # 2 planes x 1 layer x 8 tokens x 1 x float32
-    monkeypatch.setattr(connector_module, "_DEFERRED_STORE_MAX_BYTES", 3 * slab)
+    monkeypatch.setattr(connector_module, "_CREDIT_WAIT_MAX_BYTES", 3 * slab)
     seen = []
     for i in range(4):  # 2 chunks each; the first wait has not timed out yet
         worker._store_packed_slabs_write_behind(kernel, behind_meta(f"r{i}", 100 * i))
-        seen.append(worker._deferred_bytes)
+        seen.append(worker._credit_wait_bytes)
     assert max(seen) <= 3 * slab
     credit.comes.set()
     drain_behind(worker)
-    assert worker._deferred_bytes == 0
+    assert worker._credit_wait_bytes == 0
     worker.shutdown()
 
 
@@ -3753,13 +4218,13 @@ def test_chunks_wait_for_credit_on_the_device(monkeypatch):
     )
     kernel = (ops, torch.zeros(1, dtype=torch.int64, device="cuda"), 24, 4, 1, "FMT")
     worker._store_packed_slabs_write_behind(kernel, behind_meta("r1"))
-    assert worker._deferred_bytes > 0
+    assert worker._credit_wait_bytes > 0
     credit.comes.set()
     drain_behind(worker)
     assert published == _chunk_keys(list(range(16)), 8)
     first = torch.frombuffer(credit.pages[0].buf, dtype=torch.float32).view(2, 1, 8)
     assert first[0, 0].tolist() == list(range(8))  # the chunk's own slots
-    assert worker._deferred_bytes == 0
+    assert worker._credit_wait_bytes == 0
     worker.shutdown()
 
 
@@ -3841,7 +4306,7 @@ def test_a_failed_credit_copy_keeps_its_page_slab_and_room_once_queued(
     worker stops. A copy that fails otherwise gives both back."""
     worker = write_behind_worker()
     slab, behind = torch.zeros(4), torch.zeros(4)
-    worker._deferred_bytes = 32
+    worker._credit_wait_bytes = 32
     if queued:
         handle = SimpleNamespace(buf=memoryview(bytearray(16)))
 
@@ -3857,13 +4322,13 @@ def test_a_failed_credit_copy_keeps_its_page_slab_and_room_once_queued(
     if queued:
         worker._handler.free.assert_not_called()
         worker._handler.store_async.assert_not_called()
-        assert worker._deferred_bytes == 32
+        assert worker._credit_wait_bytes == 32
         assert holds(worker, handle) and holds(worker, slab)
         assert waiting == [("k2", behind)] and holds(worker, behind)
         assert stopped(worker, UNCONFIRMED)
     else:
         assert worker._handler.free.call_args_list == [mock.call(handle)] * 2
-        assert worker._deferred_bytes == 0 and worker._stopped is None
+        assert worker._credit_wait_bytes == 0 and worker._stopped is None
 
 
 # =============================================================================
@@ -4085,7 +4550,7 @@ def loaded_store_worker(monkeypatch, *, tokens=24, start=0, end=16, missing=None
         load_start_token=start,
         load_end_token=end,
     )
-    keys = connector_module._req_chunk_keys(load, 8, "")
+    keys = _chunk_keys(load.token_ids, 8)
     worker._batch_retrieve_all = lambda requested, route_key=None: [
         None if keys.index(key) == missing else _view(_slab(keys.index(key)))
         for key in requested
@@ -4169,7 +4634,7 @@ def test_write_behind_still_coalesces_prefill_without_a_node_load(monkeypatch):
     worker._store_packed_slabs_write_behind(kernel, resumed_store(load, computed=8))
     worker.shutdown()
     assert len(allocs) == 3
-    assert stored(published) == connector_module._req_chunk_keys(load, 8, "")
+    assert stored(published) == _chunk_keys(load.token_ids, 8)
 
 
 def test_write_behind_starts_at_the_first_chunk_the_request_computed(monkeypatch):
@@ -4182,7 +4647,7 @@ def test_write_behind_starts_at_the_first_chunk_the_request_computed(monkeypatch
     worker.shutdown()
     # Chunk 1 holds token 12: the request computed part of it.
     assert len(allocs) == 2
-    assert stored(published) == connector_module._req_chunk_keys(load, 8, "")[1:]
+    assert stored(published) == _chunk_keys(load.token_ids, 8)[1:]
 
 
 def test_write_behind_skips_the_chunk_a_full_hit_holds_back(monkeypatch):
@@ -4232,11 +4697,11 @@ def test_aborting_a_queued_loader_prevents_late_store_skip_state(monkeypatch):
     worker, _, _, _, load, _ = loaded_store_worker(monkeypatch, tokens=16)
     cache = next(iter(worker._kv_caches.values()))
     # Capture the real submit gate before its queued job can start.
-    worker._deferred_executor = SimpleNamespace(submit=Mock())
+    worker._async_load_executor = SimpleNamespace(submit=Mock())
     worker._kv_caches = {"layer": SimpleNamespace(device=torch.device("cuda"))}
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    assert worker._try_submit_deferred_load(load)
-    assert load.req_id in worker._inflight_deferred_req_ids
+    assert worker._try_submit_async_load(load)
+    assert load.req_id in worker._inflight_async_load_req_ids
     worker.handle_preemptions(
         MaruConnectorMetadata(recv_only_finished_req_ids={load.req_id})
     )
@@ -4245,5 +4710,5 @@ def test_aborting_a_queued_loader_prevents_late_store_skip_state(monkeypatch):
     worker._load_leased_request([("layer", cache, 0)], load, make_flash_attn_metadata())
     assert not worker.take_failed_load_blocks()
     assert not worker._loaded_request_keys
-    worker._deferred_executor = None
+    worker._async_load_executor = None
     worker.shutdown()

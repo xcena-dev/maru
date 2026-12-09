@@ -34,7 +34,7 @@ Every hook is **optional** — a plugin implements only the ones it needs, and `
 | `on_memory_hint(handler, message)` | on the handler's hint thread, for each read hint, read hint end and read promote of the `cxl` backend whose action the plugin's `hint_actions` names | prepare the bytes a load will read before it starts |
 | `contribute_stats() -> dict \| None` | during `get_stats` | returns a dict merged under `stats["plugins"][<PluginClassName>]` |
 
-In `on_batch_retrieve`, `keys[i]` corresponds to `batch_resp.entries[i]`. A found entry exposes a `handle` (region/offset) whose region is already mapped, so a plugin can act on real memory addresses.
+In `on_batch_retrieve`, `keys[i]` corresponds to `batch_resp.entries[i]`. A found entry exposes a `handle` (region/offset) whose region is already mapped, so a plugin can act on real memory addresses. Its bytes are `kv_length` bytes at `handle.offset + kv_offset` in the DAX device, and `MaruHandler` has checked that this range lies inside the mapped region: an entry that `batch_retrieve` returned `None` for (the region could not be mapped, or the offset and length MaruServer gave fall outside it) is passed as not found.
 
 The node backend (selected by `maru_node`) delegates retrieval and close to `MaruClient` before the DAX hooks. `on_init` and statistics contributions still apply, but a plugin must not assume that DAX mapping or close callbacks follow for every backend. Remote device hooks run on the memory node through `region_extension`; see {doc}`../design_doc/read_hints`.
 
@@ -44,7 +44,7 @@ With `read_hints` (a vLLM scheduler's handler; `maru_read_hints` in the vLLM con
 
 | `message["action"]` | Sent when | `message["ranges"]` |
 |------|------|------|
-| `read_hint` | the scheduler expects the request to load soon (on arrival, or at its first lookup) | the bytes of the leading stored objects the workers will load (every TP slice and, in layerwise format, every layer of a chunk), chunk by chunk: `{"handle": {"region_id", "offset", "length"}, "offset", "length"}`; the bytes are at `handle["offset"] + offset` in the DAX device |
+| `read_hint` | the scheduler expects the request to load soon (on arrival, or at its first lookup) | the bytes of the leading stored objects the workers will load (every TP slice and, in layerwise format, every layer of a chunk), chunk by chunk: `{"handle": {"region_id", "offset", "length"}, "offset", "length"}`; the bytes are at `handle["offset"] + offset` in the DAX device, and every range lies inside its region (`offset >= 0`, `length >= 0` and `offset + length <= handle["length"]`; the hint stops before a key whose range does not) |
 | `read_hint_end` | the load ended, or the request finished first | empty |
 | `read_promote` | the worker starts the load of a request its scheduler hinted | empty |
 
