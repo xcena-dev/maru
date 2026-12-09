@@ -10,6 +10,7 @@ import select
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -37,8 +38,10 @@ from maru_common.node_protocol import (
 from maru_common.protocol import NodeHeartbeatRequest
 from maru_common.remote_protocol import RemoteMessageType, TransferEnd
 from maru_common.storage_types import (
+    MAX_BATCH,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
+    CloseMode,
     ItemResult,
     Key,
     KeyLocation,
@@ -55,6 +58,7 @@ from maru_storage_service.pool_manager import PageState
 from maru_storage_service.ports import ServerStopped
 from maru_storage_service.service import Node, StorageService
 from tests.unit.ms_node_helpers import (
+    DOMAIN,
     PAGE,
     FakeRm,
     MetadataServer,
@@ -74,10 +78,10 @@ from tests.unit.remote_transport_fakes import FakeTransport, mapped
 def pair(monkeypatch, request):
     reset_fake_agents()
     directory = short_tmpdir()
-    catalog = MetadataServer()
+    profile = getattr(request, "param", "dram")
+    catalog = MetadataServer(fixed_pools=not profile.startswith("growth"))
     key = f"{directory}/maru.key"
     write_key(key)
-    profile = getattr(request, "param", "dram")
     staging_budget = {
         "staging_max_bytes": (8 if profile == "one_worker_budget" else 32) * PAGE
     }
@@ -99,7 +103,12 @@ def pair(monkeypatch, request):
         remote_server=RemoteServerConfig(f"127.0.0.1:{free_port()}", key, 8 * PAGE),
     )
     options = {}
-    if profile == "local_cxl":
+    if profile == "growth_dram":
+        memory_config = dataclasses.replace(
+            memory_config,
+            tiers=(dataclasses.replace(memory_config.top, region_size=2 * PAGE),),
+        )
+    if profile in ("local_cxl", "growth_cxl", "growth_recovery", "growth_reset"):
         memory_config = dataclasses.replace(
             memory_config,
             tiers=node_config(
@@ -115,6 +124,70 @@ def pair(monkeypatch, request):
             "region_source": FakeRm(),
             "map_region": lambda pool: mmap.mmap(-1, pool.capacity),
         }
+    if profile == "growth_reset":
+        from maru_storage_service.config import RegionExtensionConfig
+        from tests.unit.test_ms_memory_generation import ResettableExtension
+
+        extension = ResettableExtension()
+        monkeypatch.setattr(
+            "maru_storage_service.region_extension.load_region_extension",
+            lambda *args: extension,
+        )
+        memory_config = dataclasses.replace(
+            memory_config, region_extension=RegionExtensionConfig("fake", "opaque")
+        )
+    if profile == "growth_recovery":
+        from maru_common.storage_types import RmDomain
+        from maru_storage_service.server_client import read_host_boot_id
+        from tests.unit.ms_fakes import FakeNode
+
+        old = FakeNode(catalog.wire(), "memory", read_host_boot_id())
+        rm = options["region_source"]
+        lengths = [2 << 30] + [PAGE] * (MAX_BATCH - 1)
+        regions = rm.regions["memory"] = [rm.region(length) for length in lengths]
+        infos = [
+            dataclasses.replace(
+                old.cxl(DOMAIN, r.handle.region_id),
+                capacity=r.handle.length,
+                page_size=(1 << 20) if i == 0 else PAGE,
+                device_id=r.device_uuid,
+            )
+            for i, r in enumerate(regions)
+        ]
+        assert old.open(infos, [RmDomain(DOMAIN, ("dev-uuid",))]).status == Status.OK
+        loc = dataclasses.replace(old.loc(infos[0], 0, length=3), offset=3 << 29)
+        assert old.commit((Key("ns", "upper"), loc)).items[0].result == ItemResult.ADDED
+        filled = old.commit(*[(Key("ns", p.pool_id), old.loc(p, 0)) for p in infos[1:]])
+        assert all(i.result == ItemResult.ADDED for i in filled.items)
+        old.close(CloseMode.RESTART)
+        backing = tempfile.TemporaryFile(dir=directory)
+        request.addfinalizer(backing.close)
+        offsets = {}
+
+        def map_owned(pool):
+            if pool.pool_id not in offsets:
+                start = backing.seek(0, os.SEEK_END)
+                backing.truncate(start + pool.region.handle.length)
+                offsets[pool.pool_id] = start
+            return mmap.mmap(
+                backing.fileno(),
+                pool.region.handle.length,
+                offset=offsets[pool.pool_id],
+            )
+
+        backing.truncate(lengths[0])
+        offsets[infos[0].pool_id] = 0
+        os.pwrite(backing.fileno(), b"old", loc.offset)
+        options["map_region"] = map_owned
+        memory_config = dataclasses.replace(
+            memory_config,
+            tiers=(
+                dataclasses.replace(
+                    memory_config.top,
+                    size=sum(lengths) + memory_config.top.region_size,
+                ),
+            ),
+        )
     memory = StorageService(
         memory_config,
         make_transport=lambda name, device: FakeTransport(name),
@@ -190,7 +263,7 @@ def pair(monkeypatch, request):
             engine_id=engine_id or f"engine-{len(clients)}",
             cache_namespace="ns",
             instance_id=instance,
-            chunk_size_bytes=PAGE,
+            chunk_size_bytes=kwargs.pop("chunk_size_bytes", PAGE),
             pin_pools=False,
             auto_connect=False,
             **kwargs,
@@ -232,6 +305,7 @@ def pair(monkeypatch, request):
     yield SimpleNamespace(
         gpu=gpu,
         memory=memory,
+        memory_options=options,
         catalog=catalog,
         client=client,
         raw=raw,
@@ -301,6 +375,16 @@ def replacement_memory(pair):
     )
     pair.nodes.append(memory)
     return memory
+
+
+def read_value(client, key):
+    [value] = client.batch_retrieve([key])
+    if value is None:
+        return None
+    try:
+        return bytes(value.view)
+    finally:
+        client.release_retrieved([value])
 
 
 def check_remote_round_trip(pair, writer):
@@ -494,11 +578,24 @@ def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, rea
     assert failed.wait_finished(5) and not failed.new_run
 
 
+@pytest.mark.parametrize("pair", ["growth_dram"], indirect=True)
+def test_dynamic_remote_pools_require_a_staged_worker(pair):
+    with pytest.raises(AttachRefusedError, match="staged_store_v1"):
+        pair.client(legacy=True)
+
+
 @pytest.mark.parametrize(
-    ("pair", "staged"), [("dram", True), ("legacy_memory", False)], indirect=["pair"]
+    ("pair", "staged"),
+    [
+        ("dram", True),
+        ("legacy_memory", False),
+        ("growth_dram", True),
+        ("growth_cxl", True),
+    ],
+    indirect=["pair"],
 )
 def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
-    pair, staged
+    pair, staged, monkeypatch
 ):
     writer = pair.client()
     assert (STAGED_STORE_CAPABILITY in writer.attach_info.capabilities) == staged
@@ -510,6 +607,85 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
     assert writer.attach_info.pools == []
     assert writer._rdma.staging.nbytes == pair.config.top.options["staging_size"]
     assert writer._rdma.kept_limit == 2
+    if pair.memory.dynamic:
+        wait_until(lambda: read_value(reader, "kv") == b"a" * PAGE)
+        small = PAGE // 2
+        other = pair.client("other", chunk_size_bytes=small)
+        assert other.batch_store(["other"], [other.alloc(small)]) == [True]
+        standby = pair.client("standby", chunk_size_bytes=small)
+        fencing, fenced = threading.Event(), threading.Event()
+        fence = pair.memory.role.ops.fence_domain
+
+        def observe_fence(origin, req, done):
+            def observed(reply):
+                done(reply)
+                if req.domain.instance == "other" and reply.result == "success":
+                    fenced.set()
+
+            fence(origin, req, observed)
+            if req.domain.instance == "other":
+                fencing.set()
+
+        monkeypatch.setattr(pair.memory.role.ops, "fence_domain", observe_fence)
+        parts = pair.memory.role.parts
+        transport = parts.transport
+        if pair.memory.config.top.store == "local_cxl":
+            domain = pair.gpu.store.workers.domains["other"]
+            transport = parts._writers[domain].transport
+        busy = threading.Event()
+        join = pair.gpu.store.read_join
+
+        def observe_join(*args):
+            reply = join(*args)
+            if reply.status == Status.BUSY:
+                busy.set()
+            return reply
+
+        monkeypatch.setattr(pair.gpu.store, "read_join", observe_join)
+        handles = [writer.alloc(PAGE) for _ in range(6)]
+        for i, second in enumerate(handles):
+            second.buf[:] = bytes([i]) * PAGE
+        keys = [f"extra-{i}" for i in range(len(handles))]
+        installing, allow_read = threading.Event(), threading.Event()
+        notify = reader._rdma.notify_peers
+
+        def hold_read_update(peers, conn, *, append=False):
+            if append:
+                installing.set()
+                assert allow_read.wait(10)
+            notify(peers, conn, append=append)
+
+        monkeypatch.setattr(reader._rdma, "notify_peers", hold_read_update)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with pause_call(monkeypatch, transport.agent, "register_memory") as (
+                registering,
+                _,
+                _,
+            ):
+                pending = writer.store_async(keys, handles)
+                assert registering.wait(10)
+                other.close()
+                assert fencing.wait(5)
+                assert standby.batch_store(["independent"], [standby.alloc(small)]) == [
+                    True
+                ]
+                new_reader = executor.submit(pair.client, "joining", load_only=True)
+                assert busy.wait(5)
+                assert read_value(reader, "kv") == b"a" * PAGE
+                assert read_value(reader, keys[-1]) is None
+                tail = writer.alloc(PAGE)
+                tail.buf[:] = b"t" * PAGE
+            joining = new_reader.result(5)
+            assert fenced.wait(5)
+            wait_until(lambda: read_value(joining, "kv") == b"a" * PAGE)
+        try:
+            assert pending.result(10) == [True] * len(handles)
+            assert writer.batch_store(["tail"], [tail]) == [True]
+            assert installing.wait(5)
+            assert read_value(reader, keys[-1]) is None
+        finally:
+            allow_read.set()
+        wait_until(lambda: read_value(reader, keys[-1]) == bytes([5]) * PAGE)
     first = reader.batch_retrieve(["kv"])[0]
     assert first is not None and bytes(first.view) == b"a" * PAGE
     posts = len(reader._rdma.transport.agent.released)
@@ -559,7 +735,7 @@ def test_worker_stages_the_next_step_while_reserve_is_in_flight(pair, monkeypatc
 
 
 @pytest.mark.parametrize("pair", ["slow_writer"], indirect=True)
-@pytest.mark.parametrize("delay", ["attach", "worker_metadata"])
+@pytest.mark.parametrize("delay", ["descriptor", "worker_metadata"])
 def test_first_reserve_waits_for_writer_setup_before_granting_credit(
     pair, monkeypatch, delay
 ):
@@ -567,7 +743,6 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
     ordinary = remote.options["timeout_s"]
     entered, release = threading.Event(), threading.Event()
     parts = pair.memory.role.parts
-    from maru_remote.exporter import NixlExporter
 
     calls = []
     reserves = []
@@ -585,14 +760,14 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
             entered.set()
             assert release.wait(6)
 
-    if delay == "attach":
-        attach = NixlExporter.attach
+    if delay == "descriptor":
+        descriptor = parts._agent
 
-        def delayed_attach(exporter, pool_id, mapping):
+        def delayed_descriptor(domain, entry):
             pause_first()
-            return attach(exporter, pool_id, mapping)
+            return descriptor(domain, entry)
 
-        monkeypatch.setattr(NixlExporter, "attach", delayed_attach)
+        monkeypatch.setattr(parts, "_agent", delayed_descriptor)
     else:
         add = parts._add
 
@@ -1059,11 +1234,41 @@ def test_failed_read_join_preserves_another_workers_store(pair, monkeypatch, rep
     writer.release_retrieved(reads)
 
 
-@pytest.mark.parametrize("restart", ["stop", "rollback_failure"])
+@pytest.mark.parametrize(
+    ("pair", "restart"),
+    [
+        ("dram", "stop"),
+        ("dram", "rollback_failure"),
+        ("growth_recovery", "stop"),
+        ("growth_reset", "reset"),
+    ],
+    indirect=["pair"],
+)
 def test_memory_restart_uses_new_pool_registrations(pair, monkeypatch, restart):
     writer = store(pair)
-    before = writer.attach_info.peers[0]
-    if restart == "rollback_failure":
+    before = pair.gpu.store.remote.peers[0]
+    if pair.memory.dynamic and restart != "reset":
+        wait_until(lambda: len(before.pools) == MAX_BATCH + 1)
+        wait_until(lambda: read_value(writer, "upper") == b"old")
+        last = pair.catalog.server.ms_service.catalog.locations(Key("ns", "kv"))[0]
+        assert last.location.pool_id == before.pools[-1].pool_id
+    if restart == "reset":
+        wait_until(lambda: read_value(writer, "kv") == b"a" * PAGE)
+        old_read = writer.start_retrieve(["kv"])
+        with pause_call(
+            monkeypatch, pair.memory.role.parts.transport.agent, "register_memory"
+        ) as (registering, resume, _):
+            pending = writer.store_async(
+                [str(i) for i in range(4)], [writer.alloc(PAGE) for _ in range(4)]
+            )
+            assert registering.wait(5)
+            pair.memory.role.extension.generation = "g2"
+            assert not pair.memory.role.check_generation()
+            assert pair.gpu.wait_finished(5)
+            assert old_read.result() == [None]
+            resume.set()
+        assert pair.memory.wait_finished(5) and pair.memory.teardown_failed is None
+    elif restart == "rollback_failure":
         parts = pair.memory.role.parts
         (entry,) = parts._writers.values()
         remove = parts.transport.remove_peer
@@ -1089,10 +1294,16 @@ def test_memory_restart_uses_new_pool_registrations(pair, monkeypatch, restart):
         pair.memory.stop()
     wait_until(lambda: pair.gpu.wait_finished(0))
     replacement = StorageService(
-        pair.memory.config,
+        dataclasses.replace(
+            pair.memory.config,
+            tiers=(dataclasses.replace(pair.memory.config.top, size=4 * PAGE),),
+        )
+        if pair.memory.dynamic and restart != "reset"
+        else pair.memory.config,
         make_transport=lambda name, device: FakeTransport(name),
         rpc_timeout_s=0.3,
         evict_interval_s=100,
+        **pair.memory_options,
     )
     pair.nodes.append(replacement)
     replacement.start()
@@ -1103,8 +1314,14 @@ def test_memory_restart_uses_new_pool_registrations(pair, monkeypatch, restart):
         p.pool_registration for p in before.pools
     )
     reader = pair.client("reader", load_only=True)
-    assert reader.batch_retrieve(["kv"]) == [None]
+    if replacement.dynamic and restart != "reset":
+        wait_until(lambda: read_value(reader, "upper") == b"old")
+        wait_until(lambda: read_value(reader, "kv") == b"a" * PAGE)
+    else:
+        assert reader.batch_retrieve(["kv"]) == [None]
     wait_until(lambda: writer.node_epoch == pair.gpu.node_epoch)
+    if restart == "reset":
+        pending.result(10)
     assert writer.batch_store(["after"], [writer.alloc(PAGE)]) == [True]
 
 

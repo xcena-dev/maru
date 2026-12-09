@@ -490,18 +490,30 @@ def test_remote_uses_worker_staging_and_no_local_pool():
 
 
 @pytest.mark.parametrize(
-    "page,slots",
-    [(p, 0) for p in (3 * M, 5 * M, 1536 << 10, 100000, 2 * M, 32 * M)]
-    + [(32 * M, 2 * (131072 // 256)), (14 * M, 1024), (256 * M, 1024)],
+    "page,slots,explicit",
+    [(p, 0, None) for p in (3 * M, 5 * M, 1536 << 10, 100000, 2 * M, 32 * M)]
+    + [
+        (32 * M, 2 * (131072 // 256), None),
+        (14 * M, 1024, None),
+        (256 * M, 1024, None),
+        (14 * M, 1024, "2GiB"),
+    ],
 )
-def test_default_staging_is_whole_pages(page, slots):
-    config = parse_node_config(edit(REMOTE_NODE, page_size=page))
-    staging = worker_staging(config.top.options, page, slots).size
+def test_staging_is_whole_pages(page, slots, explicit):
+    raw = edit(REMOTE_NODE, page_size=page)
+    if explicit:
+        raw = with_tier(
+            edit(REMOTE_NODE, page_size=M), 0, staging_size=explicit, quarantine_max=M
+        )
+    options = parse_node_config(raw).top.options
+    staging = worker_staging(options, page, slots, dynamic=True)
     fallback = max(64, -(-(1 << 30) // page)) * page
-    if slots:
-        assert staging == max(fallback, (8 << 30) // page * page)
+    if explicit:
+        assert staging.size == 146 * page and staging.quarantine_max == page
+    elif slots:
+        assert staging.size == max(fallback, (8 << 30) // page * page)
     else:
-        assert staging == fallback
+        assert staging.size == fallback
 
 
 @pytest.mark.parametrize(

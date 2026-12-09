@@ -170,11 +170,15 @@ class HelloResponse:
     boot: str = ""
     hint_actions: list[str] = field(default_factory=list)
     agent_metadata: bytes = b""
+    pool_version: int = 0
 
 
 @dataclass
 class PingRequest:
-    """PING (0x02) - Liveness."""
+    """PING (0x02) - Liveness and confirmed registrations after cursor."""
+
+    cursor: int = 0
+    version: int | None = None
 
 
 @dataclass
@@ -183,6 +187,9 @@ class PingResponse:
     error: str | None = None
     room: int = 0
     limit: RoomLimit | None = None
+    cursor: int = 0
+    version: int = 0
+    pools: list[RemotePool] = field(default_factory=list)
 
 
 @dataclass
@@ -244,6 +251,9 @@ class ReserveRequest:
     domain: WriteDomain | None = None
     writer_setup_timeout_s: float | None = None
     unmapped_pools: list[str] = field(default_factory=list)
+    stride: int = 0
+    worker: str = ""
+    installed: int = 0
 
 
 @dataclass

@@ -1,6 +1,6 @@
 # Node StorageService
 
-The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backend node`). MaruServer keeps the Catalog of the node backend: published keys, their locations and pins. The GPU StorageService (`maru-storage --role gpu`) serves one `dram`, `local_cxl` or `remote` store. The memory StorageService (`maru-storage --role memory`) owns one `dram` or `local_cxl` pool. The directly mapped `cxl` backend runs MaruServer (`maru-server --backend cxl`) with a separate key registry.
+The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backend node`). MaruServer keeps the Catalog of the node backend: published keys, their locations and pins. The GPU StorageService (`maru-storage --role gpu`) serves one `dram`, `local_cxl` or `remote` store. The memory StorageService (`maru-storage --role memory`) owns one `dram` or `local_cxl` tier. The directly mapped `cxl` backend runs MaruServer (`maru-server --backend cxl`) with a separate key registry.
 
 ## Processes and data paths
 
@@ -38,7 +38,7 @@ sequenceDiagram
     W->>C: UNPIN after the GPU copy
 ```
 
-For a remote store, the worker first copies the object into its own registered staging slot. The engine can release the source blocks once their GPU copy completes. A background sender requests pages for its staged batch. The GPU service relays the count and excluded pools to the memory node in the instance’s write domain. The sender writes each granted prefix and requests the rest on a later pass. After a short grant, each remaining source can request space until its `store_timeout_s` deadline. A retired write domain also leaves the source available for another grant. If all free capacity is in excluded pools, the worker skips the store. The memory node publishes each key with Catalog COMMIT.
+For a remote store, the worker first copies the object into its own registered staging slot. The engine can release the source blocks once their GPU copy completes. A background sender requests pages for its staged batch. The GPU service relays the count, stride and worker identity to the memory node in the instance’s write domain. For a new pool the sender first receives its range metadata with zero pages. The memory node grants pages from that registration once that worker confirms installation. The sender writes each granted prefix and requests the rest on a later pass. After a short grant, each remaining source can request space until its `store_timeout_s` deadline. A retired write domain also leaves the source available for another grant. If all free capacity is in excluded pools, the worker skips the store. The memory node publishes each key with Catalog COMMIT.
 
 ```mermaid
 sequenceDiagram
@@ -112,7 +112,7 @@ A timed-out remote read immediately misses. A running worker continues tracking 
 | Orphan source pin after a GPU-service run change | The old worker releases it or its exit is verified. |
 | CXL region hold | Its mapping or NIC registration is safely removed. |
 
-Each vLLM instance has a separate write domain within a GPU-node run. Ranks of that instance share the domain on that node. Each domain has its own write agent and registration. All workers share a separate read registration.
+Each vLLM instance has a separate write domain within a GPU-node run. Ranks of that instance share the domain on that node. Before serving, the memory node prepares one spare write agent and registers its pools. A new domain takes that agent exclusively and the setup executor prepares its replacement in the background. If spare preparation fails, the node continues serving. A domain creates its own agent when no spare is available. All workers share a separate read registration.
 
 A worker exit, stopped worker, uncertain write, lost control connection or `reserve_ttl_s` without a control request triggers revocation. While a write domain is being prepared, the memory node skips idle expiry for that GPU-node run. FENCE_DOMAIN revokes only the affected domain. Pages awaiting COMMIT stay with their tickets. A successful WRITE_DONE response follows the Catalog COMMIT result.
 
@@ -126,7 +126,7 @@ A remote worker attaches once per GPU service run. If its connection ends during
 
 ## Restarts and memory generations
 
-At startup the StorageService reads the server epoch and the last node epoch for its node ID. MaruServer checks both when applying the initial `NODE_OPEN` (`ms3`). If MaruServer restarts during setup, the service repeats the handshake and retries the initial open only while the new server has no run registered for that node ID. An identical initial request returns the live session with its pool registrations and memory peer. Renewal carries the original pool and RM registrations and the expired session's epochs. The session negotiates its capabilities again. It preserves the run's pools, committed keys and pins. A closed or superseded run cannot renew.
+At startup the StorageService reads the server epoch and the last node epoch for its node ID. MaruServer checks both when applying the initial `NODE_OPEN` (`ms3`). If MaruServer restarts during setup, the service repeats the handshake and retries the initial open only while the new server has no run registered for that node ID. An identical initial request returns the live session and memory peer. Dynamic runs query registrations by version and cursor. Renewal identifies the original manifest and the expired session’s epochs. The session negotiates its capabilities again. It preserves the run's pools, committed keys and pins. A closed or superseded run cannot renew.
 
 A MaruServer restart loses the Catalog. Services and workers need new sessions, and engines recompute misses. A DRAM pool ends with its service run. After a conditional OPEN succeeds on the same MaruServer and host boot, the Catalog can adopt a listed `local_cxl` region with the same RM domain, region ID, capacity and page size. Earlier holds still govern page reuse.
 
@@ -160,7 +160,7 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 | `local_cxl.dax_path` | Any device the RM serves | A DAX device path, or a list of them. New regions come from the listed devices in order: the next one is used once a device has no room. Regions taken over from the previous run keep their device. |
 | `high_watermark`, `low_watermark` | `0.9`, `0.8` | Memory nodes only; `0 < low < high <= 1` |
 
-A new GPU-local store starts empty. A store request can schedule one backing extent for its tier and object size. The tier shares its byte limit across page sizes. The node counts up to 4,096 owned pools, including unconfirmed allocations. Each worker maps new extents in the background and acknowledges each registration before receiving credit from it.
+New GPU-local and memory stores start empty. A memory node accepts HELLO before its first allocation. It registers each new range in the background for READ, then for active WRITE domains, then for the spare writer. A failed spare registration leaves the active domains usable and schedules a replacement. GPUs receive versioned READ updates and relay them to their workers. A read with an incomplete mapping returns a miss. A store request can schedule one backing extent for its tier and object size. The tier shares its byte limit across page sizes. The node counts up to 4,096 owned pools, including unconfirmed allocations. Each worker maps new extents in the background and acknowledges each registration before receiving credit from it.
 
 The Catalog accepts OPEN inputs and returns registrations in pages of up to 1,024 rows. It adopts or removes previous pools once it has the complete manifest. A recovered region keeps its original capacity and stride. A live run registers an additional pool with `NODE_POOL_ADD`.
 
@@ -173,9 +173,9 @@ The Catalog accepts OPEN inputs and returns registrations in pages of up to 1,02
 | `rdma_device` | Empty | UCX chooses the NIC unless a device is specified |
 | `timeout_s` | `30` | Positive transfer/control timeout in seconds |
 | `writer_setup_timeout_s` | `30` | A new write domain gets the larger of this value and `timeout_s` for writer setup. The GPU adds the requested `WRITE_WAIT` time and one control RPC timeout for the reply. If setup exceeds its budget and misses the control deadline, the GPU node closes the connection and ends the run. Set the setup budget below the memory node's `reserve_ttl_s`. A connected origin's credit idle period restarts when setup completes. |
-| `staging_size` | Derived at ATTACH | Per worker, at least two whole pages and a multiple of `page_size` |
+| `staging_size` | Derived at ATTACH | Per worker, at least two whole slots. Dynamic pools round an explicit size down to the negotiated stride. |
 | `staging_max_bytes` | Unlimited | Optional node-wide admission cap, at least `staging_size` |
-| `quarantine_max` | Half of `staging_size` | Between one page and `staging_size` |
+| `quarantine_max` | Half of `staging_size` | Clamped to one negotiated stride through the effective staging size in dynamic mode |
 | `write_hints` | `false` | Send supported advisory write actions during reservation |
 | `write_wait_ms` | `50` | Integer 0–10000. Zero disables preparation waits. The memory node grants credits immediately if its write-wait thread is busy or the wait reaches or exceeds the remaining credit TTL. Those grants still send write advice with no wait. |
 
@@ -183,7 +183,7 @@ The worker advertises its largest object and the number of objects it can store 
 
 Size an explicit `staging_max_bytes` for the number of simultaneous workers, including TP and DP ranks. The service rejects attachment when another worker's staging would exceed this cap. Remote staging has no `hugepage` option.
 
-`remote_server` accepts `listen` and `key_file` (both required), `rdma_device` (empty by default), `reserve_ttl_s` (positive, default `60`; how long a GPU node run may send no control request before its open write domains are fenced), `peer_quarantine_max` (positive bytes, default twice the **memory node's** derived `credit_max_bytes`) and `quarantine_max` (positive bytes, default `max(page_size, registered capacity / 8)`). Configure it on a memory node to serve remote workers.
+`remote_server` accepts `listen` and `key_file` (both required), `rdma_device` (empty by default), `reserve_ttl_s` (positive, default `60`; how long a GPU node run may send no control request before its open write domains are fenced), `peer_quarantine_max` (positive bytes, default twice the **memory node's** derived `credit_max_bytes`) and `quarantine_max` (positive bytes, default `max(page_size, tier size / 8)` for dynamic pools). Configure it on a memory node to serve remote workers.
 
 `region_extension` requires a memory-node `local_cxl` store. Its keys are `name` (required), `config` (empty string), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`) and `hint_requests_max` (`4096`). Both intervals and the integer request limit must be positive.
 

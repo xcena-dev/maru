@@ -28,6 +28,7 @@ from maru_common.node_protocol import (
     AttachResponse,
     NodeMessageType,
     Notify,
+    Peers,
     recv_frame,
     send_frame,
     send_frame_nowait,
@@ -79,6 +80,7 @@ class StorageConn:
         on_lost: Callable[["StorageConn"], None],
     ):
         self.path = path
+        self.peers_withdrawn = False
         self._on_notify = on_notify
         self._on_lost = on_lost
         self._serializer = Serializer(NODE_MESSAGE_CLASSES)
@@ -294,6 +296,12 @@ class StorageConn:
                     wants_fd = pool_add and notify.pool and notify.pool.memfd == 0
                     if len(fds) != int(bool(wants_fd)):
                         raise ValueError("unexpected notice descriptors")
+                    if (
+                        isinstance(notify, Peers)
+                        and notify.version is None
+                        and not notify.peers
+                    ):
+                        self.peers_withdrawn = True
                     with self._notices_cv:
                         if self.closed:
                             break

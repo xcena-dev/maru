@@ -262,7 +262,7 @@ def test_real_catalog_exposes_only_committed_remote_locations_and_keeps_orphan_p
     from tests.unit.ms_fakes import FakeNode, FakeWorker
 
     memory.node.stop()
-    metadata = MetadataServer()
+    metadata = MetadataServer(fixed_pools=True)
     memory.config = dataclasses.replace(memory.config, server=metadata.address)
     node = memory.start()
     memory.node, memory.parts, memory.ops = node, node.role.parts, node.role.ops

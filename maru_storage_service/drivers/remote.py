@@ -70,17 +70,21 @@ def parse(raw: dict, ctx: TierContext) -> dict:
     }
 
 
-def worker_staging(options: dict, page: int, slots: int) -> WorkerStaging:
+def worker_staging(
+    options: dict, page: int, slots: int, *, dynamic: bool = False
+) -> WorkerStaging:
     fallback = max(64, -(-(1 << 30) // page))
     limit = max(fallback, MAX_DEFAULT_STAGING_BYTES // page)
     kept = options.get("quarantine_max", page)
     slots = min(limit, max(2, slots or fallback, -(-kept // page)))
     size = options.get("staging_size", slots * page)
+    if dynamic:
+        size = size // page * page
     return WorkerStaging(
         size,
         options["rdma_device"],
         options["timeout_s"],
-        min(size, options.get("quarantine_max", size // 2)),
+        min(size, max(page, options.get("quarantine_max", size // 2))),
     )
 
 

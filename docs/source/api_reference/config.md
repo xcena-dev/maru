@@ -36,9 +36,9 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
 
-GPU-local DRAM and CXL allocate pools on store demand. Workers with the same object-size class can share a pool. The tier byte limit covers all its classes. A node owns at most 4,096 pools. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
+GPU-local and memory-node DRAM and CXL allocate pools on store demand. Workers with the same object-size class can share a pool. The tier byte limit covers all its classes. A node owns at most 4,096 pools. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
 
-`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only. Remote staging defaults to the worker’s store and load slot counts times `page_size`. An explicit `staging_size` sets the per-worker allocation. The optional `staging_max_bytes` limits the sum of admitted worker allocations.
+`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only. ATTACH derives remote staging from the step estimate, load share and negotiated stride. Write-behind includes the longest prompt for packed full-attention groups. The default is capped at 8 GiB per worker rounded down to whole slots, or the no-estimate fallback if larger. That fallback is the larger of 64 slots and 1 GiB rounded up to whole slots. Dynamic pools round an explicit `staging_size` down to whole strides and require at least two. The optional `staging_max_bytes` limits the sum of admitted worker allocations.
 
 See {doc}`../design_doc/node_storage_service` for every store and budget validation rule, derived defaults and complete JSON examples. See {doc}`../design_doc/read_hints` for extension hooks and memory generations.
 

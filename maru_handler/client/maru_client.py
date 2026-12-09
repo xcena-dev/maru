@@ -36,6 +36,7 @@ from maru_common.node_protocol import (
     MapAckRequest,
     NodeMessageType,
     Notify,
+    PeerPageRequest,
     Peers,
     ReadJoinRequest,
     UnmapAckRequest,
@@ -333,6 +334,9 @@ class MaruClient:
 
         self._lock = threading.RLock()
         self._mapping_lock = threading.Lock()
+        self._peer_cursor = 0
+        self._peer_target = None
+        self._peer_sync = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._storage: StorageConn | None = None
         self._connecting: StorageConn | None = None  # an ATTACH under way
@@ -767,7 +771,18 @@ class MaruClient:
                 timeout_s = max(self.config.node_connect_timeout_s, self.rpc_timeout_s)
                 join_error = AttachRefusedError if first else StorageUnavailableError
                 try:
-                    joined = conn.request(NodeMessageType.READ_JOIN, join, timeout_s)
+                    deadline = time.monotonic() + timeout_s
+                    while True:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            raise TimeoutError
+                        joined = conn.request(NodeMessageType.READ_JOIN, join, left)
+                        if joined.status != Status.BUSY:
+                            break
+                        if self._closing.wait(
+                            min(BUSY_RESEND_S, deadline - time.monotonic())
+                        ):
+                            raise StorageUnavailableError("the client is closed")
                 except TimeoutError as e:
                     raise join_error(
                         f"READ_JOIN timed out after {timeout_s:g} s"
@@ -802,6 +817,7 @@ class MaruClient:
                 added.append(descriptor.pool.pool_id)
             close_fds(fds)  # those of pools still mapped
             if self._rdma is not None:
+                self._peer_cursor = 0
                 self._rdma.attach_connection(conn, drop_credits=not same_run)
         except BaseException:
             with self._lock:
@@ -1799,9 +1815,15 @@ class MaruClient:
             batch[:] = [item for item in batch if item[1].grant_deadline > now]
             if not batch:
                 return
+        installed_domain, installed = self._rdma.installed
         request = ops.origin.stamp(
             CreditRequest(
-                PLACEHOLDER_OP, session, len(batch) * info.page_size, unmapped
+                PLACEHOLDER_OP,
+                session,
+                len(batch) * info.page_size,
+                unmapped,
+                installed=installed,
+                installed_domain=installed_domain,
             )
         )
         granted = Future()
@@ -1832,6 +1854,13 @@ class MaruClient:
         if response.status != Status.OK or (not credits and not response.space_limited):
             self._count("store_skipped_grant_refused", len(batch))
             return
+        if not credits and response.write_agent and response.write_agent.incremental:
+            prepared = self._rdma.bind_credits(
+                [], response.write_agent, info.node_id, ops.node_epoch, conn
+            )
+            if prepared is False:
+                self._count("store_skipped_grant_refused", len(batch))
+                return
         if credits:
             agent = response.write_agent
             valid = (
@@ -1851,6 +1880,8 @@ class MaruClient:
                 self._return_credits(credits)
                 if valid and self._rdma.domain_retired(agent.domain):
                     self._retry_staged(batch, wait=True)
+                else:
+                    self._count("store_skipped_grant_refused", len(batch))
                 return
             keys, handles, futures = zip(*batch[: len(credits)], strict=True)
             for credit, handle in zip(credits, handles, strict=True):
@@ -2408,6 +2439,9 @@ class MaruClient:
                 continue
             if storage is not None and not storage.closed:
                 if self._rdma is not None:
+                    target = self._peer_target
+                    if target and target[0] is storage:
+                        self._receive_peers(*target)
                     self._rdma.refresh_peers()
                 if (
                     server is not None
@@ -2563,7 +2597,16 @@ class MaruClient:
             return
         if isinstance(notify, Peers):
             if self._rdma is not None:
-                self._rdma.notify_peers(notify.peers, conn)
+                if notify.version is None:
+                    self._rdma.notify_peers(notify.peers, conn)
+                else:
+                    with self._lock:
+                        if conn is not self._storage or conn.closed:
+                            return
+                        if notify.version <= self._peer_cursor:
+                            return
+                        self._peer_target = conn, notify.version
+                    self._lost.set()
             return
         if notify.kind == NotifyKind.CREDIT_RETURN:
             with self._lock:
@@ -2596,6 +2639,58 @@ class MaruClient:
         elif notify.kind == NotifyKind.POOL_ADD:
             with self._mapping_lock:
                 self._map_pool(notify, conn, fds)
+
+    def _receive_peers(self, conn, version):
+        if (
+            conn is not self._storage
+            or conn.closed
+            or conn.peers_withdrawn
+            or version <= self._peer_cursor
+        ):
+            return
+        if not self._peer_sync.acquire(False):
+            return
+        try:
+            self._pull_peers(conn, version)
+        except (TimeoutError, StorageUnavailableError):
+            pass
+        finally:
+            self._peer_sync.release()
+
+    def _pull_peers(self, conn, version):
+        cursor = self._peer_cursor
+        changes = []
+        while cursor < version:
+            if conn.peers_withdrawn:
+                return
+            reply = conn.request(
+                NodeMessageType.PEERS_PAGE,
+                PeerPageRequest(cursor, version),
+                self.rpc_timeout_s,
+            )
+            if (
+                reply.status != Status.OK
+                or reply.cursor != cursor
+                or reply.version != version
+                or len(reply.peers) != 1
+                or not 0 < len(reply.peers[0].pools) <= min(MAX_BATCH, version - cursor)
+            ):
+                self._on_lost(conn)
+                conn.close()
+                return
+            changes.extend(reply.peers)
+            cursor += len(reply.peers[0].pools)
+        if conn is self._storage and not conn.closed and not conn.peers_withdrawn:
+            self._rdma.notify_peers(changes, conn, append=True)
+            with self._lock:
+                if (
+                    conn is self._storage
+                    and not conn.closed
+                    and not conn.peers_withdrawn
+                ):
+                    self._peer_cursor = cursor
+                    if self._peer_target == (conn, version):
+                        self._peer_target = None
 
     def _map_pool(self, notice, conn, fds):
         descriptor = notice.pool
@@ -2638,6 +2733,8 @@ class MaruClient:
                 ),
             )
             self._refill_wake.set()
+        elif ok and not self._stopped.is_set():
+            self.pools.remove(info.pool_id, expected=mapped, defer=True)
 
     def _pool_remove(
         self,

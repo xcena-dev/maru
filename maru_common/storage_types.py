@@ -316,6 +316,7 @@ class RemotePool:
     base: int
     metadata: bytes
     pool_registration: int = 0
+    page_size: int = 0
 
 
 @dataclass
@@ -330,6 +331,7 @@ class ReadPeer:
     boot: str
     conn_gen: int
     generation_known: bool = False
+    incremental: bool = False
 
 
 @dataclass(frozen=True)
@@ -353,6 +355,7 @@ class WriteAgent:
     agent_name: str
     agent_metadata: bytes
     pools: list[RemotePool]
+    incremental: bool = False
 
 
 @dataclass(frozen=True)

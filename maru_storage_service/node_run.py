@@ -39,7 +39,7 @@ from .ownership import NodeOwnership
 from .placement import DEFAULT_KEPT_BACKOFF_S, PlacementPolicy
 from .pool_manager import PageState, PoolManager
 from .pool_set import PoolSet
-from .ports import EpochChanged, NodeRole, ServerStopped
+from .ports import EpochChanged, NodeOpenError, NodeRole, ServerStopped
 from .server_client import ServerClient
 from .tiers import L1Tier, Leased, Tier, TierEnv
 
@@ -257,11 +257,10 @@ class NodeRun:
         if self._interrupted.is_set():  # before interrupt() could stop it
             raise ServerStopped()
         observed = self.server.observe_run()
-        self.dynamic = (
-            POOL_GROWTH_CAPABILITY in observed.capabilities
-            and config.role == "gpu"
-            and top.store != "remote"
-        )
+        self.dynamic = POOL_GROWTH_CAPABILITY in observed.capabilities
+        if not self.dynamic and top.store == "dram" and top.region_size is not None:
+            if top.region_size != top.size or top.region_size % config.page_size:
+                raise NodeOpenError("fixed DRAM requires one page-aligned extent")
         previous = {}
         if self.dynamic and observed.node_epoch:
             previous = {
@@ -280,18 +279,19 @@ class NodeRun:
                     raise ServerStopped()
                 tier.start_renewing()
                 self._check_stopped()
-            elif not self.dynamic:
+            elif not self.dynamic or top.store == "remote":
                 self._open(tier)
         # In the order they started: the order pools are announced and logged
         tiers = self._tiers
         traits = config.traits()
         self.pools = PoolManager(config.budgets, config.page_size)
-        if self.dynamic:
+        if self.dynamic and top.store != "remote":
             tier = tiers[top.store]
             self.pool_set = PoolSet(self, tier)
             self.pools.growth = self.pool_set
-            for pool in tier.pools:
-                self.pool_set.prepare(pool)
+            if config.role == "gpu" or self.role.parts is None:
+                for pool in tier.pools:
+                    self.pool_set.prepare(pool)
         self._credit_tiers = {name for name, t in traits.items() if t.credit}
         # A pool that ends with its run (DRAM) is never adopted
         for t in config.tiers:
@@ -490,6 +490,8 @@ class NodeRun:
     def _teardown(self, mode: CloseMode) -> None:
         if self.config.top.store == "remote" and self.server is not None:
             self.server.clear_memory_peer()
+        if self.config.role == "memory":
+            self.role.stop_workers()
         if self.pool_set is not None:
             self.pool_set.stop()
         tiers = self._closing_order()
@@ -515,7 +517,8 @@ class NodeRun:
                         tier.name,
                         sorted(still),
                     )
-        self.role.stop_workers()
+        if self.config.role != "memory":
+            self.role.stop_workers()
         if self.server is not None:
             self.server.stop()
         if self.store is not None:

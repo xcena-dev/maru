@@ -16,6 +16,7 @@ import os
 import socket
 import stat
 import threading
+import uuid
 
 from maru_common.node_protocol import (
     NODE_MESSAGE_CLASSES,
@@ -71,6 +72,8 @@ class Connection:
         self.sock = sock
         self.send_lock = threading.Lock()
         self.worker: WorkerRecord | None = None
+        self.writer_id = uuid.uuid4().hex
+        self.peer_subscribed = False
         self.pool_cursor = None
         self.map_pending = None
         self.mapped = set()
@@ -559,6 +562,13 @@ class LocalServer:
                 )
             else:
                 conn.respond(header, hint(rec, request))
+        elif code == NodeMessageType.PEERS_PAGE:
+            if POOL_GROWTH_CAPABILITY in rec.capabilities and hasattr(
+                manager, "remote"
+            ):
+                conn.respond(header, manager.remote.page(request))
+            else:
+                conn.respond(header, response_cls(status=Status.REJECTED))
         elif code == NodeMessageType.CREDIT:
             if hasattr(manager, "request_credit"):
                 manager.request_credit(
@@ -625,6 +635,11 @@ class LocalServer:
             if dynamic:
                 if POOL_GROWTH_CAPABILITY not in req.capabilities:
                     return reject("dynamic pools require pool_growth_v1")
+                if (
+                    WORKER_RDMA_CAPABILITY in self.capabilities
+                    and STAGED_STORE_CAPABILITY not in req.capabilities
+                ):
+                    return reject("dynamic remote pools require staged_store_v1")
                 page_size = largest
             elif largest > self.page_size:
                 return reject(
@@ -675,7 +690,11 @@ class LocalServer:
                 if req.step_objects and STAGED_STORE_CAPABILITY in agreed
                 else 0
             )
-            staging = worker_staging(manager.remote.options, page_size, slots)
+            staging = worker_staging(
+                manager.remote.options, page_size, slots, dynamic=dynamic
+            )
+            if dynamic and staging.size < 2 * page_size:
+                return reject("worker staging does not fit the object stride")
             if staging.size > (1 << 63) - 1:
                 return reject("worker staging too large")
             rec = manager.workers.attach(conn, ident, staging.size)
@@ -699,12 +718,21 @@ class LocalServer:
             pid=node_pid,
             pid_start=pid_start,
             capabilities=agreed,
-            peers=manager.remote.peers if hasattr(manager, "remote") else [],
+            peers=manager.remote.peers
+            if hasattr(manager, "remote") and not dynamic
+            else [],
             staging=staging,
         )
         fds = [] if probe else [fd for _, fd in self.pools if fd is not None]
         if not conn.respond(header, response, fds):
             return
+        if dynamic and not probe and hasattr(manager, "remote"):
+            with manager.remote.lock:
+                conn.peer_subscribed = True
+                if manager.remote.peers:
+                    conn.post_notify(
+                        Peers([], version=len(manager.remote.peers[0].pools))
+                    )
         if dynamic and not probe:
             with self._lock:
                 conn.pool_cursor = 0

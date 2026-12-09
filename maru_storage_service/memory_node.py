@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import logging
 import mmap
 import os
 import threading
@@ -11,10 +12,11 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
-from maru_common.remote_protocol import AgentsRequest
+from maru_common.remote_protocol import DEFAULT_WRITER_SETUP_TIMEOUT_S, AgentsRequest
+from maru_common.serializer import POOL_FRAME_BYTES
 from maru_common.storage_types import (
     STAGED_STORE_CAPABILITY,
     PoolInfo,
@@ -28,8 +30,15 @@ from maru_remote.exporter import NixlExporter
 from maru_remote.progress import ConnectProgress
 from maru_remote.transport import NixlTransport
 
-from .peer_ops import WriterClosedError, WriterLimitError, peer_node
+from .peer_ops import (
+    RegistrationBusyError,
+    WriterClosedError,
+    WriterLimitError,
+    peer_node,
+)
 from .remote_server import TcpRemoteServer
+
+logger = logging.getLogger(__name__)
 
 AGENTS_PER_NODE = 64
 WRITE_DOMAINS_PER_NODE = 64
@@ -57,6 +66,10 @@ class _Writer:
     exporter: NixlExporter
     progress: ConnectProgress
     name: str
+    pools: dict[str, RemotePool] = field(default_factory=dict)
+
+    def publish(self, pool):
+        self.pools[pool.pool_id] = pool
 
 
 class _PeerRefusedError(ValueError):
@@ -79,11 +92,21 @@ class RemoteParts:
         self._end_run = end_run
         self.agents_max, self.domains_max = agents_max, domains_max
         self.transport = make_transport(name)
+        self.identity = self.transport.metadata()
+        self.dynamic = False
+        self.extension_finished = self.fence
+        self._read_registering = False
+        self._registering = False
+        self._extending = None
+        self._deferred_removals = {}
+        self._prepared = []
+        self._published = {}
         self.exporter = NixlExporter(self.transport)
         self.progress = ConnectProgress(self.transport)
         self.server: TcpRemoteServer | None = None
         self._lock = threading.Condition()
         self._maps: dict[str, mmap.mmap] = {}
+        self._failed_maps: list[mmap.mmap] = []
         self._infos: list[PoolInfo] = []
         self.pool_registrations: dict[str, int] = {}
         self._writers: dict[WriteDomain, _Writer] = {}
@@ -93,11 +116,103 @@ class RemoteParts:
         self._closed_domains: set[WriteDomain] = set()
         self._agents: dict[str, tuple[str, bytes]] = {}
         self._closed = False
+        self._spare: tuple[_Writer, int] | None = None
+        self._refilling = False
+        self._spare_registration_deadline: float | None = None
+        self._close_maps_after_spare = False
+        self._failed_spares: list[_Writer] = []
+
+    def start_writers(self, setup):
+        self._setup = setup
+        try:
+            self._fill_spare()
+        except Exception:
+            logger.exception("Could not prepare initial spare writer")
 
     def attach(self, info: PoolInfo, memory: mmap.mmap) -> None:
-        self._maps[info.pool_id] = memory
-        self._infos.append(info)
-        self.exporter.attach(info.pool_id, memory)
+        with self._lock:
+            if self._closed:
+                raise WriterClosedError("registration closed")
+            self._registering = self._read_registering = True
+        try:
+            try:
+                self._attach_range(self.exporter, info.pool_id, memory)
+            except Exception:
+                # A partial registration owns the mapping until the transport closes.
+                self._failed_maps.append(memory)
+                raise
+            with self._lock:
+                self._maps[info.pool_id] = memory
+                self._infos.append(info)
+                self._read_registering = False
+                if self._closed:
+                    raise WriterClosedError("registration closed")
+                self._prepared.append((info.pool_id, memory))
+                writers = list(self._writers.items())
+            for domain, entry in writers:
+                with self._lock:
+                    if self._closed:
+                        raise WriterClosedError("registration closed")
+                    if domain in self._closed_domains:
+                        continue
+                    self._extending = domain
+                try:
+                    self._attach_range(entry.exporter, info.pool_id, memory)
+                finally:
+                    with self._lock:
+                        self._extending = None
+                        fenced = domain in self._closed_domains
+                    if fenced:
+                        self.extension_finished(domain)
+            self._extend_spare()
+        finally:
+            with self._lock:
+                self._registering = self._read_registering = False
+                if self._closed:
+                    self._revoke()
+                else:
+                    for origin, names in self._deferred_removals.items():
+                        self.agents(origin, AgentsRequest(remove=list(names)))
+                    self._deferred_removals.clear()
+        if self._closed:
+            raise WriterClosedError("registration closed")
+
+    @staticmethod
+    def _attach_range(exporter, pool_id, memory):
+        exporter.attach(pool_id, memory)
+        # Leave room for the enclosing agent, pool and protocol fields.
+        if len(exporter.export(pool_id).metadata) > POOL_FRAME_BYTES - (64 << 10):
+            raise ValueError("pool metadata exceeds frame budget")
+
+    @staticmethod
+    def _descriptor(info, registration, exporter):
+        export = exporter.export(info.pool_id)
+        return RemotePool(
+            info.pool_id,
+            info.kind,
+            info.pool_generation,
+            info.capacity,
+            export.base,
+            export.metadata,
+            registration,
+            info.page_size,
+        )
+
+    def publish(self, info, registration):
+        with self._lock:
+            if self._closed:
+                raise WriterClosedError("registration closed")
+            remote = self._descriptor(info, registration, self.exporter)
+            self._published[info.pool_id] = remote
+            for domain, entry in self._writers.items():
+                if domain not in self._closed_domains:
+                    entry.publish(self._descriptor(info, registration, entry.exporter))
+            return remote
+
+    def writer_pool(self, domain, pool_id):
+        with self._lock:
+            self._check_domain(domain)
+            return self._writers[domain].pools[pool_id]
 
     def _pools(self, exporter: NixlExporter) -> list[RemotePool]:
         pools = []
@@ -118,9 +233,13 @@ class RemoteParts:
         return pools
 
     def remote_pools(self) -> list[RemotePool]:
-        return self._pools(self.exporter)
+        return (
+            list(self._published.values())
+            if self.dynamic
+            else self._pools(self.exporter)
+        )
 
-    def _check_domain(self, domain: WriteDomain) -> None:
+    def _check_domain(self, domain: WriteDomain | None) -> None:
         if self._closed or domain in self._closed_domains:
             raise WriterClosedError("write domain closed")
 
@@ -145,32 +264,144 @@ class RemoteParts:
             ):
                 raise WriterLimitError("write domain limit")
             self._pending[domain] = deadline
-        transport = None
+        return self._prepare_writer(domain, deadline)
+
+    def _new_writer(self):
+        name = f"{self.name}-write-{uuid.uuid4().hex}"
+        transport = self._make_transport(name)
         try:
-            name = f"{self.name}-write-{uuid.uuid4().hex}"
-            transport = self._make_transport(name)
-            entry = _Writer(
+            return _Writer(
                 transport, NixlExporter(transport), ConnectProgress(transport), name
             )
-            for pool_id, memory in self._maps.items():
+        except BaseException:
+            transport.close()
+            raise
+
+    def _extend_spare(self):
+        with self._lock:
+            self._check_domain(None)
+            if self._spare is None or self._spare[1] == len(self._prepared):
+                return
+            spare, self._spare = self._spare, None
+            self._refilling = True
+        try:
+            self._fill_spare(*spare)
+        except WriterClosedError:
+            raise
+        except Exception:
+            logger.exception("Could not extend spare writer")
+            with self._lock:
+                self._schedule_refill()
+
+    def _fill_spare(self, entry=None, registered=0, deadline=None):
+        registration_deadline = (
+            deadline
+            if deadline is not None
+            else time.monotonic() + DEFAULT_WRITER_SETUP_TIMEOUT_S
+        )
+        try:
+            if entry is None:
+                entry = self._new_writer()
+            while True:
                 with self._lock:
-                    self._check_domain(domain)
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("writer setup timed out")
-                entry.exporter.attach(pool_id, memory)
-            agent = self._agent(domain, entry)
+                    self._check_domain(None)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("spare writer setup timed out")
+                    if registered == len(self._prepared):
+                        self._spare = entry, registered
+                        self._spare_registration_deadline = None
+                        self._refilling = False
+                        self._lock.notify_all()
+                        return
+                    pool_id, memory = self._prepared[registered]
+                    self._spare_registration_deadline = registration_deadline
+                self._attach_range(entry.exporter, pool_id, memory)
+                registered += 1
+        except BaseException:
+            try:
+                if entry is not None:
+                    self._close_writer(entry)
+            except BaseException:
+                with self._lock:
+                    self._failed_spares.append(entry)
+                raise
+            finally:
+                with self._lock:
+                    self._spare_registration_deadline = None
+                    self._refilling = False
+                    self._lock.notify_all()
+                    if self._close_maps_after_spare and not self._failed_spares:
+                        self._close_maps()
+            raise
+
+    def _refill_spare(self):
+        started = time.monotonic()
+        try:
+            self._fill_spare(deadline=started + DEFAULT_WRITER_SETUP_TIMEOUT_S)
+            status = "ready"
+        except Exception as exc:
+            status = f"failed ({exc})"
+        logger.info(
+            "Spare writer setup %s (source=new elapsed=%.3fs)",
+            status,
+            time.monotonic() - started,
+        )
+
+    def _schedule_refill(self):
+        if not self._closed and not self._refilling and self._spare is None:
+            try:
+                self._setup.submit(self._refill_spare)
+                self._refilling = True
+            except RuntimeError:
+                pass  # The setup executor has stopped.
+
+    def _prepare_writer(self, domain, deadline):
+        started = time.monotonic()
+        with self._lock:
+            entry, registered = self._spare or (None, 0)
+            self._spare = None
+        source = "spare" if entry is not None else "new"
+        logger.info("Preparing writer for %s (source=%s)", domain, source)
+        ready = False
+        try:
+            if entry is None:
+                entry = self._new_writer()
+            transport = entry.transport
             installed = {}
+            agent = None
             while True:
                 with self._lock:
                     self._check_domain(domain)
                     if time.monotonic() >= deadline:
                         raise TimeoutError("writer setup timed out")
-                    if installed == self._agents:
+                    ranges = self._prepared[registered:]
+                    if agent is not None and not ranges and installed == self._agents:
+                        for info in self._infos:
+                            published = self._published.get(info.pool_id)
+                            if published:
+                                entry.publish(
+                                    self._descriptor(
+                                        info,
+                                        published.pool_registration,
+                                        entry.exporter,
+                                    )
+                                )
                         self._writers[domain] = entry
+                        self._schedule_refill()
                         del self._pending[domain]
                         self._lock.notify_all()
+                        ready = True
                         return agent
                     agents = self._agents.copy()
+                for pool_id, memory in ranges:
+                    with self._lock:
+                        self._check_domain(domain)
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("writer setup timed out")
+                    self._attach_range(entry.exporter, pool_id, memory)
+                    registered += 1
+                if agent is None:
+                    agent = self._agent(domain, entry)
                 for worker, record in installed.items():
                     if agents.get(worker) != record:
                         transport.remove_peer(worker)
@@ -184,17 +415,27 @@ class RemoteParts:
                 if entry is not None:
                     self._close_writer(entry)
                     entry = None
-                elif transport is not None:
-                    transport.close()
             finally:
                 with self._lock:
                     del self._pending[domain]
                     if entry is not None:
                         self._failed_writers[domain] = entry
+                    if source == "spare":
+                        self._schedule_refill()
                     self._lock.notify_all()
             raise
+        finally:
+            logger.info(
+                "Writer setup for %s %s (source=%s elapsed=%.3fs)",
+                domain,
+                "ready" if ready else "failed",
+                source,
+                time.monotonic() - started,
+            )
 
     def _agent(self, domain, entry):
+        if self.dynamic:
+            return WriteAgent(domain, entry.name, b"", [], incremental=True)
         return WriteAgent(
             domain, entry.name, entry.transport.metadata(), self._pools(entry.exporter)
         )
@@ -212,7 +453,7 @@ class RemoteParts:
         """False while the private setup thread still owns cleanup."""
         with self._lock:
             self._closed_domains.add(domain)
-            if domain in self._pending:
+            if domain == self._extending or domain in self._pending:
                 return False
             if domain in self._failed_writers:
                 raise RuntimeError("private write registration cleanup failed")
@@ -220,7 +461,7 @@ class RemoteParts:
             return True
 
     def _close_writer(self, entry):
-        for pool_id in self._maps:
+        for pool_id in list(self._maps):
             entry.exporter.detach(pool_id)
         entry.progress.close()
         entry.transport.close()
@@ -255,8 +496,10 @@ class RemoteParts:
 
     def agents(self, origin: str, request: AgentsRequest) -> None:
         with self._lock:
+            if self._registering and request.add and not self._closed:
+                raise RegistrationBusyError("registration in progress")
             if self._closed:
-                raise ValueError("agent updates closed")
+                raise ValueError("agent updates unavailable")
             add = {a.agent_name: a.agent_metadata for a in request.add}
             if (
                 len(add) != len(request.add)
@@ -267,6 +510,9 @@ class RemoteParts:
             for name in request.remove:
                 if name in self._agents and self._agents[name][0] != origin:
                     raise ValueError("agent belongs to another run")
+            if self._registering:
+                self._deferred_removals.setdefault(origin, set()).update(request.remove)
+                return
             for name, metadata in add.items():
                 if (
                     not name
@@ -323,39 +569,65 @@ class RemoteParts:
                 progress.expect(name)
 
     def forget_agents(self, origin: str) -> None:
-        if self._closed:
-            return
-        names = [n for n, (o, _) in self._agents.items() if o == origin]
-        self.agents(origin, AgentsRequest(remove=names))
+        with self._lock:
+            if self._closed:
+                return
+            names = [n for n, (o, _) in self._agents.items() if o == origin]
+            self.agents(origin, AgentsRequest(remove=names))
 
     def close(self) -> None:
         with self._lock:
             self._revoke()
-            for memory in self._maps.values():
-                memory.close()
-            self._maps.clear()
-            self._writers.clear()
+            if self._registering:
+                raise RegistrationBusyError("pool registration in progress")
+            if self._spare_registration_deadline is None:
+                self._close_maps()
+            else:
+                self._close_maps_after_spare = True
 
-    def revoke(self) -> None:
-        """Fence every registration, keeping mappings and RM holds alive."""
+    def _close_maps(self):
+        for memory in (*self._maps.values(), *self._failed_maps):
+            memory.close()
+        self._maps.clear()
+        self._failed_maps.clear()
+
+    def revoke(self) -> bool:
+        """Revoke public registrations. Return whether private registration ended."""
         with self._lock:
             self._revoke()
+            return self._spare_registration_deadline is None
 
     def _revoke(self) -> None:
         self._closed = True
         # Revoke the credentials already visible to peers immediately. Private
         # setup cannot publish after _closed and owns its in-progress cleanup.
         for domain in list(self._writers):
-            self._revoke_writer(domain)
+            if domain != self._extending:
+                self._revoke_writer(domain)
+        if self._spare is not None:
+            self._close_writer(self._spare[0])
+            self._spare = None
+        if self._read_registering:
+            return
         for pool_id in self._maps:
             self.exporter.detach(pool_id)
         self.progress.close()
         self.transport.close()
+        if self._registering:
+            return
         while self._pending:
             remaining = min(self._pending.values()) - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("private writer cleanup exceeded its setup deadline")
             self._lock.wait(remaining)
+        if self._spare_registration_deadline is not None:
+            self._lock.wait_for(
+                lambda: self._spare_registration_deadline is None,
+                timeout=self._spare_registration_deadline - time.monotonic(),
+            )
+        while self._failed_spares:
+            self._close_writer(self._failed_spares[-1])
+            self._failed_spares.pop()
         for domain in list(self._failed_writers):
             self._revoke_writer(domain)
 

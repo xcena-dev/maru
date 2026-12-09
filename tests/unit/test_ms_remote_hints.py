@@ -477,13 +477,6 @@ def test_a_wait_that_runs_out_still_writes(world):
 
 def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
     w = world(write_hints=True, write_wait_ms=2000, writer_setup_timeout_s=5)
-    parts = w.env.node.role.parts
-    make = parts._make_transport
-
-    def slow(name):
-        time.sleep(4)
-        return make(name)
-
     remote = w.gpu.store.remote
     call = remote.connection.call
     reserves = []
@@ -494,7 +487,6 @@ def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
             reserves.append((request.hint, timeout, len(reply.credits)))
         return reply
 
-    monkeypatch.setattr(parts, "_make_transport", slow)
     monkeypatch.setattr(remote.connection, "call", record)
     w.ext.release.clear()
     c = w.client()

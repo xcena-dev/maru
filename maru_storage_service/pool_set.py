@@ -95,6 +95,9 @@ class PoolSet:
         self._retry_delay = ALLOCATION_RETRY_S
 
     def prepare(self, pool):
+        if self.run.config.role == "memory" and self.run.role.parts is not None:
+            self.run.role.prepare_pool(self.tier, pool)
+            return
         mapping = self.tier.map_for_transfers(pool)
         if mapping is None:
             raise RuntimeError(f"cannot map {pool.pool_id}")

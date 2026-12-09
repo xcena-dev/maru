@@ -3,6 +3,7 @@
 
 import dataclasses
 import socket
+import threading
 import time
 from contextlib import ExitStack, closing
 from types import SimpleNamespace
@@ -55,8 +56,6 @@ DOMAIN = WriteDomain("gpu-a", "run-a", "instance", 1)
 
 
 def call(fn, origin, req):
-    import threading
-
     result, event = [], threading.Event()
 
     def done(answer):
@@ -163,6 +162,21 @@ class MemoryEnv:
             node.stop()
         self.fake.close()
         remove_tree(self.directory)
+
+
+@pytest.fixture
+def refill_done(memory, monkeypatch):
+    done = threading.Event()
+    refill = memory.parts._refill_spare
+
+    def run():
+        try:
+            refill()
+        finally:
+            done.set()
+
+    monkeypatch.setattr(memory.parts, "_refill_spare", run)
+    return done
 
 
 @pytest.fixture
@@ -367,7 +381,8 @@ def test_private_writer_tracks_agent_changes_until_its_setup_deadline(
             assert (
                 reply.domain_fenced and not reply.credits and reply.write_agent is None
             )
-            assert not parts._writers and not parts._pending
+            other = memory.reserve(domain=dataclasses.replace(DOMAIN, number=2))
+            assert other.credits
         else:
             assert reply.status == Status.OK and len(reply.credits) == 1
             assert loaded == ["keep", "one", "two", "three"]

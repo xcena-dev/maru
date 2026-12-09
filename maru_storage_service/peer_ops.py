@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import AbstractContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from maru_common.protocol import CommitItem
@@ -42,6 +42,7 @@ from maru_common.storage_types import (
     ItemOutcome,
     ItemResult,
     Location,
+    RemotePool,
     Status,
     WriteAgent,
     WriteDomain,
@@ -62,18 +63,31 @@ class WriterLimitError(ValueError):
     """No writer slot is available to start registration."""
 
 
+class RegistrationBusyError(ValueError):
+    """A pool registration is in progress."""
+
+
 class WriterClosedError(ValueError):
     """The domain closed before the private writer could be published."""
 
 
 class WriteRegistrations(Protocol):
+    def start_writers(self, setup: ThreadPoolExecutor) -> None: ...
     def writer(
         self, domain: WriteDomain, deadline: float | None = None
     ) -> WriteAgent: ...
     def hold_writer(self, agent: WriteAgent) -> AbstractContextManager[None]: ...
+    def writer_pool(self, domain: WriteDomain, pool_id: str) -> RemotePool: ...
     def fence(self, domain: WriteDomain) -> bool: ...
     def agents(self, origin: str, request: AgentsRequest) -> None: ...
     def forget_agents(self, origin: str) -> None: ...
+
+
+@dataclass
+class _Installation:
+    stride: int
+    pools: set[str] = field(default_factory=set)
+    offered: RemotePool | None = None
 
 
 @dataclass
@@ -81,6 +95,7 @@ class _Domain:
     tag: str
     state: str = "open"
     quarantined_bytes: int = 0
+    workers: dict[str, _Installation] = field(default_factory=dict)
     fence_waiters: list[Callable[[FenceDomainResponse], None]] = field(
         default_factory=list
     )
@@ -133,6 +148,7 @@ class PeerOps:
         self._sweeper: threading.Thread | None = None
 
     def start(self) -> None:
+        self.registrations.start_writers(self._setup)
         self._sweeper = threading.Thread(
             target=self._sweep_loop, name="maru-peer-ttl", daemon=True
         )
@@ -287,26 +303,36 @@ class PeerOps:
         self._acked(origin, request.op.ack)
         if (origin, request.op.seq) in self._tombstones:
             return ReserveResponse(Status.OK)
+        dynamic = self.pools.growth is not None
+        if dynamic and (request.stride <= 0 or not request.worker):
+            return ReserveResponse(Status.REJECTED, error="worker and stride required")
         room, limit = self._room(origin)
         if limit is not None:
             return ReserveResponse(Status.OK, room=room, limit=limit)
         entry = self._domains.get(domain)
         if entry is not None and entry.state == "preparing":
-            return ReserveResponse(Status.OK)
+            return ReserveResponse(Status.OK, space_limited=dynamic)
         if entry is not None and entry.state != "open":
             return self._closed_reply(entry)
-        credits, cause = self.pools.grant(
-            origin,
-            request.pages * self.page_size,
-            unmapped_pools=set(request.unmapped_pools),
-        )
-        if cause == "space":
-            self.manager.wake_eviction()
-        if not credits:
-            return ReserveResponse(
-                Status.OK,
-                space_limited=cause in ("space", "worker_cap", "node_cap", "pending"),
+        if dynamic and entry is not None:
+            return self._dynamic_grant(
+                origin, request, entry, self.registrations.writer(domain)
             )
+        credits = []
+        if not dynamic:
+            credits, cause = self.pools.grant(
+                origin,
+                request.pages * self.page_size,
+                unmapped_pools=set(request.unmapped_pools),
+            )
+            if cause == "space":
+                self.manager.wake_eviction()
+            if not credits:
+                return ReserveResponse(
+                    Status.OK,
+                    space_limited=cause
+                    in ("space", "worker_cap", "node_cap", "pending"),
+                )
         if entry is None:
             entry = self._domains[domain] = _Domain(
                 f"write:{next(self._tags)}", "preparing"
@@ -323,19 +349,67 @@ class PeerOps:
                 credits,
                 deadline,
                 write_wait,
-                done,
+                None if dynamic else done,
             )
             self._setup_jobs = {
                 f: d for f, d in self._setup_jobs.items() if not f.done()
             }
             self._setup_jobs[job] = deadline
-            return None
+            return ReserveResponse(Status.OK, space_limited=True) if dynamic else None
         try:
             agent = self.registrations.writer(domain)
             return self._grant(origin, request, entry, credits, agent)
         except Exception:
             logger.exception("write registration failed")
             return self._registration_failed(domain, entry)
+
+    def _dynamic_grant(self, origin, request, entry, agent):
+        stride = request.stride
+        install = entry.workers.setdefault(request.worker, _Installation(stride))
+        if install.stride != stride:
+            return ReserveResponse(Status.REJECTED, error="worker stride changed")
+        if install.offered and request.installed == install.offered.pool_registration:
+            install.pools.add(install.offered.pool_id)
+            install.offered = None
+        credits, cause = self.pools.grant(
+            origin,
+            request.pages * stride,
+            self.manager.credit_tiers,
+            page_size=stride,
+            allowed=install.pools,
+            demand=True,
+            unmapped_pools=set(request.unmapped_pools),
+        )
+        if credits:
+            for credit in credits:
+                entry.credits[_page_key(credit)] = credit
+            return self._grant(origin, request, entry, credits, agent)
+        if cause in (
+            "mapping",
+            "ineligible",
+            "space",
+            "preparing",
+        ):
+            pool_id = self.pools.available_pool(
+                self.manager.credit_tiers,
+                stride,
+                install.pools.union(request.unmapped_pools),
+            )
+            if pool_id is not None:
+                pool = self.registrations.writer_pool(request.domain, pool_id)
+                install.offered = pool
+                return ReserveResponse(
+                    Status.OK,
+                    space_limited=True,
+                    write_agent=replace(agent, pools=[pool]),
+                )
+        if cause == "space":
+            self.manager.wake_eviction()
+        return ReserveResponse(
+            Status.OK,
+            space_limited=cause
+            in ("space", "worker_cap", "node_cap", "pending", "preparing", "mapping"),
+        )
 
     def _prepare(self, origin, request, entry, credits, deadline, write_wait, done):
         try:
@@ -360,9 +434,13 @@ class PeerOps:
                     answer = self._registration_failed(request.domain, entry)
                 if origin in self._last_received and not self._stop.is_set():
                     self._last_received[origin] = self._clock()
-                if self._start_write_wait(origin, request, write_wait, done, answer):
+                if done is not None and self._start_write_wait(
+                    origin, request, write_wait, done, answer
+                ):
                     return
-                fence_waiters, entry.fence_waiters = entry.fence_waiters, []
+                fence_waiters = []
+                if entry.state in ("fenced", "failed"):
+                    fence_waiters, entry.fence_waiters = entry.fence_waiters, []
                 fence_result = (
                     FenceResult.SUCCESS
                     if entry.state == "fenced"
@@ -373,7 +451,8 @@ class PeerOps:
                     notify(FenceDomainResponse(Status.OK, result=fence_result))
                 except Exception:
                     logger.exception("completing deferred write fence failed")
-            done(answer)
+            if done is not None:
+                done(answer)
         except Exception:
             logger.exception("completing writer setup failed")
 
@@ -390,6 +469,9 @@ class PeerOps:
                 self.pools.abort(origin, credit)
             del self._domains[domain]
             return ReserveResponse(Status.OK)
+        if self.pools.growth is not None:
+            entry.state = "open"
+            return ReserveResponse(Status.OK, space_limited=True)
         return self._grant(origin, request, entry, credits, agent)
 
     def _registration_failed(self, domain, entry):
@@ -542,8 +624,6 @@ class PeerOps:
             self._quarantine(domain, entry)
         try:
             if self.registrations.fence(domain) is False:
-                # The agent was never granted. Keep its reserved pages until
-                # _prepare finishes cleanup without charging the quarantine cap.
                 entry.state = "closing_private"
                 return None
         except Exception:
@@ -568,6 +648,14 @@ class PeerOps:
             if self.pools.quarantine_credit(origin, location, entry.tag) is not None:
                 self.quarantined[domain.node_id] += location.length
                 entry.quarantined_bytes += location.length
+
+    def extension_finished(self, domain):
+        with self._lock:
+            entry = self._domains[domain]
+            result = self._fence(domain, entry)
+            waiters, entry.fence_waiters = entry.fence_waiters, []
+        for done in waiters:
+            done(FenceDomainResponse(Status.OK, result=result))
 
     def fence_domain(
         self,
@@ -604,6 +692,8 @@ class PeerOps:
                     raise ValueError("the run ended")
                 self.registrations.agents(origin, request)
                 answer = AgentsResponse(Status.OK)
+            except RegistrationBusyError as exc:
+                answer = AgentsResponse(Status.BUSY, error=str(exc))
             except Exception:
                 answer = AgentsResponse(Status.REJECTED, error="agent update refused")
         done(answer)

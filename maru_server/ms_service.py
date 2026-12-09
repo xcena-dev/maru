@@ -580,6 +580,22 @@ class MsService:
             node.pool_version += 1
             return NodePoolAddResponse(Status.OK, registration=pool.registration)
 
+    def _check_fixed_open(self, req):
+        node = self.registry.nodes.get(req.node_id)
+        if not node or node.gone or not node.initial_open.manifest:
+            return
+        if node.quarantined_pools or len(node.registrations) > MAX_BATCH:
+            raise OpenError(Status.REJECTED, "split OPEN required")
+        if node.host_boot_id == req.host_boot_id:
+            listed = set(req.pools)
+            if any(
+                row.pool.rm_domain and row.pool not in listed
+                for row in node.registrations
+            ):
+                raise OpenError(
+                    Status.REJECTED, "fixed OPEN cannot verify existing regions"
+                )
+
     def node_open(self, req: NodeOpenRequest, payload: dict) -> NodeOpenResponse:
         try:
             assembled = self._assemble_manifest(req) if req.manifest else None
@@ -588,13 +604,7 @@ class MsService:
                 if req.manifest:
                     req, quarantine = self._manifest(req, assembled)
                 else:
-                    node = self.registry.nodes.get(req.node_id)
-                    if (
-                        node
-                        and len(node.registrations) + len(node.quarantined_pools)
-                        > MAX_BATCH
-                    ):
-                        raise OpenError(Status.REJECTED, "split OPEN required")
+                    self._check_fixed_open(req)
                 result = self.registry.node_open(req, self._clock())
                 if req.manifest:
                     self.registry.nodes[req.node_id].quarantined_pools = quarantine

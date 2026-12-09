@@ -65,6 +65,7 @@ class NodeMessageType(IntEnum):
     MAP_ACK = 0x2A
     NOTIFY = 0x30
     PEERS = 0x31
+    PEERS_PAGE = 0x32
 
 
 # =============================================================================
@@ -204,6 +205,22 @@ class Peers:
     """PEERS (0x31), sequence zero: replaces the current read peer list."""
 
     peers: list[ReadPeer]
+    version: int | None = None
+
+
+@dataclass
+class PeerPageRequest:
+    cursor: int
+    version: int
+
+
+@dataclass
+class PeerPageResponse:
+    status: Status
+    error: str | None = None
+    cursor: int = 0
+    version: int = 0
+    peers: list[ReadPeer] = field(default_factory=list)
 
 
 @dataclass
@@ -234,6 +251,8 @@ class CreditRequest:
     want_bytes: int
     unmapped_pools: list[str] = field(default_factory=list)
     store_demand: bool = False
+    installed: int = 0
+    installed_domain: WriteDomain | None = None
 
 
 @dataclass
@@ -391,6 +410,7 @@ class NotifyAck:
 
 NODE_MESSAGE_CLASSES = {
     NodeMessageType.READ_JOIN: (ReadJoinRequest, ReadJoinResponse),
+    NodeMessageType.PEERS_PAGE: (PeerPageRequest, PeerPageResponse),
     NodeMessageType.PEERS: (Peers, PeersAck),
     NodeMessageType.ATTACH: (AttachRequest, AttachResponse),
     NodeMessageType.DETACH: (DetachRequest, DetachResponse),

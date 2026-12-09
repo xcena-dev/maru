@@ -328,6 +328,13 @@ class PoolManager:
                     break
             return out, cause
 
+    def available_pool(self, tiers, stride, excluded):
+        with self._lock:
+            for tables, room in self._credit_tiers(tiers, excluded, stride):
+                if room:
+                    return next(t.pool_id for t in tables if t.free_count())
+        return None
+
     def grade_room(self, tier, stride):
         with self._lock:
             return sum(

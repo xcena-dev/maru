@@ -46,9 +46,13 @@ from maru_common.serializer import (
     DecodedRequest,
     MessageDecodeError,
     Serializer,
+    bounded_page,
     op_digest,
 )
 from maru_common.storage_types import (
+    MAX_BATCH,
+    MAX_POOLS_PER_NODE,
+    POOL_GROWTH_CAPABILITY,
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
@@ -414,6 +418,11 @@ class TcpRemoteServer(RemoteServer):
             )
             self._accept_thread.start()
 
+    def add_pool(self, pool):
+        with self._cv:
+            if not self._stopped.is_set():
+                self._pools.append(pool)
+
     def ready(self, server_epoch: str, pools: list[RemotePool]) -> None:
         with self._cv:
             if not self._stopped.is_set():
@@ -511,6 +520,7 @@ class TcpRemoteServer(RemoteServer):
 
     def _hello(self, conn: _Connection, decoded: DecodedRequest) -> None:
         req: HelloRequest = decoded.request
+        dynamic = POOL_GROWTH_CAPABILITY in self.capabilities
         refusal = None
         status, error = Status.REJECTED, ""
         if req.version != REMOTE_WIRE_VERSION:
@@ -519,13 +529,19 @@ class TcpRemoteServer(RemoteServer):
             status, refusal = Status.BUSY, HelloRefusal.NOT_READY
         elif req.server_epoch != self._server_epoch:
             status, refusal = Status.BUSY, HelloRefusal.SERVER_EPOCH
-        elif req.page_size != self.page_size:
+        elif dynamic != (POOL_GROWTH_CAPABILITY in req.capabilities):
+            error = "incompatible pool protocol"
+        elif not dynamic and req.page_size != self.page_size:
             refusal = HelloRefusal.PAGE_SIZE
         elif (req.node_id, req.node_epoch) in self._retired:
             refusal = HelloRefusal.RETIRED
         elif not {REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY} <= set(
             req.capabilities
-        ) or set(req.capabilities) - {REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY}:
+        ) or set(req.capabilities) - {
+            REMOTE_CAPABILITY,
+            WORKER_RDMA_CAPABILITY,
+            POOL_GROWTH_CAPABILITY,
+        }:
             error = "incompatible capabilities"
         else:
             origin = peer_origin(req.node_id, req.node_epoch)
@@ -539,7 +555,8 @@ class TcpRemoteServer(RemoteServer):
                     old.connection.close()
             self._ack(origin, req.ack)
             self.ops.peer_received(origin)
-            self.progress.drain()
+            if not dynamic:
+                self.progress.drain()
             room, limit = self.ops.room(origin)
             conn.post_response(
                 decoded.header,
@@ -551,7 +568,8 @@ class TcpRemoteServer(RemoteServer):
                     capabilities=self.capabilities,
                     agent_name=self.agent_name,
                     agent_metadata=self.agent_metadata(),
-                    pools=self._pools,
+                    pools=[] if dynamic else self._pools,
+                    pool_version=len(self._pools) if dynamic else 0,
                     room=room,
                     limit=limit,
                     boot=self.boot,
@@ -568,6 +586,28 @@ class TcpRemoteServer(RemoteServer):
             decoded.header,
             HelloResponse(status=status, refusal=refusal, error=error),
             close=True,
+        )
+
+    def _ping(self, origin, req):
+        room, limit = self.ops.room(origin)
+        if POOL_GROWTH_CAPABILITY not in self.capabilities:
+            self.progress.drain()
+            return PingResponse(Status.OK, room=room, limit=limit)
+        with self._cv:
+            version = len(self._pools) if req.version is None else req.version
+            if not 0 <= req.cursor <= version <= len(self._pools) <= MAX_POOLS_PER_NODE:
+                return PingResponse(Status.REJECTED, "invalid pool cursor")
+            rows = self._pools[req.cursor : min(version, req.cursor + MAX_BATCH)]
+        return bounded_page(
+            lambda part: PingResponse(
+                Status.OK,
+                room=room,
+                limit=limit,
+                cursor=req.cursor,
+                version=version,
+                pools=part,
+            ),
+            rows,
         )
 
     def _dispatch(self, conn: _Connection, decoded: DecodedRequest) -> None:
@@ -590,6 +630,9 @@ class TcpRemoteServer(RemoteServer):
                 ),
                 close=True,
             )
+            return
+        if code == RemoteMessageType.PING and conn.hello is not None:
+            conn.post_response(header, self._ping(conn.origin, decoded.request))
             return
         if (
             code == RemoteMessageType.HINT
@@ -618,12 +661,6 @@ class TcpRemoteServer(RemoteServer):
                 conn.post_response(
                     header,
                     HelloResponse(status=Status.REJECTED, error="already greeted"),
-                )
-            elif code == RemoteMessageType.PING:
-                self.progress.drain()
-                room, limit = self.ops.room(conn.origin)
-                conn.post_response(
-                    header, PingResponse(Status.OK, room=room, limit=limit)
                 )
             elif code == RemoteMessageType.GOODBYE:
                 conn.post_response(header, GoodbyeResponse(Status.OK), close=True)

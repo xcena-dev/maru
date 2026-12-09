@@ -12,6 +12,7 @@ from .worker_registry import AttachRefusal, WorkerRecord, WorkerRegistry
 @dataclass(eq=False)
 class RemoteWorker(WorkerRecord):
     issued: set[WriteDomain] = field(default_factory=set)
+    preparing: WriteDomain | None = None
     staging_released: bool = False
 
     @property
@@ -67,7 +68,7 @@ class RemoteWorkers(WorkerRegistry):
             rec, lambda: self._ledger.begin(rec.incarnation, op, digest)
         )
 
-    def reserve_domain(self, rec):
+    def reserve_domain(self, rec, *, preparing=False):
         with self._lock:
             if rec.detached or rec.exited:
                 return None
@@ -79,6 +80,8 @@ class RemoteWorkers(WorkerRegistry):
                     self._node_id, self.node_epoch, instance, self._number
                 )
                 self.domains[instance] = domain
+            if preparing:
+                rec.preparing = domain
             return domain
 
     def grant(self, rec, domain):
@@ -107,7 +110,10 @@ class RemoteWorkers(WorkerRegistry):
 
     def withdraw_unissued(self, domain):
         with self._lock:
-            if any(domain in worker.issued for worker in self._workers.values()):
+            if any(
+                domain in worker.issued or worker.preparing == domain
+                for worker in self._workers.values()
+            ):
                 return False
             return self.withdraw(domain)
 
@@ -117,6 +123,9 @@ class RemoteWorkers(WorkerRegistry):
         rec.detached = True
         domains = [domain for domain in rec.issued if self.withdraw(domain)]
         rec.issued.clear()
+        prepared, rec.preparing = rec.preparing, None
+        if prepared is not None and self.withdraw_unissued(prepared):
+            domains.append(prepared)
         self._on_terminal(rec, domains)
 
     def _release_staging(self, rec):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """One GPU run's memory-node control stream and worker credit ledger."""
 
+import dataclasses
 import errno
 import logging
 import os
@@ -18,6 +19,7 @@ from maru_common.node_protocol import (
     CreditReturnResponse,
     HintResponse,
     PeerClosedError,
+    PeerPageResponse,
     Peers,
     ReadJoinResponse,
     WriteDoneResponse,
@@ -44,9 +46,12 @@ from maru_common.remote_protocol import (
 from maru_common.remote_protocol import (
     RemoteMessageType as Code,
 )
+from maru_common.serializer import bounded_page
 from maru_common.storage_types import (
     MAX_BATCH,
+    MAX_POOLS_PER_NODE,
     MEMORY_CAPABILITY,
+    POOL_GROWTH_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -86,6 +91,9 @@ class RemoteControl:
     def __init__(self, run, notify):
         self.run, self.notify = run, notify
         self.options = run.config.top.options
+        self.writer_setup_timeout_s = max(
+            self.options["timeout_s"], self.options["writer_setup_timeout_s"]
+        )
         self.origin = OpOrigin(peer_origin(run.config.node_id, run.node_epoch))
         self.peers = []
         self.staged_store = False
@@ -138,7 +146,8 @@ class RemoteControl:
             or not hello.node_id
             or not hello.node_epoch
             or MEMORY_CAPABILITY not in hello.capabilities
-            or not hello.pools
+            or run.dynamic != (POOL_GROWTH_CAPABILITY in hello.capabilities)
+            or (not run.dynamic and not hello.pools)
             or not hello.boot
             or any(p.pool_registration <= 0 for p in hello.pools)
         ):
@@ -152,13 +161,18 @@ class RemoteControl:
                 hello.node_id,
                 hello.node_epoch,
                 hello.agent_name,
-                hello.agent_metadata or hello.pools[0].metadata,
+                hello.agent_metadata
+                if run.dynamic
+                else (hello.agent_metadata or hello.pools[0].metadata),
                 hello.pools,
                 hello.boot,
                 1,
                 True,
+                run.dynamic,
             )
         ]
+        if run.dynamic and hello.pool_version:
+            self._sync_pools(hello.pool_version)
         run.server.memory_peer = (hello.node_id, hello.node_epoch)
         conn.on_close(self.lost)
         self.thread = threading.Thread(
@@ -168,7 +182,8 @@ class RemoteControl:
 
     def lost(self):
         self.run.server.memory_peer = None
-        self.peers = []
+        with self.lock:
+            self.peers = []
         self.staged_store = False
         self.hint_actions = []
         self.notify(Peers([]))
@@ -192,6 +207,9 @@ class RemoteControl:
                     timeout += request.writer_setup_timeout_s + wait
                 elif request.hint == HintAction.WRITE_WAIT:
                     timeout = max(timeout, wait + 3)
+            elif code == Code.FENCE_DOMAIN:
+                # The memory node defers revocation until registration finishes.
+                timeout += self.writer_setup_timeout_s
             deadline = time.monotonic() + timeout
             answer = self.connection.call(code, request, timeout)
         except (ConnectionError, TimeoutError):
@@ -222,11 +240,78 @@ class RemoteControl:
     def _ping(self):
         while not self.stopping.wait(min(1.0, self.options["timeout_s"])):
             try:
-                if self.call(Code.PING, PingRequest()).status != Status.OK:
+                if self.run.dynamic:
+                    self._sync_pools()
+                elif self.call(Code.PING, PingRequest()).status != Status.OK:
                     self.connection.close()
                     return
             except (ConnectionError, TimeoutError):
                 return
+
+    def _sync_pools(self, version=None):
+        with self.lock:
+            if not self.peers:
+                return
+            peer = self.peers[0]
+            start = cursor = len(peer.pools)
+        rows = []
+        while True:
+            reply = self.call(Code.PING, PingRequest(cursor, version))
+            if (
+                reply.status != Status.OK
+                or reply.cursor != cursor
+                or (version is not None and reply.version != version)
+                or not cursor <= reply.version <= MAX_POOLS_PER_NODE
+                or len(reply.pools) > MAX_BATCH
+            ):
+                self.connection.close()
+                raise ConnectionError("invalid peer pool list")
+            version = reply.version
+            rows.extend(reply.pools)
+            cursor += len(reply.pools)
+            if cursor == version:
+                break
+            if not reply.pools or cursor > version:
+                self.connection.close()
+                raise ConnectionError("incomplete peer pool list")
+        if rows:
+            with self.lock:
+                if (
+                    not self.peers
+                    or self.peers[0] is not peer
+                    or len(peer.pools) != start
+                ):
+                    return
+                ids = {p.pool_id for p in peer.pools}
+                for pool in rows:
+                    if (
+                        pool.pool_id in ids
+                        or pool.pool_registration <= 0
+                        or pool.page_size <= 0
+                    ):
+                        self.connection.close()
+                        raise ConnectionError("invalid pool registration")
+                    ids.add(pool.pool_id)
+                peer.pools.extend(rows)
+            self.notify(Peers([], version=version))
+
+    def page(self, req):
+        with self.lock:
+            if not self.peers or not 0 <= req.cursor <= req.version <= len(
+                self.peers[0].pools
+            ):
+                return PeerPageResponse(Status.REJECTED, "peer list changed")
+            peer = self.peers[0]
+            snapshot = peer.pools[req.cursor : min(req.version, req.cursor + MAX_BATCH)]
+        return bounded_page(
+            lambda rows: PeerPageResponse(
+                Status.OK,
+                cursor=req.cursor,
+                version=req.version,
+                peers=[dataclasses.replace(peer, pools=rows, agent_metadata=b"")],
+            ),
+            snapshot,
+        )
 
     def reserve_hint(self):
         if not self.options["write_hints"]:
@@ -359,7 +444,7 @@ class RemoteWorkerOps(WorkerOps):
 
     def _notify(self, notice):
         for conn in self.workers.mapping().values():
-            if conn is not None:
+            if conn is not None and (notice.version is None or conn.peer_subscribed):
                 conn.post_notify(notice)
 
     def read_join(self, rec, request):
@@ -423,11 +508,12 @@ class RemoteWorkerOps(WorkerOps):
                 answer = CreditResponse(Status.REJECTED, error="worker not ready")
             else:
                 rec.worker_session = req.worker_session
+                stride = rec.ident.page_size or self.pools.page_size
                 pages = min(
                     MAX_BATCH,
-                    (req.want_bytes + self.pools.page_size - 1) // self.pools.page_size,
+                    (req.want_bytes + stride - 1) // stride,
                 )
-                answer = self._reserve(rec, req.op.seq, pages, req.unmapped_pools)
+                answer = self._reserve(rec, req, pages)
         except (ConnectionError, TimeoutError):
             answer = CreditResponse(Status.BUSY, error="RESERVE result unknown")
         except Exception:
@@ -435,8 +521,10 @@ class RemoteWorkerOps(WorkerOps):
             answer = CreditResponse(Status.REJECTED, error="credit request failed")
         return self._finish_op(rec, entry, answer)
 
-    def _reserve(self, rec, seq, pages, unmapped):
-        domain = self.workers.reserve_domain(rec)
+    def _reserve(self, rec, req, pages):
+        seq, unmapped = req.op.seq, req.unmapped_pools
+        conn = rec.conn
+        domain = self.workers.reserve_domain(rec, preparing=self.remote.run.dynamic)
         if domain is None:
             return CreditResponse(Status.REJECTED, error="worker has ended")
         # Keep the worker op paired with the RESERVE sequence before sending.
@@ -447,14 +535,15 @@ class RemoteWorkerOps(WorkerOps):
                 PLACEHOLDER_OP,
                 pages,
                 unmapped_pools=unmapped,
+                stride=rec.ident.page_size if self.remote.run.dynamic else 0,
+                worker=conn.writer_id if self.remote.run.dynamic else "",
+                installed=req.installed if req.installed_domain == domain else 0,
                 hint=hint,
                 wait_ms=options["write_wait_ms"]
                 if hint == HintAction.WRITE_WAIT
                 else 0,
                 domain=domain,
-                writer_setup_timeout_s=max(
-                    options["timeout_s"], options["writer_setup_timeout_s"]
-                )
+                writer_setup_timeout_s=self.remote.writer_setup_timeout_s
                 if domain not in self._ready_writers
                 else None,
             )
@@ -518,6 +607,7 @@ class RemoteWorkerOps(WorkerOps):
             else got.status,
             error=got.error,
             space_limited=got.space_limited,
+            write_agent=got.write_agent,
         )
 
     def _cancel(self, rec, credits):

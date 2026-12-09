@@ -302,6 +302,8 @@ class CxlTier(L1Tier, Leased):
         Retries until the RM answers: no pool is announced that this run has
         not claimed. Returns early, with no pools, once ``stopped`` (by
         default ``interrupted``) is set."""
+        if self.previous is None and self.tier.region_size % self.page_size:
+            raise CxlTierError("fixed pools require a page-aligned region_size")
         if stopped is None:
             stopped = self._interrupted
         claim = None
@@ -342,8 +344,6 @@ class CxlTier(L1Tier, Leased):
                 self.quarantined[pool.pool_id] = pool
             self._track_claimed()
             return
-        if self.tier.region_size % self.page_size:
-            raise CxlTierError("fixed pools require a page-aligned region_size")
         claimed_pools = [
             self._pool(r, claimed=True)
             for r in claim.regions

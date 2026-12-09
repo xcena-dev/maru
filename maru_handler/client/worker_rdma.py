@@ -50,6 +50,8 @@ class PeerAccess:
     capacity: int
     kind: PoolKind
     metadata: bytes
+    incremental: bool = False
+    page_size: int = 0
 
 
 @dataclass(eq=False)
@@ -164,6 +166,9 @@ class WorkerRdma:
         self._pin_waiters: deque[ReadRequest] = deque()
         self._peer_lock = threading.Lock()
         self._loaded: dict[str, bytes] = {}
+        self._read_ranges = {}
+        self._write_ranges = {}
+        self.installed = (None, 0)
         self._read_retry_at: dict[str, float] = {}
         self._credit_agents: dict[Location, WriteAgent] = {}
         self._writing: set[WriteBuffer] = set()
@@ -276,6 +281,8 @@ class WorkerRdma:
 
     def _set_connection(self, conn):
         self._connection = conn
+        self.installed = (None, 0)
+        self._write_ranges.clear()
         self._peers = {}
         self._ready_peers = {}
         self._advance()
@@ -333,12 +340,14 @@ class WorkerRdma:
         self._loaded[name] = metadata
         return True
 
-    def notify_peers(self, peers: list[ReadPeer], conn=_STANDALONE):
+    def notify_peers(self, peers: list[ReadPeer], conn=_STANDALONE, *, append=False):
         """Order peer changes with read posting and handoff."""
         with self.gate:
             if self.closed or self.stopped.is_set() or self._connection is not conn:
                 return
-            entries = {}
+            if peers and getattr(conn, "peers_withdrawn", False):
+                return
+            entries = self._peers.copy() if append else {}
             for peer in peers:
                 for pool in peer.pools:
                     access = PeerAccess(
@@ -353,7 +362,9 @@ class WorkerRdma:
                         pool.base,
                         pool.capacity,
                         pool.kind,
-                        peer.agent_metadata,
+                        pool.metadata if peer.incremental else peer.agent_metadata,
+                        peer.incremental,
+                        pool.page_size if peer.incremental else 0,
                     )
                     old = self._peers.get(pool.pool_id)
                     if (
@@ -376,7 +387,8 @@ class WorkerRdma:
                         )
                         request.ready.set()
         self._wake.set()
-        self.refresh_peers()
+        if entries:
+            self.refresh_peers()
 
     def refresh_peers(self):
         """Reconnect failed read peers outside the request path."""
@@ -394,6 +406,26 @@ class WorkerRdma:
                     or time.monotonic() < self._read_retry_at.get(name, 0)
                 ):
                     continue
+                if access.incremental:
+                    ranges = self._read_ranges.setdefault(name, set())
+                    try:
+                        if ranges and not self.transport.peer_ready_hint(name):
+                            if self.transport.disconnect(name):
+                                ranges.clear()
+                            self._read_retry_at[name] = time.monotonic() + RECONNECT_S
+                            continue
+                        if access not in ranges and self.transport.add_range(
+                            name, access.metadata
+                        ):
+                            ranges.add(access)
+                        if access in ranges and self.transport.peer_ready_hint(name):
+                            ready[pool_id] = access
+                    except Exception:
+                        if self.transport.disconnect(name):
+                            ranges.clear()
+                        self._read_retry_at[name] = time.monotonic() + RECONNECT_S
+                        ready = {p: a for p, a in ready.items() if a.agent_name != name}
+                    continue
                 if self._load(name, access.metadata, read=True):
                     ready[pool_id] = access
                     self._read_retry_at.pop(name, None)
@@ -407,6 +439,7 @@ class WorkerRdma:
             not self.stopped.is_set()
             and not self.closed
             and self._connection is not None
+            and not getattr(self._connection, "peers_withdrawn", False)
             and flight.generation == self.generation
             and flight.current()
             and self._peers.get(flight.location.pool_id) is flight.peer
@@ -463,6 +496,14 @@ class WorkerRdma:
                 or loc.length <= 0
                 or loc.offset + loc.length > peer.capacity
                 or loc.length > self.staging.slot_bytes
+                or (
+                    peer.incremental
+                    and (
+                        peer.page_size <= 0
+                        or loc.offset % peer.page_size
+                        or loc.length > peer.page_size
+                    )
+                )
             ):
                 reason = "bad_location"
             if reason:
@@ -775,7 +816,10 @@ class WorkerRdma:
         agent = copy.deepcopy(agent)
         domain = agent.domain
         old = self._domain_agents.get(domain)
-        if old is not None and old != agent:
+        if old is not None and (
+            old.agent_name != agent.agent_name
+            or (not agent.incremental and old != agent)
+        ):
             return False
         if self._agent_domains.get(agent.agent_name, domain) != domain:
             return False
@@ -788,7 +832,41 @@ class WorkerRdma:
         ):
             return False
         with self._peer_lock:
-            if not self._load(agent.agent_name, agent.agent_metadata):
+            if agent.incremental:
+                if (
+                    self._connection is not conn
+                    or (credits and agent.pools)
+                    or len(agent.pools) > 1
+                ):
+                    return False
+                known = self._write_ranges.setdefault(domain, {})
+                if agent.pools:
+                    pool = agent.pools[0]
+                    if (
+                        pool.pool_registration <= 0
+                        or pool.page_size <= 0
+                        or pool.capacity < pool.page_size
+                    ):
+                        return False
+                    previous = known.get(pool.pool_id)
+                    if previous is not None and previous != pool:
+                        return False
+                    if previous is None:
+                        try:
+                            if not self.transport.add_range(
+                                agent.agent_name, pool.metadata
+                            ):
+                                return None
+                        except Exception:
+                            return False
+                        known[pool.pool_id] = pool
+                    self.installed = (domain, pool.pool_registration)
+                if any(c.pool_id not in known for c in credits):
+                    return False
+                agent.pools = [
+                    known[p] for p in dict.fromkeys(c.pool_id for c in credits)
+                ]
+            elif not self._load(agent.agent_name, agent.agent_metadata):
                 return False
         pools = {p.pool_id: p for p in agent.pools}
         with self.gate:
@@ -804,6 +882,13 @@ class WorkerRdma:
                 if (
                     pool is None
                     or pool.pool_registration <= 0
+                    or (
+                        agent.incremental
+                        and (
+                            credit.length != pool.page_size
+                            or credit.offset % pool.page_size
+                        )
+                    )
                     or credit.offset < 0
                     or credit.length <= 0
                     or credit.offset + credit.length > pool.capacity
