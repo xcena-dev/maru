@@ -925,6 +925,9 @@ int PoolManager::loadPoolsLocked(std::unique_lock<std::mutex> &lock)
         }
         logf(LogLevel::Info, "RM ID %s created", rmId_.c_str());
     }
+    bool droppedChunks = false;
+    rc = dropChunkRegionsLocked(droppedChunks);
+    if (rc != 0) return rc;
     for (auto &[regionId, alloc] : allocations_)
         alloc.handle.authToken =
             computeAuthToken(alloc.handle, alloc.nonce, std::string(alloc.clientId));
@@ -950,9 +953,14 @@ int PoolManager::loadPoolsLocked(std::unique_lock<std::mutex> &lock)
     executePlans(lock, plans);
     // The ledger holds every pool's allocations, served or not.
     setCheckpointBlock("");
+    if (droppedChunks)
+    {
+        rc = checkpointLocked();
+        if (rc != 0) return rc;
+    }
     // Holds dropped while the RM was down (or a release that failed) leave
     // draining regions without holds.
-    finishDrainingLocked(staleHolds != 0);
+    finishDrainingLocked(staleHolds != 0 || droppedChunks);
     // Releases cut short before this start end before anything is served.
     finishReleasesLocked();
     return 0;

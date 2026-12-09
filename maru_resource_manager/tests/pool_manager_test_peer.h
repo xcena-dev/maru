@@ -13,6 +13,13 @@
 namespace maru {
 class PoolManagerTestPeer {
 public:
+    static std::mutex::native_handle_type stateMutex(PoolManager &pm) {
+        return pm.mu_.native_handle();
+    }
+    static void closeChunkFd(PoolManager &pm, uint64_t regionId) {
+        std::lock_guard<std::mutex> lock(pm.mu_);
+        pm.chunks_.at(regionId).fd.reset();
+    }
     static int build(PoolManager &pm, const std::string &path, DaxType type) {
         DeviceProbe probe;
         return pm.probeDevice(PoolManager::DeviceInfo{0, path, type}, probe);

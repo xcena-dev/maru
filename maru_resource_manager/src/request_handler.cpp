@@ -162,6 +162,7 @@ static void appendRegions(std::vector<uint8_t> &buf,
         info.pathLen = static_cast<uint32_t>(r.devPath.size());
         info.uuidLen = static_cast<uint32_t>(r.deviceUuid.size());
         info.numHolders = static_cast<uint32_t>(r.holders.size());
+        info.accessType = static_cast<uint32_t>(r.fdAccess ? AccessType::FD : AccessType::LOCAL);
         appendBytes(buf, &info, sizeof(info));
         appendText(buf, r.devPath);
         appendText(buf, r.deviceUuid);
@@ -237,7 +238,8 @@ GetAccessResult RequestHandler::handleNodeHold(const NodeHoldReq &req, const std
                                                const std::string &epoch,
                                                const std::string &holder,
                                                const std::string &bootId,
-                                               const std::string &clientId) {
+                                               const std::string &clientId,
+                                               bool fdTransport, bool replayFd) {
     GetAccessResult result;
     HoldRecord who;
     who.nodeEpoch = epoch;
@@ -246,11 +248,11 @@ GetAccessResult RequestHandler::handleNodeHold(const NodeHoldReq &req, const std
     who.pid = req.pid;
     who.pidStart = req.pidStart;
     who.pidNs = req.pidNs;
-    std::string path;
-    result.status = pm_.nodeHold(req.handle, nodeId, holder, who, path);
+    result.status = pm_.nodeHold(req.handle, nodeId, holder, who, fdTransport,
+                                 result.devicePath, result.fd, replayFd);
     if (result.status == 0) {
-        result.devicePath = path;
-        result.deviceUuid = pm_.getDeviceUuidForRegion(req.handle.regionId);
+        if (!result.fd.valid())
+            result.deviceUuid = pm_.getDeviceUuidForRegion(req.handle.regionId);
         result.offset = req.handle.offset;
         result.length = req.handle.length;
     } else {
@@ -291,7 +293,8 @@ AllocResult RequestHandler::handleNodeAlloc(const NodeAllocReq &req, const std::
     AllocResult result;
     PoolManager::NodeRegion region{};
     result.resp.status = pm_.nodeAlloc(nodeId, epoch, req.size, daxPath, region);
-    result.resp.accessType = static_cast<uint32_t>(AccessType::LOCAL);
+    result.resp.accessType = static_cast<uint32_t>(region.fdAccess ? AccessType::FD :
+                                                                    AccessType::LOCAL);
     if (result.resp.status == 0) {
         result.resp.handle = region.handle;
         result.resp.requestedSize = region.requestedSize;

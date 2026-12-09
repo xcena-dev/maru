@@ -7,8 +7,11 @@ The daemon must be the CMake test-only target, never an installed/live RM.
 import errno
 import fcntl
 import grp
+import mmap
 import os
+import re
 import resource
+import shutil
 import signal
 import socket
 import stat
@@ -48,6 +51,10 @@ class ProcessRecoveryTest(unittest.TestCase):
         (self.root / ".rm-test-fixture").touch()
         self.state = self.root / "state"
         self.state.mkdir(mode=0o755)
+        plugin_parent = self.root / "lib/maru"
+        plugin_parent.parent.mkdir(mode=0o755)
+        plugin_parent.mkdir(mode=0o755)
+        self.plugins = plugin_parent / "allocator-plugins"
         self.sysfs = self.root / "sys/bus/dax/devices"
         self.sysfs.mkdir(parents=True)
         (self.root / "sys/class/block").mkdir(parents=True)
@@ -94,9 +101,13 @@ class ProcessRecoveryTest(unittest.TestCase):
         socket_group=None,
         socket_name=None,
         socket_argument=None,
+        relative_state_dir=False,
         deny_socket_probe=False,
         umask=-1,
         expect_tcp_bind=False,
+        allocator_plugin=None,
+        allocator_plugin_config=None,
+        allocator_plugin_directory=None,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -124,9 +135,21 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_SOCKET_ARGUMENT", None)
         if socket_argument is not None:
             env["MARU_TEST_SOCKET_ARGUMENT"] = socket_argument
+        env.pop("MARU_TEST_RELATIVE_STATE_DIR", None)
+        if relative_state_dir:
+            env["MARU_TEST_RELATIVE_STATE_DIR"] = "1"
         env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
         if deny_socket_probe:
             env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
+        env.pop("MARU_TEST_ALLOCATOR_PLUGIN", None)
+        env.pop("MARU_TEST_ALLOCATOR_PLUGIN_CONFIG", None)
+        env.pop("MARU_TEST_ALLOCATOR_PLUGIN_DIRECTORY", None)
+        if allocator_plugin is not None:
+            env["MARU_TEST_ALLOCATOR_PLUGIN"] = str(allocator_plugin)
+        if allocator_plugin_config is not None:
+            env["MARU_TEST_ALLOCATOR_PLUGIN_CONFIG"] = allocator_plugin_config
+        if allocator_plugin_directory is not None:
+            env["MARU_TEST_ALLOCATOR_PLUGIN_DIRECTORY"] = allocator_plugin_directory
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)],
@@ -168,20 +191,27 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.connection.close()
         self.connection = None
 
-    def receive(self, size):
+    def receive(self, size, fds=None):
         data = bytearray()
         while len(data) < size:
-            part = self.connection.recv(size - len(data))
+            if fds is None:
+                part = self.connection.recv(size - len(data))
+            else:
+                part, received, flags, _ = socket.recv_fds(
+                    self.connection, size - len(data), 1
+                )
+                fds.extend(received)
+                self.assertFalse(flags & socket.MSG_CTRUNC)
             self.assertTrue(part, "RM closed the connection before responding")
             data.extend(part)
         return bytes(data)
 
-    def request(self, kind, payload=b"", expected_kind=None):
+    def request(self, kind, payload=b"", expected_kind=None, fds=None):
         self.connection.sendall(
             WIRE_HEADER.pack(0x4D415255, 2, kind, len(payload)) + payload
         )
         magic, version, response_kind, size = WIRE_HEADER.unpack(
-            self.receive(WIRE_HEADER.size)
+            self.receive(WIRE_HEADER.size, fds)
         )
         self.assertEqual((magic, version), (0x4D415255, 2))
         self.assertLess(size, 1 << 20)
@@ -672,14 +702,14 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertEqual(offset, len(response))
         return status, rm_id, lease_ms, regions
 
-    def node_alloc(self, node, epoch, request_id, status=0):
-        path = b"/dev/dax0.0"
+    def node_alloc(self, node, epoch, request_id, status=0, path=b"/dev/dax0.0"):
         response = self.node_request(
             19, node, epoch, request_id, struct.pack("<Q", ALIGN), path
         )
         self.assertEqual(struct.unpack_from("<i", response)[0], status)
         handle = HANDLE.unpack_from(response, 8)
         if status == 0:
+            self.assertEqual(struct.unpack_from("<I", response, 4)[0], 0 if path else 2)
             path_len = struct.unpack_from("<I", response, 48)[0]
             self.assertEqual(response[52 : 52 + path_len], path)
         return handle
@@ -687,6 +717,368 @@ class ProcessRecoveryTest(unittest.TestCase):
     def node_status(self, kind, node, epoch, request_id, head=b""):
         response = self.node_request(kind, node, epoch, request_id, head)
         return struct.unpack_from("<i", response)[0]
+
+    def install_test_plugin(self, module="memfd_allocator_plugin.so", name=None):
+        self.plugins.mkdir(mode=0o755, exist_ok=True)
+        destination = self.plugins / (name or module)
+        shutil.copyfile(DAEMON.with_name(module), destination)
+        destination.chmod(0o644)
+        return destination
+
+    def assert_plugin_refused(self, message, **options):
+        self.start(expected_failure=True, **options)
+        self.assertIn(message, self.log.read_text())
+        self.assertFalse((self.state / "rm.sock").exists())
+        self.assertFalse((self.state / "admin.sock").exists())
+        with (self.root / "dev/dax0.0").open("rb") as device:
+            self.assertEqual(device.read(8), b"\0" * 8)
+
+    def test_allocator_plugin_is_not_loaded_when_admin_bind_fails(self):
+        self.install_test_plugin("memfd_allocator_plugin_bad_abi.so")
+        admin = self.state / "admin.sock"
+        admin.write_text("keep")
+        self.start(expected_failure=True)
+        self.assertIn("cannot create admin socket", self.log.read_text())
+        self.assertEqual(admin.read_text(), "keep")
+
+    def test_allocator_plugin_uses_main_admin_socket_with_separate_client_socket(self):
+        self.install_test_plugin()
+        self.state.chmod(0o775)
+        self.start(socket_name="client.sock")
+        admin = self.state / "admin.sock"
+        self.assertTrue(admin.is_socket())
+        self.assertEqual(stat.S_IMODE(admin.stat().st_mode), 0o600)
+        self.assertTrue((self.root / "client.sock").is_socket())
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertIn("allocator_plugin=", output)
+        self.stop()
+
+    def test_allocator_plugin_refuses_admin_device_commands(self):
+        self.install_test_plugin()
+        devices = [self.root / "dev/dax0.0", self.add_device(1)]
+        for device in devices:
+            with device.open("r+b") as stream:
+                stream.write(f"fixture {device.name}".encode())
+        original = {device: device.read_bytes() for device in devices}
+        excluded = self.state / "excluded_devices"
+        excluded.write_text("dax0.0\n")
+        self.start()
+
+        for command in (
+            "exclude dax1.0",
+            "wipe dax0.0 --confirm",
+            "include dax0.0 --reinit",
+            "discard dax0.0 --confirm",
+        ):
+            with self.subTest(command=command):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+                    conn.settimeout(REQUEST_S)
+                    conn.connect(str(self.state / "admin.sock"))
+                    conn.sendall(command.encode() + b"\n")
+                    with conn.makefile("rb") as reply:
+                        status = reply.readline()
+                        self.assertTrue(
+                            status.startswith(f"ERR {errno.EOPNOTSUPP} ".encode()),
+                            status,
+                        )
+                        self.assertEqual(
+                            reply.readline(),
+                            b"devices are managed by the allocator plugin\n",
+                        )
+
+        with self.subTest(file=excluded.name):
+            self.assertEqual(excluded.read_text(), "dax0.0\n")
+        for device, contents in original.items():
+            with self.subTest(file=device.name):
+                self.assertTrue(device.read_bytes() == contents)
+        self.stop()
+
+    def test_allocator_plugin_backing_can_start_late(self):
+        self.install_test_plugin("memfd_allocator_plugin_absent.so", "a-absent.so")
+        plugin = self.install_test_plugin(name="b-present.so")
+        self.plugins.parent.chmod(0o1777)
+        backing = self.root / "backing"
+        self.start(allocator_plugin_config=f"backing={backing}")
+        self.assertEqual(self.stats(), {})
+        with (self.root / "dev/dax0.0").open("rb") as device:
+            self.assertEqual(device.read(8), b"\0" * 8)
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"allocator_plugin={plugin}\nstate=down\n", output)
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc(b"node-a", b"e1", 2, -errno.EAGAIN, path=b"")
+        backing.touch()
+        self.node_alloc(b"node-a", b"e1", 2, path=b"")
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertIn("state=up\n", output)
+        code, output = self.ctl("allocations")
+        self.assertEqual(code, 0, output)
+        self.assertIn("device=plugin chunk=1 ", output)
+        self.stop()
+
+    def test_allocator_plugin_slow_allocate_is_logged(self):
+        plugin = self.install_test_plugin()
+        self.start(allocator_plugin_config="delay_ms=5200")
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn("over its 5 s limit", self.log.read_text())
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc(b"node-a", b"e1", 2, path=b"")
+        self.assertRegex(
+            self.log.read_text(),
+            rf"allocator plugin {re.escape(str(plugin))}: allocate\(\) took "
+            r"[0-9.]+ s, over its 5 s limit",
+        )
+        self.stop()
+
+    def test_allocator_plugin_slow_status_and_max_chunks_are_logged(self):
+        plugin = self.install_test_plugin()
+        self.start(allocator_plugin_config="delay_ms=5200,slow=status+max_chunks")
+        prefix = f"allocator plugin {plugin}: "
+        self.assertIn(prefix + "max_chunks() took", self.log.read_text())
+        self.assertNotIn(prefix + "status() took", self.log.read_text())
+        code, output = self.ctl("status")
+        self.assertEqual(code, 0, output)
+        self.assertIn(prefix + "status() took", self.log.read_text())
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc(b"node-a", b"e1", 2, path=b"")
+        self.assertNotIn(prefix + "allocate() took", self.log.read_text())
+        self.stop()
+
+    def test_allocator_plugin_hold_and_delayed_release(self):
+        self.install_test_plugin()
+        self.start(allocator_plugin_config="capacity=1,busy=1")
+        path = self.state / "rm.sock"
+        self.assertTrue(path.is_socket())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertIn(f"socket={path}\n", (self.state / "rm.conf").read_text())
+        node, epoch, holder = b"node-a", b"e1", b"w1"
+        self.assertEqual(self.node_claim(node, epoch, 1)[0], 0)
+        handle = self.node_alloc(node, epoch, 2, path=b"")
+        me = (os.getpid(), self.pid_start(os.getpid()))
+        self.assertEqual(
+            self.node_hold(node, epoch, handle, holder, 3, *me)[0],
+            -errno.EOPNOTSUPP,
+        )
+        self.assertEqual(self.node_claim(node, epoch, 4)[3][0][-1], [])
+        holds = self.node_request(29, node, epoch, 5)
+        self.assertEqual(struct.unpack_from("<iI", holds), (0, 1))
+        self.assertEqual(struct.unpack_from("<I", holds, 8 + 52)[0], 2)
+        claim = self.node_request(17, node, epoch, 6)
+        rm_id_len = struct.unpack_from("<I", claim, 4)[0]
+        self.assertEqual(struct.unpack_from("<I", claim, 24 + rm_id_len + 52)[0], 2)
+
+        self.connection.close()
+        self.connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.connection.settimeout(REQUEST_S)
+        self.connection.connect(str(self.state / "rm.sock"))
+        fds = []
+
+        def close_fds():
+            while fds:
+                os.close(fds.pop())
+
+        self.addCleanup(close_fds)
+        status, reply = self.node_hold(node, epoch, handle, holder, 3, *me, fds=fds)
+        self.assertEqual(status, 0)
+        self.assertEqual(struct.unpack_from("<iIQQ", reply), (0, 0, 0, ALIGN))
+        self.assertEqual(len(fds), 1)
+        with mmap.mmap(fds[0], ALIGN, flags=mmap.MAP_SHARED) as view:
+            view[:7] = b"persist"
+            self.assertEqual(
+                self.node_hold(node, epoch, handle, holder, 3, *me, fds=fds)[0], 0
+            )
+            self.assertEqual(len(fds), 2)
+            self.assertEqual(os.pread(fds[1], 7, 0), b"persist")
+            close_fds()
+
+            self.assertEqual(
+                self.node_status(21, node, epoch, 7, HANDLE.pack(*handle)), 0
+            )
+            self.node_alloc(node, epoch, 8, -errno.ENOMEM, path=b"")
+            self.assertEqual(self.unhold(handle, holder, holder), 0)
+            self.assertEqual(
+                self.node_hold(node, epoch, handle, holder, 3, *me, fds=fds)[0],
+                -errno.ENOENT,
+            )
+            self.assertEqual(fds, [])
+            deadline = time.monotonic() + REQUEST_S
+            while True:
+                code, output = self.ctl("status")
+                self.assertEqual(code, 0, output)
+                if "busy_releases=1\n" in output:
+                    break
+                self.assertLess(time.monotonic(), deadline, output)
+                time.sleep(0.05)
+            self.node_alloc(node, epoch, 9, -errno.ENOMEM, path=b"")
+            self.assertEqual(view[:7], b"persist")
+        self.node_alloc(node, epoch, 10, path=b"")
+        self.stop()
+
+    def test_allocator_plugin_recovery_persists_lost_regions(self):
+        self.install_test_plugin()
+        node = b"node-a"
+        self.start()
+        self.assertEqual(self.node_claim(node, b"e1", 1)[0], 0)
+        first = self.node_alloc(node, b"e1", 2, path=b"")
+        self.stop(signal.SIGKILL)
+
+        self.start()
+        self.assertEqual(self.node_status(23, node, b"e1", 3), -errno.EKEYEXPIRED)
+        self.assertEqual(self.node_claim(node, b"e2", 4)[3], [])
+        self.checkpoint(0, first[0] + 1)
+        self.stop(signal.SIGKILL)
+
+        self.start()
+        self.assertEqual(self.node_status(23, node, b"e2", 5), 0)
+        self.assertGreater(self.node_alloc(node, b"e2", 6, path=b"")[0], first[0])
+        self.stop()
+
+    def test_allocator_plugin_refuses_unsafe_files_and_bad_plugins(self):
+        self.plugins.mkdir(mode=0o755)
+        plugin = self.root / "safe.so"
+        shutil.copyfile(DAEMON.with_name("memfd_allocator_plugin.so"), plugin)
+        plugin.chmod(0o644)
+        symlink = self.plugins / "plugin-link.so"
+        symlink.symlink_to(plugin)
+        self.assert_plugin_refused("cannot open allocator plugin")
+        symlink.unlink()
+        bad_mode = self.plugins / "plugin-mode.so"
+        shutil.copyfile(plugin, bad_mode)
+        for mode in (0o664, 0o646):
+            with self.subTest(mode=oct(mode)):
+                bad_mode.chmod(mode)
+                self.assert_plugin_refused("unsafe allocator plugin file")
+        bad_mode.unlink()
+        fifo = self.plugins / "plugin-fifo.so"
+        os.mkfifo(fifo)
+        self.assert_plugin_refused("unsafe allocator plugin file")
+        fifo.unlink()
+        broken = self.plugins / "broken.so"
+        broken.write_text("not a shared object")
+        broken.chmod(0o644)
+        self.assert_plugin_refused("cannot load allocator plugin")
+        broken.unlink()
+        bad_abi = self.install_test_plugin("memfd_allocator_plugin_bad_abi.so")
+        self.assert_plugin_refused("invalid allocator plugin ABI")
+        bad_abi.unlink()
+        self.install_test_plugin()
+        self.assert_plugin_refused(
+            "allocator plugin open failed", allocator_plugin_config="capacity=0"
+        )
+
+    def test_allocator_plugin_no_match_uses_dax(self):
+        self.install_test_plugin("memfd_allocator_plugin_absent.so")
+        (self.plugins / "README").write_text("ignored by discovery")
+        self.start(allocator_plugin_config="capacity=0")
+        self.check_stats()
+        self.assertNotIn("allocator_plugin=", self.ctl("status")[1])
+        self.stop()
+
+    def test_allocator_plugin_rejects_multiple_matches(self):
+        self.install_test_plugin(name="a.so")
+        self.install_test_plugin(name="b.so")
+        self.assert_plugin_refused(
+            "multiple allocator plugins detected", allocator_plugin_config="capacity=0"
+        )
+
+    def test_allocator_plugin_rejects_probe_error(self):
+        self.install_test_plugin(name="a-present.so")
+        self.install_test_plugin("memfd_allocator_plugin_probe_error.so", "b-error.so")
+        self.assert_plugin_refused("allocator plugin probe failed")
+
+    def test_allocator_plugin_rejects_unsafe_directory(self):
+        self.install_test_plugin()
+        for mode in (0o775, 0o757):
+            with self.subTest(mode=oct(mode)):
+                self.plugins.chmod(mode)
+                self.assert_plugin_refused("unsafe allocator plugin directory")
+        self.plugins.chmod(0o755)
+        target = self.root / "plugin-dir"
+        self.plugins.rename(target)
+        self.plugins.symlink_to(target, target_is_directory=True)
+        self.assert_plugin_refused("cannot open allocator plugin directory")
+
+    def test_allocator_plugin_rejects_writable_ancestor_with_missing_directory(self):
+        parent = self.plugins.parent
+        parent.chmod(0o775)
+        self.assert_plugin_refused("unsafe allocator plugin directory")
+
+    def test_allocator_plugin_rejects_missing_directory_under_sticky_ancestor(self):
+        self.plugins.parent.chmod(0o1777)
+        self.assert_plugin_refused("cannot open allocator plugin directory")
+
+    def test_allocator_plugin_accepts_repeated_leading_slashes(self):
+        plugin = self.install_test_plugin()
+        self.start(allocator_plugin_directory="//lib/maru/allocator-plugins")
+        self.assertEqual(self.stats(), {})
+        self.assertIn(f"allocator_plugin={plugin}\n", self.ctl("status")[1])
+        self.stop()
+
+    def test_allocator_plugin_rejects_symlink_to_ancestor(self):
+        self.install_test_plugin()
+        parent = self.plugins.parent
+        target = parent.with_name("other")
+        parent.rename(target)
+        parent.symlink_to(target, target_is_directory=True)
+        self.assert_plugin_refused("cannot open allocator plugin directory")
+
+    def test_allocator_plugin_none_forces_dax(self):
+        self.install_test_plugin()
+        self.plugins.chmod(0o775)
+        self.start(allocator_plugin="none")
+        self.assertFalse((self.state / "rm.sock").exists())
+        self.assertNotIn("socket=", (self.state / "rm.conf").read_text())
+        self.check_stats()
+        self.assertNotIn("allocator_plugin=", self.ctl("status")[1])
+        self.stop()
+
+    def test_allocator_plugin_default_socket_path_is_absolute(self):
+        self.install_test_plugin()
+        self.start(relative_state_dir=True)
+        path = Path(os.path.realpath(self.state)) / "rm.sock"
+        self.assertTrue(path.is_socket())
+        self.assertIn(f"socket={path}\n", (self.state / "rm.conf").read_text())
+        self.stop()
+
+    def test_allocator_plugin_rejects_line_breaks_in_default_socket_path(self):
+        self.install_test_plugin()
+        with tempfile.TemporaryDirectory(prefix="maru-rm-path-") as parent:
+            self.root = self.root.rename(Path(parent) / "with\nline-break")
+            self.state = self.root / "state"
+            try:
+                self.start(expected_failure=True)
+                self.assertIn(
+                    "socket path must not contain line breaks", self.log.read_text()
+                )
+            finally:
+                self.cleanup_process()
+
+    def test_allocator_plugin_name_limits_discovery(self):
+        self.install_test_plugin(name="a.so")
+        chosen = self.install_test_plugin(name="b.so")
+        self.install_test_plugin("memfd_allocator_plugin_bad_abi.so")
+        self.start(allocator_plugin="b")
+        self.assertTrue((self.state / "rm.sock").is_socket())
+        self.assertEqual(self.stats(), {})
+        self.assertIn(f"allocator_plugin={chosen}\n", self.ctl("status")[1])
+        self.assertEqual(self.node_claim(b"node-a", b"e1", 1)[0], 0)
+        self.node_alloc(b"node-a", b"e1", 2, path=b"")
+        self.stop()
+
+    def test_allocator_plugin_rejects_unavailable_name(self):
+        self.install_test_plugin("memfd_allocator_plugin_absent.so", "absent.so")
+        self.install_test_plugin("memfd_allocator_plugin_probe_error.so", "error.so")
+        for name, message in (
+            ("missing", "cannot open allocator plugin"),
+            ("absent", "backing allocator is not installed"),
+            ("error", "allocator plugin probe failed"),
+            (str(self.root / "plugin.so"), "--allocator-plugin needs a name"),
+        ):
+            with self.subTest(name=name):
+                self.assert_plugin_refused(message, allocator_plugin=name)
 
     def test_node_ownership_over_tcp(self):
         self.start()
@@ -860,7 +1252,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         return int(stat[stat.rindex(")") + 2 :].split()[19])
 
     def node_hold(
-        self, node, epoch, handle, holder, request_id, pid=2147483647, start=1
+        self, node, epoch, handle, holder, request_id, pid=2147483647, start=1, fds=None
     ):
         """A worker on this host, in this boot and pid namespace; by default
         one whose process is gone. Returns the status and the reply."""
@@ -878,7 +1270,7 @@ class ProcessRecoveryTest(unittest.TestCase):
             ns,
         )
         payload = fixed + node + epoch + holder + boot + self.client_id
-        response = self.request(27, payload + struct.pack("<Q", request_id))
+        response = self.request(27, payload + struct.pack("<Q", request_id), fds=fds)
         return struct.unpack_from("<i", response)[0], response
 
     def map_hold(self, handle, holder, pid=2147483647, start=1, expected_kind=None):
