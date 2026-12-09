@@ -293,7 +293,7 @@ class RemoteWorkerOps(WorkerOps):
             raise ServerStopped(self.ended) from exc
         for attempt in range(2):
             try:
-                response = self.remote.run.server.heartbeat(self.pools.usage())
+                response = self.remote.run.server.heartbeat([])
                 break
             except RpcUnknownError as exc:
                 if attempt:

@@ -78,6 +78,8 @@ class PoolManager:
         self._quarantined: set[str] = set()
         self._epoch_seq: int | None = None
         self._counter = 0
+        self._usage_order = []
+        self._usage_offset = 0
         self._credit_stopped: str | None = None
         # Credited bytes per holder (worker incarnation)
         self._held: collections.Counter[str] = collections.Counter()
@@ -112,6 +114,7 @@ class PoolManager:
             if info.pool_id in self._tables:
                 raise ValueError(f"pool {info.pool_id} added twice")
             self._tables[info.pool_id] = PageTable(info, state, self.transitions)
+            self._usage_order.append(info.pool_id)
             self._tier[info.pool_id] = tier
             if creditable:
                 self._creditable.add(info.pool_id)
@@ -731,8 +734,14 @@ class PoolManager:
                 return self._tables[pool_id].bytes[state]
             return self._bytes(state)
 
-    def usage(self) -> list[PoolUsage]:
+    def usage(self, *, page: bool = False) -> list[PoolUsage]:
         with self._lock:
+            ids = self._usage_order
+            if page:
+                ids = ids[self._usage_offset : self._usage_offset + MAX_BATCH]
+                self._usage_offset += len(ids)
+                if self._usage_offset >= len(self._usage_order):
+                    self._usage_offset = 0
             return [
                 PoolUsage(
                     pool_id=table.pool_id,
@@ -745,7 +754,8 @@ class PoolManager:
                     retiring=table.bytes[PageState.RETIRING],
                     quarantined=table.bytes[PageState.QUARANTINED],
                 )
-                for table in self._tables.values()
+                for pool_id in ids
+                for table in (self._tables[pool_id],)
             ]
 
     def check(self) -> None:

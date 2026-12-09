@@ -47,6 +47,7 @@ POOL_GROWTH_CAPABILITY = "pool_growth_v1"
 STAGED_STORE_CAPABILITY = "staged_store_v1"
 # Items in one multi-storage request
 MAX_BATCH = MAX_STORAGE_BATCH
+MAX_POOLS_PER_NODE = 4096
 # generation = epoch_seq << 40 | counter: a new run always gives higher
 # generations. It travels as uint64, which bounds epoch_seq.
 GENERATION_EPOCH_SHIFT = 40

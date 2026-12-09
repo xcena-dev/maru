@@ -112,7 +112,9 @@ class NodeStore:
     def start_heartbeat(self) -> None:
         """Report pool usage and act on each reply; a lost session ends the
         run."""
-        self.metadata.start_heartbeat(self.pools.usage, self.on_heartbeat, self.end_run)
+        self.metadata.start_heartbeat(
+            lambda: self.pools.usage(page=True), self.on_heartbeat, self.end_run
+        )
 
     def stop(self) -> None:
         """Stop the threads; unresolved requests are given up."""
