@@ -6,6 +6,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstring>
@@ -251,14 +252,14 @@ void PluginChunkSource::release(uint64_t id) {
 
 std::string PluginChunkSource::status() {
     std::string text(256, '\0');
-    std::chrono::steady_clock::duration took{};
+    std::array<std::chrono::steady_clock::duration, 2> took{};
     bool complete = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        for (int attempt = 0; attempt < 2 && !complete; ++attempt) {
+        for (size_t attempt = 0; attempt < took.size() && !complete; ++attempt) {
             const auto start = std::chrono::steady_clock::now();
             const size_t bytes = ops_->status(context_, text.data(), text.size());
-            took = std::max(took, std::chrono::steady_clock::now() - start);
+            took[attempt] = std::chrono::steady_clock::now() - start;
             if (bytes < text.size()) {
                 text.resize(bytes);
                 complete = true;
@@ -269,7 +270,7 @@ std::string PluginChunkSource::status() {
             }
         }
     }
-    warnIfSlow(path_, "status()", took);
+    for (const auto &call : took) warnIfSlow(path_, "status()", call);
     return complete ? text : "status_error=invalid_length\n";
 }
 
