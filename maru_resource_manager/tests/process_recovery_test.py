@@ -1147,7 +1147,12 @@ class ProcessRecoveryTest(unittest.TestCase):
         if inherited is not None:
             self.assertEqual(sock.st_gid, inherited)
         self.stop()
-        for group in (gid, grp.getgrgid(gid).gr_name):
+        groups = [gid]
+        try:
+            groups.append(grp.getgrgid(gid).gr_name)
+        except KeyError:
+            pass  # A gid without a group entry, as under docker run --user uid:gid.
+        for group in groups:
             self.start(socket_name="state/rm.sock", socket_group=group, umask=0)
             sock = os.lstat(self.state / "rm.sock")
             self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660, group)
