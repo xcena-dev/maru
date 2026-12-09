@@ -80,6 +80,7 @@ class WriteRegistrations(Protocol):
 class _Domain:
     tag: str
     state: str = "open"
+    quarantined_bytes: int = 0
     fence_waiters: list[Callable[[FenceDomainResponse], None]] = field(
         default_factory=list
     )
@@ -554,8 +555,9 @@ class PeerOps:
         if private:
             for credit in entry.credits.values():
                 self.pools.abort(origin, credit)
-        freed = self.pools.release_quarantine(entry.tag)
-        self.quarantined[domain.node_id] -= freed * self.page_size
+        self.pools.release_quarantine(entry.tag)
+        self.quarantined[domain.node_id] -= entry.quarantined_bytes
+        entry.quarantined_bytes = 0
         entry.credits.clear()
         entry.state = "fenced"
         return FenceResult.SUCCESS
@@ -564,7 +566,8 @@ class PeerOps:
         origin = peer_origin(domain.node_id, domain.node_epoch)
         for location in entry.credits.values():
             if self.pools.quarantine_credit(origin, location, entry.tag) is not None:
-                self.quarantined[domain.node_id] += self.page_size
+                self.quarantined[domain.node_id] += location.length
+                entry.quarantined_bytes += location.length
 
     def fence_domain(
         self,

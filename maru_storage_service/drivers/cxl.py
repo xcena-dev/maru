@@ -69,7 +69,7 @@ HOLDS_LOG_S = 30.0
 # Holder name of the StorageService's own holds (run_holder)
 OWN_HOLDER = "ss"
 DEFAULT_RM = "127.0.0.1:9850"
-DEFAULT_REGION_SIZE = 1 << 30  # Lower bound for the default.
+DEFAULT_REGION_SIZE = 1 << 30
 RM_PATH_MAX = 4096  # The RM refuses a longer DAX path (PATH_MAX)
 
 # Holds the node failed to drop, sent again until the RM confirms them; for
@@ -323,7 +323,7 @@ class CxlTier(L1Tier, Leased):
             )
         size, region_size = self.tier.size, self.tier.region_size
         assert size is not None and region_size is not None
-        total = sum(p.capacity for p in claimed_pools)
+        total = sum(r.handle.length for r in claim.regions)
         additional = _ceil_div(max(0, size - total), region_size)
         if claimed + additional > MAX_BATCH:
             raise CxlTierError(
@@ -376,7 +376,7 @@ class CxlTier(L1Tier, Leased):
             self._renewed_at = sent
             pool = self._pool(region, claimed=False)
             self.pools.append(pool)
-            total += pool.capacity
+            total += region.handle.length
         if total > size:
             logger.info(
                 "local_cxl tier: %d bytes claimed, more than its size %d", total, size
@@ -688,29 +688,17 @@ def _make(tier: TierConfig, env: TierEnv) -> CxlTier:
 
 
 def _parse(raw: dict, ctx: TierContext) -> dict:
-    what, size, page_size = ctx.what, ctx.size, ctx.page_size
-    tier: dict = {}
-    if "region_size" in raw:
-        region = parse_size(raw["region_size"], f"{what}.region_size")
-        if region < page_size or region % page_size:
-            raise NodeConfigError(
-                f"{what}.region_size: {region} must be a multiple of page_size {page_size}"
-            )
-        count = _ceil_div(size or 0, region)
-        if count > MAX_BATCH:
-            raise NodeConfigError(
-                f"{what}: size {raw['size']} with region_size {raw['region_size']} "
-                f"needs {count} regions (node limit {MAX_BATCH}). "
-                "Raise region_size or leave it unset."
-            )
-    else:
-        minimum = max(DEFAULT_REGION_SIZE, _ceil_div(size or 0, MAX_BATCH))
-        region = _ceil_div(minimum, page_size) * page_size
+    what, size = ctx.what, ctx.size
+    page = ctx.page_size
+    default = max(1, DEFAULT_REGION_SIZE // page) * page
+    region = parse_size(raw.get("region_size", default), f"{what}.region_size")
+    if region <= 0:
+        raise NodeConfigError(f"{what}.region_size must be positive")
     if size is not None and size < region:
         raise NodeConfigError(
             f"{what}.size: {size} is smaller than region_size {region}"
         )
-    tier["region_size"] = region
+    tier = {"region_size": region}
     tier["rm"] = _str(raw, "rm", what, DEFAULT_RM)
     visibility = raw.get("visibility", Visibility.COHERENT.value)
     try:

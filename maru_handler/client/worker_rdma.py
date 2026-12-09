@@ -807,7 +807,6 @@ class WorkerRdma:
                     or credit.offset < 0
                     or credit.length <= 0
                     or credit.offset + credit.length > pool.capacity
-                    or credit.length > self.staging.slot_bytes
                     or pool.kind != credit.kind
                 ):
                     return False
@@ -849,6 +848,8 @@ class WorkerRdma:
             self._slot_available.notify_all()
 
     def alloc_write(self, credit, size, wait_s=0.0):
+        if not 0 < size <= self.staging.slot_bytes or (credit and size > credit.length):
+            return None
         with self._slot_available:
             reserve = int(self.slot_count * self.config.rdma_load_reserve)
 
@@ -899,6 +900,7 @@ class WorkerRdma:
                 self.closed
                 or self._connection is None
                 or buffer.agent is None
+                or buffer.size > buffer.location.length
                 or binding is not buffer.agent
                 or buffer.agent.domain in self._retired_domains
             ):

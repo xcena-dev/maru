@@ -234,6 +234,7 @@ class WorkerOps(NodeStore):
                 req.want_bytes,
                 self.credit_tiers,
                 unmapped_pools=set(req.unmapped_pools),
+                page_size=rec.ident.page_size,
             )
             asks = [
                 (conn, nbytes)

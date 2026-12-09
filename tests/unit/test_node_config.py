@@ -335,7 +335,12 @@ def test_unserved_keys_are_rejected(raw, key):
 def test_sizes_and_visibility():
     rejects(with_tier(GPU_NODE, 0, size=None), "size: required")
     rejects(with_tier(GPU_NODE, 0, size="1M"), "smaller than page_size")
-    rejects(with_tier(LOCAL_CXL_NODE, 0, region_size="48M"), "multiple of page_size")
+    assert (
+        parse_node_config(
+            with_tier(LOCAL_CXL_NODE, 0, region_size="48M")
+        ).top.region_size
+        == 48 * M
+    )
     rejects(with_tier(LOCAL_CXL_NODE, 0, size="512M"), "smaller than region_size")
     rejects(with_tier(LOCAL_CXL_NODE, 0, visibility="fenced"), "visibility")
     assert (
@@ -374,9 +379,9 @@ def test_dax_path_is_one_device_or_an_ordered_list(raw, role):
     "size,page,expected",
     [
         ("1TiB", "32MiB", G),
-        ("2TiB", "32MiB", 2 * G),
-        (T + 1, "32MiB", G + 32 * M),
-        ("256GiB", "3MiB", 1026 * M),
+        ("2TiB", "32MiB", G),
+        (T + 1, "32MiB", G),
+        ("256GiB", "3MiB", 1023 * M),
     ],
 )
 def test_check_shows_default_region_size(
@@ -391,9 +396,9 @@ def test_check_shows_default_region_size(
 
 
 @pytest.mark.parametrize("raw,role", [(LOCAL_CXL_NODE, "gpu"), (MEMORY_NODE, "memory")])
-def test_explicit_region_size_counts_the_last_partial_region(raw, role):
+def test_explicit_region_size_is_fixed(raw, role):
     raw = with_tier(raw, 0, size=T + 1, region_size="1GiB")
-    rejects(raw, r"region_size 1GiB needs 1025 regions \(node limit 1024\)", role)
+    assert parse_node_config(raw, role=role).top.region_size == G
 
 
 def test_local_cxl_without_size_needs_explicit_budgets():

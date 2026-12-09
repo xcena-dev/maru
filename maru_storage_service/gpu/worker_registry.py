@@ -47,6 +47,7 @@ class AttachIdentity:
     namespace: str
     instance: str = ""
     staging_id: str = ""
+    page_size: int | None = None
 
 
 @dataclass(eq=False)

@@ -322,7 +322,8 @@ class NodeStore:
             pools = self._evictable_pools(name)
             if not pools:
                 continue
-            capacity, free, retiring, page_size = self._tier_usage(pools)
+            capacity, free, retiring, strides = self._tier_usage(pools)
+            page_size = min(strides.values())
             candidates = self.placement.candidates(
                 name,
                 pools,
@@ -331,6 +332,7 @@ class NodeStore:
                 retiring_bytes=retiring,
                 page_size=page_size,
                 limit=MAX_BATCH,
+                strides=strides,
                 demand_bytes=(
                     self.pools.budgets.transfer_reserve_bytes.get(name, 0) + page_size
                     if traits.credit
@@ -366,9 +368,10 @@ class NodeStore:
             pools.append(pool_id)
         return pools
 
-    def _tier_usage(self, pools: list[str]) -> tuple[int, int, int, int]:
+    def _tier_usage(self, pools: list[str]) -> tuple[int, int, int, dict[str, int]]:
         """Capacity, FREE bytes, RETIRING bytes and page size over ``pools``."""
-        capacity = free = retiring = page_size = 0
+        capacity = free = retiring = 0
+        strides = {}
         for pool_id in pools:
             info = self.pools.pool_info(pool_id)
             if info is None:
@@ -376,8 +379,8 @@ class NodeStore:
             capacity += info.capacity
             free += self.pools.bytes_in(PageState.FREE, pool_id)
             retiring += self.pools.bytes_in(PageState.RETIRING, pool_id)
-            page_size = info.page_size
-        return capacity, free, retiring, page_size
+            strides[pool_id] = info.page_size
+        return capacity, free, retiring, strides
 
     def _ready_items(self, candidates) -> tuple[list[PageRef], list[KeyLocation]]:
         refs, items = [], []

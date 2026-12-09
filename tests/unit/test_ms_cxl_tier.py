@@ -92,8 +92,8 @@ def test_a_region_on_an_unserved_device_is_kept_but_not_used():
     ]
     t = tier(rm, epoch="e2")
     t.claim(threading.Event())
-    assert all(not p.claimed for p in t.pools)  # two new ones fill the size
-    assert len(rm.regions["n"]) == 3
+    assert all(not p.claimed for p in t.pools)
+    assert len(rm.regions["n"]) == 2
 
 
 def test_the_claim_waits_for_the_rm():

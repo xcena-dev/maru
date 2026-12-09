@@ -40,6 +40,7 @@ from maru_common.serializer import DecodedRequest, MessageDecodeError, Serialize
 from maru_common.storage_types import (
     HINT_CAPABILITY,
     MS_PROTOCOL,
+    POOL_GROWTH_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     PoolDescriptor,
@@ -527,13 +528,19 @@ class LocalServer:
         if req.step_objects < 0:
             return reject(f"step_objects {req.step_objects} is negative")
         probe = req.role == SessionRole.PROBE
+        page_size = self.page_size
+        dynamic = POOL_GROWTH_CAPABILITY in self.capabilities
         if not probe:
             if not req.groups:
                 return reject("groups is empty")
             if any(g.object_bytes <= 0 for g in req.groups):
                 return reject("a group has no object bytes")
             largest = max(g.object_bytes for g in req.groups)
-            if largest > self.page_size:
+            if dynamic:
+                if POOL_GROWTH_CAPABILITY not in req.capabilities:
+                    return reject("dynamic pools require pool_growth_v1")
+                page_size = largest
+            elif largest > self.page_size:
                 return reject(
                     f"object_bytes {largest} is larger than the page size "
                     f"{self.page_size}"
@@ -566,6 +573,7 @@ class LocalServer:
             namespace=req.namespace,
             instance=req.instance,
             staging_id=req.staging_id,
+            page_size=page_size,
         )
         manager = self._manager()
         if WORKER_RDMA_CAPABILITY in self.capabilities:
@@ -581,7 +589,7 @@ class LocalServer:
                 if req.step_objects and STAGED_STORE_CAPABILITY in agreed
                 else 0
             )
-            staging = worker_staging(manager.remote.options, self.page_size, slots)
+            staging = worker_staging(manager.remote.options, page_size, slots)
             if staging.size > (1 << 63) - 1:
                 return reject("worker staging too large")
             rec = manager.workers.attach(conn, ident, staging.size)
@@ -597,7 +605,7 @@ class LocalServer:
             node_id=self.node_id,
             node_epoch=self.node_epoch,
             server=self.server_address,
-            page_size=self.page_size,
+            page_size=page_size,
             pools=[] if probe else [descriptor for descriptor, _ in self.pools],
             budgets=budgets,
             transfer_defaults=self.transfer_defaults,
