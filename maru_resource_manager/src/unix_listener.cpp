@@ -143,9 +143,13 @@ void removeStaleStages(int directory) {
         UniqueFd stage(
             ::openat(directory, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         struct stat st{};
-        if (!stage.valid() || ::fstat(stage.get(), &st) != 0 || st.st_uid != ::geteuid())
+        if (!stage.valid() || ::fstat(stage.get(), &st) != 0 || st.st_uid != ::geteuid() ||
+            (st.st_mode & (S_IRWXG | S_IRWXO)) != 0)
             continue;
-        ::unlinkat(stage.get(), "socket", 0);
+        struct stat left{};
+        if (::fstatat(stage.get(), "socket", &left, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISSOCK(left.st_mode))
+            ::unlinkat(stage.get(), "socket", 0);
         if (::unlinkat(directory, name.c_str(), AT_REMOVEDIR) == 0)
             logf(LogLevel::Info, "removed a stale socket stage %s", name.c_str());
     }
