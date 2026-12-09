@@ -1236,20 +1236,18 @@ class ProcessRecoveryTest(unittest.TestCase):
 
     def test_unix_socket_keeps_what_is_not_a_stage(self):
         path = self.root / "custom.sock"
-        kept = []
-        for name, mode in (
-            (".maru-socket-stage-file00", 0o700),
-            (".maru-socket-stage-open00", 0o755),
-        ):
-            stage = self.root / name
-            stage.mkdir()
-            stage.chmod(mode)
-            (stage / "socket").write_text("not a socket")
-            kept.append(stage / "socket")
+        regular = self.root / ".maru-socket-stage-file00"
+        regular.mkdir(mode=0o700)
+        (regular / "socket").write_text("not a socket")
+        public = self.root / ".maru-socket-stage-open00"
+        public.mkdir()
+        public.chmod(0o755)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as left:
+            left.bind(str(public / "socket"))
         self.start(socket_name=path.name)
         self.stop()
-        for left in kept:
-            self.assertEqual(left.read_text(), "not a socket")
+        self.assertEqual((regular / "socket").read_text(), "not a socket")
+        self.assertTrue((public / "socket").is_socket())
 
     def test_unix_socket_refuses_a_public_lock_directory(self):
         path = self.root / "custom.sock"
