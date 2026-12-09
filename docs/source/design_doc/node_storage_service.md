@@ -104,7 +104,7 @@ A timed-out remote read immediately misses. A running worker continues tracking 
 | Resource | Release or reuse condition |
 |---|---|
 | Worker WRITE source slot | After D2H finishes, the worker releases the slot once it knows the WRITE was never posted or the transfer handle has finished, including a finished failure. An unfinished handle keeps its slot even after `UNKNOWN`. |
-| Page awaiting COMMIT | Readers see it only after MaruServer reports it added. A rejected or duplicate result frees it. If MaruServer cannot confirm the outcome, the page stays pending and the node run ends. |
+| Page awaiting COMMIT | Readers can see it as soon as the Catalog publishes it. An added result keeps it; a rejected or duplicate result frees it. If MaruServer cannot confirm the outcome, the page stays pending and the node run ends. |
 | Memory-node write credit | A completed write passes to its COMMIT ticket. Unused credit can be safely cancelled. `UNKNOWN` retires the write domain. Its unconfirmed pages stay quarantined until registration revocation succeeds or a memory-node restart is verified. |
 | Catalog pin on the remote READ source | The worker unpins if no READ was posted or once it confirms a successful READ, including a late success after a MISS. A posted READ whose success remains unconfirmed keeps the pin. |
 | Worker READ destination slot | A posted READ must succeed, all waiters must have taken or discarded their results, and all GPU consumers must finish. A late success permits release. If success remains unconfirmed, the slot stays held until process exit. |
