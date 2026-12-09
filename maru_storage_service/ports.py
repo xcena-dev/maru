@@ -85,7 +85,7 @@ class NodeOpenError(RuntimeError):
 
 
 class ReplyError(RuntimeError):
-    """MaruServer answered OK with the wrong number of items; the op is resolved."""
+    """MaruServer answered the op without usable item results."""
 
 
 class MetadataPort(Protocol):

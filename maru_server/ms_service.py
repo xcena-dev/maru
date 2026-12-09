@@ -287,8 +287,7 @@ class MsService:
         n_items: int,
         run: Callable[[_Batch], R],
     ) -> R:
-        """Op rules (see OpLedger). A run that fails after changing the Catalog
-        is recorded with its applied items (the rest REJECTED), never dropped."""
+        """Record the reply for replay once application has begun."""
         error = self._op_error(op, origin[1], digest)
         if error is not None:
             return response_cls(status=Status.REJECTED, error=error)
@@ -302,12 +301,19 @@ class MsService:
                 if not batch.applying:
                     self.ledger.abort(origin, record)
                     raise
-                rest = n_items - len(batch.outcomes)
-                result = response_cls(
-                    status=Status.OK,
-                    error="internal error; items not applied are REJECTED",
-                    items=batch.outcomes + [ItemOutcome(ItemResult.REJECTED)] * rest,
-                )
+                if response_cls is CommitResponse:
+                    # A location can be published before its outcome is recorded.
+                    result = response_cls(
+                        status=Status.UNKNOWN, error="COMMIT outcome unknown"
+                    )
+                else:
+                    rest = n_items - len(batch.outcomes)
+                    result = response_cls(
+                        status=Status.OK,
+                        error="internal error; items not applied are REJECTED",
+                        items=batch.outcomes
+                        + [ItemOutcome(ItemResult.REJECTED)] * rest,
+                    )
                 self.ledger.finish(origin, record, result, result_bytes(result))
                 if not isinstance(exc, Exception):
                     raise

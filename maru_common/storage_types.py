@@ -36,7 +36,7 @@ class StorageUnavailableError(ConnectionError):
 # =============================================================================
 
 MS_PROTOCOL = "ms1"
-NODE_OPEN_PROTOCOL = "ms2"
+NODE_OPEN_PROTOCOL = "ms3"
 HINT_CAPABILITY = "hint_v1"
 # NODE_OPEN capabilities: the node reads and writes memory nodes' pools over
 # RDMA; it is a memory node
@@ -117,6 +117,7 @@ class Status(StrEnum):
     BUSY = "BUSY"
     REJECTED = "REJECTED"
     DISABLED = "DISABLED"
+    UNKNOWN = "UNKNOWN"  # COMMIT may have published locations.
 
 
 @unique
