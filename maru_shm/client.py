@@ -93,13 +93,24 @@ _UNIX_CONNECT_WAIT = struct.pack("ll", _UNIX_CONNECT_TIMEOUT, 0)
 
 
 def is_unix_rm_address(address: str | None) -> bool:
-    """Whether the address selects an absolute, local Unix socket."""
-    return address is not None and address.startswith(_UNIX_PREFIX + "/")
+    """Whether the address selects a local Unix socket (``unix:``, any case)."""
+    return address is not None and address[: len(_UNIX_PREFIX)].lower() == _UNIX_PREFIX
 
 
 def _unix_path(address: str) -> str | None:
-    """The socket path of a ``unix:/path`` address, else None (TCP)."""
-    return address.removeprefix(_UNIX_PREFIX) if is_unix_rm_address(address) else None
+    """The socket path of a ``unix:/path`` address, else None (TCP).
+
+    Raises:
+        ValueError: a ``unix:`` address whose path is not absolute.
+    """
+    if not is_unix_rm_address(address):
+        return None
+    path = address[len(_UNIX_PREFIX) :]
+    if not path.startswith("/"):
+        raise ValueError(
+            f"Resource manager Unix socket path must be absolute: {address!r}"
+        )
+    return path
 
 
 def _connect_unix(path: str) -> socket.socket:

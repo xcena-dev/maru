@@ -1647,7 +1647,8 @@ class TestPremapSharedRegions:
             "unix:/run/local/rm.sock",
         ),
         ("unix:/run/local/rm.sock", "remote:9850", "unix:/run/local/rm.sock"),
-        ("localhost:9850", "unix:9850", "unix:9850"),
+        ("localhost:9850", "unix:9850", "localhost:9850"),
+        ("localhost:9850", "UNIX:/run/remote/rm.sock", "localhost:9850"),
     ],
 )
 def test_connect_keeps_unix_rm_selection_local(monkeypatch, local, advertised, chosen):

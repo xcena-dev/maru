@@ -67,9 +67,16 @@ def fake_rm(tmp_path):
 class TestUnixAddress:
     def test_only_unix_addresses_have_a_path(self):
         assert _unix_path("unix:/run/maru/rm.sock") == "/run/maru/rm.sock"
+        assert _unix_path("UNIX:/run/maru/rm.sock") == "/run/maru/rm.sock"
         assert _unix_path("127.0.0.1:9850") is None
-        assert _unix_path("unix:9850") is None
-        assert RealShmClient._parse_address("unix:9850") == ("unix", 9850)
+
+    @pytest.mark.parametrize(
+        "address", ["unix:9850", "unix:rm.sock", "unix:./rm.sock", "Unix:", "unix:"]
+    )
+    @pytest.mark.parametrize("method", ["is_running", "stats"])
+    def test_a_relative_unix_address_is_refused(self, address, method):
+        with pytest.raises(ValueError, match="must be absolute"):
+            getattr(RealShmClient(address=address), method)()
 
     def test_an_rpc_goes_over_the_unix_socket(self, fake_rm):
         client = RealShmClient(address=f"unix:{fake_rm.path}")
