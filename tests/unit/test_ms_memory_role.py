@@ -2,13 +2,16 @@
 """Memory-node lifetime, registration and worker-direct data access."""
 
 import dataclasses
+import os
 import socket
+import tempfile
 import time
 from contextlib import ExitStack, closing
 from types import SimpleNamespace
 
 import pytest
 
+from maru_common.protocol import MessageType
 from maru_common.remote_protocol import (
     REMOTE_WIRE_VERSION,
     AgentMetadata,
@@ -35,12 +38,15 @@ from maru_common.storage_types import (
 )
 from maru_remote.auth import load_key, write_key
 from maru_remote.transport import TransferState
+from maru_shm.ipc import GetAccessResp
+from maru_shm.types import AccessType
 from maru_storage_service.config import RemoteServerConfig
 from maru_storage_service.remote_client import RemoteConnection
 from maru_storage_service.service import StorageService
 from tests.unit.ms_fake_server import FakeMaruServer
 from tests.unit.ms_node_helpers import (
     PAGE,
+    FakeRm,
     free_port,
     node_config,
     remove_tree,
@@ -171,6 +177,97 @@ def memory():
     yield env
     env.close()
     reset_fake_agents()
+
+
+@pytest.mark.parametrize("fail_revoke", [False, True])
+def test_failed_fd_region_registration_aborts_start(tmp_path, fail_revoke):
+    fake = FakeMaruServer()
+    rm = FakeRm()
+    key_path = str(tmp_path / "remote.key")
+    write_key(key_path)
+    config = node_config(
+        fake.url,
+        str(tmp_path / "unused.sock"),
+        role="memory",
+        cxl_pages=16,
+        region_pages=8,
+    )
+    config = dataclasses.replace(
+        config, remote_server=RemoteServerConfig("127.0.0.1:0", key_path, 2 * PAGE)
+    )
+    regions = [
+        dataclasses.replace(
+            rm.region(8 * PAGE), dax_path="", device_uuid="", access_type=AccessType.FD
+        )
+        for _ in range(2)
+    ]
+    rm.regions[config.node_id] = regions
+    rm.capacity = 0
+    mappings = []
+    events = []
+    replies = []
+    hold, unhold = rm.node_hold, rm.unhold
+
+    def node_hold(*args, **kwargs):
+        hold(*args, **kwargs)
+        with tempfile.TemporaryFile(dir=tmp_path) as backing:
+            backing.truncate(8 * PAGE)
+            access = GetAccessResp(map_fd=os.dup(backing.fileno()))
+        replies.append(access)
+        return access
+
+    def node_unhold(*args):
+        events.append(("unhold", tuple(mapping.closed for mapping in mappings)))
+        unhold(*args)
+
+    rm.node_hold = node_hold
+    rm.unhold = node_unhold
+
+    class Transport(FakeTransport):
+        def register(self, address, size, tag=""):
+            if events:
+                mappings.extend(node.role.parts._maps.values())
+                raise RuntimeError("NIC registration failed")
+            events.append(("register", tag))
+            return super().register(address, size, tag)
+
+        def deregister(self, handle):
+            events.append(("deregister", tuple(mapping.closed for mapping in mappings)))
+            if fail_revoke:
+                raise RuntimeError("NIC revocation failed")
+            super().deregister(handle)
+
+    node = StorageService(
+        config, region_source=rm, make_transport=lambda name, _device: Transport(name)
+    )
+    try:
+        with pytest.raises(RuntimeError, match="NIC registration failed"):
+            node.start()
+        assert not fake.requests(MessageType.NODE_OPEN)
+        assert node.role.parts.server._server_epoch is None
+        assert len(mappings) == 2
+        assert events[1] == ("deregister", (False, False))
+        if fail_revoke:
+            assert "NIC revocation failed" in node.teardown_failed
+            assert events[2:] == []
+            assert all(not mapping.closed for mapping in mappings)
+            assert all(node.own_holder in rm.holds[r.handle.region_id] for r in regions)
+        else:
+            assert node.teardown_failed is None
+            assert events[2:] == [("unhold", (True, True))] * 2
+            assert not any(rm.holds.values())
+    finally:
+        if node.teardown_failed is not None:
+            fail_revoke = False
+            node.role.parts.close()
+            node.tier("local_cxl").after_transfers_closed()
+            node._ownership.close()
+        else:
+            node.stop()
+        for access in replies:
+            if access.map_fd is not None:
+                os.close(access.map_fd)
+        fake.close()
 
 
 def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):

@@ -4,6 +4,7 @@
 import ctypes
 import errno
 import mmap
+import os
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -69,6 +70,54 @@ def test_pinned_pool_registers_its_whole_mapping_until_close():
         pool.close()
     cudart.cudaHostUnregister.assert_called_once_with(address)
     assert not pool.cuda_registered
+
+
+@pytest.mark.parametrize("register_rc", [0, 2])
+def test_an_fd_region_uses_default_cuda_registration(monkeypatch, register_rc):
+    from maru_common.storage_types import Visibility
+    from maru_handler.client import pool_maps
+    from maru_shm.ipc import GetAccessResp
+    from maru_shm.types import AccessType, MaruHandle, NodeRegion
+    from maru_storage_service.drivers.cxl import CxlRegionPool
+
+    fd = os.memfd_create("cuda-test-region", os.MFD_CLOEXEC)
+    access = GetAccessResp(length=CAPACITY, map_fd=fd)
+    rm = MagicMock()
+    rm.node_hold.return_value = access
+    monkeypatch.setattr(pool_maps, "_rm_client", lambda address: rm)
+    holds = pool_maps.RegionHolds()
+    monkeypatch.setattr(pool_maps, "_HOLDS", holds)
+    region = NodeRegion(MaruHandle(1, 0, CAPACITY, 1), access_type=AccessType.FD)
+    pool = CxlRegionPool(
+        "node",
+        "rm",
+        region,
+        PAGE,
+        Visibility.COHERENT,
+        rm_address="unix:/unused",
+        node_epoch="e1",
+    )
+    maps = pool_maps.PoolMaps(holder=pool_maps.RegionHolder.this_process("worker"))
+    mock_torch, cudart = _mock_torch_cuda(register_rc)
+    with patch.dict("sys.modules", {"torch": mock_torch}):
+        try:
+            os.ftruncate(fd, CAPACITY)
+            mapped = maps.add_dax(pool.descriptor(), "e1")
+            assert maps.page_locked() is (register_rc == 0)
+            with mapped.mapping.view(0, 5) as view:
+                address = _address(view)
+                view[:] = b"bytes"
+                assert bytes(view) == b"bytes"
+            cudart.cudaHostRegister.assert_called_once_with(address, CAPACITY, 0)
+        finally:
+            maps.close()
+            assert holds.unholds.flush(5)
+            if access.map_fd is not None:
+                os.close(access.map_fd)
+    if register_rc:
+        cudart.cudaHostUnregister.assert_not_called()
+    else:
+        cudart.cudaHostUnregister.assert_called_once_with(address)
 
 
 def test_pool_is_prefaulted_before_registration():

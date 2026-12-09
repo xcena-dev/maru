@@ -41,13 +41,15 @@ See [Node StorageService](docs/source/design_doc/node_storage_service.md) for st
 
 Follow the [Quick Start](docs/source/getting_started/quick_start.md) to share KV cache between two vLLM engines on one GPU node using DRAM. See [Deployments](docs/source/getting_started/deployments/index.md) for shared CXL and RDMA setups. The `cxl` example below uses a Resource Manager, MaruServer and a CXL-attached client.
 
+For allocator-backed `local_cxl`, StorageService and workers map FD regions through the Resource Manager's Unix socket. Upgrade both before installing an allocator plugin, set the tier's `rm` to `unix:/absolute/path/to/rm.sock`, and omit `dax_path`. See [Allocator plugin deployment](docs/source/design_doc/maru_resource_manager.md#allocator-plugins).
+
 ### Prerequisites
 
 - OS: Ubuntu 24.04 LTS+
 - Python: 3.12+
 - gcc: 13.3.0+, cmake: 3.28.3+
 - [uv](https://docs.astral.sh/uv/) (recommended; `install.sh` falls back to pip)
-- CXL DAX device (`/dev/dax*`) or emulation environment, on the nodes that hold the pool and the nodes that read it over CXL
+- For path-backed CXL pools, a DAX device (`/dev/dax*`) or emulation environment on the nodes that hold or read the pool over CXL
 - For node remote storage: an RDMA NIC and compatible NIXL/UCX runtime on GPU workers and memory nodes; see the [NIXL stack instructions](docs/source/getting_started/installation.md#nixl-stack)
 
 ```bash

@@ -153,12 +153,16 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 | `dram.hugepage` | `false` | Uses ordinary memfd pages by default. Set to `true` with huge pages reserved for the pool. |
 | `local_cxl.size` | Required to serve | Store size limit, at least `region_size`. The service requests regions up to this size. Whole regions can take usable capacity above it. |
 | `local_cxl.region_size` | `max(1GiB, ceil(size / 1024))`, rounded up to a multiple of `page_size` | At least one page and a multiple of `page_size` |
-| `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address |
+| `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address. Use `unix:/absolute/path/to/rm.sock` for FD regions. |
 | `local_cxl.visibility` | `coherent` | `coherent` or `flush` |
 | `local_cxl.dax_path` | Any device the RM serves | A DAX device path, or a list of them. New regions come from the listed devices in order: the next one is used once a device has no room. Regions taken over from the previous run keep their device. |
 | `high_watermark`, `low_watermark` | `0.9`, `0.8` | Memory nodes only; `0 < low < high <= 1` |
 
 Each usable `local_cxl` region is one pool. A node registers at most 1,024 pools. `NODE_OPEN` lists every pool in the current run. MaruServer uses this list to decide which pools from the previous run to adopt or remove.
+
+For allocator plugin FD regions, leave `local_cxl.dax_path` unset. Workers use the RM Unix address from StorageService and map the fd from `NODE_HOLD` at offset 0. They use the default `cudaHostRegister` flags. If registration fails, GPU copies use the existing staging path for pageable buffers.
+
+A memory node with `remote_server` maps its `local_cxl` FD regions and registers the mappings with NIXL before advertising the pools. The allocator must provide mappings the NIC can register. If a registration fails during startup, the node stops before publishing pools or answering HELLO as ready. It revokes earlier registrations and unmaps them before dropping their RM holds. If revocation fails, it keeps the mappings and holds.
 
 `remote` is GPU-only and accepts these keys in its tier object:
 

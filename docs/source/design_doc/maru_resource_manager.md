@@ -77,7 +77,7 @@ Every allocation returns a **Handle** containing a region ID unique within this 
 
 ### Memory access via device path
 
-Instead of passing file descriptors via `SCM_RIGHTS` (which only works over UDS), the server returns a **device path string** in `ALLOC_RESP` and `GET_ACCESS_RESP`. The client opens the path directly with `open()` and creates an `mmap()`.
+For a path-backed region, the server returns a **device path string** in `ALLOC_RESP` and `GET_ACCESS_RESP`. The client opens the path with `open()` and maps it at the handle's offset.
 
 | DAX type | Device path example | Offset | Length |
 |----------|-------------------|--------|--------|
@@ -88,7 +88,9 @@ Instead of passing file descriptors via `SCM_RIGHTS` (which only works over UDS)
 
 A node region from an allocator plugin has no device path. `NODE_ALLOC_RESP`, and each region of `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP`, mark it with access type `FD` (2; `NodeRegionInfo.accessType`, formerly a reserved zero) and an empty path. A process maps it through the fd that a successful `NODE_HOLD_RESP` carries (`SCM_RIGHTS`) on the Unix socket. Over TCP, `NODE_HOLD` of such a region answers `-EOPNOTSUPP` and records no hold, and `GET_ACCESS`, `HOLD` and `MAP_HOLD` answer `-EOPNOTSUPP` on either socket.
 
-Using plugin regions for `local_cxl` requires FD mapping support in both StorageService and its workers.
+StorageService and workers map `local_cxl` FD regions read-write at offset 0 and close each received fd after the mapping attempt. Workers use the RM address from the pool descriptor. For a second mapping under the same hold, the worker sends `NODE_HOLD` again with the same holder to receive a fresh fd. It drops the hold after the last mapping has been unregistered and unmapped.
+
+When StorageService restarts while the RM stays up, it can claim those FD regions again and offer them for Catalog adoption, subject to the same previous-run hold checks as path-backed regions.
 
 ### Client identity
 
@@ -131,7 +133,7 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 - Only the selected plugin gets an `open()` call. With no `--allocator-plugin-config` override, the plugin uses its own settings. `probe()` and `open()` leave connecting to `allocate()`, so the RM can start while its allocator is still starting or restarting. Until the plugin reaches it, `NODE_ALLOC` answers `-EAGAIN`.
 
 **Deployment.**
-- FD regions require FD mapping support in both StorageService and the worker, delivered in the follow-up worker PR. Deploy in this order: the RM's Unix socket and plugin support → StorageService and worker FD support → plugin package.
+- Deploy the RM's Unix socket and plugin support first. Upgrade StorageService and workers to a release with FD mapping support before installing the allocator plugin package.
 - Before installing the plugin on a `local_cxl` host, switch StorageService to the RM's Unix socket. In DAX mode the RM opens it only with `--socket`, so restart the RM with `--socket` set to the absolute path of `<state-dir>/rm.sock`, the path plugin mode opens by default, and check that the socket exists. If the state directory does not meet the client socket parent requirements in §7 (no group or other write permission), use another path and keep the same `--socket` after installing the plugin. Then set `local_cxl.rm` to its `unix:/path` address, remove any `dax_path` settings from the tier, and restart StorageService. StorageService advertises that RM address to the worker with each pool. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
 - The plugin package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
 - On a host where another allocator owns the CXL memory, name the plugin with `--allocator-plugin=NAME`. If the plugin package is missing, the RM then stops at startup. Automatic discovery would use DAX instead, and the RM writes its header to a DAX device that has none, over bytes the other allocator may have given away.

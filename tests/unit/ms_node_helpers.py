@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from maru_common.ms_rpc import PLACEHOLDER_OP, OpOrigin
@@ -28,6 +29,7 @@ from maru_common.storage_types import MS_PROTOCOL, Key, Location
 from maru_handler.client.storage_conn import StorageConn, close_fds
 from maru_server.node_rpc import NodeRpcServer
 from maru_server.node_server import NodeServer
+from maru_shm.ipc import GetAccessResp
 from maru_shm.types import (
     MaruHandle,
     NodeClaim,
@@ -319,11 +321,8 @@ class FakeRm:
             raise ConnectionRefusedError("RM down")
         self.epochs[node_id] = node_epoch
         regions = [
-            NodeRegion(
-                r.handle,
-                r.requested_size,
-                r.dax_path,
-                r.device_uuid,
+            replace(
+                r,
                 holders=list(self.holds.get(r.handle.region_id, {}).values()),
             )
             for r in self.regions.get(node_id, [])
@@ -344,8 +343,6 @@ class FakeRm:
         self.holds.setdefault(region.handle.region_id, {})[holder] = record
 
     def node_hold(self, node_id, node_epoch, handle, holder, **who):
-        from types import SimpleNamespace
-
         self.calls.append("hold")
         self._check(node_id, node_epoch)
         region = next(
@@ -354,7 +351,7 @@ class FakeRm:
             if r.handle.region_id == handle.region_id
         )
         self.hold(region, holder, node_epoch)
-        return SimpleNamespace(dax_path=self.dax_path)
+        return GetAccessResp(dax_path=self.dax_path)
 
     def node_holds(self, node_id, node_epoch):
         self.calls.append("holds")
@@ -362,11 +359,8 @@ class FakeRm:
             raise self.holds_error
         self._check(node_id, node_epoch)
         return [
-            NodeRegion(
-                r.handle,
-                r.requested_size,
-                r.dax_path,
-                r.device_uuid,
+            replace(
+                r,
                 holders=list(self.holds.get(r.handle.region_id, {}).values()),
             )
             for r in self.regions.get(node_id, [])
