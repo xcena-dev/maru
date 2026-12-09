@@ -1,33 +1,9 @@
 import os
 import sys
-from unittest.mock import MagicMock
 
 import sphinxcontrib.mermaid as _mm
 
 sys.path.insert(0, os.path.abspath(".."))
-
-
-# Mock maru_shm (C extension) so autodoc can import maru_handler/maru_common.
-# MagicMock supports __or__ for `X | None` type hints in dataclasses.
-class _MockModule(MagicMock):
-    class MaruHandle:
-        """Mock MaruHandle for type hint evaluation."""
-
-        def __class_getitem__(cls, item):
-            return cls
-
-        def __or__(self, other):
-            return self
-
-        def __ror__(self, other):
-            return self
-
-
-_mock = _MockModule()
-sys.modules["maru_shm"] = _mock
-sys.modules["maru_shm.client"] = _mock
-sys.modules["maru_shm.types"] = _mock
-sys.modules["maru_shm.unholds"] = _mock
 
 
 project = "Maru"
