@@ -1,6 +1,8 @@
 # CXL System Setup
 
-CXL stores require memory exposed as **DEV_DAX** (`/dev/dax*`) on each host mapping the memory. Follow the platform vendor's instructions on CXL-attached workers and on memory nodes using `local_cxl`. GPU workers using remote storage and nodes using only DRAM need none of the CXL settings on this page.
+This page covers path-backed CXL pools. Set up **DEV_DAX** (`/dev/dax*`) on each host that maps such a pool, including CXL-attached workers and memory nodes using path-backed `local_cxl`.
+
+For allocator-backed `local_cxl`, follow your allocator's platform instructions and {ref}`configure the Resource Manager's Unix socket <allocator-plugin-deployment>`. GPU workers using remote storage and nodes using only DRAM can continue to {doc}`installation`.
 
 ## Intel (GNR)
 
@@ -21,7 +23,7 @@ Complete your platform's CXL setup, then verify DEV_DAX access below.
 
 ## Verify after reboot
 
-On every participating host, inspect the CXL/DAX devices:
+On each host mapping a path-backed pool, inspect the CXL/DAX devices:
 
 ```bash
 # Install the inspection utilities if needed.

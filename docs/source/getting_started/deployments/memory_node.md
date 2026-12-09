@@ -97,7 +97,7 @@ If the memory node starts late or restarts, leave the GPU StorageServices runnin
 The first retry waits 1 second. The delay doubles between runs up to 60 seconds
 and resets to 1 second when the preceding run lasted at least 5 minutes.
 
-A memory node can serve local CXL instead: start the Resource Manager there and use a `local_cxl` tier.
+A memory node can serve local CXL by running the Resource Manager and using a `local_cxl` tier. For an allocator-backed pool, follow {ref}`allocator-plugin-deployment` to set the tier's `rm` to the Unix socket address. The backing memory must support NIC registration.
 
 ### Start the GPU nodes
 

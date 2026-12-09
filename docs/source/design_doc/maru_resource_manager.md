@@ -77,7 +77,7 @@ Every allocation returns a **Handle** containing a region ID unique within this 
 
 ### Memory access via device path
 
-Instead of passing file descriptors via `SCM_RIGHTS` (which only works over UDS), the server returns a **device path string** in `ALLOC_RESP` and `GET_ACCESS_RESP`. The client opens the path directly with `open()` and creates an `mmap()`.
+For a path-backed region, the server returns a **device path string** in `ALLOC_RESP` and `GET_ACCESS_RESP`. The client opens the path with `open()` and maps it at the handle's offset.
 
 | DAX type | Device path example | Offset | Length |
 |----------|-------------------|--------|--------|
@@ -88,7 +88,9 @@ Instead of passing file descriptors via `SCM_RIGHTS` (which only works over UDS)
 
 A node region from an allocator plugin has no device path. `NODE_ALLOC_RESP`, and each region of `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP`, mark it with access type `FD` (2; `NodeRegionInfo.accessType`, formerly a reserved zero) and an empty path. A process maps it through the fd that a successful `NODE_HOLD_RESP` carries (`SCM_RIGHTS`) on the Unix socket. Over TCP, `NODE_HOLD` of such a region answers `-EOPNOTSUPP` and records no hold, and `GET_ACCESS`, `HOLD` and `MAP_HOLD` answer `-EOPNOTSUPP` on either socket.
 
-Using plugin regions for `local_cxl` requires FD mapping support in both StorageService and its workers.
+StorageService and workers map `local_cxl` FD regions read-write at offset 0 and close each received fd after the mapping attempt. Workers use the RM address from the pool descriptor. For a second mapping under the same hold, the worker sends `NODE_HOLD` again with the same holder to receive a fresh fd. It drops the hold after the last mapping has been unregistered and unmapped.
+
+When StorageService restarts while the RM stays up, it can claim those FD regions again and offer them for Catalog adoption, subject to the same previous-run hold checks as path-backed regions.
 
 ### Client identity
 
@@ -116,6 +118,7 @@ For **DEV_DAX** pools, a single character device (`/dev/daxX.Y`) is shared by al
 
 All allocation sizes are rounded up to the pool's alignment boundary. For DEV_DAX, the alignment is read from the sysfs `align` attribute (typically 2 MiB). For FS_DAX, it is determined from the block device's logical block size, with a 2 MiB minimum.
 
+(allocator-plugin-deployment)=
 ### Allocator plugins
 
 On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects an allocator plugin, it skips DAX discovery and gets its node regions from the plugin. It opens `<state-dir>/rm.sock` by default for FD mapping, or the path set by `--socket`.
@@ -131,8 +134,11 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 - Only the selected plugin gets an `open()` call. With no `--allocator-plugin-config` override, the plugin uses its own settings. `probe()` and `open()` leave connecting to `allocate()`, so the RM can start while its allocator is still starting or restarting. Until the plugin reaches it, `NODE_ALLOC` answers `-EAGAIN`.
 
 **Deployment.**
-- FD regions require FD mapping support in both StorageService and the worker, delivered in the follow-up worker PR. Deploy in this order: the RM's Unix socket and plugin support → StorageService and worker FD support → plugin package.
-- Before installing the plugin on a `local_cxl` host, switch StorageService to the RM's Unix socket. In DAX mode the RM opens it only with `--socket`, so restart the RM with `--socket` set to the absolute path of `<state-dir>/rm.sock`, the path plugin mode opens by default, and check that the socket exists. If the state directory does not meet the client socket parent requirements in §7 (no group or other write permission), use another path and keep the same `--socket` after installing the plugin. Then set `local_cxl.rm` to its `unix:/path` address, remove any `dax_path` settings from the tier, and restart StorageService. StorageService advertises that RM address to the worker with each pool. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
+- Deploy the RM's Unix socket and plugin support first. Upgrade StorageService and workers to a release with FD mapping support before installing the allocator plugin package.
+- Open the RM's client Unix socket before installing the plugin on a `local_cxl` host. In DAX mode the RM opens it only with `--socket`. Use the absolute path of `<state-dir>/rm.sock` when the state directory meets the requirements in §7. Otherwise, use a client socket directory that meets those requirements and keep the same `--socket` after installing the plugin.
+- The client socket defaults to mode `0600`, which gives access to the RM account. If StorageService or workers run under other accounts, set `--socket-group GROUP` on the RM to give a trusted group access with mode `0660`. Include all local StorageService and worker accounts in that group. Give them search (execute) permission on every directory leading to the socket, and keep the socket's immediate parent free of group and other write permission.
+- After setting the socket options, restart the RM to apply them. For the packaged systemd service, set the options in the `ExecStart` override described in §7 and run `sudo systemctl restart maru-resource-manager`. Start new login sessions or restart client services after changing their groups. Check that each client account can connect before switching the tier.
+- Set `local_cxl.rm` to the socket's `unix:/path` address, remove any `dax_path` settings from the tier, and restart StorageService. StorageService advertises that RM address to the worker with each pool. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
 - The plugin package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
 - On a host where another allocator owns the CXL memory, name the plugin with `--allocator-plugin=NAME`. If the plugin package is missing, the RM then stops at startup. Automatic discovery would use DAX instead, and the RM writes its header to a DAX device that has none, over bytes the other allocator may have given away.
 - On hosts where the RM owns the DAX devices, use `--allocator-plugin=none` to skip the plugin path checks and keep serving path-backed clients. Automatic discovery can also use DAX when the path checks pass and there is no plugin match. Configure `<libdir>` with a path that has no symlink components when using automatic discovery.

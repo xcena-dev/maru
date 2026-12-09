@@ -192,7 +192,11 @@ Press Ctrl+C in the engine terminals, then in the GPU StorageService terminal an
 
 ## Local CXL
 
-To use local CXL instead of DRAM, complete {doc}`bios_setup`, start the Resource Manager (`sudo systemctl start maru-resource-manager`) and use `{"store": "local_cxl", "size": "16GiB"}` as the tier.
+For a path-backed `local_cxl` pool, complete {doc}`bios_setup`, start the Resource Manager (`sudo systemctl start maru-resource-manager`) and use `{"store": "local_cxl", "size": "16GiB"}` as the tier.
+
+For an allocator-backed `local_cxl` pool, follow {ref}`allocator-plugin-deployment` to open the Resource Manager's client socket. When using the packaged root service with unprivileged clients, set `--socket-group GROUP` on the RM for a trusted group that includes the StorageService and worker accounts. Those accounts also need search (execute) permission on every directory leading to the socket.
+
+Use `{"store": "local_cxl", "size": "16GiB", "rm": "unix:/absolute/path/to/rm.sock"}` as the tier. Replace the socket path with the Resource Manager's client socket and leave `dax_path` unset.
 
 ## Next steps
 

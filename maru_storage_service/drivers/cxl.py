@@ -13,7 +13,6 @@ is watched with NODE_HOLDS until those holds are gone.
 
 import logging
 import mmap
-import os
 import platform
 import threading
 import time
@@ -34,7 +33,9 @@ from maru_common.storage_types import (
 )
 from maru_shm.client import MaruShmClient
 from maru_shm.ipc import GetAccessResp
+from maru_shm.region_map import map_node_region
 from maru_shm.types import (
+    AccessType,
     MaruHandle,
     NodeClaim,
     NodeLeaseExpiredError,
@@ -208,17 +209,7 @@ def map_region(source: RegionSource, pool: CxlRegionPool, holder: str) -> mmap.m
         pid_ns=pid_ns,
     )
     try:
-        fd = os.open(access.dax_path, os.O_RDWR)
-        try:
-            return mmap.mmap(
-                fd,
-                handle.length,
-                flags=mmap.MAP_SHARED,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                offset=handle.offset,
-            )
-        finally:
-            os.close(fd)
+        return map_node_region(access, handle)
     except BaseException:
         source.unhold(handle, holder, holder)  # nothing maps it
         raise
@@ -306,12 +297,11 @@ class CxlTier(L1Tier, Leased):
         self._renewed_at = sent
         self.rm_domain = claim.rm_domain
         self.lease_s = claim.lease_s
-        # A region on a device the RM does not serve now has no path, and one
-        # smaller than a (new) page holds none: still the node's, not used
         claimed_pools = [
             self._pool(r, claimed=True)
             for r in claim.regions
-            if r.dax_path and r.handle.length >= self.page_size
+            if (r.dax_path or r.access_type == AccessType.FD)
+            and r.handle.length >= self.page_size
         ]
         claimed = len(claim.regions)
         unusable = claimed - len(claimed_pools)
