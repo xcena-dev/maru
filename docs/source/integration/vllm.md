@@ -365,6 +365,8 @@ The load and store settings independently move transfers off the model worker's 
 
 `maru_async_load` holds a cache-hit request in `WAITING_FOR_REMOTE_KVS` while a background thread performs the Maru lookup and the CXL→GPU transfer, then reports completion through a CUDA event. The forward pass no longer waits on the retrieve RPC. This is the mechanism vLLM itself calls an asynchronous load: the request waits in `WAITING_FOR_REMOTE_KVS`.
 
+On the node backend, asynchronous loads can share GPU blocks when vLLM prefix caching is enabled, every KV group uses full attention or MLA, and no group has a sliding window. A request that needs chunks from an in-flight load defers its read until that load finishes. On success, it reuses the GPU prefix and loads only the remaining tokens. If the load fails, the waiting request reads the missing chunks itself.
+
 A request waiting for KV initially holds blocks for its loaded prefix. It needs room for the rest of its prompt and any speculative lookahead before it can run. On vLLM < 0.23, Maru budgets this full requirement for requests waiting for KV and earlier waiters, capped at the model's maximum length. A request that does not fit stays in `WAITING` and keeps its place until vLLM gives it blocks. The first request in line is admitted on its own; vLLM sizes the cache to fit one maximum-length request.
 
 On vLLM 0.23+ without speculative lookahead, Maru uses vLLM's reservation for
