@@ -1126,7 +1126,7 @@ def test_partial_commit_replay_keeps_published_bytes(sockdir, monkeypatch):
     from tests.unit.ms_node_helpers import MetadataServer
 
     with ExitStack() as stack:
-        metadata = stack.enter_context(closing(MetadataServer()))
+        metadata = stack.enter_context(closing(MetadataServer(fixed_pools=True)))
         service = metadata.server.ms_service
         config = node_config(metadata.address, f"{sockdir}/node.sock", pages=8)
         wire = Wire(service)
@@ -2719,3 +2719,88 @@ class TestFirstConnect:
         listener.bind(path)
         listener.listen()
         return listener
+
+
+def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypatch):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from maru_common.storage_types import POOL_GROWTH_CAPABILITY
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = node_config(
+            catalog.address,
+            f"{sockdir}/node.sock",
+            pages=19,
+            budgets={"transfer_reserve_bytes": 0},
+        )
+        config = dataclasses.replace(
+            config, tiers=(dataclasses.replace(config.top, region_size=PAGE),)
+        )
+        node = start_node(config)
+        stack.callback(node.stop)
+        w = RawWorker(config.socket)
+        stack.callback(w.close)
+        notices = []
+        received = threading.Event()
+
+        def notice(n, conn, fds):
+            assert os.fstat(fds[0]).st_size == PAGE
+            notices.append(n)
+            received.set()
+
+        w.conn._on_notify = notice
+        w.attach(capabilities=[POOL_GROWTH_CAPABILITY])
+        assert w.response.pools == [] and node.pools.pool_ids() == []
+
+        bad = RawWorker(config.socket)
+        stack.callback(bad.close)
+        rejected = threading.Event()
+
+        def refuse(n, conn, fds):
+            assert bad.map_ack(n, ok=False).status == Status.OK
+            rejected.set()
+
+        bad.conn._on_notify = refuse
+        bad.attach(engine_id="other", capabilities=[POOL_GROWTH_CAPABILITY])
+
+        now = 0.0
+        monkeypatch.setattr(
+            "maru_storage_service.pool_set.time", SimpleNamespace(monotonic=lambda: now)
+        )
+        with monkeypatch.context() as patch:
+
+            def fail_registration(*args):
+                raise ConnectionError("registration unavailable")
+
+            patch.setattr(node.server, "add_pool", fail_registration)
+            assert not w.credit(PAGE, demand=True).credits
+            wait_until(lambda: not node.pool_set.can_grow(PAGE))
+        assert not node.pools.pool_ids()
+        now += 1.0
+        assert node.pool_set.can_grow(PAGE)
+        for i in range(17):
+            received.clear()
+            assert w.credit(PAGE, demand=True).credits == []
+            assert received.wait(5)
+            n = notices[-1]
+            assert w.credit(PAGE).credits == []
+            assert w.map_ack(n).status == Status.OK
+            if i == 0:
+                assert rejected.wait(5)
+                assert bad.credit(PAGE).credits == []
+                bad.close()
+            got = w.credit(PAGE).credits
+            assert len(got) == 1 and got[0].pool_id == n.pool.pool.pool_id
+            assert w.write_done(got, [f"k{i}"]).items[0].result == ItemResult.ADDED
+        h = handlers(node)
+        stack.callback(h.close)
+        h.want_credit(1)
+        wait_credit(h)
+        assert put(h, "newest", b"seventeenth")
+        hit = h.retrieve("newest")
+        assert bytes(hit.view) == b"seventeenth"
+        h.release_retrieved([hit])

@@ -379,7 +379,7 @@ def test_a_late_callback_of_an_ended_connection_is_ignored(client, monkeypatch):
         "/nonexistent/node.sock", on_notify=delayed, on_lost=client._on_lost
     )
     client._take_attach(old_conn, attach_response("e1"), [], first=True)
-    old_conn._notices.append(notice())
+    old_conn._notices.append((notice(), []))
     notifier = threading.Thread(target=old_conn._notify_loop)
     try:
         notifier.start()

@@ -1474,3 +1474,104 @@ class _Unpins:
 
     def unpin(self, pin_ids):
         self.pins.extend(pin_ids)
+
+
+def test_claimed_unregistered_regions_count_toward_growth_limit(sockdir, monkeypatch):
+    from types import SimpleNamespace
+
+    from maru_common.node_protocol import GroupLayout
+    from maru_common.storage_types import (
+        MAX_POOLS_PER_NODE,
+        POOL_GROWTH_CAPABILITY,
+        RmDomain,
+    )
+    from maru_storage_service.server_client import read_host_boot_id
+    from tests.unit.ms_fakes import FakeNode
+    from tests.unit.ms_node_helpers import MetadataServer, RawWorker
+
+    rm = FakeRm()
+    regions = rm.regions["gpu-test"] = [
+        rm.region(2 * PAGE if i < MAX_BATCH else PAGE)
+        for i in range(MAX_POOLS_PER_NODE - 1)
+    ]
+    for region in regions[MAX_BATCH:]:
+        rm.hold(region, "old-worker", "old-run")
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        old = FakeNode(catalog.wire(), "gpu-test", read_host_boot_id())
+        infos = [
+            dataclasses.replace(
+                old.cxl(DOMAIN, r.handle.region_id),
+                capacity=2 * PAGE,
+                page_size=2 * PAGE,
+                device_id=r.device_uuid,
+            )
+            for r in regions[:MAX_BATCH]
+        ]
+        assert old.open(infos, [RmDomain(DOMAIN, ("dev-uuid",))]).status == Status.OK
+        old.close(CloseMode.RESTART)
+        config = cxl_only_config(
+            SimpleNamespace(url=catalog.address),
+            sockdir,
+            pages=MAX_POOLS_PER_NODE + MAX_BATCH + 8,
+            region_pages=4,
+        )
+        node = start_node(config, region_source=rm)
+        stack.callback(node.stop)
+        assert len(node.adopted) == MAX_BATCH
+        first, other = RawWorker(config.socket), RawWorker(config.socket)
+        stack.callback(first.close)
+        stack.callback(other.close)
+        last, initial = threading.Event(), threading.Event()
+
+        def subscribe(worker, stride):
+            def notice(n, conn):
+                assert worker.map_ack(n).status == Status.OK
+                if worker is first and n.cursor > MAX_BATCH:
+                    last.set()
+                if worker is other and n.cursor == MAX_BATCH:
+                    initial.set()
+
+            worker.conn._on_notify = notice
+            assert (
+                worker.attach(
+                    engine_id=worker.incarnation,
+                    capabilities=[POOL_GROWTH_CAPABILITY],
+                    groups=[GroupLayout(object_bytes=stride, layout="opaque")],
+                ).status
+                == Status.OK
+            )
+
+        subscribe(first, PAGE)
+        subscribe(other, 2 * PAGE)
+        assert not first.credit(PAGE, demand=True).credits
+        assert initial.wait(15) and last.wait(15)
+        [large] = other.credit(2 * PAGE).credits
+        assert large.length == 2 * PAGE and large.pool_id in node.adopted
+        [credit] = first.credit(PAGE).credits
+        assert first.write_done([credit], ["last"]).items[0].result.value == "ADDED"
+        third = RawWorker(config.socket)
+        stack.callback(third.close)
+        subscribe(third, 3 * PAGE)
+
+        assert not third.credit(3 * PAGE, demand=True).credits
+        assert len(rm.regions["gpu-test"]) == MAX_POOLS_PER_NODE
+        released = regions[-2].handle
+        from maru_shm.types import RetryableNodeError
+
+        allocate = rm.node_alloc
+
+        def refused_once(*args, **kwargs):
+            monkeypatch.setattr(rm, "node_alloc", allocate)
+            raise RetryableNodeError("device busy")
+
+        monkeypatch.setattr(rm, "node_alloc", refused_once)
+        monkeypatch.setattr("maru_storage_service.pool_set.ALLOCATION_RETRY_S", 0)
+        rm.unhold(released, "old-worker", "old-worker")
+        wait_until(lambda: released.region_id in rm.freed, what="earlier hold cleared")
+        wait_until(
+            lambda: third.credit(3 * PAGE, demand=True).credits,
+            what="new stride granted",
+        )
+        assert len(rm.regions["gpu-test"]) == MAX_POOLS_PER_NODE

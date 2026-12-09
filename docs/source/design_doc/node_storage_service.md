@@ -142,7 +142,7 @@ Common keys:
 |---|---|---|
 | `node_id` | Required | Unique stable node name; starts with a letter or digit, followed by letters, digits, `.`, `_` or `-` |
 | `server` | Required | One MaruServer URL per deployment. `--check` verifies only that the string is nonempty. |
-| `page_size` | Required | Positive byte size; must hold the largest stored object |
+| `page_size` | Required | Default budget unit and page stride for fixed-pool peers |
 | `state_dir` | `/run/maru` | Writable service state and ownership-lock directory |
 | `tiers` | Required | Exactly one store |
 | `budgets` | Derived | Credit, pending-write and reserve limits |
@@ -153,14 +153,16 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 |---|---|---|
 | `dram.size` | Required | At least one page; capacity uses whole pages |
 | `dram.hugepage` | `false` | Uses ordinary memfd pages by default. Set to `true` with huge pages reserved for the pool. |
-| `local_cxl.size` | Required to serve | Store size limit, at least `region_size`. The service requests regions up to this size. Whole regions can take usable capacity above it. |
-| `local_cxl.region_size` | `max(1GiB, ceil(size / 1024))`, rounded up to a multiple of `page_size` | At least one page and a multiple of `page_size` |
+| `local_cxl.size` | Required to serve | Maximum owned backing bytes across all page sizes, including alignment and quarantine. |
+| `local_cxl.region_size` | 1 GiB rounded down to whole configured pages, at least one page | Fixed request size. Only whole pages fit in the aligned region. |
 | `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address |
 | `local_cxl.visibility` | `coherent` | `coherent` or `flush` |
 | `local_cxl.dax_path` | Any device the RM serves | A DAX device path, or a list of them. New regions come from the listed devices in order: the next one is used once a device has no room. Regions taken over from the previous run keep their device. |
 | `high_watermark`, `low_watermark` | `0.9`, `0.8` | Memory nodes only; `0 < low < high <= 1` |
 
-Each usable `local_cxl` region is one pool. A node registers at most 1,024 pools. `NODE_OPEN` lists every pool in the current run. MaruServer uses this list to decide which pools from the previous run to adopt or remove.
+A new GPU-local store starts empty. A store request can schedule one backing extent for its tier and object size. The tier shares its byte limit across page sizes. The node counts up to 4,096 owned pools, including unconfirmed allocations. Each worker maps new extents in the background and acknowledges each registration before receiving credit from it.
+
+The Catalog accepts OPEN inputs and returns registrations in pages of up to 1,024 rows. It adopts or removes previous pools once it has the complete manifest. A recovered region keeps its original capacity and stride. A live run registers an additional pool with `NODE_POOL_ADD`.
 
 `remote` is GPU-only and accepts these keys in its tier object:
 

@@ -110,7 +110,7 @@ class TestRules:
 
     def test_unknown_keys(self):
         rejects(edit(GPU_NODE, nodeid="x"), "unknown keys")
-        rejects(with_tier(GPU_NODE, 0, region_size="1G"), "unknown keys")
+        rejects(with_tier(GPU_NODE, 0, region_size="99TiB"), "region_size exceeds size")
         rejects(edit(GPU_NODE, budgets={"credit_max": 1}), "unknown keys")
 
     def test_local_pin_is_rejected(self):
@@ -314,7 +314,6 @@ def test_watermarks_are_finite_numbers(value):
 @pytest.mark.parametrize(
     "raw,key",
     [
-        (GPU_NODE, "region_size"),
         (GPU_NODE, "rm"),
         (GPU_NODE, "visibility"),
         (LOCAL_CXL_NODE, "hugepage"),

@@ -324,26 +324,39 @@ class NodeStore:
             pools = self._evictable_pools(name)
             if not pools:
                 continue
-            capacity, free, retiring, strides = self._tier_usage(pools)
-            page_size = min(strides.values())
-            candidates = self.placement.candidates(
-                name,
-                pools,
-                capacity=capacity,
-                free_bytes=free,
-                retiring_bytes=retiring,
-                page_size=page_size,
-                limit=MAX_BATCH,
-                strides=strides,
-                demand_bytes=(
-                    self.pools.budgets.transfer_reserve_bytes.get(name, 0) + page_size
-                    if traits.credit
-                    else 0
-                ),
-            )
-            refs, items = self._ready_items(candidates)
-            if refs:
-                self.retire(refs, items)
+            growth = self.pools.growth
+            if growth is None:
+                self._evict_pools(name, pools, traits.credit)
+                continue
+            grades = {}
+            for pool_id in pools:
+                stride = self.pools.pool_info(pool_id).page_size
+                if not growth.can_grow(stride):
+                    grades.setdefault(stride, []).append(pool_id)
+            for stride, group in grades.items():
+                self._evict_pools(name, group, traits.credit, stride)
+
+    def _evict_pools(self, name, pools, credit, stride=None):
+        capacity, free, retiring, strides = self._tier_usage(pools)
+        page_size = min(strides.values())
+        reserve = self.pools.budgets.transfer_reserve_bytes.get(name, 0)
+        if stride is not None and reserve:
+            other_free = self.pools.bytes_in(PageState.FREE) - free
+            reserve = max(0, reserve - other_free)
+        candidates = self.placement.candidates(
+            name,
+            pools,
+            capacity=capacity,
+            free_bytes=free,
+            retiring_bytes=retiring,
+            page_size=page_size,
+            limit=MAX_BATCH,
+            strides=strides,
+            demand_bytes=(reserve + page_size if credit else 0),
+        )
+        refs, items = self._ready_items(candidates)
+        if refs:
+            self.retire(refs, items)
 
     def _halted(self) -> bool:
         """Nothing may go to MaruServer now."""

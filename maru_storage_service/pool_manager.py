@@ -76,6 +76,7 @@ class PoolManager:
         self._creditable: set[str] = set()
         # Pools an earlier run may still write (see quarantine_pool)
         self._quarantined: set[str] = set()
+        self.growth = None
         self._epoch_seq: int | None = None
         self._counter = 0
         self._usage_order = []
@@ -110,10 +111,11 @@ class PoolManager:
             raise ValueError(f"a pool starts FREE or QUARANTINED, not {state}")
         if creditable and not POOL_KINDS[info.kind].mappable:
             raise ValueError(f"pool {info.pool_id}: an unmapped pool gives no credit")
+        table = PageTable(info, state, self.transitions)
         with self._lock:
             if info.pool_id in self._tables:
                 raise ValueError(f"pool {info.pool_id} added twice")
-            self._tables[info.pool_id] = PageTable(info, state, self.transitions)
+            self._tables[info.pool_id] = table
             self._usage_order.append(info.pool_id)
             self._tier[info.pool_id] = tier
             if creditable:
@@ -245,6 +247,8 @@ class PoolManager:
         *,
         unmapped_pools: Set[str] = frozenset(),
         page_size: int | None = None,
+        allowed: Set[str] | None = None,
+        demand: bool = False,
     ) -> tuple[list[Location], str | None]:
         """Allocate pages and report the limiting resource under the same lock."""
         if want_bytes <= 0:
@@ -261,7 +265,7 @@ class PoolManager:
                 self._short("pending", want * ps)
                 return [], "pending"
             rooms, space, worker_room, node_room = self._rooms(
-                holder, tiers, unmapped_pools, ps
+                holder, tiers, unmapped_pools, ps, allowed
             )
             held = self._held[holder]
             uncapped = min(want, worker_room, space)
@@ -285,6 +289,15 @@ class PoolManager:
                         room for _, room in self._credit_tiers(tiers, frozenset(), ps)
                     ):
                         cause = "unmapped"
+                if demand and self.growth and min(want, worker_room, node_room) > space:
+                    goal = min(want, worker_room, node_room)
+                    physical = sum(
+                        room for _, room in self._credit_tiers(tiers, frozenset(), ps)
+                    )
+                    if physical < goal and self.growth.request(ps, goal - granted):
+                        cause = "preparing"
+                    elif physical > space and allowed is not None:
+                        cause = "mapping"
                 self._short(cause, (want - granted) * ps)
             if granted <= 0:
                 return [], cause
@@ -315,6 +328,12 @@ class PoolManager:
                     break
             return out, cause
 
+    def grade_room(self, tier, stride):
+        with self._lock:
+            return sum(
+                room for _, room in self._credit_tiers(tier, frozenset(), stride)
+            )
+
     def credit_room(self, holder: str, tiers: str | Sequence[str] | None = None) -> int:
         """The bytes credit() would give ``holder`` now, at most."""
         with self._lock:
@@ -333,10 +352,11 @@ class PoolManager:
         tiers: str | Sequence[str] | None,
         unmapped_pools: Set[str],
         ps: int,
+        allowed: Set[str] | None = None,
     ) -> tuple[list[tuple[list[PageTable], int]], int, int, int]:
         """Caller holds the lock. The credit tiers' rooms, and the pages
         ``holder`` may get by space, by its own cap and by the node cap."""
-        rooms = self._credit_tiers(tiers, unmapped_pools, ps)
+        rooms = self._credit_tiers(tiers, unmapped_pools, ps, allowed)
         now = time.monotonic()
         self._waiting = {
             h: w for h, w in self._waiting.items() if now - w[1] < CREDIT_WAIT_S
@@ -350,7 +370,11 @@ class PoolManager:
         return rooms, sum(room for _, room in rooms), worker_room, node_room
 
     def _credit_tiers(
-        self, tiers: str | Sequence[str] | None, unmapped_pools: Set[str], ps: int
+        self,
+        tiers: str | Sequence[str] | None,
+        unmapped_pools: Set[str],
+        ps: int,
+        allowed: Set[str] | None = None,
     ) -> list[tuple[list[PageTable], int]]:
         """Caller holds the lock. Per tier in credit order: its creditable
         pools and the pages it may give (FREE less its transfer reserve)."""
@@ -379,7 +403,9 @@ class PoolManager:
             tables = [
                 t
                 for t in tables
-                if t.page_size == ps and t.pool_id not in unmapped_pools
+                if t.page_size == ps
+                and t.pool_id not in unmapped_pools
+                and (allowed is None or t.pool_id in allowed)
             ]
             room = min(room, sum(t.free_count() for t in tables))
             out.append((tables, room))

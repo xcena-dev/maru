@@ -33,6 +33,7 @@ from maru_common.node_protocol import (
     DetachRequest,
     GroupLayout,
     HintRequest,
+    MapAckRequest,
     NodeMessageType,
     Notify,
     Peers,
@@ -47,6 +48,7 @@ from maru_common.storage_types import (
     HINT_CAPABILITY,
     MAX_BATCH,
     MS_PROTOCOL,
+    POOL_GROWTH_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
@@ -330,6 +332,7 @@ class MaruClient:
         self.pins = PinTable()
 
         self._lock = threading.RLock()
+        self._mapping_lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
         self._storage: StorageConn | None = None
         self._connecting: StorageConn | None = None  # an ATTACH under way
@@ -627,6 +630,7 @@ class MaruClient:
             capabilities=[
                 WORKER_RDMA_CAPABILITY,
                 HINT_CAPABILITY,
+                POOL_GROWTH_CAPABILITY,
                 STAGED_STORE_CAPABILITY,
             ],
             instance=self.config.instance_id,
@@ -684,7 +688,8 @@ class MaruClient:
         )
         self._remote_attach_epoch = response.node_epoch if remote_worker else None
         try:
-            self._install_attach(conn, response, fds, first, remote_worker)
+            with self._mapping_lock:
+                self._install_attach(conn, response, fds, first, remote_worker)
         except AttachRefusedError:
             raise
         except Exception as e:
@@ -1102,10 +1107,15 @@ class MaruClient:
             self._rdma.release_write(remote)
             raise StorageUnavailableError("remote worker unavailable")
         taken = self.credits.take()
+        dynamic = (
+            self.attach_info and POOL_GROWTH_CAPABILITY in self.attach_info.capabilities
+        )
+        if dynamic and taken is None and not self._demand:
+            self.want_credit(1)
         if taken is None and wait_s > 0:
             self._refill_wake.set()
             taken = self.credits.take(wait_s)
-        elif taken is None:
+        elif taken is None and not dynamic:
             taken = self._wait_step_credit()
         if taken is None:
             self._count(
@@ -1603,6 +1613,8 @@ class MaruClient:
             self.credits.discard(self._rdma.discard_retired_credit)
         unused = self.credits.unused_bytes
         with self._lock:
+            if self._demand and time.monotonic() >= self._demand_until:
+                self._demand = 0
             demand = max(0, self._demand - self._demand_taken)
             demand_seq = self._demand_seq
         if demand <= unused:
@@ -1610,7 +1622,13 @@ class MaruClient:
             demand = 0
         if not demand and unused >= budgets.credit_refill_low and unused > 0:
             return False
-        want = max(budgets.credit_refill_high, demand) - unused
+        if not demand and POOL_GROWTH_CAPABILITY in info.capabilities:
+            return False
+        want = (
+            demand
+            if POOL_GROWTH_CAPABILITY in info.capabilities
+            else max(budgets.credit_refill_high, demand)
+        ) - unused
         if want <= 0:
             return False
         request = ops.origin.stamp(
@@ -1618,6 +1636,7 @@ class MaruClient:
                 op=PLACEHOLDER_OP,
                 worker_session=server.session,
                 want_bytes=want,
+                store_demand=demand > 0,
                 unmapped_pools=unmapped_pools,
             )
         )
@@ -2202,7 +2221,15 @@ class MaruClient:
         try:
             # Only through the mapping of the run the lookup was answered
             # under: a new run released that run's pins
-            view = self.pools.view(outcome.location, node_epoch=node_epoch, read=True)
+            info = self.attach_info
+            reg = (
+                outcome.pool_registration
+                if info and POOL_GROWTH_CAPABILITY in info.capabilities
+                else None
+            )
+            view = self.pools.view(
+                outcome.location, node_epoch=node_epoch, read=True, registration=reg
+            )
         except StaleRunError as e:
             logger.debug("a lookup of %s from another node run: %s", key, e)
             self._count(f"{prefix}_unavailable")
@@ -2528,7 +2555,7 @@ class MaruClient:
 
     # ----------------------------------------------------------------- notify
 
-    def _on_notify(self, notify: Notify, conn: StorageConn) -> None:
+    def _on_notify(self, notify: Notify, conn: StorageConn, fds=None) -> None:
         """A notice of ``conn``; one that acts on pools or credits counts only
         while ``conn`` is the live connection (a late callback of an ended
         run's connection must not touch the new run's)."""
@@ -2567,10 +2594,50 @@ class MaruClient:
                 daemon=True,
             ).start()
         elif notify.kind == NotifyKind.POOL_ADD:
-            logger.warning(
-                "pool_add for %s: mapping added pools is not supported yet",
-                notify.pool.pool.pool_id if notify.pool else None,
+            with self._mapping_lock:
+                self._map_pool(notify, conn, fds)
+
+    def _map_pool(self, notice, conn, fds):
+        descriptor = notice.pool
+        epoch = notice.node_epoch
+        if (
+            not descriptor
+            or notice.registration <= 0
+            or conn is not self._storage
+            or conn.closed
+            or epoch != self.node_epoch
+        ):
+            return
+        info = descriptor.pool
+        ok = False
+        try:
+            mapped = self.pools.get(info.pool_id)
+            if mapped and mapped.node_epoch == epoch:
+                ok = mapped.info == info and mapped.registration == notice.registration
+            else:
+                if descriptor.dax is not None and not fds:
+                    mapped = self.pools.add_dax(descriptor, epoch)
+                elif descriptor.memfd == 0 and fds:
+                    mapped = self.pools.add(descriptor, fds.pop(), epoch)
+                else:
+                    raise LocationError("invalid pool descriptor")
+                mapped.registration = notice.registration
+                ok = True
+        except (OSError, RuntimeError, ValueError) as exc:
+            logger.warning("cannot map %s: %s", info.pool_id, exc)
+        if conn is self._storage and not conn.closed and not self._stopped.is_set():
+            conn.submit(
+                NodeMessageType.MAP_ACK,
+                MapAckRequest(
+                    self.identity.incarnation,
+                    epoch,
+                    info.pool_id,
+                    notice.registration,
+                    notice.cursor,
+                    ok,
+                ),
             )
+            self._refill_wake.set()
 
     def _pool_remove(
         self,

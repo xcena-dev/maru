@@ -62,6 +62,7 @@ class NodeMessageType(IntEnum):
     LOCAL_UNPIN = 0x21
     # 0x28: retired (DRAIN_ACK); never reuse it
     UNMAP_ACK = 0x29
+    MAP_ACK = 0x2A
     NOTIFY = 0x30
     PEERS = 0x31
 
@@ -232,6 +233,7 @@ class CreditRequest:
     worker_session: str
     want_bytes: int
     unmapped_pools: list[str] = field(default_factory=list)
+    store_demand: bool = False
 
 
 @dataclass
@@ -365,6 +367,19 @@ class Notify:
     pool: PoolDescriptor | None = None
     pool_id: str | None = None
     pool_generation: int | None = None
+    registration: int = 0
+    node_epoch: str = ""
+    cursor: int = 0
+
+
+@dataclass
+class MapAckRequest:
+    incarnation: str
+    node_epoch: str
+    pool_id: str
+    registration: int
+    cursor: int
+    installed: bool
 
 
 @dataclass
@@ -386,6 +401,7 @@ NODE_MESSAGE_CLASSES = {
     NodeMessageType.HINT: (HintRequest, HintResponse),
     NodeMessageType.LOCAL_PIN: (LocalPinRequest, LocalPinResponse),
     NodeMessageType.LOCAL_UNPIN: (LocalUnpinRequest, LocalUnpinResponse),
+    NodeMessageType.MAP_ACK: (MapAckRequest, NotifyAck),
     NodeMessageType.UNMAP_ACK: (UnmapAckRequest, UnmapAckResponse),
     NodeMessageType.NOTIFY: (Notify, NotifyAck),
 }

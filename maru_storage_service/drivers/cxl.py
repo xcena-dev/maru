@@ -24,6 +24,7 @@ from typing import Protocol
 from maru_common.node_protocol import process_identity, process_start_time
 from maru_common.storage_types import (
     MAX_BATCH,
+    MAX_POOLS_PER_NODE,
     DaxMapping,
     PoolDescriptor,
     PoolInfo,
@@ -83,6 +84,8 @@ class CxlTierError(RuntimeError):
 
 class RegionSource(Protocol):
     """The RM's node requests (MaruShmClient)."""
+
+    def stats(self) -> list: ...
 
     def node_claim(self, node_id: str, node_epoch: str) -> NodeClaim: ...
 
@@ -145,6 +148,7 @@ class CxlRegionPool:
     # Claimed from the run before (it may hold its pages); else allocated now
     claimed: bool = False
     pool_generation: int = 1
+    released_pool: str = ""
 
     @property
     def access(self) -> PoolAccess:
@@ -208,6 +212,12 @@ def map_region(source: RegionSource, pool: CxlRegionPool, holder: str) -> mmap.m
         pid_ns=pid_ns,
     )
     try:
+        if (access.offset, access.length, access.device_uuid) != (
+            handle.offset,
+            handle.length,
+            pool.region.device_uuid,
+        ):
+            raise CxlTierError(f"RM hold differs from claimed region {pool.pool_id}")
         fd = os.open(access.dax_path, os.O_RDWR)
         try:
             return mmap.mmap(
@@ -267,6 +277,11 @@ class CxlTier(L1Tier, Leased):
         self.rm_domain: str | None = None
         self.lease_s = 0.0
         self.pools: list[CxlRegionPool] = []
+        self.previous: dict[str, PoolInfo] | None = None
+        self.owned_bytes = 0
+        self.owned_count = 0
+        self.quarantined: dict[str, CxlRegionPool] = {}
+        self._returned = set()
         self._renewed_at = 0.0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -308,6 +323,27 @@ class CxlTier(L1Tier, Leased):
         self.lease_s = claim.lease_s
         # A region on a device the RM does not serve now has no path, and one
         # smaller than a (new) page holds none: still the node's, not used
+        self.owned_bytes = sum(r.handle.length for r in claim.regions)
+        self.owned_count = len(claim.regions)
+        if self.previous is not None:
+            if self.owned_count > MAX_POOLS_PER_NODE:
+                raise CxlTierError(
+                    f"{self.owned_count} owned regions exceed the node limit"
+                )
+            for region in claim.regions:
+                pool = self._pool(region, claimed=True)
+                previous = self.previous.get(pool.pool_id)
+                if previous is not None and region.dax_path:
+                    pool.page_size = previous.page_size
+                    pool.pool_generation = previous.pool_generation
+                    if pool.info() == previous:
+                        self.pools.append(pool)
+                        continue
+                self.quarantined[pool.pool_id] = pool
+            self._track_claimed()
+            return
+        if self.tier.region_size % self.page_size:
+            raise CxlTierError("fixed pools require a page-aligned region_size")
         claimed_pools = [
             self._pool(r, claimed=True)
             for r in claim.regions
@@ -331,13 +367,7 @@ class CxlTier(L1Tier, Leased):
                 f"exceed the node limit of {MAX_BATCH}"
             )
         self.pools = claimed_pools
-        with self._lock:
-            for pool in self.pools:
-                held = self._earlier_holds(pool.region) - self._drop_ended_own(pool)
-                if held:
-                    self._earlier[pool.pool_id] = held
-        if self._earlier:
-            self._check_node_holds()
+        self._track_claimed()
         paths = self.tier.options.get("dax_path") or ("",)
         which = 0
         while total < size and which < len(paths) and not stopped.is_set():
@@ -381,6 +411,75 @@ class CxlTier(L1Tier, Leased):
             logger.info(
                 "local_cxl tier: %d bytes claimed, more than its size %d", total, size
             )
+
+    def _track_claimed(self):
+        with self._lock:
+            for pool in (*self.pools, *self.quarantined.values()):
+                held = self._earlier_holds(pool.region) - self._drop_ended_own(pool)
+                if held:
+                    self._earlier[pool.pool_id] = held
+        if self._earlier:
+            self._check_node_holds()
+
+    @property
+    def extent(self):
+        return self.tier.region_size
+
+    def allocate(self, stride: int):
+        """One aligned region from an eligible device; an unanswered alloc is retained."""
+        devices = {d.dax_path: d for d in self.source.stats()}
+        for path in self.tier.options.get("dax_path") or devices:
+            device = devices.get(path)
+            if device is None or device.align_bytes <= 0:
+                continue
+            size = _ceil_div(self.extent, device.align_bytes) * device.align_bytes
+            with self._lock:
+                if self.owned_bytes + size > self.tier.size or device.free_size < size:
+                    continue
+                self.owned_bytes += size
+                self.owned_count += 1
+            try:
+                region = self.source.node_alloc(
+                    self.node_id, self.node_epoch, self.extent, dax_path=path
+                )
+            except StaleNodeEpochError as exc:
+                self.claimed_elsewhere = not isinstance(exc, NodeLeaseExpiredError)
+                self._on_lost("RM rejected allocation for this epoch")
+                raise
+            except RuntimeError:
+                with self._lock:
+                    self.owned_bytes -= size
+                    self.owned_count -= 1
+                continue
+            with self._lock:
+                self.owned_bytes += region.handle.length - size
+            if (
+                region.handle.length != size
+                or region.dax_path != path
+                or region.requested_size != self.extent
+            ):
+                try:
+                    self.source.node_free(self.node_id, self.node_epoch, region.handle)
+                except Exception:
+                    pool = self._pool(region, claimed=False)
+                    with self._lock:
+                        self.quarantined[pool.pool_id] = pool
+                    raise
+                with self._lock:
+                    self.owned_bytes -= region.handle.length
+                    self.owned_count -= 1
+                raise CxlTierError("allocated region differs from the requested extent")
+            pool = self._pool(region, claimed=False)
+            with self._lock:
+                if pool.pool_id in self._returned:
+                    self._returned.remove(pool.pool_id)
+                    pool.released_pool = pool.pool_id
+                elif self._returned:
+                    pool.released_pool = self._returned.pop()
+            pool.page_size = stride
+            self.pools.append(pool)
+            return pool
+        return None
 
     def _pool(self, region: NodeRegion, claimed: bool) -> CxlRegionPool:
         assert self.rm_domain is not None and self.tier.visibility is not None
@@ -483,8 +582,8 @@ class CxlTier(L1Tier, Leased):
                 h.holder,
                 pool.pool_id,
             )
-            self._drop(pool, h.holder)
-            dropped.add(h.holder)
+            if self._drop(pool, h.holder):
+                dropped.add(h.holder)
         return dropped
 
     def _check_node_holds(self) -> None:
@@ -500,6 +599,19 @@ class CxlTier(L1Tier, Leased):
         except Exception as e:  # the watch asks again
             logger.warning("local_cxl tier: NODE_HOLDS failed (%s)", e)
 
+    def _return_quarantined(self, pool_id):
+        handle = self.quarantined[pool_id].region.handle
+        try:
+            self.source.node_free(self.node_id, self.node_epoch, handle)
+        except (OSError, RuntimeError) as exc:
+            logger.warning("could not return quarantined pool %s: %s", pool_id, exc)
+            return
+        with self._lock:
+            del self.quarantined[pool_id]
+            self._returned.add(pool_id)
+            self.owned_bytes -= handle.length
+            self.owned_count -= 1
+
     def earlier_holds(self) -> dict[str, set[str]]:
         """Claimed pools an earlier run still holds, with those holders."""
         with self._lock:
@@ -511,7 +623,10 @@ class CxlTier(L1Tier, Leased):
         """Ask NODE_HOLDS every ``interval_s`` while a pool waits for an
         earlier run's holds; ``on_clear(pool_id)``, from the watch thread,
         once a pool has none left."""
-        if not self.earlier_holds():
+        earlier = self.earlier_holds()
+        for pool_id in self.quarantined.keys() - earlier.keys():
+            self._return_quarantined(pool_id)
+        if not earlier:
             return
         self._watcher = threading.Thread(
             target=self._watch_loop,
@@ -569,7 +684,10 @@ class CxlTier(L1Tier, Leased):
             for pool_id in cleared:
                 if self._stop.is_set():
                     return
-                on_clear(pool_id)
+                if pool_id in self.quarantined:
+                    self._return_quarantined(pool_id)
+                else:
+                    on_clear(pool_id)
             if done:
                 return
 
@@ -589,10 +707,12 @@ class CxlTier(L1Tier, Leased):
     def unhold(self, holder: str) -> None:
         """Drop ``holder``'s hold on every region; one that fails is sent
         again in the background. Dropping one that is gone does nothing."""
-        for pool in self.pools:
+        with self._lock:
+            pools = [*self.pools, *self.quarantined.values()]
+        for pool in pools:
             self._drop(pool, holder)
 
-    def _drop(self, pool: CxlRegionPool, holder: str) -> None:
+    def _drop(self, pool: CxlRegionPool, holder: str) -> bool:
         source, handle = self.source, pool.region.handle
         try:
             source.unhold(handle, holder, holder)
@@ -602,6 +722,8 @@ class CxlTier(L1Tier, Leased):
                 lambda: source.unhold(handle, holder, holder),
                 f"the hold {holder} on {pool.pool_id}",
             )
+            return False
+        return True
 
     def drop_holds(self, incarnation: str) -> None:
         """A worker settled (ended, its GPU drain grace over): drop its holds
