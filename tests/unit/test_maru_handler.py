@@ -11,6 +11,7 @@ import pytest
 from conftest import _make_handle
 
 from maru import MaruConfig, MaruHandler
+from maru_shm.client import is_unix_rm_address
 
 
 class TestMaruHandlerConfig:
@@ -1659,9 +1660,16 @@ def test_connect_keeps_unix_rm_selection_local(monkeypatch, local, advertised, c
     monkeypatch.setattr("maru_shm.device_scanner.scan_dax_devices", lambda: {})
     mapper = MagicMock()
     monkeypatch.setattr("maru_handler.handler.DaxMapper", mapper)
+    logger = MagicMock()
+    monkeypatch.setattr("maru_handler.handler.logger", logger)
     try:
         assert not handler.connect()
         mapper.assert_called_once_with(rm_address=chosen, device_table={})
+        warned = [c.args for c in logger.warning.call_args_list if advertised in c.args]
+        if is_unix_rm_address(advertised) and not is_unix_rm_address(local):
+            assert len(warned) == 1 and local in warned[0]
+        else:
+            assert warned == []
     finally:
         handler.close()
 

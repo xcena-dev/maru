@@ -344,7 +344,10 @@ class MaruHandler:
                     if advertised:
                         if is_unix_rm_address(advertised):
                             logger.warning(
-                                "Set rm_address locally to use a resource manager Unix socket"
+                                "The server's resource manager is at %s, which is "
+                                "used only when set as rm_address locally; using %s",
+                                advertised,
+                                rm_address,
                             )
                         else:
                             rm_address = advertised
