@@ -44,19 +44,82 @@ def _spec_fields(spec):
     return fields
 
 
-def group_format(group: Any) -> dict:
-    """Describe the specs in layer order, including each raw block member."""
+def group_format(group: Any, *, multi_group: bool, slice_heads: int | None) -> list:
+    """The layer formats shared by every rank of this model."""
     spec = group.kv_cache_spec
     members = getattr(spec, "kv_cache_specs", None)
-    specs = members.items() if members else [(None, spec)]
-    return {
-        "layers": group.layer_names,
-        "spec": type(spec).__name__,
-        "members": [
-            (name, type(s).__name__, _spec_fields(s), s.page_size_bytes)
-            for name, s in specs
-        ],
-    }
+    layers = []
+    for name in group.layer_names:
+        layer = members.get(name) if members else spec
+        if layer is None:
+            layers.append((name, None))  # a runner-only alias
+            continue
+        fields = _spec_fields(layer)
+        if multi_group:
+            # Group keys identify each object's local packing.
+            for field in (
+                "num_kv_heads",
+                "num_head_slots",
+                "state_content_bytes",
+                "shapes",
+                "num_heads",
+                "page_size_padded",
+                "block_stride_alignment",
+                "alignment",
+            ):
+                fields.pop(field, None)
+        elif hasattr(layer, "num_kv_heads"):
+            # A slab keeps token rows without GPU page padding.
+            fields.pop("page_size_padded", None)
+            fields.pop("block_stride_alignment", None)
+            if fields["num_kv_heads"] == slice_heads:
+                del fields["num_kv_heads"]
+            if fields.get("num_head_slots") in (None, slice_heads):
+                fields.pop("num_head_slots", None)
+        layers.append((name, type(layer).__name__, fields))
+    return layers
+
+
+def group_suffix(group: KVGroup, spec, registered=None) -> str:
+    """Identify the local packing of one multi-group object."""
+    if group.kind == GROUP_SKIP:
+        return ""
+    if group.kind == GROUP_MAMBA:
+        from vllm import envs
+
+        members = getattr(spec, "kv_cache_specs", None)
+        state = next(iter(members.values())) if members else spec
+        packing = (
+            state.shapes,
+            state.dtypes,
+            getattr(state, "num_heads", None),
+            group.slot_bytes,
+            getattr(envs, "VLLM_SSM_CONV_STATE_LAYOUT", None) or "SD",
+        )
+    elif group.kind == GROUP_MLA:
+        members = getattr(spec, "kv_cache_specs", None)
+        specs = members.items() if members else [(None, spec)]
+        packing = (
+            group.group_page_bytes,
+            [
+                (
+                    name,
+                    s.num_kv_heads,
+                    getattr(s, "num_head_slots", None),
+                    getattr(s, "state_content_bytes", None),
+                    s.page_size_bytes,
+                )
+                for name, s in specs
+            ],
+        )
+    else:
+        # Slabs keep dense token rows even when vLLM pads its GPU pages.
+        packing = (
+            getattr(spec, "num_kv_heads", None),
+            getattr(spec, "num_head_slots", None),
+            getattr(spec, "state_content_bytes", None),
+        )
+    return "_f" + format_digest((group.kind, packing, registered))[:16]
 
 
 def _backend_class(layer):
@@ -174,24 +237,25 @@ def _block_layout(tensor, num_blocks, cache_layout):
     return shape, strides
 
 
-def _registered_layer(
-    tensor, dtype, use_mla, layout_for, backend, cache_layout, num_blocks
+def _slab_layer(
+    tensor, dtype, use_mla, layout_for, backend, cache_layout, num_blocks, slice_heads
 ):
     if use_mla:
-        return (dtype, "mla", 1, math.prod(_mla_pages(tensor).shape[2:]))
-    if (
+        kind, heads, width = "mla", 1, math.prod(_mla_pages(tensor).shape[2:])
+    elif (
         backend
         and "TRITON" in backend
         and tensor.ndim == 4
         and not _is_logical_page_layout(cache_layout)
     ):
-        return (dtype, "triton", tensor.shape[1], tensor.shape[3])
-    layout = layout_for(tensor)
-    if layout is None:
-        return (dtype, backend, *_block_layout(tensor, num_blocks, cache_layout))
-    if layout.kv_axis is not None:
-        return (dtype, "kv", layout.num_heads, layout.head_size)
-    return (dtype, "fused", backend, layout.num_heads, layout.head_size)
+        kind, heads, width = "triton", tensor.shape[1], tensor.shape[3]
+    else:
+        layout = layout_for(tensor)
+        if layout is None:
+            return (dtype, backend, *_block_layout(tensor, num_blocks, cache_layout))
+        kind = "kv" if layout.kv_axis is not None else ("fused", backend)
+        heads, width = layout.num_heads, layout.head_size
+    return dtype, kind, None if heads == slice_heads else heads, width
 
 
 def registered_format(
@@ -207,6 +271,7 @@ def registered_format(
     cache_layout,
     fp8_encoding,
     num_blocks,
+    slice_heads,
 ):
     """The stored layout where the registered tensors add to the spec."""
     layers = layers or {}
@@ -236,7 +301,7 @@ def registered_format(
     for plane, name in planes:
         layer = layers.get(name)
         tensor = caches[name]
-        storage = _registered_layer(
+        storage = _slab_layer(
             tensor,
             _stored_dtype(tensor, layer, instance),
             use_mla,
@@ -244,6 +309,7 @@ def registered_format(
             attention_backend(layer),
             cache_layout,
             num_blocks,
+            slice_heads,
         )
         if spec is None:
             storage += (
@@ -259,7 +325,7 @@ def registered_format(
         expected = (
             dtype,
             "mla" if use_mla else "kv",
-            spec.num_kv_heads,
+            None if spec.num_kv_heads == slice_heads else spec.num_kv_heads,
             spec.head_size,
         )
         expected_planes = (

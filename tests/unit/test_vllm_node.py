@@ -354,15 +354,94 @@ def test_a_failed_load_must_be_recomputed():
         _node_engine_config(config.kv_transfer_config.kv_connector_extra_config, config)
 
 
-def test_a_model_with_mamba_and_mla_groups_is_accepted():
-    """Qwen3.8-Flash-Next keeps Mamba states beside an MLA group of its
-    indexed attention; its groups are part of the namespace."""
-    groups = flash_next_config("scheduler")
-    config = engine_config()
-    plain = _node_engine_config(node_extra(), config)["maru_cache_namespace"]
-    assert _node_engine_config(node_extra(), config, groups)[
-        "maru_cache_namespace"
-    ] not in ("", plain)
+@pytest.mark.parametrize(
+    ("reader_tp", "state_shape", "swap_raw", "raw_hits", "state_hits"),
+    [
+        (4, (2, 24), False, 2, 0),
+        (2, (2, 24), False, 2, 3),
+        (2, (3, 16), True, 0, 4),
+    ],
+)
+def test_node_shares_only_compatible_group_objects(
+    node, monkeypatch, reader_tp, state_shape, swap_raw, raw_hits, state_hits
+):
+    from tests.unit.test_vllm_kv_groups import (
+        FN_BLOCKS_A,
+        _fn_shared,
+        flash_next_kv_caches,
+    )
+
+    monkeypatch.setattr(connector_module, "_tp_rank", lambda: 0)
+    tokens = list(range(40))
+
+    def engine(engine_id, tp, ple_shape, swap):
+        config = model_vllm_config(
+            tp,
+            2,
+            block_size=TINY_BLOCK,
+            extra=node_extra(
+                node.config.socket,
+                maru_engine_id=engine_id,
+                maru_kv_chunk_tokens=TINY_BLOCK,
+            ),
+        )
+        cache = flash_next_config()
+        ple = cache.kv_cache_groups[3].kv_cache_spec.kv_cache_specs
+        ple["layers.1.ple"] = dataclasses.replace(
+            ple["layers.1.ple"], shapes=(ple_shape,)
+        )
+        tensors = flash_next_kv_caches(_fn_shared())
+        indexed = cache.kv_cache_groups[-1].kv_cache_spec.kv_cache_specs
+        keys = ("layers.3.indexer.key", "layers.7.indexer.key")
+        backend = SimpleNamespace(get_name=lambda: "DEEPSEEK_V41_INDEXER")
+        layer = SimpleNamespace(get_attn_backend=lambda: backend)
+        config.instance_id = engine_id
+        config.compilation_config = SimpleNamespace(
+            static_forward_context=dict.fromkeys(keys, layer)
+        )
+        for name in keys:
+            tensors[name] = tensors[name].view(torch.uint8)
+            indexed[name] = dataclasses.replace(
+                indexed[name], dtype=torch.uint8, head_size=tensors[name].shape[-1]
+            )
+        for name in ("layers.3.attn", "layers.7.attn"):
+            indexed[name] = dataclasses.replace(
+                indexed[name], num_kv_heads=1, head_size=16, head_size_v=16
+            )
+            t = tensors[name]
+            tensors[name] = t.as_strided(
+                (t.shape[0], 1, TINY_BLOCK, 32), (t.stride(0), 32, 32, 1)
+            )
+        if swap:
+            a, b = keys
+            tensors[a], tensors[b] = tensors[b], tensors[a]
+        worker = MaruKVConnector(config, KVConnectorRole.WORKER, cache)
+        worker.register_kv_caches(tensors)
+        scheduler = MaruKVConnector(
+            config, KVConnectorRole.SCHEDULER, flash_next_config("scheduler")
+        )
+        scheduler.set_xfer_handshake_metadata(
+            dict.fromkeys(range(tp), worker.get_handshake_metadata())
+        )
+        return worker, scheduler
+
+    with contextlib.ExitStack() as stack:
+        writer, sched = engine("writer", 2, (3, 16), False)
+        stack.callback(writer.shutdown)
+        stack.callback(sched.shutdown)
+        wait_credit(writer._worker)
+        writer._worker.wait_for_save(_store_meta(tokens, FN_BLOCKS_A, 0, 32))
+        drain(writer._worker)
+        reader, sched = engine("reader", reader_tp, state_shape, swap_raw)
+        stack.callback(reader.shutdown)
+        stack.callback(sched.shutdown)
+        scheduler = sched._scheduler
+        keys = scheduler._hint_object_keys(_chunk_keys(tokens, TINY_BLOCK), 0, 2)
+        found = scheduler._handler.batch_exists(keys)
+        hits = [k for k, hit in zip(keys, found, strict=True) if hit]
+        assert sum("_h0-1_" in k for k in hits) == raw_hits
+        assert sum("_tp2_r0_" in k for k in hits) == state_hits
+        assert len(hits) == raw_hits + state_hits
 
 
 @pytest.mark.parametrize(
@@ -387,18 +466,21 @@ def test_the_scheduler_takes_the_worker_namespace_with_several_groups(
     assert scheduler._scheduler._extra_config["maru_cache_namespace"] == stored
 
 
-def test_one_group_at_tp1_sends_no_handshake(monkeypatch):
-    advise(monkeypatch, TransferDefaults(False, False))
-    worker = MaruKVConnector(node_vllm_config(), KVConnectorRole.WORKER)
-    assert worker.get_handshake_metadata() is None
-
-
-def test_namespace_tracks_tp_size():
-    config = engine_config()
-    tp1 = _node_engine_config(node_extra(), config)["maru_cache_namespace"]
-    assert tp1 == _node_engine_config(node_extra(), config)["maru_cache_namespace"]
-    config.parallel_config.tensor_parallel_size = 2
-    assert _node_engine_config(node_extra(), config)["maru_cache_namespace"] != tp1
+def test_tp1_handshake_supplies_a_missing_storage_format(node):
+    config = model_vllm_config(total_heads=1, extra=node_extra(node.config.socket))
+    with contextlib.ExitStack() as stack:
+        worker = MaruKVConnector(config, KVConnectorRole.WORKER)
+        stack.callback(worker.shutdown)
+        worker.register_kv_caches(dict(zip(LAYER_NAMES, rank_kv(1, 1), strict=True)))
+        handshake = worker.get_handshake_metadata()
+        assert handshake is not None
+        scheduler = MaruKVConnector(config, KVConnectorRole.SCHEDULER)
+        stack.callback(scheduler.shutdown)
+        scheduler.set_xfer_handshake_metadata({0: handshake})
+        assert (
+            scheduler._scheduler._extra_config["maru_cache_namespace"]
+            == worker._worker._handler._cpu.identity.namespace
+        )
 
 
 def test_node_namespace_tracks_chunk_length():
@@ -553,6 +635,10 @@ _FLASH_ATTN_FP8 = {"cache_dtype": "fp8", "dtype": torch.uint8, "backend": "flash
         ({"tp": 1}, {"tp": 1, "mla": True}, False),
         ({}, {"names": LAYER_NAMES[::-1]}, False),
         ({}, {"v_width": 32}, False),
+        ({"tp": 2}, {"tp": 4, "rank": 2}, False),
+        pytest.param(
+            {"tp": 2}, {"tp": 4, "rank": 1, "chunk": 17}, True, id="effective-chunk"
+        ),
         pytest.param(_TRITON_FP8, _FLASHINFER_FP8, False, id="fp8-packed"),
         pytest.param(
             {**_FLASH_ATTN_FP8, "no_spec": True},
@@ -596,7 +682,9 @@ _FLASH_ATTN_FP8 = {"cache_dtype": "fp8", "dtype": torch.uint8, "backend": "flash
             False,
             id="unknown-backend",
         ),
-        pytest.param({}, {"reverse": True}, True, id="numbered-planes"),
+        pytest.param(
+            {"tp": 2}, {"tp": 4, "rank": 1, "reverse": True}, True, id="numbered-planes"
+        ),
         pytest.param(
             {"names": ("left", "right")},
             {"names": ("left", "right"), "reverse": True},
@@ -610,7 +698,8 @@ def test_namespace_tracks_revision_and_kv_format(
 ):
     with contextlib.ExitStack() as stack:
 
-        def engine(engine_id, no_spec=False, platform_fp8=None, **options):
+        def engine(engine_id, rank=0, no_spec=False, platform_fp8=None, **options):
+            monkeypatch.setattr(connector_module, "_tp_rank", lambda: rank)
             if platform_fp8 is not None:
                 from vllm.platforms import current_platform
 
@@ -778,7 +867,7 @@ def test_node_namespace_digest_stays_fixed():
     )
     extra = {"maru_cache_namespace": "weights-v1", "maru_kv_chunk_tokens": 256}
     assert _node_engine_config(extra, config)["maru_cache_namespace"] == (
-        "87d41398e31eae1b305de9502e1835fce9af30b6b1a6bbc969f3f02c6d00bb93"
+        "a96ba37f6230cab7a74a39bda21ab3e5cdf7d9d5bf20482da29f64d744422008"
     )
 
 
@@ -4779,12 +4868,20 @@ def test_a_node_takes_mla_and_quantized_kv_engines():
     )
 
 
-def test_ranks_storing_in_different_namespaces_stop_the_engine(monkeypatch):
+@pytest.mark.parametrize(
+    "other",
+    [
+        MaruHandshakeMetadata("b", group_formats=("_f1",)),
+        MaruHandshakeMetadata("a", group_formats=("_f2",)),
+    ],
+    ids=["namespace", "group-formats"],
+)
+def test_ranks_storing_different_formats_stop_the_engine(monkeypatch, other):
     advise(monkeypatch, TransferDefaults(False, False))
     scheduler = MaruKVConnector(node_vllm_config(2, 8), KVConnectorRole.SCHEDULER)
     with pytest.raises(ValueError, match="different cache namespaces"):
         scheduler.set_xfer_handshake_metadata(
-            {0: MaruHandshakeMetadata("a"), 1: MaruHandshakeMetadata("b")}
+            {0: MaruHandshakeMetadata("a", group_formats=("_f1",)), 1: other}
         )
 
 
