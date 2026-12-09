@@ -66,6 +66,7 @@ from tests.unit.ms_node_helpers import (
     wait_until,
 )
 from tests.unit.test_ms_gpu_remote import pair as remote_pair  # noqa: F401
+from tests.unit.test_ms_gpu_remote import pause_call
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
@@ -4241,21 +4242,63 @@ def test_uncertain_write_releases_the_connector_key(monkeypatch, remote_pair, en
         worker.shutdown()
 
 
-def test_a_write_behind_step_completing_a_long_prompt_fits_its_credit(monkeypatch):
-    """A chunked prefill of 8 chunks completes in a step of 8 tokens."""
-    worker, kernel, credit, published = wait_worker(monkeypatch, blocks=16)
+@pytest.mark.parametrize("write_behind", [False, True])
+def test_final_prefill_keeps_staged_sources_until_granted(
+    monkeypatch,
+    write_behind,
+    remote_pair,  # noqa: F811
+):
+    from maru_handler import MaruHandler
+
+    client = remote_pair.client()
+    worker, kernel, _, _ = wait_worker(monkeypatch, blocks=16)
     worker._extra_config.update(
         _maru_step_tokens=8, _maru_step_seqs=1, _maru_max_model_len=64
     )
-    assert connector_module._step_chunk_bound(8, 1, 8) == 1
-    assert worker._step_objects() == 8
-    credit.at_hand.set()
-    worker._store_packed_slabs_write_behind(
-        kernel, behind_meta("r1", tokens=64, computed=56)
+    worker._write_behind = write_behind
+    handler = MaruHandler(client.config)
+    handler._cpu = client
+    worker._handler = handler
+    assert worker._step_objects() == (8 if write_behind else 1)
+    held = remote_pair.memory.pools.credit("other", 6 * PAGE)
+    assert len(held) == 6
+    kv = next(iter(worker._kv_caches.values()))
+    kv.fill_(7)
+    kernel[0].multi_layer_kv_transfer = lambda dst, *_args, **_kw: dst.fill_(
+        kv.flatten()[0]
     )
-    drain_behind(worker)
-    assert len(published) == 8 <= worker._step_objects()
-    worker.shutdown()
+    try:
+        with pause_call(monkeypatch, remote_pair.memory.role.ops, "reserve") as (
+            entered,
+            _,
+            _,
+        ):
+            meta = behind_meta("r1", tokens=64, computed=56 if write_behind else 0)
+            if write_behind:
+                worker._store_packed_slabs_write_behind(kernel, meta)
+            else:
+                worker._store_packed_slabs(kernel, meta)
+            assert entered.wait(5)
+            if write_behind:
+                assert worker.get_finished_saving({"r1"}) == {"r1"}
+            kv.fill_(19)
+        worker._wait_node_stores(5)
+        keys = _chunk_keys(list(range(64)), 8)
+        reader = remote_pair.client("reader", load_only=True)
+        reads = reader.batch_retrieve(keys)
+        try:
+            assert len(reads) == 8
+            assert all(
+                r is not None
+                and torch.all(torch.frombuffer(r.view, dtype=torch.float32) == 7)
+                for r in reads
+            )
+        finally:
+            reader.release_retrieved(reads)
+    finally:
+        for credit in held:
+            remote_pair.memory.pools.abort("other", credit)
+        worker.shutdown()
 
 
 def test_write_behind_counts_one_whole_prompt_a_step():

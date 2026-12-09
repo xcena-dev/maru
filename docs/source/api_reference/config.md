@@ -36,7 +36,7 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
 
-`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only. Remote `staging_size` defaults to `max(1GiB, 64 * page_size)`, rounded up to a multiple of `page_size`, per worker. To cap staging on the GPU node, set `staging_max_bytes` to the per-worker size times the number of workers to admit. The default has no node-wide cap.
+`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only. Remote staging defaults to the worker’s store and load slot counts times `page_size`. An explicit `staging_size` sets the per-worker allocation. The optional `staging_max_bytes` limits the sum of admitted worker allocations.
 
 See {doc}`../design_doc/node_storage_service` for every store and budget validation rule, derived defaults and complete JSON examples. See {doc}`../design_doc/read_hints` for extension hooks and memory generations.
 
@@ -68,7 +68,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_async_load` | `true` for `remote`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
 | `maru_async_store` | `false` | Asynchronous store completion |
 | `maru_lookup_timeout_ms` | `100` | Foreground Catalog lookup timeout |
-| `maru_credit_wait_ms` | `0` | Engine-thread store credit wait budget per step |
+| `maru_credit_wait_ms` | `0` | Engine-thread credit wait per step for directly mapped stores |
 | `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across async loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
@@ -84,7 +84,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | Remote credentials and write hints | `maru_remote_cxl_agent_key_file`, `maru_write_hints`, `maru_write_wait_ms` |
 | Remote staging and RDMA | `maru_rdma_device`, `maru_rdma_staging_size`, `maru_rdma_timeout_s` |
 
-Configure remote staging size, RDMA device and timeout on the GPU StorageService. ATTACH supplies the effective values to the worker.
+ATTACH supplies the RDMA device, timeout and registered staging size. Remote workers stage the GPU copy before requesting destination pages in the background.
 
 ## MaruConfig
 
@@ -117,7 +117,7 @@ config = MaruConfig(
 | `eager_map` | `True` | Premap shared `cxl` regions |
 | `rm_address` | `127.0.0.1:9850` | Resource Manager address |
 | `store_timeout_s` | `10` | Python store publication wait on node stores |
-| `credit_wait_s` | `0` | Node store credit wait budget |
+| `credit_wait_s` | `0` | Directly mapped store credit wait budget |
 | `node_connect_timeout_s` | `30` | Initial node connection wait |
 | `read_hints`, `read_promotes`, `read_batch_hints` | `False` | Advisory hints; see {doc}`plugins` and {doc}`../design_doc/read_hints` |
 

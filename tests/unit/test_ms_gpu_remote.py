@@ -1801,8 +1801,9 @@ def test_terminal_detach_cannot_rebind_or_release_successor(
     assert successor.credit(PAGE).credits
 
 
+@pytest.mark.parametrize("pair", ["one_worker_budget"], indirect=True)
 def test_close_with_posted_read_keeps_catalog_pin_and_staging(pair):
-    store(pair)
+    store(pair).close()
     reader = pair.client(load_only=True)
     rdma = reader._rdma
     rdma.transport.stall()
@@ -1813,8 +1814,8 @@ def test_close_with_posted_read_keeps_catalog_pin_and_staging(pair):
     wait_until(lambda: rec.detached)
     assert pending.result() == [None]
     assert pair.catalog.server.ms_service.pins.get(request.outcome.pin_id) is not None
-    assert request.flight in rdma._flights
-    assert rec.staging_key in pair.gpu.store.workers.admissions
+    with pytest.raises(AttachRefusedError, match="staging budget"):
+        pair.client(load_only=True)
 
 
 @pytest.mark.parametrize("join_timeout", [False, True])
@@ -2113,9 +2114,8 @@ def test_restarted_readers_share_one_pidfd_with_their_orphan_pins(pair, monkeypa
         assert request.result() is None
         assert pins.get(request.outcome.pin_id) is not None
         assert reader._rdma.transport.finish_stalled() == 1
-    wait_until(lambda: all(pins.get(r.outcome.pin_id) is None for r in requests))
+        wait_until(lambda pin=request.outcome.pin_id: pins.get(pin) is None)
     assert len(opened) == 1
-    assert list(pair.gpu.store.watcher._fds.values()) == opened
 
 
 def test_rejected_second_read_join_preserves_the_registered_agent(pair):

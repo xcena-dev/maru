@@ -12,7 +12,7 @@ The node backend (selected by `maru_node`) runs MaruServer (`maru-server --backe
 | vLLM worker | GPU copies and, with `remote`, direct RDMA READ and WRITE |
 | Resource Manager | CXL region ownership and holds; needed for `local_cxl` |
 
-![Remote workers look up and pin keys in the Catalog, then transfer KV between their staging and the registered memory-node pool over RDMA. The GPU StorageService manages credit. The memory StorageService commits keys and evicts eligible unpinned keys under capacity pressure.](../image/node_remote.png)
+![Remote workers look up and pin keys in the Catalog, then transfer KV between their staging and the registered memory-node pool over RDMA. The GPU StorageService relays worker grants from the memory node. The memory StorageService commits keys and evicts eligible unpinned keys under capacity pressure.](../image/node_remote.png)
 
 The figure shows `remote`. For `dram` and `local_cxl`, workers map the node-owned pool and copy directly between that mapping and GPU memory. With `remote`, the GPU service carries control messages; KV bytes move through each worker's own staging. Workers and their GPU service must share a PID namespace so the service can verify process identity and exit.
 
@@ -38,7 +38,7 @@ sequenceDiagram
     W->>C: UNPIN after the GPU copy
 ```
 
-For a remote store, the GPU service reserves memory-node pages and obtains the instance's write registration for that GPU-node run. The worker copies GPU bytes into its registered staging, issues RDMA WRITE to those pages, and reports completion. The memory node publishes the key with Catalog COMMIT. The committed key belongs to the memory node and can outlive the storing GPU worker or its GPU StorageService.
+For a remote store, the worker first copies the object into its own registered staging slot. The engine can release the source blocks once their GPU copy completes. A background sender requests pages for its staged batch. The GPU service relays the count and excluded pools to the memory node in the instance’s write domain. The sender writes each granted prefix and requests the rest on a later pass. After a short grant, each remaining source can request space until its `store_timeout_s` deadline. A retired write domain also leaves the source available for another grant. If all free capacity is in excluded pools, the worker skips the store. The memory node publishes each key with Catalog COMMIT.
 
 ```mermaid
 sequenceDiagram
@@ -46,9 +46,10 @@ sequenceDiagram
     participant S as maru-storage
     participant M as maru-storage --role memory
     participant C as MaruServer
-    W->>S: CREDIT
-    S->>M: RESERVE (instance write domain)
     W->>W: GPU copy into own staging
+    W->>S: CREDIT for staged objects
+    S->>M: RESERVE (count, instance write domain)
+    M-->>W: Grant via GPU service
     W->>M: RDMA WRITE
     W->>S: WRITE_DONE
     S->>M: WRITE_DONE
@@ -88,7 +89,7 @@ For loads with multiple KV cache groups, the loader retrieves each batch and sub
 
 Create tensors directly from the write handle's `buf` or the read lease's `view`. Never call `release()` on that memoryview or on a view from another buffer exporter backed by it. Release the read lease after the last read or GPU copy completes.
 
-In remote worker staging, writes can hold up to the slot count minus the read reservation. Reads can use any free slot. A store skips the chunk when staging is full or writes already hold their share.
+In remote worker staging, writes can hold up to the slot count minus the read reservation. Reads can use any free slot. A synchronous store skips that chunk when its write slots are full. Packed write-behind can retain a bounded GPU slab while its background thread waits for a staging slot.
 
 | Store | Owner | Under capacity pressure |
 |---|---|---|
@@ -97,7 +98,7 @@ In remote worker staging, writes can hold up to the slot count minus the read re
 | GPU `remote` | Memory node | Shared memory-node LRU |
 | Memory-node `dram` or `local_cxl` | Memory node | Shared memory-node LRU |
 
-The memory node evicts eligible keys in LRU order across all writers. Pins and MaruServer's preserve policy protect keys. The high and low watermarks govern eviction. The memory node can also evict below the high watermark to make space for the transfer reserve and one credit page.
+The memory node evicts eligible keys in LRU order across all writers. Pins and MaruServer's preserve policy protect keys. A reservation short of free pages wakes the eviction loop. The high and low watermarks govern eviction. The memory node can also evict below the high watermark to make space for the transfer reserve and one credit page.
 
 A timed-out remote read immediately misses. A running worker continues tracking its transfer. A worker stopped by a CUDA error returns no resources.
 
@@ -105,7 +106,7 @@ A timed-out remote read immediately misses. A running worker continues tracking 
 |---|---|
 | Worker WRITE source slot | After D2H finishes, the worker releases the slot once it knows the WRITE was never posted or the transfer handle has finished, including a finished failure. An unfinished handle keeps its slot even after `UNKNOWN`. |
 | Page awaiting COMMIT | Readers can see it as soon as the Catalog publishes it. An added result keeps it; a rejected or duplicate result frees it. If MaruServer cannot confirm the outcome, the page stays pending and the node run ends. |
-| Memory-node write credit | A completed write passes to its COMMIT ticket. Unused credit can be safely cancelled. `UNKNOWN` retires the write domain. Its unconfirmed pages stay quarantined until registration revocation succeeds or a memory-node restart is verified. |
+| Memory-node write credit | Acceptance of WRITE_DONE releases the GPU node’s credit charge. The page stays PENDING with its COMMIT ticket. ADDED makes it READY. A confirmed duplicate or rejection releases the new page. Unused credit can be safely cancelled. `UNKNOWN` retires the write domain. Its unconfirmed pages stay quarantined until registration revocation succeeds or a memory-node restart is verified. |
 | Catalog pin on the remote READ source | The worker unpins if no READ was posted or once it confirms a successful READ, including a late success after a MISS. A posted READ whose success remains unconfirmed keeps the pin. |
 | Worker READ destination slot | A posted READ must succeed, all waiters must have taken or discarded their results, and all GPU consumers must finish. A late success permits release. If success remains unconfirmed, the slot stays held until process exit. |
 | Orphan source pin after a GPU-service run change | The old worker releases it or its exit is verified. |
@@ -170,11 +171,13 @@ Each usable `local_cxl` region is one pool. A node registers at most 1,024 pools
 | `rdma_device` | Empty | UCX chooses the NIC unless a device is specified |
 | `timeout_s` | `30` | Positive transfer/control timeout in seconds |
 | `writer_setup_timeout_s` | `30` | A new write domain gets the larger of this value and `timeout_s` for writer setup. The GPU adds the requested `WRITE_WAIT` time and one control RPC timeout for the reply. If setup exceeds its budget and misses the control deadline, the GPU node closes the connection and ends the run. Set the setup budget below the memory node's `reserve_ttl_s`. A connected origin's credit idle period restarts when setup completes. |
-| `staging_size` | `max(1GiB, 64 * page_size)`, rounded up to a multiple of `page_size` | Per worker; at least two whole pages and a multiple of `page_size` |
+| `staging_size` | Derived at ATTACH | Per worker, at least two whole pages and a multiple of `page_size` |
 | `staging_max_bytes` | Unlimited | Optional node-wide admission cap, at least `staging_size` |
 | `quarantine_max` | Half of `staging_size` | Between one page and `staging_size` |
 | `write_hints` | `false` | Send supported advisory write actions during reservation |
 | `write_wait_ms` | `50` | Integer 0–10000. Zero disables preparation waits. The memory node grants credits immediately if its write-wait thread is busy or the wait reaches or exceeds the remaining credit TTL. Those grants still send write advice with no wait. |
+
+The worker advertises its largest object and the number of objects it can store in a scheduler step. Write-behind includes the longest prompt for packed full-attention groups. Other groups and layerwise layouts use the step count. For a store count `N` and load fraction `f`, ATTACH requests `ceil(N / (1 - f))` slots. The connector reserves half for loads when asynchronous transfers are enabled. The default has at least two slots and allows for an explicit `quarantine_max` within the cap. The cap is 8 GiB per worker rounded down to whole pages, or the no-estimate fallback if larger. That fallback is the larger of 64 pages and 1 GiB rounded up to whole pages. An explicit `staging_size` takes precedence. Stores skip objects that do not fit.
 
 Size an explicit `staging_max_bytes` for the number of simultaneous workers, including TP and DP ranks. The service rejects attachment when another worker's staging would exceed this cap. Remote staging has no `hugepage` option.
 
@@ -184,19 +187,15 @@ Size an explicit `staging_max_bytes` for the number of simultaneous workers, inc
 
 ### Budgets
 
-| Budget | Sized local store | GPU `remote` store |
-|---|---|---|
-| `credit_total_max_bytes` (shared by writers) | 25% of store size | `max(16 pages, 512MiB)` |
-| `credit_max_bytes` (per worker) | Node total rounded down to whole pages, at least one page | Same |
-| `credit_refill_high` | Smaller of the worker cap and `max(16 pages, 512MiB)`, rounded down to whole pages | Same |
-| `credit_refill_low` | 25% of high | 50% of high |
-| `commit_pending_max_bytes` | Node total | Node total |
+| Budget | Sized local store default |
+|---|---|
+| `credit_total_max_bytes` | 25% of store size |
+| `credit_max_bytes` | Node total rounded down to whole pages, at least one page |
+| `credit_refill_high` | Smaller of the worker cap and `max(16 pages, 512MiB)`, rounded down to whole pages |
+| `credit_refill_low` | 25% of high |
+| `commit_pending_max_bytes` | Node total |
 
-With 32 MiB pages, one remote writer can keep 16 pages at hand. This covers a 4,096-token document when each 256-token chunk occupies one page. When unused credit drops below eight pages, the background refill requests the gap to 16 in one batched RESERVE, subject to available credit and the protocol batch limit. A worker can also request credit before a step's forward pass. The default engine-thread credit wait is zero. A store skips a chunk if the refill has yet to arrive and the worker has used its last credit.
-
-Each stored chunk takes one whole page, also under tensor parallelism where a rank's share of the chunk is smaller. Size `credit_max_bytes` for one rank's page demand in a store step plus the pages it still holds until earlier writes settle, and `credit_total_max_bytes` for all ranks that store at the same time.
-
-The memory node grants pages from its own shared credit budget and free pool space above the transfer reserve. Granted pages occupy pool capacity even while idle in a worker's credit cache. For simultaneous writers, size the GPU node's total for their combined demand and the memory node's credit budget for the GPU nodes it serves. Larger grants can leave more unconfirmed pages in quarantine after a failed fence. The memory node checks its per-peer and global quarantine thresholds before granting new reservations.
+Workers with directly mapped GPU-node pools refill credit in advance. Remote workers use credit in advance when the worker, GPU service or memory node lacks `staged_store_v1`. The memory node advertises support in HELLO and the GPU service negotiates it with the worker at ATTACH. With `staged_store_v1`, the GPU service tracks the worker, write domain and operation for each remote grant. The memory node sets the destination capacity for all writers. Its shared credit budget, pending-write threshold, quarantine limits and eligible free pages above the transfer reserve govern grants. Each object uses one whole page at the negotiated stride, including TP slices smaller than that page. PENDING pages remain exclusively owned until the COMMIT result is known.
 
 `transfer_reserve_bytes` defaults to zero and accepts a byte size or a map keyed by `dram` or `local_cxl`. Credit excludes these bytes. Memory nodes copy no KV data themselves; they retain this setting and evict as needed to make one credit page available beyond the reserve. Memory nodes reject the worker-only `credit_max_bytes`, `credit_refill_low` and `credit_refill_high` keys.
 
@@ -226,14 +225,13 @@ Validation requires `credit_refill_low <= credit_refill_high <= credit_max_bytes
 
 ### GPU remote and memory node
 
-GPU configuration for four writers, each with 2 GiB of staging and up to 512 MiB of credit:
+GPU configuration for four workers with 2 GiB of staging each.
 
 ```json
 {
   "node_id": "gpu-1",
   "server": "tcp://192.0.2.1:5556",
   "page_size": "32MiB",
-  "budgets": {"credit_total_max_bytes": "2GiB", "credit_max_bytes": "512MiB"},
   "tiers": [{"store": "remote", "url": "192.0.2.10:9871", "key_file": "/etc/maru/maru.key", "staging_size": "2GiB", "staging_max_bytes": "8GiB"}]
 }
 ```
