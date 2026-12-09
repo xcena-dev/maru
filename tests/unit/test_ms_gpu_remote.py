@@ -137,7 +137,11 @@ def pair(monkeypatch, request):
                     "store": "remote",
                     "url": memory_config.remote_server.listen,
                     "key_file": key,
-                    "staging_size": (32 if store_batches else 8) * PAGE,
+                    **(
+                        {}
+                        if profile in ("auto_capped", "default_staging_budget")
+                        else {"staging_size": (32 if store_batches else 8) * PAGE}
+                    ),
                     **({} if profile == "default_staging_budget" else staging_budget),
                     "quarantine_max": 2 * PAGE,
                     "timeout_s": 0.5,
@@ -1106,17 +1110,22 @@ def test_memory_restart_uses_new_pool_registrations(pair, monkeypatch, restart):
 
 @pytest.mark.parametrize(
     ("pair", "capped"),
-    [("default_staging_budget", False), ("dram", True)],
+    [("default_staging_budget", False), ("auto_capped", True)],
     indirect=["pair"],
 )
 def test_staging_budget_for_concurrent_workers(pair, capped):
-    for i in range(4):
-        pair.client(str(i), load_only=True)
+    for rank, (objects, load_share, slots) in enumerate(
+        ((3, 0, 3), (5, 0, 5), (4, 0.5, 8), (8, 0.5, 16))
+    ):
+        worker = pair.client(
+            tp_rank=rank, step_objects=objects, rdma_load_reserve=load_share
+        )
+        assert worker.attach_info.staging.size == slots * PAGE
     if capped:
         with pytest.raises(AttachRefusedError, match="staging budget"):
-            pair.client("extra", load_only=True)
+            pair.client("extra", step_objects=1)
     else:
-        pair.client("extra", load_only=True)
+        pair.client("extra", step_objects=1)
 
 
 @pytest.mark.parametrize("pair", ["local_cxl"], indirect=True)

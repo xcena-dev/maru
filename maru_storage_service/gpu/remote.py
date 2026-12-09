@@ -20,7 +20,6 @@ from maru_common.node_protocol import (
     PeerClosedError,
     Peers,
     ReadJoinResponse,
-    WorkerStaging,
     WriteDoneResponse,
 )
 from maru_common.remote_protocol import (
@@ -87,12 +86,6 @@ class RemoteControl:
     def __init__(self, run, notify):
         self.run, self.notify = run, notify
         self.options = run.config.top.options
-        self.staging = WorkerStaging(
-            self.options["staging_size"],
-            self.options["rdma_device"],
-            self.options["timeout_s"],
-            self.options["quarantine_max"],
-        )
         self.origin = OpOrigin(peer_origin(run.config.node_id, run.node_epoch))
         self.peers = []
         self.staged_store = False
@@ -262,7 +255,7 @@ class RemoteWorkerOps(WorkerOps):
             **kwargs,
             registry_factory=partial(
                 RemoteWorkers,
-                staging_limit=None if cap is None else cap // self.remote.staging.size,
+                staging_limit=cap,
                 node_id=run.config.node_id,
                 on_terminal=self._queue_cleanup,
             ),

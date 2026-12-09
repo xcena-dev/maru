@@ -40,12 +40,14 @@ from maru_common.serializer import DecodedRequest, MessageDecodeError, Serialize
 from maru_common.storage_types import (
     HINT_CAPABILITY,
     MS_PROTOCOL,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     PoolDescriptor,
     SessionRole,
     Status,
 )
 
+from ..drivers.remote import worker_staging
 from ..ownership import FileLock, LocalServerError, NodeOwnership
 from .worker_registry import AttachIdentity, AttachRefusal, WorkerRecord
 from .workers import WorkerOps
@@ -520,6 +522,8 @@ class LocalServer:
             return reject(f"protocol {req.protocol!r}; this node speaks {MS_PROTOCOL}")
         if not req.incarnation:
             return reject("incarnation is empty")
+        if req.staging_load_slots < 0:
+            return reject("negative staging load slots")
         if req.step_objects < 0:
             return reject(f"step_objects {req.step_objects} is negative")
         probe = req.role == SessionRole.PROBE
@@ -567,13 +571,24 @@ class LocalServer:
         if WORKER_RDMA_CAPABILITY in self.capabilities:
             if not probe and WORKER_RDMA_CAPABILITY not in req.capabilities:
                 return reject("remote requires worker_rdma_v1")
+        agreed = [c for c in req.capabilities if c in self.capabilities]
+        staging = None
         if probe:
             rec = manager.workers.attach_probe(conn, ident)
+        elif hasattr(manager, "remote"):
+            slots = (
+                req.step_objects + req.staging_load_slots
+                if req.step_objects and STAGED_STORE_CAPABILITY in agreed
+                else 0
+            )
+            staging = worker_staging(manager.remote.options, self.page_size, slots)
+            if staging.size > (1 << 63) - 1:
+                return reject("worker staging too large")
+            rec = manager.workers.attach(conn, ident, staging.size)
         else:
             rec = manager.workers.attach(conn, ident)
         if isinstance(rec, AttachRefusal):
             return reject(rec.error, rec.status)
-        agreed = [c for c in req.capabilities if c in self.capabilities]
         rec.capabilities = frozenset(agreed)
         conn.worker = rec
         budgets = None if probe else self.budgets
@@ -591,7 +606,7 @@ class LocalServer:
             pid_start=pid_start,
             capabilities=agreed,
             peers=manager.remote.peers if hasattr(manager, "remote") else [],
-            staging=manager.remote.staging if hasattr(manager, "remote") else None,
+            staging=staging,
         )
         fds = [] if probe else [fd for _, fd in self.pools if fd is not None]
         if not conn.respond(header, response, fds):
@@ -606,6 +621,8 @@ class LocalServer:
             node_pid,
             ""
             if budgets is None
+            else f"; staging {staging.size} bytes"
+            if staging
             else f"; credit {budgets.credit_refill_high // self.page_size} pages "
             f"at hand, up to {budgets.credit_max_bytes // self.page_size} pages",
         )

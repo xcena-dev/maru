@@ -12,6 +12,7 @@ import dataclasses
 import heapq
 import itertools
 import logging
+import math
 import os
 import threading
 import time
@@ -604,6 +605,8 @@ class MaruClient:
 
     def _attach_request(self) -> AttachRequest:
         pid = os.getpid()
+        objects = self.config.step_objects if self._writes else 0
+        total = math.ceil(objects / (1 - self.config.rdma_load_reserve))
         return AttachRequest(
             engine_id=self.identity.engine_id,
             dp_index=self.identity.dp_index,
@@ -629,7 +632,8 @@ class MaruClient:
             instance=self.config.instance_id,
             staging_id=self._staging_id,
             role=self.role,
-            step_objects=self.config.step_objects if self._writes else 0,
+            step_objects=objects,
+            staging_load_slots=total - objects,
         )
 
     def _first_attach(self) -> tuple[StorageConn, AttachResponse, list[int]]:

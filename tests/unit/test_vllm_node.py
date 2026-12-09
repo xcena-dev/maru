@@ -3887,7 +3887,7 @@ def step_worker(shard=WHOLE_MODEL, **extra):
 
 def test_a_rank_says_how_many_objects_one_step_may_store():
     chunks = (64 + 4 * (CHUNK - 1)) // CHUNK  # 11
-    assert step_worker()._step_objects() == chunks
+    assert step_worker(_maru_max_model_len=131072)._step_objects() == chunks
     # A layer each, and the _DONE marker
     assert step_worker(maru_use_layerwise=True)._step_objects() == chunks * (
         NUM_LAYERS + 1
@@ -3907,13 +3907,19 @@ def test_several_groups_store_an_object_per_attention_group_and_a_state(config):
     worker = make_worker(
         16,
         16,
-        node_extra(_maru_step_tokens=64, _maru_step_seqs=4),
+        node_extra(
+            _maru_step_tokens=64,
+            _maru_step_seqs=4,
+            _maru_max_model_len=512,
+            maru_async_store=True,
+        ),
         kv_groups=groups,
     )
     chunks = (64 + 4 * 15) // 16
     attention = sum(g.kind != connector_module.GROUP_MAMBA for g in groups)
     mamba = len(groups) - attention
-    assert worker._step_objects() == chunks * attention + 4 * mamba
+    # Both layouts have one full-attention group that stores the whole prompt.
+    assert worker._step_objects() == 32 + chunks * (attention - 1) + 4 * mamba
 
 
 def test_the_worker_sends_its_step_with_attach(fake, node):
@@ -4217,7 +4223,7 @@ def test_write_behind_counts_one_whole_prompt_a_step():
     layerwise = step_worker(
         maru_async_store=True, maru_use_layerwise=True, _maru_max_model_len=32 * CHUNK
     )
-    assert layerwise._step_objects() == chunks * (NUM_LAYERS + 1)  # never behind
+    assert layerwise._step_objects() == chunks * (NUM_LAYERS + 1)
 
 
 @needs_cuda

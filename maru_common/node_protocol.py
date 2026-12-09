@@ -123,7 +123,7 @@ class AttachRequest:
     learns the node and MaruServer but gets no pool, credit or pin; its
     ``groups`` may be empty. ``step_objects``: how many objects the worker
     may store in one engine step, each taking one credit page (0: unknown);
-    the node sizes the worker's credit to hold them.
+    staging_load_slots adds the worker's concurrent load share.
     ``instance``: vLLM ``vllm_config.instance_id``, shared by its ranks;
     required for a worker requesting worker_rdma_v1.
     """
@@ -142,6 +142,7 @@ class AttachRequest:
     step_objects: int = 0
     instance: str = ""
     staging_id: str = ""
+    staging_load_slots: int = 0
 
     def __post_init__(self):
         if (

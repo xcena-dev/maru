@@ -4816,38 +4816,32 @@ class MaruWorkerConnector:
         )
 
     def _step_objects(self) -> int:
-        """Objects this rank may store in one step, each one credit page; 0
-        when unknown or when it stores nothing. Per completed chunk: one
-        object, or one per layer and its _DONE marker (layerwise), or one per
-        attention group it stores (several groups), which also store one
-        state per request and Mamba group. Write-behind stores a chunked
-        prefill's chunks in the step that completes its prompt, so such a
-        step may hold a whole max_model_len prompt; several long prompts
-        completing in one step can still pass the count (their chunks wait
-        for credit or are skipped)."""
+        """Store objects per step, including a full prompt for write-behind."""
+        if not self._stores_anything():
+            return 0
         tokens = int(self._extra_config.get("_maru_step_tokens", 0))
         seqs = int(self._extra_config.get("_maru_step_seqs", 0))
         chunks = _step_chunk_bound(tokens, seqs, self._kv_chunk_tokens)
-        if not chunks or not self._stores_anything():
-            return 0
-        prompt = int(self._extra_config.get("_maru_max_model_len", 0))
-        behind = max(chunks, prompt // self._kv_chunk_tokens)
+        full_chunks = chunks
+        if self._write_behind and not self._use_layerwise:
+            prompt = int(self._extra_config.get("_maru_max_model_len", 0))
+            full_chunks = max(chunks, prompt // self._kv_chunk_tokens)
         if self._multi_group:
             objects = 0
-            for g in self._kv_groups:
-                if g.kind == GROUP_SKIP or not self._stores(g):
+            for group in self._kv_groups:
+                if group.kind == GROUP_SKIP or not self._stores(group):
                     continue
-                if g.kind == GROUP_MAMBA:
+                if group.kind == GROUP_MAMBA:
                     objects += min(seqs, tokens) if seqs > 0 else tokens
                 else:
-                    full = self._write_behind and g.kind == GROUP_FULL
-                    objects += (behind if full else chunks) * self._group_chunk_pages(
-                        g, len(g.layer_names)
+                    count = full_chunks if group.kind == GROUP_FULL else chunks
+                    objects += count * self._group_chunk_pages(
+                        group, len(group.layer_names)
                     )
             return objects
         if self._use_layerwise:
             return chunks * (self._num_layers + 1)
-        return behind if self._write_behind else chunks
+        return full_chunks
 
     def _group_chunk_pages(self, group: KVGroup, layers: int) -> int:
         """Pages per stored chunk, including an MLA layerwise marker."""

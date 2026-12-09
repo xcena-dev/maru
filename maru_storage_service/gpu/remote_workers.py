@@ -20,6 +20,12 @@ class RemoteWorker(WorkerRecord):
         return i.pid, i.pid_start, i.staging_id or i.incarnation
 
 
+@dataclass
+class StagingAdmission:
+    size: int
+    owners: set[str] = field(default_factory=set)
+
+
 class RemoteWorkers(WorkerRegistry):
     def __init__(self, *, staging_limit, on_terminal, node_id, **kwargs):
         super().__init__(**kwargs)
@@ -30,7 +36,7 @@ class RemoteWorkers(WorkerRegistry):
         self.domains = {}
         self.admissions = {}
 
-    def attach(self, conn, ident):
+    def attach(self, conn, ident, size):
         with self._lock:
             if ident.incarnation in self._probes or any(
                 ident.incarnation in watch.incarnations
@@ -40,15 +46,20 @@ class RemoteWorkers(WorkerRegistry):
                     Status.BUSY, "remote incarnation already attached in this run"
                 )
             rec = RemoteWorker(ident, conn)
-            if (
-                self._staging_limit is not None
-                and rec.staging_key not in self.admissions
-                and len(self.admissions) >= self._staging_limit
-            ):
-                return AttachRefusal(Status.BUSY, "worker staging budget exhausted")
+            admission = self.admissions.get(rec.staging_key)
+            if admission is not None and admission.size != size:
+                return AttachRefusal(Status.REJECTED, "worker staging size changed")
+            if admission is None and self._staging_limit is not None:
+                if (
+                    size + sum(a.size for a in self.admissions.values())
+                    > self._staging_limit
+                ):
+                    return AttachRefusal(Status.BUSY, "worker staging budget exhausted")
             if not self.watch_process(ident.pid, ident.pid_start, rec):
                 return AttachRefusal(Status.BUSY, "the process has ended")
-            self.admissions.setdefault(rec.staging_key, set()).add(rec.incarnation)
+            self.admissions.setdefault(
+                rec.staging_key, StagingAdmission(size)
+            ).owners.add(rec.incarnation)
             return rec
 
     def begin_op(self, rec, op, digest):
@@ -109,10 +120,10 @@ class RemoteWorkers(WorkerRegistry):
         self._on_terminal(rec, domains)
 
     def _release_staging(self, rec):
-        owners = self.admissions.get(rec.staging_key)
-        if owners is not None:
-            owners.discard(rec.incarnation)
-            if not owners:
+        admission = self.admissions.get(rec.staging_key)
+        if admission is not None:
+            admission.owners.discard(rec.incarnation)
+            if not admission.owners:
                 del self.admissions[rec.staging_key]
 
     def detach(self, rec, conn, staging_released):
