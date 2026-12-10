@@ -1422,6 +1422,60 @@ def test_simultaneous_read_batches_keep_independent_slots_and_pins(
     assert env.reader.capacity() == (6 if end == "late" else 8)
 
 
+@pytest.mark.parametrize("env", [{"slots": 8}], indirect=True)
+def test_a_retrieve_after_another_looks_up_now_and_posts_when_its_reads_end(
+    env, client, monkeypatch
+):
+    """The lookup and slot reservation run while the earlier READs are on
+    the link; the READs post once those ended, so one READ batch is posted
+    at a time."""
+    transport = env.reader.transport
+    looked_up, posted = [], []
+
+    def recorded_lookup(keys):
+        # Distinct pages: a READ of a page in flight would join that READ
+        looked_up.append([k.key for k in keys])
+        return (
+            [env.outcome(0 if k.key.startswith("a") else PAGE) for k in keys],
+            "server",
+            client.node_epoch,
+        )
+
+    post = transport.post_nowait
+
+    def recorded_post(op, peer, pairs, *args, **kwargs):
+        posted.append(len(pairs))
+        return post(op, peer, pairs, *args, **kwargs)
+
+    client._server.lookup_and_pin = recorded_lookup
+    monkeypatch.setattr(transport, "post_nowait", recorded_post)
+    transport.stall()
+    first = client.start_retrieve(["a1", "a2"])
+    assert posted == [2]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(client.start_retrieve, ["b1", "b2"], after=first)
+        deadline = time.monotonic() + 5
+        # Both batches hold their slots once the second one is reserved
+        while env.reader.capacity() > 4 and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert looked_up == [["a1", "a2"], ["b1", "b2"]]
+        assert env.reader.capacity() == 4
+        time.sleep(0.05)
+        assert posted == [2] and not job.done()
+        transport.stall(False)
+        assert transport.finish_stalled() == 1
+        env.reader.progress()
+        second = job.result(5)
+    assert posted == [2, 2]
+    env.reader.progress()
+    assert first.done() and second.done()
+    for pending in (first, second):
+        reads = pending.result()
+        assert len(reads) == 2 and all(read is not None for read in reads)
+        client.release_retrieved(reads)
+    assert env.reader.capacity() == 8
+
+
 @pytest.mark.parametrize("busy", ["gate_busy", "transport_busy"])
 def test_simultaneous_read_batches_report_their_own_misses(
     env, client, busy, monkeypatch

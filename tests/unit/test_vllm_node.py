@@ -3260,8 +3260,10 @@ class Fetch:
     """A FETCH a fake node answers once ``answered`` is set or once waited
     for; ``error`` fails taking its answer."""
 
-    def __init__(self, log: list[str], name: str, reads: list):
+    def __init__(self, log: list[str], name: str, reads: list, after=None):
         self.log, self.name, self.reads = log, name, reads
+        # The FETCH whose READs end before this one posts (depth 1)
+        self.after = after
         self.answered = False
         self.error: Exception | None = None
 
@@ -3322,16 +3324,20 @@ def fetch_factory(request):
                 gate.set()
 
 
-def fetching_loader(monkeypatch, depth: int = 2, factory=Fetch, **kwargs):
-    """A loader posting two chunks per READ to a controlled handler."""
+def fetching_loader(
+    monkeypatch, depth: int = 2, factory=Fetch, prepare_ahead=True, **kwargs
+):
+    """A loader posting two chunks per READ to a controlled handler; a READ
+    posted after another one's end logs ``read N after fK``."""
     worker, stream, log, reads = async_loader(monkeypatch, pipeline=2, **kwargs)
     worker._load_read_depth = depth
+    worker._load_prepare_ahead = prepare_ahead
     fetches: list[Fetch] = []
 
-    def start(keys, **route):
-        log.append(f"read {len(reads)}")
+    def start(keys, after=None, **route):
+        log.append(f"read {len(reads)}" + (f" after {after.name}" if after else ""))
         reads.extend(lease(key) for key in keys)
-        fetches.append(factory(log, f"f{len(fetches)}", reads[-len(keys) :]))
+        fetches.append(factory(log, f"f{len(fetches)}", reads[-len(keys) :], after))
         return fetches[-1]
 
     worker._handler.start_retrieve.side_effect = start
@@ -3395,15 +3401,21 @@ def test_the_next_load_sends_its_fetch_before_the_last_is_answered(monkeypatch):
     assert loaded(worker, "r1") and loaded(worker, "r2")
 
 
-@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize("depth", ["1-serial", 1, 2, 3])
 def test_at_most_depth_loads_have_a_fetch_in_flight(monkeypatch, depth):
     """A load's FETCH goes out with fewer than ``depth`` others in flight,
-    the oldest answer taken first; 1 takes each before the next load."""
-    worker, _, log, _, _ = fetching_loader(monkeypatch, depth=depth)
+    the oldest answer taken first. Depth 1 posts the next load's FETCH when
+    the last one's READs end and takes that answer after; without
+    preparing ahead it takes each answer before the next load."""
+    serial = depth == "1-serial"
+    worker, _, log, _, _ = fetching_loader(
+        monkeypatch, depth=1 if serial else depth, prepare_ahead=not serial
+    )
     run(worker, *submit(worker, "r1", "r2", "r3"))
     r1, r2, r3 = ([f"wait f{i}", f"copy r{i + 1}"] for i in range(3))
     expected = {
-        1: ["read 0", *r1, "read 2", *r2, "read 4", *r3],
+        "1-serial": ["read 0", *r1, "read 2", *r2, "read 4", *r3],
+        1: ["read 0", "read 2 after f0", *r1, "read 4 after f1", *r2, *r3],
         2: ["read 0", "read 2", *r1, "read 4", *r2, *r3],
         3: ["read 0", "read 2", "read 4", *r1, *r2, *r3],
     }
@@ -3428,12 +3440,17 @@ def test_read_window_posts_the_next_batch_before_copying(monkeypatch, fetch_fact
 
 @pytest.mark.parametrize("depth", [1, 2, 3, 4])
 def test_read_window_bounds_batches_across_loads(monkeypatch, depth):
+    """Depth 1 holds two batches (one READ on the link, the next posted
+    when it ends); deeper windows hold ``depth``."""
     worker, _, log, _, _ = fetching_loader(monkeypatch, depth=depth)
+    held = max(depth, 2)
     first, second = submit(worker, "r1", "r2", chunks=10)
     run(worker, first)
-    assert in_flight(worker) == (["r1"] if depth > 1 else [])
-    assert log.count("copy r1") == (4 if depth > 1 else 5)
-    assert log[:depth] == [f"read {2 * i}" for i in range(depth)]
+    assert in_flight(worker) == ["r1"]
+    assert log.count("copy r1") == 4
+    assert [entry.split(" after")[0] for entry in log[:held]] == [
+        f"read {2 * i}" for i in range(held)
+    ]
     run(worker, second)
     outstanding = peak = 0
     for action in log:
@@ -3442,11 +3459,27 @@ def test_read_window_bounds_batches_across_loads(monkeypatch, depth):
             peak = max(peak, outstanding)
         elif action.startswith("wait f"):
             outstanding -= 1
-    assert outstanding == 0 and peak == depth
+    assert outstanding == 0 and peak == held
     assert [entry for entry in log if entry.startswith("wait f")] == [
         f"wait f{i}" for i in range(10)
     ]
-    assert (log.index("read 10") < log.index("wait f4")) == (depth > 1)
+    reads = [entry for entry in log if entry.startswith("read ")]
+    expected = ["read 0"] + [
+        f"read {2 * i}" + (f" after f{i - 1}" if depth == 1 else "")
+        for i in range(1, 10)
+    ]
+    assert reads == expected
+    assert log.index(reads[5]) < log.index("wait f4")
+
+
+def test_read_window_without_preparing_ahead_takes_each_answer_first(monkeypatch):
+    worker, _, log, _, _ = fetching_loader(monkeypatch, depth=1, prepare_ahead=False)
+    first, second = submit(worker, "r1", "r2", chunks=10)
+    run(worker, first)
+    assert in_flight(worker) == [] and log.count("copy r1") == 5
+    run(worker, second)
+    assert log.index("read 10") > log.index("wait f4")
+    assert not any("after" in entry for entry in log)
 
 
 @pytest.mark.parametrize("failure", ["miss", "result", "copy"])
@@ -3710,7 +3743,9 @@ class ReadClock:
 
 
 @pytest.mark.parametrize("shared", [True, False], ids=["shared-rate", "per-read-rate"])
-@pytest.mark.parametrize("depth", [1, 2, 3, 4])
+@pytest.mark.parametrize(
+    "depth", [-1, 1, 2, 3, 4], ids=["1-serial", "1", "2", "3", "4"]
+)
 def test_read_window_hides_host_work_between_reads(monkeypatch, depth, shared):
     clock = ReadClock(shared)
 
@@ -3718,6 +3753,8 @@ def test_read_window_hides_host_work_between_reads(monkeypatch, depth, shared):
         def __init__(self, *args):
             super().__init__(*args)
             clock.advance(2)  # lookup and preparation
+            if self.after is not None:
+                clock.wait(self.after)  # depth 1: post when its READs end
             clock.post(self, len(self.reads) * 64)
             clock.advance(1)  # returning from post
 
@@ -3728,7 +3765,9 @@ def test_read_window_hides_host_work_between_reads(monkeypatch, depth, shared):
             clock.wait(self)
             return self.reads
 
-    worker, _, _, _, _ = fetching_loader(monkeypatch, depth=depth, factory=TimedFetch)
+    worker, _, _, _, _ = fetching_loader(
+        monkeypatch, depth=abs(depth), factory=TimedFetch, prepare_ahead=depth > 0
+    )
 
     def copy(*args, **kwargs):
         clock.advance(1)
@@ -3736,7 +3775,9 @@ def test_read_window_hides_host_work_between_reads(monkeypatch, depth, shared):
 
     worker._load_packed = copy
     run(worker, *submit(worker, "r1", chunks=12))
-    assert clock.gaps() == [3 if depth == 1 else 0] * 5
+    # Depth 1 without preparing ahead leaves the link idle for the copy and
+    # the next lookup between READs (1 + 2); preparing ahead hides both.
+    assert clock.gaps() == [3 if depth == -1 else 0] * 5
 
 
 def test_an_answered_fetch_is_taken_before_older_ones(monkeypatch):
