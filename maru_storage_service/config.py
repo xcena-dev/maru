@@ -47,7 +47,6 @@ CREDIT_MAX_MIN_BYTES = 512 << 20
 CREDIT_TOTAL_FRACTION = 0.25
 CREDIT_REFILL_LOW_FRACTION = 0.25
 REMOTE_CREDIT_REFILL_LOW_FRACTION = 0.5
-TRANSFER_RESERVE_FRACTION = 0.05
 
 _TOP_KEYS = {
     "node_id",
@@ -154,8 +153,9 @@ class NodeConfig:
         }
 
     def transfer_defaults(self) -> TransferDefaults:
-        """Workers copy directly to and from the store."""
-        return TransferDefaults(async_load=False, async_store=False)
+        return TransferDefaults(
+            async_load=self.top.store == "remote", async_store=False
+        )
 
 
 def _parse_tier(
@@ -283,12 +283,7 @@ def _parse_budgets(
         elif reserve_raw is not None:
             reserve[t.store] = parse_size(reserve_raw, "budgets.transfer_reserve_bytes")
             continue
-        default = share(t, TRANSFER_RESERVE_FRACTION)
-        if default is None:
-            raise NodeConfigError(
-                f"budgets.transfer_reserve_bytes: required for the {t.store} tier because it has no size"
-            )
-        reserve[t.store] = default
+        reserve[t.store] = 0
 
     if credit_max < page_size:
         raise NodeConfigError(

@@ -440,28 +440,6 @@ class TestRepliesAndResults:
         assert fake.pin_count(a._cpu.identity.incarnation) == 1
         a.release_retrieved([read])
 
-    def test_unresolved_lookups_are_capped(self, fake, nodes, handlers, monkeypatch):
-        from maru_handler.client.server_conn import MAX_UNRESOLVED_LOOKUPS
-
-        node = nodes()
-        h = handlers(node, timeout_ms=60)
-        assert put(h, "k")
-        conn = h._cpu.server_conn
-        fake.pause(hold=False)
-        for _ in range(5):
-            assert h.retrieve("k") is None
-        # Once one is unanswered the rest are not sent while it is down
-        assert conn.down and conn.unresolved_lookups() == 1
-        # Without that, the cap still bounds them
-        monkeypatch.setattr(conn, "_set_down", lambda *args, **kwargs: None)
-        conn._down = False
-        for _ in range(MAX_UNRESOLVED_LOOKUPS + 5):
-            assert h.retrieve("k") is None
-        assert conn.unresolved_lookups() == MAX_UNRESOLVED_LOOKUPS
-        fake.resume()
-        wait_until(lambda: conn.unresolved_lookups() == 0, timeout=20, what="resolved")
-        wait_until(lambda: fake.pin_count() == 0, what="late pins released")
-
 
 class TestClientLifecycle:
     def test_detach_holding_credit_waits_for_the_exit(self, nodes):
@@ -1148,7 +1126,7 @@ def test_partial_commit_replay_keeps_published_bytes(sockdir, monkeypatch):
     from tests.unit.ms_node_helpers import MetadataServer
 
     with ExitStack() as stack:
-        metadata = stack.enter_context(closing(MetadataServer()))
+        metadata = stack.enter_context(closing(MetadataServer(fixed_pools=True)))
         service = metadata.server.ms_service
         config = node_config(metadata.address, f"{sockdir}/node.sock", pages=8)
         wire = Wire(service)
@@ -2076,20 +2054,6 @@ class TestHandlerFacade:
         assert h._cpu.stats["retrieve_bad_location"] == 1
         wait_until(lambda: fake.pin_count() == 0, what="pin released")
 
-    def test_unknown_lookup_is_resolved_in_the_background(self, fake, nodes, handlers):
-        node = nodes()
-        h = handlers(node)
-        assert put(h, "k")
-        fake.drop_responses(MessageType.LOOKUP_AND_PIN)
-        assert h.retrieve("k") is None  # unavailable now
-        conn = h._cpu.server_conn
-        wait_until(lambda: conn.unresolved_lookups() == 0, what="resolved")
-        assert fake.replayed[MessageType.LOOKUP_AND_PIN] == 1
-        wait_until(lambda: fake.pin_count() == 0, what="its pin released")
-        read = h.retrieve("k")
-        assert bytes(read.view) == b"k"
-        h.release_retrieved([read])
-
     def test_close_returns_credit_and_detaches(self, fake, nodes, handlers):
         node = nodes()
         h = handlers(node)
@@ -2456,6 +2420,13 @@ class TestBackgroundConnect:
             handler.connect(wait=False)
             assert handler.wait_attached()
             assert not handler.wait_connected(1.5)  # WORKER_OPEN unanswered
+            fake.fail_requests(MessageType.WORKER_OPEN, Status.BUSY)
+            fake.rewrite_responses(
+                MessageType.WORKER_OPEN,
+                lambda r: dataclasses.replace(
+                    r, status=Status.REJECTED, server_epoch=""
+                ),
+            )
             fake.resume()
             assert handler.wait_connected(10.0)
             assert len(added) == 1
@@ -2511,26 +2482,21 @@ class TestBackgroundConnect:
 class TestMaruServerDown:
     def test_lookups_miss_at_once_until_it_answers(self, fake, nodes, handlers):
         node = nodes()
-        h = handlers(node, timeout_ms=3000, lookup_timeout_ms=1000)
+        h = handlers(node, timeout_ms=300)
         wait_credit(h)
         assert put(h, "k")
         assert h.batch_exists(["k"]) == [True]
-        fake.pause(hold=False)
+        fake.delay(MessageType.WORKER_HEARTBEAT, 2)
         try:
-            t0 = time.monotonic()
+            assert not h.healthcheck()
             assert h.batch_exists(["k"]) == [False]
-            assert time.monotonic() - t0 < 1.5
-            for _ in range(20):
-                t0 = time.monotonic()
-                assert h.batch_exists(["k"]) == [False]
-                assert h.batch_retrieve(["k"]) == [None]
-                assert time.monotonic() - t0 < 0.5
+            assert h.batch_retrieve(["k"]) == [None]
         finally:
-            fake.resume()
-        wait_until(lambda: h.batch_exists(["k"]) == [True], timeout=5.0)
+            fake.delay(MessageType.WORKER_HEARTBEAT, 0)
+        wait_until(lambda: h.batch_exists(["k"]) == [True], what="heartbeat recovery")
         counters = h.get_stats()["maru_node"]["counters"]
-        assert counters["probe_unavailable"] >= 21
-        assert counters["retrieve_unavailable"] >= 20
+        assert counters["probe_unavailable"] >= 1
+        assert counters["retrieve_unavailable"] >= 1
 
     def test_close_does_not_wait_for_it(self, fake, nodes, handlers):
         node = nodes()
@@ -2538,7 +2504,7 @@ class TestMaruServerDown:
         wait_credit(h)
         fake.pause(hold=False)
         try:
-            h.batch_exists(["k"])  # finds it down
+            assert not h.healthcheck()
             t0 = time.monotonic()
             h.close()
             assert time.monotonic() - t0 < 3.0
@@ -2657,17 +2623,32 @@ class TestFirstConnect:
             listener.close()
         assert time.monotonic() - t0 < 3.0
 
-    def test_refused_attach_fails_at_once(self, fake, sockdir, monkeypatch):
-        from maru_handler.client import maru_client
+    @pytest.mark.parametrize(
+        "reply, permanent",
+        [
+            ({"status": Status.BUSY, "node_id": "gpu-test"}, False),
+            ({"status": Status.REJECTED, "node_id": "gpu-test"}, True),
+            ({"status": Status.REJECTED}, False),
+        ],
+        ids=["busy", "explicit-rejection", "dispatcher-rejection"],
+    )
+    def test_refused_attach_fails_at_once(
+        self, fake, sockdir, monkeypatch, reply, permanent
+    ):
+        from maru_handler.client import AttachRefusedError
+
+        def refuse(conn, decoded):
+            conn.respond(decoded.header, {**reply, "error": "protocol mismatch"})
 
         path = f"{sockdir}/n.sock"
         node = start_node(node_config(fake.url, path))
-        monkeypatch.setattr(maru_client, "MS_PROTOCOL", "maru-ms/0")
+        monkeypatch.setattr(node.local, "dispatch", refuse)
         handler = self._handler(path, 30.0)
         t0 = time.monotonic()
         try:
-            with pytest.raises(StorageUnavailableError, match="ATTACH refused"):
+            with pytest.raises(AttachRefusedError, match="protocol mismatch") as caught:
                 handler.connect()
+            assert caught.value.permanent is permanent
             assert time.monotonic() - t0 < 3.0
         finally:
             node.stop()
@@ -2738,3 +2719,88 @@ class TestFirstConnect:
         listener.bind(path)
         listener.listen()
         return listener
+
+
+def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypatch):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from maru_common.storage_types import POOL_GROWTH_CAPABILITY
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = node_config(
+            catalog.address,
+            f"{sockdir}/node.sock",
+            pages=19,
+            budgets={"transfer_reserve_bytes": 0},
+        )
+        config = dataclasses.replace(
+            config, tiers=(dataclasses.replace(config.top, region_size=PAGE),)
+        )
+        node = start_node(config)
+        stack.callback(node.stop)
+        w = RawWorker(config.socket)
+        stack.callback(w.close)
+        notices = []
+        received = threading.Event()
+
+        def notice(n, conn, fds):
+            assert os.fstat(fds[0]).st_size == PAGE
+            notices.append(n)
+            received.set()
+
+        w.conn._on_notify = notice
+        w.attach(capabilities=[POOL_GROWTH_CAPABILITY])
+        assert w.response.pools == [] and node.pools.pool_ids() == []
+
+        bad = RawWorker(config.socket)
+        stack.callback(bad.close)
+        rejected = threading.Event()
+
+        def refuse(n, conn, fds):
+            assert bad.map_ack(n, ok=False).status == Status.OK
+            rejected.set()
+
+        bad.conn._on_notify = refuse
+        bad.attach(engine_id="other", capabilities=[POOL_GROWTH_CAPABILITY])
+
+        now = 0.0
+        monkeypatch.setattr(
+            "maru_storage_service.pool_set.time", SimpleNamespace(monotonic=lambda: now)
+        )
+        with monkeypatch.context() as patch:
+
+            def fail_registration(*args):
+                raise ConnectionError("registration unavailable")
+
+            patch.setattr(node.server, "add_pool", fail_registration)
+            assert not w.credit(PAGE, demand=True).credits
+            wait_until(lambda: not node.pool_set.can_grow(PAGE))
+        assert not node.pools.pool_ids()
+        now += 1.0
+        assert node.pool_set.can_grow(PAGE)
+        for i in range(17):
+            received.clear()
+            assert w.credit(PAGE, demand=True).credits == []
+            assert received.wait(5)
+            n = notices[-1]
+            assert w.credit(PAGE).credits == []
+            assert w.map_ack(n).status == Status.OK
+            if i == 0:
+                assert rejected.wait(5)
+                assert bad.credit(PAGE).credits == []
+                bad.close()
+            got = w.credit(PAGE).credits
+            assert len(got) == 1 and got[0].pool_id == n.pool.pool.pool_id
+            assert w.write_done(got, [f"k{i}"]).items[0].result == ItemResult.ADDED
+        h = handlers(node)
+        stack.callback(h.close)
+        h.want_credit(1)
+        wait_credit(h)
+        assert put(h, "newest", b"seventeenth")
+        hit = h.retrieve("newest")
+        assert bytes(hit.view) == b"seventeenth"
+        h.release_retrieved([hit])

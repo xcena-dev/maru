@@ -39,6 +39,8 @@ from maru_storage_service.service import Node, StorageService
 from tests.unit.ms_fake_server import FakeMaruServer
 from tests.unit.ms_node_helpers import (
     PAGE,
+    Agent,
+    AgentError,
     FakeRm,
     RawWorker,
     anon_region,
@@ -515,32 +517,54 @@ def attached_to(handler, service: StorageService, fake) -> None:
     wait_until(done, timeout=15, what="the worker on the new run")
 
 
-def test_a_refused_reattach_turns_maru_off(fake, nodes, handlers):
+@pytest.mark.parametrize("refusal", ["attach", "open", "open_expired_session"])
+def test_a_refused_reopen_turns_maru_off(fake, nodes, refusal):
     first = nodes()
-    h = handlers(first)
-    client = h._cpu
-    assert put(h, "k")
-    attempts = []
-    attach = client._attach
+    worker = Agent(first.config.socket)
+    try:
+        worker.connect()
+        assert worker.call("store", key="k", value=b"k".hex())
+        if refusal == "attach":
+            first.stop()
+            nodes(page_size=PAGE // 2)
+        else:
+            fake.fail_requests(MessageType.WORKER_OPEN, Status.REJECTED)
+            if refusal == "open_expired_session":
 
-    def counted(timeout_s):
-        attempts.append(timeout_s)
-        return attach(timeout_s)
+                def expire_after_lookup(response):
+                    fake.worker_session_of(worker.incarnation).open = False
+                    return response
 
-    client._attach = counted
-    first.stop()
-    nodes(page_size=PAGE // 2)  # objects no longer fit its pages
-    wait_until(lambda: client.off is not None, what="off")
-    assert "larger than the page size" in str(client.off)
-    with pytest.raises(CreditUnavailableError):
-        h.alloc(4)
-    assert h.retrieve("k") is None
-    assert h.batch_exists(["k"]) == [False]
-    tried = len(attempts)
-    time.sleep(1.0)
-    assert len(attempts) == tried  # no retries
-    stats = h.get_stats()["maru_node"]["counters"]
-    assert stats["store_skipped_off"] == 1 and stats["retrieve_off"] == 1
+                fake.rewrite_responses(MessageType.LOOKUP_AND_PIN, expire_after_lookup)
+                fake.drop_responses(MessageType.LOOKUP_AND_PIN)
+                assert worker.call("retrieve", key="k") is None
+            else:
+                fake.fail_requests(MessageType.WORKER_HEARTBEAT, Status.EPOCH)
+        off = wait_until(lambda: worker.call("state")["off"], what="off")
+        reason = (
+            "larger than the page size"
+            if refusal == "attach"
+            else "WORKER_OPEN refused"
+        )
+        assert reason in off
+        with pytest.raises(AgentError, match="CreditUnavailableError"):
+            worker.call("alloc_hold", size=4, name="a")
+        assert worker.call("retrieve", key="k") is None
+        assert worker.call("exists", keys=["k"]) == [False]
+        stats = worker.call("state")["stats"]
+        assert stats["store_skipped_off"] == 1 and stats["retrieve_off"] == 1
+        if refusal != "attach":
+            wait_until(lambda: fake.requests(MessageType.WORKER_CLOSE), what="goodbye")
+        worker.call("close")
+        if refusal == "open":
+            wait_until(lambda: first.manager.workers.get(worker.incarnation) is None)
+        elif refusal == "open_expired_session":
+            assert fake.pin_count(worker.incarnation) == 1
+            assert first.manager.workers.get(worker.incarnation) is not None
+    finally:
+        worker.stop()
+    if refusal == "open_expired_session":
+        wait_until(lambda: fake.pin_count(worker.incarnation) == 0, what="WORKER_EXIT")
 
 
 def test_maru_off_ends_its_maruserver_session(fake, nodes, handlers):
@@ -684,7 +708,7 @@ def test_a_server_seen_down_is_polled_at_once(fake, runs, handlers, monkeypatch)
     assert put(h, "k")
     wait_for_long_heartbeat(server, monkeypatch)
     fake.pause(hold=False)
-    assert h.retrieve("k") is None  # unanswered: down
+    assert not server.heartbeat_once()
     assert server.down
     fake.restart()
     fake.resume()

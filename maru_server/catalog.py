@@ -393,12 +393,11 @@ class Catalog:
         """Apply one item that passed check_commit."""
         loc = item.location
         pool = self._pools[loc.pool_id]
-        existing = self._current(item.key, loc.pool_id)
-        if existing is not None:
-            if existing.location != loc:
-                return ItemOutcome(ItemResult.DUPLICATE, location=existing.location)
-            # this very location is in already: not a duplicate
+        if self.entry_exact(item.key, loc) is not None:
             return ItemOutcome(ItemResult.ADDED)
+        for entry in self._by_key.get(item.key, {}).values():
+            if self.own_pool(pool.node_id, entry.location.pool_id) is entry.pool:
+                return ItemOutcome(ItemResult.DUPLICATE, location=entry.location)
         if self._page_holder(pool, loc) is not None:
             logger.debug("COMMIT %s rejected: overlaps a live location", item.key)
             return ItemOutcome(ItemResult.REJECTED)

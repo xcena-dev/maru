@@ -89,6 +89,16 @@ class TestTiers:
         # credit and the transfer reserve go by tier, not by kind
         got = pm.credit("w", 4 * PS, "fast")
         assert [c.pool_id for c in got] == ["dram:n:f"] * 2
+        large = dataclasses.replace(dram("large"), page_size=2 * PS)
+        pm.add_pool(large, tier="fast")
+        got = pm.credit("v", 4 * PS, "fast", page_size=2 * PS)
+        assert [(c.pool_id, c.length, c.offset) for c in got] == [
+            ("large", 2 * PS, 0),
+            ("large", 2 * PS, 2 * PS),
+        ]
+        assert pm.held_bytes("v") == 4 * PS
+        assert pm.credit_return("v", got[0])[0]
+        assert pm.held_bytes("v") == 2 * PS
         pm.check()
 
 

@@ -25,6 +25,7 @@ from maru_storage_service.config import (
 )
 from maru_storage_service.config_fields import TierSpec
 from maru_storage_service.drivers.registry import TIERS
+from maru_storage_service.drivers.remote import worker_staging
 from maru_storage_service.node_run import SERVED_TIERS, NotServableError, check_servable
 from maru_storage_service.tiers import Level
 
@@ -109,7 +110,7 @@ class TestRules:
 
     def test_unknown_keys(self):
         rejects(edit(GPU_NODE, nodeid="x"), "unknown keys")
-        rejects(with_tier(GPU_NODE, 0, region_size="1G"), "unknown keys")
+        rejects(with_tier(GPU_NODE, 0, region_size="99TiB"), "region_size exceeds size")
         rejects(edit(GPU_NODE, budgets={"credit_max": 1}), "unknown keys")
 
     def test_local_pin_is_rejected(self):
@@ -313,7 +314,6 @@ def test_watermarks_are_finite_numbers(value):
 @pytest.mark.parametrize(
     "raw,key",
     [
-        (GPU_NODE, "region_size"),
         (GPU_NODE, "rm"),
         (GPU_NODE, "visibility"),
         (LOCAL_CXL_NODE, "hugepage"),
@@ -334,7 +334,12 @@ def test_unserved_keys_are_rejected(raw, key):
 def test_sizes_and_visibility():
     rejects(with_tier(GPU_NODE, 0, size=None), "size: required")
     rejects(with_tier(GPU_NODE, 0, size="1M"), "smaller than page_size")
-    rejects(with_tier(LOCAL_CXL_NODE, 0, region_size="48M"), "multiple of page_size")
+    assert (
+        parse_node_config(
+            with_tier(LOCAL_CXL_NODE, 0, region_size="48M")
+        ).top.region_size
+        == 48 * M
+    )
     rejects(with_tier(LOCAL_CXL_NODE, 0, size="512M"), "smaller than region_size")
     rejects(with_tier(LOCAL_CXL_NODE, 0, visibility="fenced"), "visibility")
     assert (
@@ -373,9 +378,9 @@ def test_dax_path_is_one_device_or_an_ordered_list(raw, role):
     "size,page,expected",
     [
         ("1TiB", "32MiB", G),
-        ("2TiB", "32MiB", 2 * G),
-        (T + 1, "32MiB", G + 32 * M),
-        ("256GiB", "3MiB", 1026 * M),
+        ("2TiB", "32MiB", G),
+        (T + 1, "32MiB", G),
+        ("256GiB", "3MiB", 1023 * M),
     ],
 )
 def test_check_shows_default_region_size(
@@ -390,17 +395,15 @@ def test_check_shows_default_region_size(
 
 
 @pytest.mark.parametrize("raw,role", [(LOCAL_CXL_NODE, "gpu"), (MEMORY_NODE, "memory")])
-def test_explicit_region_size_counts_the_last_partial_region(raw, role):
+def test_explicit_region_size_is_fixed(raw, role):
     raw = with_tier(raw, 0, size=T + 1, region_size="1GiB")
-    rejects(raw, r"region_size 1GiB needs 1025 regions \(node limit 1024\)", role)
+    assert parse_node_config(raw, role=role).top.region_size == G
 
 
 def test_local_cxl_without_size_needs_explicit_budgets():
     raw = edit(LOCAL_CXL_NODE, tiers=[{"store": "local_cxl"}])
     rejects(raw, "credit_total_max_bytes: required")
     raw["budgets"] = {"credit_total_max_bytes": "4G", "commit_pending_max_bytes": "2G"}
-    rejects(raw, "transfer_reserve_bytes: required")
-    raw["budgets"]["transfer_reserve_bytes"] = "1G"
     c = parse_node_config(raw)
     with pytest.raises(NotServableError, match="local_cxl tier needs a size"):
         check_servable(c)
@@ -414,7 +417,7 @@ def test_budget_defaults_and_reserve_names(raw, role):
     b, size = c.budgets, c.top.size
     assert b.credit_total_max_bytes == int(size * 0.25)
     assert b.commit_pending_max_bytes == b.credit_total_max_bytes
-    assert b.transfer_reserve_bytes == {c.top.store: int(size * 0.05)}
+    assert b.transfer_reserve_bytes == {c.top.store: 0}
     c = parse_node_config(
         edit(raw, budgets={"transfer_reserve_bytes": {c.top.store: "1G"}}), role=role
     )
@@ -482,17 +485,35 @@ def test_remote_uses_worker_staging_and_no_local_pool():
     assert config.top.options["writer_setup_timeout_s"] == 30
     assert config.top.options["write_wait_ms"] == 50
     assert config.top.size is None
-    assert config.top.options["staging_size"] == max(1 << 30, 64 * config.page_size)
+    assert "staging_size" not in config.top.options
     assert config.budgets.transfer_reserve_bytes == {}
 
 
-@pytest.mark.parametrize("page", [3 * M, 5 * M, 1536 << 10, 100000, 2 * M, 32 * M])
-def test_default_staging_is_whole_pages(page):
-    config = parse_node_config(edit(REMOTE_NODE, page_size=page))
-    check_servable(config)
-    staging = config.top.options["staging_size"]
-    floor = max(1 << 30, 64 * page)
-    assert staging % page == 0 and floor <= staging < floor + page
+@pytest.mark.parametrize(
+    "page,slots,explicit",
+    [(p, 0, None) for p in (3 * M, 5 * M, 1536 << 10, 100000, 2 * M, 32 * M)]
+    + [
+        (32 * M, 2 * (131072 // 256), None),
+        (14 * M, 1024, None),
+        (256 * M, 1024, None),
+        (14 * M, 1024, "2GiB"),
+    ],
+)
+def test_staging_is_whole_pages(page, slots, explicit):
+    raw = edit(REMOTE_NODE, page_size=page)
+    if explicit:
+        raw = with_tier(
+            edit(REMOTE_NODE, page_size=M), 0, staging_size=explicit, quarantine_max=M
+        )
+    options = parse_node_config(raw).top.options
+    staging = worker_staging(options, page, slots, dynamic=True)
+    fallback = max(64, -(-(1 << 30) // page)) * page
+    if explicit:
+        assert staging.size == 146 * page and staging.quarantine_max == page
+    elif slots:
+        assert staging.size == max(fallback, (8 << 30) // page * page)
+    else:
+        assert staging.size == fallback
 
 
 @pytest.mark.parametrize(

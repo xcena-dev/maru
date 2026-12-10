@@ -98,6 +98,7 @@ class PlacementPolicy:
         retiring_bytes: int,
         page_size: int,
         limit: int,
+        strides: dict[str, int] | None = None,
         demand_bytes: int = 0,
         prefer: Collection[PageRef] = (),
     ) -> list[PageRef]:
@@ -117,8 +118,11 @@ class PlacementPolicy:
             if used <= low * capacity:
                 evicting = False
             self._evicting[tier] = evicting
-            inflight = sum(1 for r in self._inflight if r.pool_id in pools)
-            leaving = retiring_bytes + inflight * page_size
+            leaving = retiring_bytes + sum(
+                strides[r.pool_id] if strides else page_size
+                for r in self._inflight
+                if r.pool_id in pools
+            )
             need = used - leaving - low * capacity if evicting else 0
             need = max(need, demand_bytes - free_bytes - leaving)
             if need <= 0:
@@ -149,7 +153,7 @@ class PlacementPolicy:
                         continue
                     del self._backoff[ref]
                 out.append(ref)
-                need -= page_size
+                need -= strides[ref.pool_id] if strides else page_size
             self._inflight.update(out)
             return out
 

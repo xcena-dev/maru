@@ -381,6 +381,29 @@ class NixlTransport:
                 transfer.poll()
             time.sleep(min(_POLL_SLEEP_S, max(0.0, deadline - time.monotonic())))
 
+    def add_range(self, name: str, metadata: bytes) -> bool:
+        """Install one partial registration when the peer has no active handles."""
+        if not self._lock.acquire(False):
+            return False
+        try:
+            if any(p.peer == name for p in self._pending.values()):
+                return False
+            if name in self._tainted:
+                raise RuntimeError("peer is unavailable")
+            try:
+                actual = self._agent.add_remote_agent(metadata)
+                if (
+                    actual.decode() if isinstance(actual, bytes) else str(actual)
+                ) != name:
+                    raise ValueError("agent name mismatch")
+            except Exception:
+                self._tainted.add(name)
+                raise
+            self._peers.add(name)
+            return True
+        finally:
+            self._lock.release()
+
     def remove_peer(self, name: str) -> None:
         """Forget a peer.
 

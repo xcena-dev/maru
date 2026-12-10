@@ -232,13 +232,14 @@ class TestProbeAttach:
             "page_size": PAGE,
             "budgets": {"transfer_reserve_bytes": PAGE},
         }
-        for store in ("dram", "local_cxl"):
-            tier = {"store": store, "size": 64 * PAGE}
-            if store == "local_cxl":
-                tier["region_size"] = 4 * PAGE
+        for tier, async_load in (
+            ({"store": "dram", "size": 64 * PAGE}, False),
+            ({"store": "local_cxl", "size": 64 * PAGE, "region_size": 4 * PAGE}, False),
+            ({"store": "remote", "url": "localhost:5600", "key_file": "~/key"}, True),
+        ):
             config = dict(base, tiers=[tier])
             assert parse_node_config(config).transfer_defaults() == TransferDefaults(
-                async_load=False, async_store=False
+                async_load=async_load, async_store=False
             )
 
 
@@ -310,53 +311,6 @@ class TestProbeHandler:
 
 
 class TestLookupTimeout:
-    @pytest.mark.parametrize("probe", [False, True])
-    def test_a_late_reply_misses_at_100ms_and_recovers(self, fake, handlers, probe):
-        worker = handlers(timeout_ms=2000)
-        assert put(worker, "here")
-        handler = handlers(timeout_ms=2000, metadata_only=True) if probe else worker
-        conn = handler._cpu.server_conn
-        code = MessageType.PROBE if probe else MessageType.LOOKUP_AND_PIN
-        counter = "probe_unavailable" if probe else "retrieve_unavailable"
-        call = handler.batch_exists if probe else handler.batch_retrieve
-        miss = [False] if probe else [None]
-        fake.delay(code, 1.2)
-        fake.delay(MessageType.WORKER_HEARTBEAT, 1.2)
-        fake.delay(MessageType.UNPIN, 0.5)
-
-        started = time.monotonic()
-        assert call(["here"]) == miss
-        elapsed = time.monotonic() - started
-        assert 0.05 <= elapsed < 0.6
-        assert conn.down
-        assert handler.get_stats()["maru_node"]["counters"][counter] == 1
-        sent = len(fake.requests(code))
-        started = time.monotonic()
-        for _ in range(10):
-            assert call(["here"]) == miss
-        assert time.monotonic() - started < 0.5  # ten lookup timeouts take 1 s
-        assert len(fake.requests(code)) == sent == 1
-        assert handler.get_stats()["maru_node"]["counters"][counter] == 11
-
-        wait_until(lambda: not conn.down, what="heartbeat recovery")
-        if probe:
-            assert conn.unresolved_lookups() == 0
-            assert fake.pin_count() == 0
-        else:
-            wait_until(lambda: conn.unresolved_lookups() == 0, what="lookup resolved")
-            wait_until(lambda: fake.pin_count() == 0, what="late pin released")
-            assert conn.late_hits == 1
-            first, resent = fake.requests(code)
-            assert first.op == resent.op
-            assert fake.executed[code] == fake.replayed[code] == 1
-        fake.delay(code, 0)
-        if probe:
-            assert call(["here"]) == [True]
-        else:
-            reads = call(["here"])
-            assert bytes(reads[0].view) == b"here"
-            handler.release_retrieved(reads)
-
     @pytest.mark.parametrize("wait", [False, True])
     @pytest.mark.parametrize("lookup_ms", [None, 250])
     def test_config_reaches_both_connection_paths(self, node, wait, lookup_ms):

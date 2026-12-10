@@ -124,7 +124,6 @@ def world(extension_env, monkeypatch):
 def put(c, keys=("k0", "k1", "k2")):
     handles = []
     for i, _ in enumerate(keys):
-        wait_until(lambda: c.credits.unused_bytes >= PAGE)
         handle = c.alloc(PAGE)
         handle.buf[:] = bytes([i + 1]) * PAGE
         handles.append(handle)
@@ -226,10 +225,7 @@ def test_the_memory_node_takes_a_hint_only_for_a_current_page(world):
 def test_a_hint_needs_a_page_some_memory_node_holds(world):
     w = world()
     c = w.client()
-    wait_until(lambda: c.credits.unused_bytes >= PAGE)
-    h = c.alloc(PAGE)
-    loc = h.location
-    c.free(h)
+    loc = put(c, ["k0"])[0].location
     assert memory_hint(w, ranges=[loc]).status == Status.OK
     pool = w.env.node.role._regions.pop(loc.pool_id)
     try:
@@ -458,18 +454,17 @@ def test_read_promotes_go_only_where_asked_and_taken(world, supported):
 def test_a_store_waits_for_its_pages_before_its_writes(world):
     w = world(write_hints=True, write_wait_ms=1000)
     w.ext.release.clear()
-    clients = []
-    t = threading.Thread(target=lambda: clients.append(w.client()))
-    t.start()
+    c = w.client()
+    h = c.alloc(PAGE)
+    h.buf[:] = b"\x01" * PAGE
+    stored = c.store_async(["k0"], [h])
     try:
         wait_until(lambda: w.ext.waited)
-        assert not clients
+        assert not stored.done()
     finally:
         w.ext.release.set()
-        t.join(3)
-    assert clients and actions(w)[0][0] == "write_wait"
-    put(clients[0], ["k0"])
-    assert read(clients[0], ["k0"]) == [b"\x01" * PAGE]
+    assert stored.result(3) == [True] and actions(w)[0][0] == "write_wait"
+    assert read(c, ["k0"]) == [b"\x01" * PAGE]
 
 
 def test_a_wait_that_runs_out_still_writes(world):
@@ -482,13 +477,6 @@ def test_a_wait_that_runs_out_still_writes(world):
 
 def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
     w = world(write_hints=True, write_wait_ms=2000, writer_setup_timeout_s=5)
-    parts = w.env.node.role.parts
-    make = parts._make_transport
-
-    def slow(name):
-        time.sleep(4)
-        return make(name)
-
     remote = w.gpu.store.remote
     call = remote.connection.call
     reserves = []
@@ -499,16 +487,15 @@ def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
             reserves.append((request.hint, timeout, len(reply.credits)))
         return reply
 
-    monkeypatch.setattr(parts, "_make_transport", slow)
     monkeypatch.setattr(remote.connection, "call", record)
     w.ext.release.clear()
     c = w.client()
-    wait_until(lambda: c.credits.unused_bytes == 4 * PAGE)
+    keys = ["k0", "k1", "k2", "k3"]
+    put(c, keys)
     assert w.ext.waited and reserves[0] == (HintAction.WRITE_WAIT, 8, 4)
     w.ext.release.set()
     assert remote._wait_retry_at == 0
-    keys = ["k0", "k1", "k2", "k3"]
-    put(c, keys)
+    put(c, ["next"])
     wait_until(
         lambda: any(
             (hint, timeout) == (HintAction.WRITE_WAIT, 5)
@@ -522,9 +509,10 @@ def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
 def test_a_waiting_store_holds_up_no_other_connection(world):
     w = world(write_hints=True, write_wait_ms=3000, timeout_s=5)
     w.ext.release.clear()
-    clients = []
-    t = threading.Thread(target=lambda: clients.append(w.client()))
-    t.start()
+    c = w.client()
+    h = c.alloc(PAGE)
+    h.buf[:] = b"\x01" * PAGE
+    stored = c.store_async(["k0"], [h])
     try:
         wait_until(lambda: w.ext.waited)
         other, _ = w.env.connect(node_id="other-gpu")
@@ -533,16 +521,16 @@ def test_a_waiting_store_holds_up_no_other_connection(world):
         assert (
             other.call(RemoteMessageType.PING, PingRequest(), 1.0).status == Status.OK
         )
-        assert not clients
+        assert not stored.done()
     finally:
         w.ext.release.set()
-        t.join(3)
-    assert clients
+    assert stored.result(3) == [True]
 
 
 def test_reader_joins_during_a_followup_write_wait(world, monkeypatch):
     w = world(write_hints=True, write_wait_ms=3200)
     writer = w.client()
+    put(writer, ["first"])
     remote = w.gpu.store.remote
     call = remote.connection.call
     replies = []
@@ -557,7 +545,7 @@ def test_reader_joins_during_a_followup_write_wait(world, monkeypatch):
     keys = ["k0", "k1", "k2", "k3"]
     w.ext.release.clear()
     try:
-        put(writer, keys)
+        pending = writer.store_async(keys, [writer.alloc(PAGE) for _ in keys])
         wait_until(lambda: len(w.ext.waited) == 2)
         reader = w.client(tp_rank=1, load_only=True)
         assert [(code, timeout, r.status) for code, timeout, r in replies] == [
@@ -565,7 +553,7 @@ def test_reader_joins_during_a_followup_write_wait(world, monkeypatch):
         ]
     finally:
         w.ext.release.set()
-    wait_until(lambda: writer.credits.unused_bytes == 4 * PAGE)
+    assert pending.result(5) == [True] * len(keys)
     code, _, grant = replies[1]
     assert code == RemoteMessageType.RESERVE and grant.status == Status.OK
     assert len(grant.credits) == 4
@@ -579,9 +567,9 @@ def test_first_write_wait_longer_than_ttl_returns_usable_credits(world, monkeypa
     monkeypatch.setattr(w.env.ops, "reserve_ttl_s", 1.5)
     w.ext.release.clear()
     writer = w.client()
-    assert writer.credits.unused_bytes == 4 * PAGE and not w.ext.waited
-    assert [a for a, _, _ in actions(w)] == ["write_hint"]
     put(writer, ["first"])
+    assert not w.ext.waited
+    assert [a for a, _, _ in actions(w)] == ["write_hint"]
     assert read(writer, ["first"]) == [b"\x01" * PAGE]
 
 
@@ -620,12 +608,11 @@ def test_busy_write_wait_still_grants_new_and_existing_writers(
         writer = w.client()
         keys = ["k0", "k1", "k2", "k3"]
         put(writer, keys)
-        wait_until(lambda: writer.credits.unused_bytes == 4 * PAGE)
+        put(writer, ["next"])
         assert grants == [
             (2, HintAction.WRITE_WAIT, 4),
-            (None, HintAction.WRITE_WAIT, 4),
+            (None, HintAction.WRITE_WAIT, 1),
         ]
-        put(writer, ["next"])
         assert read(writer, ["next"]) == [b"\x01" * PAGE]
         assert not held and len(w.ext.waited) == 1
         assert sum(a == "write_hint" for a, _, _ in actions(w)) >= 2
@@ -785,6 +772,7 @@ def test_a_memory_node_whose_wait_timed_out_is_not_asked_again_for_a_while(world
     remote = w.gpu.store.remote
     assert remote._wait_retry_at == 0
     put(writer, ["a", "b", "c", "d"])
+    put(writer, ["next"])
     wait_until(lambda: remote._wait_retry_at > 0)
     assert remote._wait_retry_at > time.monotonic()
     assert remote.reserve_hint() == HintAction.WRITE_HINT

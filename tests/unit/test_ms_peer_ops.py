@@ -24,9 +24,12 @@ from maru_common.storage_types import MAX_BATCH, ItemResult, Key, Status
 from maru_remote.transport import TransferState
 from maru_storage_service.pool_manager import PageRef, PageState
 from tests.unit.ms_node_helpers import PAGE, wait_until
+from tests.unit.remote_fakes import FakeNixlAgent
 from tests.unit.remote_transport_fakes import FakeTransport, mapped
+from tests.unit.test_ms_gpu_remote import pause_call
 from tests.unit.test_ms_memory_role import DOMAIN, A, call
 from tests.unit.test_ms_memory_role import memory as memory
+from tests.unit.test_ms_memory_role import refill_done as refill_done
 
 
 def state(memory, location):
@@ -62,6 +65,49 @@ def test_reserve_tracks_credit_per_origin_across_instance_domains(memory):
     assert a.write_agent.agent_name != b.write_agent.agent_name
     assert memory.reserve(1, dataclasses.replace(DOMAIN, node_id="gpu-b")).credits == []
     memory.node.pools.check()
+
+
+def add_pool(memory, name):
+    parts = memory.parts
+    (pool_id,) = memory.node.pools.pool_ids()
+    info = dataclasses.replace(memory.node.pools.pool_info(pool_id), pool_id=name)
+    mapping, _ = mapped(info.capacity)
+    parts.attach(info, mapping)
+    registration = max(parts.pool_registrations.values()) + 1
+    parts.pool_registrations[name] = registration
+    return parts.publish(info, registration)
+
+
+def test_first_reserve_uses_ranges_registered_before_domain_setup(
+    memory, monkeypatch, refill_done
+):
+    (pool_id,) = memory.node.pools.pool_ids()
+    info = add_pool(memory, "added")
+    ready = {
+        name: set(agent.registered) for name, agent in FakeNixlAgent.registry.items()
+    }
+    with pause_call(monkeypatch, memory.parts, "_make_transport") as (entered, _, _):
+        first = memory.reserve()
+        assert first.credits and entered.wait(5)
+        writer = first.write_agent
+        assert {p.pool_id for p in writer.pools} == {pool_id, info.pool_id}
+        assert ready[writer.agent_name] == {(p.base, p.capacity) for p in writer.pools}
+        assert fence(memory).result == FenceResult.SUCCESS
+        assert FakeNixlAgent.registry[writer.agent_name].closed
+        added = add_pool(memory, "during-refill")
+    assert refill_done.wait(5)
+    ready = {
+        name
+        for name, agent in FakeNixlAgent.registry.items()
+        if (added.base, added.capacity) in agent.registered
+    }
+    other = memory.reserve(domain=dataclasses.replace(DOMAIN, number=2))
+    assert other.credits and other.write_agent.agent_name in ready
+    assert {p.pool_id for p in other.write_agent.pools} == {
+        pool_id,
+        info.pool_id,
+        added.pool_id,
+    }
 
 
 @pytest.mark.parametrize("pages", [0, -1, MAX_BATCH + 1])
@@ -105,7 +151,28 @@ def test_wrong_domain_and_wrong_allocation_do_not_release_credit(memory):
     assert state(memory, credit) == PageState.CREDITED
 
 
-def test_write_done_answers_only_after_catalog_commit(memory):
+@pytest.mark.parametrize("stopping", [False, True])
+def test_write_done_answers_only_after_catalog_commit(memory, monkeypatch, stopping):
+    from maru_storage_service.ports import ReplyError
+
+    store = memory.node.store
+    committed, stopping_now = threading.Event(), threading.Event()
+    if stopping:
+        commit = store.metadata.commit
+        stop = store.metadata.stop
+
+        def lose_reply(items):
+            commit(items)
+            committed.set()
+            assert stopping_now.wait(5)
+            raise ReplyError("COMMIT result unknown")
+
+        def stop_metadata():
+            stopping_now.set()
+            stop()
+
+        monkeypatch.setattr(store.metadata, "commit", lose_reply)
+        monkeypatch.setattr(store.metadata, "stop", stop_metadata)
     (credit,) = memory.reserve().credits
     memory.fake.pause()
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -116,8 +183,15 @@ def test_write_done_answers_only_after_catalog_commit(memory):
             assert not memory.fake.by_loc
         finally:
             memory.fake.resume()
-        assert future.result(5).items[0].result == ItemResult.ADDED
-    assert state(memory, credit) == PageState.READY
+        if stopping:
+            assert committed.wait(5)
+            store.stop()
+            response = future.result(5)
+            assert response.status == Status.BUSY and not response.items
+            assert state(memory, credit) == PageState.PENDING
+        else:
+            assert future.result(5).items[0].result == ItemResult.ADDED
+            assert state(memory, credit) == PageState.READY
 
 
 def test_cancel_locations_and_reserve_sequence_return_only_never_posted(memory):
@@ -475,27 +549,27 @@ def test_writer_setup_exception_fences_and_answers(memory, monkeypatch, caplog):
 def test_writer_construction_failure_closes_private_transport(
     memory, monkeypatch, constructor
 ):
-    make = memory.parts._make_transport
-    closed = []
+    built = []
 
     def record(name):
-        transport = make(name)
-        close = transport.close
-
-        def close_once():
-            close()
-            closed.append(name)
-
-        transport.close = close_once
+        transport = FakeTransport(name)
+        built.append(transport.agent)
         return transport
 
     def fail(_):
         raise ValueError("could not construct writer")
 
-    monkeypatch.setattr(memory.parts, "_make_transport", record)
-    monkeypatch.setattr(f"maru_storage_service.memory_node.{constructor}", fail)
-    assert memory.reserve().status == Status.REJECTED
-    assert len(closed) == 1 and not memory.parts._pending
+    with (
+        pause_call(monkeypatch, memory.parts, "_make_transport") as (entered, _, _),
+        monkeypatch.context() as patch,
+    ):
+        assert memory.reserve().credits and entered.wait(5)
+        patch.setattr(memory.parts, "_make_transport", record)
+        patch.setattr(f"maru_storage_service.memory_node.{constructor}", fail)
+        other = dataclasses.replace(DOMAIN, number=2)
+        assert memory.reserve(domain=other).status == Status.REJECTED
+        assert built and all(agent.closed for agent in built)
+        assert fence(memory, other).result == FenceResult.SUCCESS
 
 
 @pytest.mark.parametrize("stop", [False, True])
@@ -506,14 +580,14 @@ def test_stalled_private_writer_cannot_hold_shutdown_past_its_deadline(
     other = dataclasses.replace(DOMAIN, instance="published")
     assert memory.reserve(domain=other).credits
     entered, resume = threading.Event(), threading.Event()
-    make = parts._make_transport
+    agent = parts._agent
 
-    def stall(name):
+    def stall(domain, entry):
         entered.set()
         assert resume.wait(5)
-        return make(name)
+        return agent(domain, entry)
 
-    monkeypatch.setattr(parts, "_make_transport", stall)
+    monkeypatch.setattr(parts, "_agent", stall)
     req = ReserveRequest(memory.op(), 1, domain=DOMAIN, writer_setup_timeout_s=0.3)
     answers = []
     memory.ops.reserve(A, req, answers.append)
@@ -591,17 +665,16 @@ def test_cancel_during_writer_setup_suppresses_the_grant(memory, monkeypatch):
 def test_domain_ending_during_setup_never_grants_credit(memory, monkeypatch, end):
     parts = memory.parts
     entered, resume = threading.Event(), threading.Event()
-    make = parts._make_transport
+    agent = parts._agent
     built = []
 
-    def slow(name):
-        transport = make(name)
-        built.append(transport)
+    def slow(domain, entry):
+        built.append(entry.transport)
         entered.set()
         assert resume.wait(5)
-        return transport
+        return agent(domain, entry)
 
-    monkeypatch.setattr(parts, "_make_transport", slow)
+    monkeypatch.setattr(parts, "_agent", slow)
     with ThreadPoolExecutor(max_workers=2) as executor:
         first = executor.submit(memory.reserve)
         try:

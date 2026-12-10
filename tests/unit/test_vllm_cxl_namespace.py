@@ -4,7 +4,9 @@ whatever their TP size, and the workers of an engine store under the key
 suffix its scheduler looks chunks up under."""
 
 import functools
+from contextlib import nullcontext
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -150,6 +152,16 @@ def test_engines_that_compute_other_kv_get_other_namespaces(change):
     assert _namespace(_engine(**change)) != _namespace(_engine())
 
 
+def test_platform_fp8_encodings_get_distinct_cxl_namespaces(monkeypatch):
+    from vllm.platforms import current_platform
+
+    config = _engine(cache_dtype="fp8")
+    monkeypatch.setattr(current_platform, "fp8_dtype", lambda: torch.float8_e4m3fn)
+    namespace = _namespace(config)
+    monkeypatch.setattr(current_platform, "fp8_dtype", lambda: torch.float8_e4m3fnuz)
+    assert _namespace(config) != namespace
+
+
 def test_a_hub_revision_is_named_by_the_commit_it_resolved_to():
     """vLLM resolves --revision (main by default) to a commit, but the
     revision's string stays "main": once the hub moves main to other weights,
@@ -254,6 +266,53 @@ def test_cxl_requires_fixed_fp8_kv_scales(dtype):
         _cxl_engine_config({}, config)
     config.cache_config.cache_dtype = "auto"
     assert _cxl_engine_config({}, config)["maru_cache_namespace"]
+
+
+@pytest.mark.parametrize(
+    "backend,setting,model_layer,refused",
+    [
+        ("TRITON_ATTN", "fp8_e5m2", False, True),
+        ("TRITON_ATTN", "fp8_e5m2", True, False),
+        ("TRITON_ATTN", "fp8_e4m3", False, False),
+        ("FLASHINFER", "fp8_e5m2", False, False),
+        ("FLASH_ATTN", "fp8", False, False),
+    ],
+)
+def test_cxl_registers_only_matching_fp8_layers(
+    monkeypatch, backend, setting, model_layer, refused
+):
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.platforms import current_platform
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    monkeypatch.setattr(current_platform, "fp8_dtype", lambda: torch.float8_e4m3fn)
+    monkeypatch.setattr(
+        connector_module, "_create_maru_handler", lambda _: FirstWinsServer().handler()
+    )
+    config = _engine(cache_dtype=setting, total_heads=1, block_size=16)
+    layers = {}
+    for i, kind in enumerate(("FLASHINFER", backend)):
+        get_backend = AttentionBackendEnum[kind].get_class
+        if model_layer and i == 1:
+            layer = SimpleNamespace(get_attn_backend=get_backend)
+        else:
+            layer = Mock(spec=Attention, attn_backend=get_backend())
+        layer.impl = SimpleNamespace(
+            kv_cache_dtype=setting, fp8_dtype=torch.float8_e4m3fn
+        )
+        layers[f"model.layers.{i}"] = layer
+    config.compilation_config = SimpleNamespace(static_forward_context=layers)
+    caches = {name: torch.empty(4, 2, 16, 1, 2, dtype=torch.uint8) for name in layers}
+    worker = MaruKVConnector(config, KVConnectorRole.WORKER)
+    try:
+        with (
+            pytest.raises(ValueError, match="fp8_e4m3 or another attention backend")
+            if refused
+            else nullcontext()
+        ):
+            worker.register_kv_caches(caches)
+    finally:
+        worker.shutdown()
 
 
 def _one_group(spec):

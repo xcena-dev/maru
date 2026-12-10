@@ -627,13 +627,15 @@ class TestEpochReplacement:
         assert response.status == Status.OK and response.adopted == []
         pool = service.catalog.pool(node.cxl().pool_id)
         assert pool.state == PoolState.ACTIVE and not pool.entries
-        # A new run still needs evidence that the old reader ended.
+        # A pinned location in the old registration cannot serve this run.
+        current = node.loc(node.dram(), 1)
+        assert results(node.commit((keys["c"], current))) == ["ADDED"]
         drain(service)
         assert service.pins.get(pin) is not None
         node.worker_exit(worker.ref())
         drain(service)
         assert service.pins.get(pin) is None
-        assert not service.catalog.locations(keys["c"])
+        assert [e.location for e in service.catalog.locations(keys["c"])] == [current]
 
     def test_a_new_run_releases_only_its_own_dram_pins(self, env):
         clock, service, wire = env
@@ -1632,3 +1634,76 @@ def test_pin_manager_keeps_departure_pins_apart():
     assert [p.pin_id for p in pins.held_by("v")] == [cxl]
     assert pins.unpin(cxl) is not None and not pins.holds("v")
     assert len(pins) == 0
+
+
+def test_split_open_preserves_the_last_pool_until_the_manifest_commits(env):
+    from maru_common.storage_types import MAX_BATCH, POOL_GROWTH_CAPABILITY
+
+    _, service, wire = env
+    node = FakeNode(wire, "n1")
+    infos = [node.cxl(region_id=i) for i in range(MAX_BATCH + 1)]
+    caps = [POOL_GROWTH_CAPABILITY]
+    domains = [RmDomain("rm1", ("dev0",))]
+    node.open(pools=[infos[0], infos[-1]])
+    locs = [node.loc(p, 1) for p in (infos[0], infos[-1])]
+    keys = [key("first"), key("last")]
+    assert results(node.commit(*zip(keys, locs, strict=True))) == ["ADDED", "ADDED"]
+    worker = FakeWorker(wire, node)
+    worker.open()
+    pin = worker.lookup(keys[-1]).items[0].pin_id
+    node.restart()
+    client = ServerClient(
+        "tcp://127.0.0.1:1", node.node_id, node.epoch, host_boot_id=node.boot
+    )
+    observed = service.node_handshake(node.node_id)
+    added = []
+
+    def call(code, req):
+        reply = wire.call(code, req)
+        if code == MessageType.NODE_OPEN_PART and req.offset == 0:
+            assert (
+                wire.call(MessageType.NODE_OPEN, req.header).status == Status.REJECTED
+            )
+            for header in (
+                replace(
+                    req.header, node_epoch=observed.node_epoch, expected_node_epoch=""
+                ),
+                replace(req.header, prior_version=req.header.prior_version + 1),
+            ):
+                assert (
+                    wire.call(code, replace(req, header=header)).status
+                    == Status.REJECTED
+                )
+            assert service.pins.get(pin).location == locs[-1]
+            assert service.catalog.locations(keys[-1])[0].location == locs[-1]
+        if code == MessageType.NODE_POOL_ADD:
+            added.append(reply.registration)
+            if len(added) == 1:
+                raise RpcUnknownError("lost ADD response")
+        return reply
+
+    client._rpc.call = call
+    try:
+        opened = client.open(
+            infos,
+            domains,
+            caps,
+            observed=observed,
+            quarantined=[f"held-{i}" for i in range(4096 - len(infos) - 1)],
+        )
+        assert set(opened.adopted) == {infos[0], infos[-1]}
+        assert len(opened.pool_registrations) == len(infos)
+        assert [
+            client.recover_list(p.pool_id)[0].location for p in opened.adopted
+        ] == locs
+        new = node.cxl(region_id=9999)
+        reg = client.add_pool(new)
+        assert added == [reg, reg] and reg > 0
+        with pytest.raises(RuntimeError, match="conflicting"):
+            client.add_pool(replace(new, page_size=2 * PAGE))
+        with pytest.raises(RuntimeError, match="node pool limit"):
+            client.add_pool(node.cxl(region_id=10000))
+        assert client.add_pool(node.cxl(region_id=10000), "held-0") > reg
+        assert service.pins.get(pin).location == locs[-1]
+    finally:
+        client.close()

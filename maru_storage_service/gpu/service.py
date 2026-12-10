@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING
 
 from maru_common.storage_types import (
     HINT_CAPABILITY,
+    POOL_GROWTH_CAPABILITY,
     REMOTE_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     CloseMode,
     PoolDescriptor,
@@ -87,6 +89,10 @@ class GpuNode:
         """Workers attach from now: they map the L1 pools."""
         assert self.local is not None and run.store is not None
         self.local.manager = run.store
+        if self.remote and run.store.remote.staged_store:
+            self.local.capabilities |= {STAGED_STORE_CAPABILITY}
+        if run.dynamic:
+            self.local.capabilities |= {POOL_GROWTH_CAPABILITY}
         from .orphans import OrphanWatch
 
         self.orphans = OrphanWatch(run.store, run.server.host_boot_id)
@@ -97,6 +103,9 @@ class GpuNode:
         for tier in run._tiers.values():
             if isinstance(tier, L1Tier):
                 for pool in tier.pools:
+                    if run.dynamic:
+                        self.publish_pool(pool, run.pool_registrations[pool.pool_id])
+                        continue
                     fd = pool.worker_fd()
                     memfd = (
                         None if fd is None else sum(f is not None for _, f in attach)
@@ -104,6 +113,9 @@ class GpuNode:
                     attach.append((pool.descriptor(memfd=memfd), fd))
         self.local.pools = attach
         self.local.start()
+
+    def publish_pool(self, pool, registration):
+        self.local.register_pool(pool, registration)
 
     def worker_settled(self, run: NodeRun, incarnation: str) -> None:
         """Its GPU drain grace is over: its holds on leased pools can go."""

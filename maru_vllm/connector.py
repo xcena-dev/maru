@@ -89,6 +89,17 @@ from maru_vllm.kv_layout import (
     _scatter_kv,
     _vllm_kv_cache_layout,
 )
+from maru_vllm.storage_format import (
+    attention_backend,
+    canonical_kv_dtype,
+    configured_fp8_encoding,
+    format_digest,
+    group_format,
+    group_suffix,
+    layer_index_in_name,
+    registered_format,
+    validate_cxl_fp8_encoding,
+)
 from maru_vllm.trace import (
     _best_effort,
     _clock_fields,
@@ -409,17 +420,6 @@ def _call_quietly(call: Callable[..., Any], *args: Any) -> None:
         logger.debug("Maru: read hint call failed", exc_info=True)
 
 
-def _layer_index_in_name(layer_name: str) -> int | None:
-    """The layer index a vLLM layer name carries (``...layers.<n>...``).
-
-    The layerwise format keys each layer's object by it (``_chunk_layer_key``):
-    the worker, which names what it stores and loads, and the scheduler,
-    which names what it hints, read it alike.
-    """
-    match = re.search(r"layers\.(\d+)", layer_name)
-    return int(match.group(1)) if match else None
-
-
 def _scheduler_layer_indices(kv_groups: list[KVGroup], vllm_config: Any) -> list[int]:
     """The layer indices a worker keys its per-layer objects by, for a model
     with one KV cache group (layerwise format), as the scheduler can see
@@ -428,7 +428,7 @@ def _scheduler_layer_indices(kv_groups: list[KVGroup], vllm_config: Any) -> list
     Empty when unknown.
     """
     if len(kv_groups) == 1:
-        indices = [_layer_index_in_name(name) for name in kv_groups[0].layer_names]
+        indices = [layer_index_in_name(name) for name in kv_groups[0].layer_names]
         return [
             position if index is None else index
             for position, index in enumerate(indices)
@@ -618,7 +618,7 @@ _REMOVED_STORAGE_KNOBS = (
     "maru_write_order",
     "maru_read_order",
 )
-# Share of worker staging slots that asynchronous stores leave for loads.
+# Share of worker staging reserved for loads when either transfer is async.
 _NODE_ASYNC_LOAD_RESERVE = 0.5
 # Failed handler creations in a row (5 s apart) after which the engine says,
 # at ERROR, that it serves without the cache and what to check
@@ -893,6 +893,31 @@ def _tensor_parallel_defaults(extra: dict[str, Any], tp_size: int) -> dict[str, 
     return {**extra, knob: True}
 
 
+def _effective_chunk_tokens(extra, groups, block_size):
+    requested = int(extra.get("maru_kv_chunk_tokens", DEFAULT_KV_CHUNK_TOKENS))
+    unit = chunk_unit(groups, block_size) if len(groups) > 1 else block_size
+    aligned = requested
+    if requested % unit:
+        aligned = max(unit, requested // unit * unit)
+        logger.warning(
+            "maru_kv_chunk_tokens %d not aligned to %d-token blocks, adjusted to %d",
+            requested,
+            unit,
+            aligned,
+        )
+    if len(groups) <= 1:
+        return aligned
+    effective = chunk_tokens_for_groups(groups, aligned, block_size)
+    if effective != aligned:
+        logger.warning(
+            "maru_kv_chunk_tokens %d set to block_size %d: a Mamba "
+            "group keeps its state only at block ends",
+            aligned,
+            effective,
+        )
+    return effective
+
+
 def _run_settings(config: Any) -> dict[str, Any]:
     """The dtypes vLLM runs the weights and the KV cache in, and the method it
     quantizes the weights with: what makes the same weights compute other KV
@@ -928,35 +953,74 @@ def _digest(identity: dict[str, Any]) -> str:
 def _namespace_digest(
     extra: dict[str, Any],
     config: Any,
-    kv_groups: Sequence[KVGroup],
-    storage: str | None,
+    kv_cache_config: Any,
+    chunk_tokens: int,
+    fp8_encoding: str | None,
 ) -> str:
-    """The namespace engines share KV under: the caller's namespace bound to
-    the engine geometry, the storage it goes to (a backend, or maru_node),
-    the quantization vLLM runs, and above TP=1 or with several KV cache
-    groups those too."""
+    """Bind the node namespace to the model and its stored KV format."""
     model = config.model_config
+    groups = getattr(kv_cache_config, "kv_cache_groups", ())
+    use_mla = bool(getattr(model, "use_mla", False))
+    total_heads = (
+        model.get_total_num_kv_heads()
+        if hasattr(model, "get_total_num_kv_heads")
+        else None
+    )
     tp_size = int(getattr(config.parallel_config, "tensor_parallel_size", 1) or 1)
+    slice_heads = None
+    if use_mla:
+        slice_heads = 1
+    elif total_heads:
+        slice_heads = max(1, total_heads // tp_size)
     model_config = {
         k: v
         for k, v in model.hf_config.to_dict().items()
         if k not in _NODE_LOCAL_CONFIG_FIELDS
     }
+    settings = _run_settings(config)
+    settings["kv_dtype"] = canonical_kv_dtype(settings["kv_dtype"])
+    if fp8_encoding is not None:
+        settings["kv_encoding"] = fp8_encoding
     identity = {
         "namespace": extra["maru_cache_namespace"],
-        "storage_backend": storage,
+        "storage_backend": "maru_node",
         "revision": getattr(model, "revision", None),
         "model_config": model_config,
-        **_run_settings(config),
+        **settings,
         "block_size": config.cache_config.block_size,
-        "chunk_tokens": extra.get("maru_kv_chunk_tokens", DEFAULT_KV_CHUNK_TOKENS),
-        "format": "maru-KV_2LTD-v1",
+        "chunk_tokens": chunk_tokens,
+        "format": "maru-KV_2LTD-v2",
+        "use_mla": use_mla,
+        "total_kv_heads": total_heads,
+        "kv_groups": [
+            group_format(g, multi_group=len(groups) > 1, slice_heads=slice_heads)
+            for g in groups
+        ],
+        "skip_layers": sorted(
+            getattr(config.cache_config, "kv_cache_dtype_skip_layers", ()) or ()
+        ),
     }
-    if tp_size > 1:
-        identity["tensor_parallel_size"] = tp_size
-    if len(kv_groups) > 1:
-        identity["kv_groups"] = [asdict(group) for group in kv_groups]
-    digest = _digest(identity)
+    load_format = getattr(getattr(config, "load_config", None), "load_format", None)
+    if str(getattr(load_format, "value", load_format)) == "dummy":
+        identity["load_format"] = "dummy"
+    draft = _draft_model(config)
+    # vLLM gives these model-free proposers the target config.
+    if draft is not None and draft["method"] not in (
+        "ngram",
+        "ngram_gpu",
+        "custom_class",
+    ):
+        if draft["method"] in ("mtp", "dspark"):
+            path = getattr(config.speculative_config.draft_model_config, "model", None)
+            if path is not None and path in (
+                getattr(model, "model", None),
+                getattr(model, "model_weights", None),
+            ):
+                del draft["weights"]
+                if draft["revision"] == _loaded_weights(model)[1]:
+                    del draft["revision"]
+        identity["draft"] = draft
+    digest = format_digest(identity)
     logger.info(
         "Maru cache namespace %s (from %r); engines share KV only with the same value",
         digest[:16],
@@ -1096,6 +1160,9 @@ def _cxl_namespace(
     if settings["kv_dtype"] == "fp8":
         # vLLM reads "fp8" as "fp8_e4m3" wherever it reads the setting
         settings["kv_dtype"] = "fp8_e4m3"
+    encoding = configured_fp8_encoding(settings["kv_dtype"])
+    if encoding is not None:
+        settings["kv_encoding"] = encoding
     if kv_cache_config is not None:
         settings["kv_format"] = _kv_cache_format(kv_cache_config)
     identity = {
@@ -1216,7 +1283,11 @@ def _cxl_key_suffix(namespace: str | None) -> str:
 
 
 def _node_engine_config(
-    extra: dict[str, Any], config: Any, kv_groups: Sequence[KVGroup] = ()
+    extra: dict[str, Any],
+    config: Any,
+    kv_cache_config: Any = None,
+    *,
+    groups: list[KVGroup] | None = None,
 ) -> dict[str, Any]:
     """Check a maru_node engine and bind its namespace to the engine geometry.
 
@@ -1239,11 +1310,22 @@ def _node_engine_config(
         )
     # No key names a pipeline stage's layers or a context-parallel rank's tokens
     _validate_cxl_parallelism(getattr(config, "parallel_config", None))
-    _require_fixed_kv_scales(config.cache_config, "maru_node")
-    digest = _namespace_digest(extra, config, kv_groups, "maru_node")
+    cache = config.cache_config
+    _require_fixed_kv_scales(cache, "maru_node")
+    if groups is None:
+        groups = (
+            describe_kv_groups(kv_cache_config) if kv_cache_config is not None else []
+        )
+    chunk_tokens = _effective_chunk_tokens(extra, groups, cache.block_size)
+    fp8_encoding = configured_fp8_encoding(cache.cache_dtype)
+    digest = _namespace_digest(
+        extra, config, kv_cache_config, chunk_tokens, fp8_encoding
+    )
     return {
         **extra,
         "maru_cache_namespace": digest,
+        "maru_kv_chunk_tokens": chunk_tokens,
+        "_maru_fp8_encoding": fp8_encoding,
         "_maru_vllm_instance": getattr(config, "instance_id", None),
     }
 
@@ -1693,7 +1775,8 @@ def _create_node_handler(
         lookup_timeout_ms=int(extra_config.get("maru_lookup_timeout_ms", 100)),
         instance_id=extra_config.get("_maru_vllm_instance") or None,
         rdma_load_reserve=_NODE_ASYNC_LOAD_RESERVE
-        if _get_knob(extra_config, "maru_async_load")
+        if not metadata_only
+        and any(_get_knob(extra_config, knob) for knob in _TRANSFER_KNOBS)
         else 0,
         read_hints=metadata_only and bool(extra_config.get("maru_read_hints", False)),
         read_promotes=not metadata_only
@@ -1732,30 +1815,44 @@ def _wait_node_handler(
     attach_timeout_s: float | None = None,
     *,
     extra_config: dict[str, Any] | None = None,
-) -> None:
+) -> bool:
     """Wait at startup for a node handler: its ATTACH up to
     ``attach_timeout_s`` (default the node connect timeout), then its
     MaruServer session briefly. A handler not connected by then keeps
     connecting in the background.
 
     Raises:
-        ValueError: If the node refuses the ATTACH (a config error, such as
-            an object larger than the node's page).
+        ValueError: If the cache configuration is refused.
     """
     from maru_handler.client import AttachRefusedError
 
     try:
-        if handler.wait_attached(attach_timeout_s):
-            handler.wait_connected(_NODE_SESSION_WAIT_S)
+        ready = _node_handler_ready(
+            handler, extra_config or {}, attach_timeout_s, _NODE_SESSION_WAIT_S
+        )
     except AttachRefusedError as e:
-        raise ValueError(f"Maru: the StorageService refused this {role}: {e}") from e
-    _check_node_modes(handler, extra_config or {})
-    if not handler.connected:
+        raise ValueError(f"Maru refused this {role}: {e}") from e
+    if not ready:
         logger.warning(
             "Maru: the %s is not connected to the StorageService and MaruServer "
             "yet; it serves without the cache until it is",
             role,
         )
+    return ready
+
+
+def _node_handler_ready(
+    handler: Any,
+    extra_config: dict[str, Any],
+    attach_timeout_s: float | None = 0,
+    session_timeout_s: float = 0,
+) -> bool:
+    if not handler.wait_attached(attach_timeout_s):
+        return False
+    ready = handler.wait_connected(session_timeout_s)
+    if ready or session_timeout_s:
+        _check_node_modes(handler, extra_config)
+    return ready
 
 
 def _check_node_modes(handler: Any, extra_config: dict[str, Any]) -> None:
@@ -1773,8 +1870,10 @@ def _check_node_modes(handler: Any, extra_config: dict[str, Any]) -> None:
         if _get_knob(extra_config, "maru_use_layerwise") or _get_knob(
             extra_config, "maru_overlap_load_with_compute"
         ):
-            raise ValueError(
-                "Maru: remote nodes do not support layerwise or overlap loads"
+            from maru_handler.client import AttachRefusedError
+
+            raise AttachRefusedError(
+                "remote nodes do not support layerwise or overlap loads"
             )
 
 
@@ -1925,13 +2024,6 @@ def _kernel_refused_by(backend: str, layout: KVLayout | None) -> bool:
     return "TRITON" in backend and not (layout is not None and layout.kv_packed)
 
 
-def _attention_backend(layers: dict[str, Any] | None, name: str) -> str | None:
-    """Name of the attention backend layer ``name`` runs, if vLLM says."""
-    backend = getattr((layers or {}).get(name), "attn_backend", None)
-    get_name = getattr(backend, "get_name", None)
-    return get_name() if callable(get_name) else None
-
-
 def _is_dense(t: torch.Tensor) -> bool:
     """Whether ``t`` covers its memory span with no gaps, in any axis order.
 
@@ -2033,11 +2125,9 @@ class MaruHandshakeMetadata(KVConnectorHandshakeMetadata):
     """What a worker tells the scheduler once its KV caches are registered.
 
     Attributes:
-        cache_namespace: The namespace the worker stores in
-            (``_namespace_digest``). A model can change its hf_config where
-            a worker loads it (vLLM's Transformers backend writes the dtype
-            it runs), and under TP the scheduler's process loads none, so the
-            scheduler looks keys up in this namespace rather than its own.
+        cache_namespace: The worker's storage namespace. For a single group
+            it includes any extra format details from the registered tensors.
+        group_formats: Node object suffixes in KV group order.
         async_load, async_store: The transfer modes the worker runs with;
             None from a worker that does not say. On maru_node each process
             asks the node for its defaults, so the scheduler checks that the
@@ -2047,6 +2137,7 @@ class MaruHandshakeMetadata(KVConnectorHandshakeMetadata):
     cache_namespace: str
     async_load: bool | None = None
     async_store: bool | None = None
+    group_formats: tuple[str, ...] = ()
 
 
 # ============================================================================
@@ -2134,17 +2225,16 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             waiting request's prompt and lookahead before admitting another
             load. On vLLM 0.23+ without lookahead, admission uses vLLM's own
             reservation without an additional Maru block budget.
-            (default: false; was
-            maru_enable_deferred_loading)
+            (enabled by default on remote nodes, with async scheduling on node
+            stores, with TP > 1 or with multiple KV groups)
         maru_async_store: bool - Gather completed prompt chunks into a
             reusable GPU staging slab after the forward, then copy them to CXL
             with asynchronous D2H DMA. Metadata registration finishes on a
             background thread; finished requests retain their GPU blocks until
             get_finished() reports the store complete
-            (default: false; was
-            maru_enable_write_behind)
-            On maru_node, chunks without credit can hold up to 256 MiB of
-            device slabs outside vLLM's memory profile. Each credit job waits
+            (disabled by default).
+            When enabled on maru_node, chunks without credit can hold up to
+            256 MiB of device slabs outside vLLM's memory profile. Each credit job waits
             for at most 1 second; queued jobs can retain slabs for longer.
         maru_credit_wait_ms: float - Engine-thread allocation wait budget
             per step on maru_node, including write-behind preparation.
@@ -2249,9 +2339,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         extra = self._kv_transfer_config.kv_connector_extra_config
         node = _is_node(extra)
         _validate_storage_config(extra)
-        if node:
-            extra = _node_engine_config(extra, vllm_config, self._kv_groups)
-        else:
+        if not node:
             extra = _cxl_engine_config(
                 extra,
                 vllm_config,
@@ -2261,37 +2349,18 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         tp_size, total_kv_heads = _tp_geometry(vllm_config)
         if tp_size > 1:
             extra = _tensor_parallel_defaults(extra, tp_size)
-        # The scheduler computes another namespace than the workers above
-        # TP=1, where it loads no model, and with several KV cache groups,
-        # which vLLM describes to it differently (take_worker_namespace). On
-        # cxl the workers take the scheduler's instead, from each step's
-        # metadata (MaruConnectorMetadata.layout_suffix).
+        # Node TP and multi-group workers report the namespace and group suffixes.
+        # A single-group TP=1 worker reports only a nondefault storage format.
+        # CXL workers take the scheduler's key suffix from each step's metadata.
         self._namespace_handshake = node and (tp_size > 1 or len(self._kv_groups) > 1)
         attention_by_rank = _names_attention_by_rank(
             self._kv_groups, tp_size, total_kv_heads
         )
-        self._kv_chunk_tokens = int(
-            extra.get("maru_kv_chunk_tokens", DEFAULT_KV_CHUNK_TOKENS)
-        )
-
         # The support checks first: a model they refuse gets no warning
         # about its chunk size.
         check_one_group_support(self._kv_groups)
         if len(self._kv_groups) > 1:
             extra = _several_group_defaults(extra, self._kv_groups)
-        if node:
-            # After the TP and group defaults, which the node must not undo
-            extra = _node_transfer_defaults(
-                extra,
-                bool(
-                    getattr(
-                        getattr(vllm_config, "scheduler_config", None),
-                        "async_scheduling",
-                        False,
-                    )
-                ),
-            )
-        if len(self._kv_groups) > 1:
             check_multi_group_support(
                 self._kv_groups,
                 block_size=self._block_size,
@@ -2303,35 +2372,35 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                 sees_members=role == KVConnectorRole.WORKER,
             )
 
-        # Ensure chunk_tokens is a multiple of block_size, and with several
-        # groups of every group's block size.
-        unit = (
-            chunk_unit(self._kv_groups, self._block_size)
-            if len(self._kv_groups) > 1
-            else self._block_size
-        )
-        if self._kv_chunk_tokens % unit != 0:
-            old = self._kv_chunk_tokens
-            self._kv_chunk_tokens = max(unit, self._kv_chunk_tokens // unit * unit)
-            logger.warning(
-                "maru_kv_chunk_tokens %d not aligned to %d-token blocks, adjusted to %d",
-                old,
-                unit,
-                self._kv_chunk_tokens,
+        node_specs = None
+        if node:
+            extra = _node_engine_config(
+                extra, vllm_config, kv_cache_config, groups=self._kv_groups
             )
-
-        if len(self._kv_groups) > 1:
-            chunk_tokens = chunk_tokens_for_groups(
-                self._kv_groups, self._kv_chunk_tokens, self._block_size
+            node_specs = tuple(
+                g.kv_cache_spec for g in getattr(kv_cache_config, "kv_cache_groups", ())
             )
-            if chunk_tokens != self._kv_chunk_tokens:
-                logger.warning(
-                    "maru_kv_chunk_tokens %d set to block_size %d: a Mamba "
-                    "group keeps its state only at block ends",
-                    self._kv_chunk_tokens,
-                    chunk_tokens,
-                )
-                self._kv_chunk_tokens = chunk_tokens
+            if len(node_specs) > 1:
+                self._kv_groups = [
+                    replace(g, node_format_suffix=group_suffix(g, spec))
+                    for g, spec in zip(self._kv_groups, node_specs, strict=True)
+                ]
+            # After the TP and group defaults, which the node must not undo
+            extra = _node_transfer_defaults(
+                extra,
+                bool(
+                    getattr(
+                        getattr(vllm_config, "scheduler_config", None),
+                        "async_scheduling",
+                        False,
+                    )
+                ),
+            )
+            self._kv_chunk_tokens = extra["maru_kv_chunk_tokens"]
+        else:
+            self._kv_chunk_tokens = _effective_chunk_tokens(
+                extra, self._kv_groups, self._block_size
+            )
 
         dspark = _speculative_method(vllm_config) == DSPARK_METHOD
         # The node keeps each namespace apart itself; MaruServer of the cxl
@@ -2376,6 +2445,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                 dp_rank=_dp_index(vllm_config),
                 layer_indices=_scheduler_layer_indices(self._kv_groups, vllm_config),
                 layout_suffix=None if node else layout_suffix,
+                handshake_ranks=tp_size if self._namespace_handshake else 0,
             )
             # The first request's lookup finds the node handler connected
             self._scheduler.connect_node()
@@ -2480,6 +2550,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                 num_kv_heads=num_kv_heads,
                 head_size=head_size,
                 kv_groups=self._kv_groups,
+                node_specs=node_specs,
                 cache_config=vllm_config.cache_config,
                 kv_shard=kv_shard,
                 state_shard=state_shard,
@@ -2543,9 +2614,27 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         # The model's layers by name, loaded by now: they tell the worker
         # which attention backend each KV cache group runs.
         compilation = getattr(self._vllm_config, "compilation_config", None)
+        reported = self._worker.reports_registered_format
         self._worker.register_kv_caches(
             kv_caches, getattr(compilation, "static_forward_context", None)
         )
+        if self._worker.reports_registered_format and not reported:
+            from vllm.distributed.kv_transfer import (
+                get_kv_transfer_group,
+                has_kv_transfer_group,
+            )
+            from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+                MultiConnector,
+            )
+
+            # vLLM passes each child its own transfer config.
+            if has_kv_transfer_group() and isinstance(
+                get_kv_transfer_group(), MultiConnector
+            ):
+                logger.warning(
+                    "Maru's registered KV format differs from the configured format. "
+                    "Lookups miss this worker's chunks if another connector's handshake arrives first."
+                )
 
     def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
         """vLLM binds each step's metadata before its forward pass (0.29+ may
@@ -2684,26 +2773,18 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         return self._worker.take_failed_load_blocks()
 
     def get_handshake_metadata(self) -> KVConnectorHandshakeMetadata | None:
-        """The worker's namespace and transfer modes, for the scheduler, on
-        maru_node above TP=1 or with several KV cache groups; None elsewhere.
-
-        vLLM collects it from every worker after their KV caches are
-        registered and hands it to ``set_xfer_handshake_metadata`` before the
-        scheduler takes a request. vLLM's MultiConnector hands every
-        sub-connector the first metadata any of them returns, and
-        NixlConnector refuses any but its own, so the connector sends none
-        where its scheduler does not need it.
-        """
-        if self._worker is None or not self._namespace_handshake:
+        """Report the worker's node format and transfer modes after registration."""
+        if self._worker is None or not (
+            self._namespace_handshake or self._worker.reports_registered_format
+        ):
             return None
         return self._worker.handshake_metadata()
 
     def set_xfer_handshake_metadata(
         self, metadata: dict[int, KVConnectorHandshakeMetadata]
     ) -> None:
-        """Look keys up in the namespace the workers store in, and check
-        their transfer modes (maru_node above TP=1 or with several groups)."""
-        if self._scheduler is not None and self._namespace_handshake:
+        """Apply the workers' node namespace, group suffixes and transfer checks."""
+        if self._scheduler is not None and self._scheduler._node_mode:
             self._scheduler.take_worker_namespace(metadata)
 
     def shutdown(self):
@@ -2812,6 +2893,7 @@ class MaruSchedulerConnector:
         dp_rank: int = 0,
         layer_indices: Sequence[int] = (),
         layout_suffix: str | None = None,
+        handshake_ranks: int = 0,
     ):
         self._block_size = block_size
         self._dp_rank = dp_rank
@@ -2822,6 +2904,7 @@ class MaruSchedulerConnector:
         # layerwise format with one KV cache group (_chunk_layer_key): its
         # read hints name those objects. Empty when unknown.
         self._layer_indices = tuple(layer_indices)
+        self._handshake_ranks = handshake_ranks
         self._kv_chunk_tokens = kv_chunk_tokens
         self._extra_config = extra_config
         self._kv_groups = list(kv_groups or ())
@@ -3006,23 +3089,17 @@ class MaruSchedulerConnector:
         self._trace_step = 0
 
     def take_worker_namespace(self, metadata: dict[int, Any]) -> None:
-        """Look keys up in the namespace the workers store in, and check
-        that they transfer as the scheduler expects.
+        """Use the workers' namespace and group suffixes and check transfer modes.
 
-        Every process computes the namespace from its own config, and a
-        model can change its hf_config where a worker loads it. At TP=1 the
-        scheduler shares that process; under TP it loads no model and can
-        compute another namespace, where every lookup would miss. With
-        several KV cache groups the namespace names them, and vLLM describes
-        a group to the scheduler by its first layer's spec alone but to the
-        worker with every layer's (DeepSeek-V4.1, Qwen3.8-Flash-Next).
+        TP and multi-group workers report at startup. A single-group TP=1
+        worker reports when its registered tensors add to the configured format.
 
         Args:
             metadata: ``MaruHandshakeMetadata`` by TP rank, from vLLM.
 
         Raises:
-            ValueError: If the ranks store in different namespaces, or a
-                rank's transfer modes differ from the scheduler's.
+            ValueError: If ranks disagree on the namespace or group suffixes,
+                or a rank's transfer modes differ from the scheduler's.
         """
         ours = {"async_load": self._async_loading, "async_store": self._write_behind}
         for rank, m in sorted(metadata.items()):
@@ -3038,40 +3115,42 @@ class MaruSchedulerConnector:
                         "decides alike"
                     )
         namespaces = {
-            m.cache_namespace
+            (m.cache_namespace, m.group_formats)
             for m in metadata.values()
             if isinstance(m, MaruHandshakeMetadata)
         }
         if not self._node_mode:
             return
-        if not namespaces:
-            if metadata:
-                # vLLM's MultiConnector passes on one connector's metadata.
-                logger.warning(
-                    "Maru: the workers sent another connector's handshake "
-                    "metadata instead of their cache namespace, so the "
-                    "scheduler looks keys up in the namespace it computed; a "
-                    "model that changes its config where the workers load it "
-                    "misses every lookup"
-                )
+        if not metadata:
             return
         if len(namespaces) > 1:
             raise ValueError(
-                "Maru: the TP ranks store in different cache namespaces "
-                f"({', '.join(sorted(namespaces))})"
+                "Maru: the TP ranks store in different cache namespaces or group formats"
             )
-        (namespace,) = namespaces
-        if namespace == self._extra_config.get("maru_cache_namespace"):
+        worker_format_known = all(
+            isinstance(m, MaruHandshakeMetadata) for m in metadata.values()
+        ) and all(rank in metadata for rank in range(self._handshake_ranks))
+        if not worker_format_known:
+            if self._handshake_ranks:
+                logger.warning(
+                    "Maru: incomplete worker format in handshake. Using the "
+                    "configured format. Lookups miss if workers store a different format."
+                )
             return
-        logger.info(
-            "Maru cache namespace %s taken from the workers (the scheduler's "
-            "was %s: the model changed its config where the workers loaded it)",
-            namespace[:16],
-            str(self._extra_config.get("maru_cache_namespace"))[:16],
-        )
-        # Under the lock: an arrival hint creating a handler sees either the
-        # old namespace and handler, which go here, or the new namespace
+        ((namespace, formats),) = namespaces
         with self._handler_lock:
+            if formats:
+                self._kv_groups = [
+                    replace(g, node_format_suffix=suffix)
+                    for g, suffix in zip(self._kv_groups, formats, strict=True)
+                ]
+                self._clear_pass_lookups()
+            if namespace == self._extra_config.get("maru_cache_namespace"):
+                return
+            logger.info(
+                "Maru scheduler takes cache namespace %s from the workers",
+                namespace[:16],
+            )
             self._extra_config = {
                 **self._extra_config,
                 "maru_cache_namespace": namespace,
@@ -3171,15 +3250,15 @@ class MaruSchedulerConnector:
         if not self._node_mode:
             return
         with self._handler_lock:
-            if self._shut_down or self._node_handler is not None:
+            if self._shut_down or self._node_refused or self._node_handler is not None:
                 return
             handler = _create_maru_handler(self._extra_config, metadata_only=True)
             self._node_handler = handler
-        _wait_node_handler(
+        ready = _wait_node_handler(
             handler, "scheduler", attach_timeout_s, extra_config=self._extra_config
         )
         with self._handler_lock:
-            if handler is self._node_handler and handler.connected:
+            if handler is self._node_handler and ready:
                 self._handler = handler
 
     def _take_node_handler(self) -> None:
@@ -3188,20 +3267,18 @@ class MaruSchedulerConnector:
         and connects in the background. Caller holds ``_handler_lock``."""
         from maru_handler.client import AttachRefusedError
 
+        if self._node_refused:
+            return
         handler = self._node_handler
         if handler is None:
             handler = _create_maru_handler(self._extra_config, metadata_only=True)
             self._node_handler = handler
         try:
-            handler.wait_attached(0)
+            if _node_handler_ready(handler, self._extra_config):
+                self._handler = handler
         except AttachRefusedError as e:
-            if not self._node_refused:
-                self._node_refused = True
-                logger.error("Maru: the StorageService refused the scheduler: %s", e)
-            return
-        if handler.connected:
-            _check_node_modes(handler, self._extra_config)
-            self._handler = handler
+            self._node_refused = True
+            logger.error("Maru: scheduler cache disabled: %s", e)
 
     def request_arrived(self, request: Request) -> None:
         """vLLM received ``request``: hint its reads off the caller's thread.
@@ -4344,12 +4421,17 @@ class MaruWorkerConnector:
         dp_rank: int = 0,
         store_after_forward: bool = False,
         layout_suffix: str = "",
+        node_specs: tuple | None = None,
     ):
         _validate_async_loading(bool(_get_knob(extra_config, "maru_async_load")))
         self._block_size = block_size
         self._kv_chunk_tokens = kv_chunk_tokens
         self._extra_config = extra_config
         self._kv_groups = list(kv_groups or ())
+        self._node_specs = node_specs
+        self._base_namespace = extra_config.get("maru_cache_namespace")
+        self._registered_format: str | None = None
+        self.reports_registered_format = False
         self._multi_group = len(self._kv_groups) > 1
         # With several groups, register_kv_caches fills this instead of the
         # single-group fields (_num_layers, _kv_layout), which stay unset.
@@ -4648,6 +4730,7 @@ class MaruWorkerConnector:
         # whether the node refused it after startup
         self._node_handler: Any = None
         self._node_refused = False
+        self._refused_handler_close: threading.Thread | None = None
 
         # Opt-in per-request phase timing (diagnostics only).
         self._timing = bool(extra_config.get("maru_log_timing", False))
@@ -4733,26 +4816,33 @@ class MaruWorkerConnector:
         """
         from maru_handler.client import AttachRefusedError
 
+        if self._node_specs is not None and self._registered_format is None:
+            return
         if self._node_refused:
             return
         handler = self._node_handler
         if handler is None:
             handler = self._node_handler = self._create_node_worker_handler()
         if wait:
-            _wait_node_handler(handler, "worker", extra_config=self._extra_config)
+            ready = _wait_node_handler(
+                handler, "worker", extra_config=self._extra_config
+            )
         else:
             try:
-                handler.wait_attached(0)
+                ready = _node_handler_ready(handler, self._extra_config)
             except AttachRefusedError as e:
                 self._node_refused = True
+                self._node_handler = None
+                self._refused_handler_close = threading.Thread(
+                    target=handler.close, name="maru-refused-close", daemon=True
+                )
+                self._refused_handler_close.start()
                 logger.error(
-                    "Maru: the StorageService refused this worker (%s); it "
-                    "serves without the cache",
+                    "Maru refused this worker (%s); it serves without the cache",
                     e,
                 )
                 return
-        if handler.connected:
-            _check_node_modes(handler, self._extra_config)
+        if ready:
             self._handler = handler
         if wait:
             self._prepare_node_reads(handler)
@@ -4796,38 +4886,32 @@ class MaruWorkerConnector:
         )
 
     def _step_objects(self) -> int:
-        """Objects this rank may store in one step, each one credit page; 0
-        when unknown or when it stores nothing. Per completed chunk: one
-        object, or one per layer and its _DONE marker (layerwise), or one per
-        attention group it stores (several groups), which also store one
-        state per request and Mamba group. Write-behind stores a chunked
-        prefill's chunks in the step that completes its prompt, so such a
-        step may hold a whole max_model_len prompt; several long prompts
-        completing in one step can still pass the count (their chunks wait
-        for credit or are skipped)."""
+        """Store objects per step, including a full prompt for write-behind."""
+        if not self._stores_anything():
+            return 0
         tokens = int(self._extra_config.get("_maru_step_tokens", 0))
         seqs = int(self._extra_config.get("_maru_step_seqs", 0))
         chunks = _step_chunk_bound(tokens, seqs, self._kv_chunk_tokens)
-        if not chunks or not self._stores_anything():
-            return 0
-        prompt = int(self._extra_config.get("_maru_max_model_len", 0))
-        behind = max(chunks, prompt // self._kv_chunk_tokens)
+        full_chunks = chunks
+        if self._write_behind and not self._use_layerwise:
+            prompt = int(self._extra_config.get("_maru_max_model_len", 0))
+            full_chunks = max(chunks, prompt // self._kv_chunk_tokens)
         if self._multi_group:
             objects = 0
-            for g in self._kv_groups:
-                if g.kind == GROUP_SKIP or not self._stores(g):
+            for group in self._kv_groups:
+                if group.kind == GROUP_SKIP or not self._stores(group):
                     continue
-                if g.kind == GROUP_MAMBA:
+                if group.kind == GROUP_MAMBA:
                     objects += min(seqs, tokens) if seqs > 0 else tokens
                 else:
-                    full = self._write_behind and g.kind == GROUP_FULL
-                    objects += (behind if full else chunks) * self._group_chunk_pages(
-                        g, len(g.layer_names)
+                    count = full_chunks if group.kind == GROUP_FULL else chunks
+                    objects += count * self._group_chunk_pages(
+                        group, len(group.layer_names)
                     )
             return objects
         if self._use_layerwise:
             return chunks * (self._num_layers + 1)
-        return behind if self._write_behind else chunks
+        return full_chunks
 
     def _group_chunk_pages(self, group: KVGroup, layers: int) -> int:
         """Pages per stored chunk, including an MLA layerwise marker."""
@@ -4845,10 +4929,14 @@ class MaruWorkerConnector:
             layers: The model's layers by name (vLLM's static forward
                 context), used to pick a kernel per KV cache group.
         """
+        if not self._node_mode:
+            validate_cxl_fp8_encoding(
+                kv_caches, layers, getattr(self._cache_config, "cache_dtype", None)
+            )
         self._kv_caches = kv_caches
         if self._multi_group:
             self._register_group_caches(kv_caches, layers)
-            self._connect_eagerly(kv_caches)
+            self._connect_eagerly(kv_caches, layers)
             return
         self._num_layers = len(kv_caches)
         self._kv_layout = self._resolve_kv_layout(kv_caches)
@@ -4869,7 +4957,7 @@ class MaruWorkerConnector:
             len(kv_caches),
             self._page_size_bytes if self._page_size_bytes is not None else "default",
         )
-        self._connect_eagerly(kv_caches)
+        self._connect_eagerly(kv_caches, layers)
 
     def _register_group_caches(
         self, kv_caches: dict[str, Any], layers: dict[str, Any] | None
@@ -4913,7 +5001,7 @@ class MaruWorkerConnector:
         for cache in self._group_caches:
             if cache.group.kind in (GROUP_MAMBA, GROUP_MLA):
                 continue
-            backend = _attention_backend(layers, cache.group.layer_names[0])
+            backend = attention_backend((layers or {}).get(cache.group.layer_names[0]))
             if backend is None or (self._node_mode and self._handler is None):
                 # Decided at first use, from the attention metadata; on a
                 # node path also once the handler says whether
@@ -4935,7 +5023,54 @@ class MaruWorkerConnector:
             self._page_size_bytes,
         )
 
-    def _connect_eagerly(self, kv_caches: dict[str, Any]) -> None:
+    def _set_node_storage_format(self, kv_caches, layers) -> None:
+        """Bind this worker's stored objects to their registered byte layouts."""
+        formats = [
+            registered_format(
+                group,
+                spec,
+                kv_caches,
+                multi_group=self._multi_group,
+                cache_layout=self._cache_layout,
+                fp8_encoding=self._extra_config.get("_maru_fp8_encoding"),
+                num_blocks=self._num_blocks,
+                use_mla=self._use_mla,
+                layout_for=self._layout_for,
+                layers=layers,
+                instance=self._extra_config.get("_maru_vllm_instance"),
+                slice_heads=1 if self._use_mla else self._num_kv_heads,
+            )
+            for group, spec in zip(
+                self._kv_groups or [None], self._node_specs or [None], strict=True
+            )
+        ]
+        registration = format_digest(formats)
+        if (
+            self._registered_format is not None
+            and registration != self._registered_format
+        ):
+            raise ValueError("Maru: registered node KV format changed")
+        self._registered_format = registration
+        if self._multi_group:
+            self._kv_groups = [
+                replace(g, node_format_suffix=group_suffix(g, spec, fmt))
+                for g, spec, fmt in zip(
+                    self._kv_groups, self._node_specs, formats, strict=True
+                )
+            ]
+            self._group_caches = [
+                replace(cache, group=self._kv_groups[cache.group.group_id])
+                for cache in self._group_caches
+            ]
+        else:
+            self.reports_registered_format = formats[0] is not None
+            self._extra_config["maru_cache_namespace"] = (
+                format_digest((self._base_namespace, formats))
+                if self.reports_registered_format
+                else self._base_namespace
+            )
+
+    def _connect_eagerly(self, kv_caches: dict[str, Any], layers: dict | None) -> None:
         """Connect to Maru now that the page size is known."""
         # Connecting the worker eagerly is a performance requirement, not just
         # an initialization preference.  For a large CXL pool connect() maps,
@@ -4950,6 +5085,8 @@ class MaruWorkerConnector:
         # clear its backoff so the first real load/store keeps the pre-existing
         # immediate retry behavior once MaruServer becomes ready.
         if kv_caches and self._node_mode:
+            if self._node_specs is not None:
+                self._set_node_storage_format(kv_caches, layers)
             self._take_node_handler(wait=True)
         elif kv_caches:
             self._ensure_handler()
@@ -8262,6 +8399,9 @@ class MaruWorkerConnector:
                 self._extra_config["maru_cache_namespace"],
                 async_load=self._async_load,
                 async_store=self._write_behind,
+                group_formats=tuple(g.node_format_suffix for g in self._kv_groups)
+                if self._multi_group
+                else (),
             )
         return None
 
@@ -10845,8 +10985,14 @@ class MaruWorkerConnector:
                 self._complete_write_behind_keys([base_key], [False], reported=True)
             else:
                 self._set_credit_drought(False)
-                keys.append(base_key)
-                handles.append(handle)
+                if (
+                    getattr(handle, "remote", None) is not None
+                    and handle.location is None
+                ):
+                    self._publish_on_node([base_key], [handle])
+                else:
+                    keys.append(base_key)
+                    handles.append(handle)
             finally:
                 del slab  # its device memory goes now, unless kept
                 self._release_credit_wait(nbytes)
@@ -11245,6 +11391,8 @@ class MaruWorkerConnector:
                 handler.close()
             except Exception as e:
                 logger.error("Error closing MaruHandler: %s", e)
+        if self._refused_handler_close is not None:
+            self._refused_handler_close.join()
 
     def _wait_node_stores(self, timeout_s: float) -> None:
         """Wait up to ``timeout_s`` in all for MaruServer to answer the stores
@@ -11267,7 +11415,7 @@ class MaruWorkerConnector:
 
     def _get_layer_index(self, layer_name: str) -> int:
         """Extract numeric layer index from layer name."""
-        index = _layer_index_in_name(layer_name)
+        index = layer_index_in_name(layer_name)
         if index is not None:
             return index
         for idx, name in enumerate(self._kv_caches):
