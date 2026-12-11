@@ -4,7 +4,6 @@
 
 import gc
 import signal
-import socket
 import subprocess
 import sys
 import time
@@ -17,6 +16,7 @@ import pytest
 from maru_server.cli import main
 from maru_server.node_server import NodeServer
 from tests.unit.ms_fakes import FakeNode, Wire, key
+from tests.unit.ms_node_helpers import free_port
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -130,16 +130,10 @@ def test_policy_file_is_checked_at_start(tmp_path):
         assert info.value.code == 2
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT], ids=["TERM", "INT"])
 def test_a_signal_stops_the_server_process(sig, tmp_path):
     log = tmp_path / "server.log"
-    port = _free_port()
+    port = free_port()
     with log.open("wb") as out:
         proc = subprocess.Popen(
             [
