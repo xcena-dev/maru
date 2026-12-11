@@ -2227,15 +2227,14 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             reservation without an additional Maru block budget.
             (enabled by default on remote nodes, with async scheduling on node
             stores, with TP > 1 or with multiple KV groups)
-        maru_async_store: bool - Gather completed prompt chunks into a
-            reusable GPU staging slab after the forward, then copy them to CXL
-            with asynchronous D2H DMA. Metadata registration finishes on a
-            background thread; finished requests retain their GPU blocks until
-            get_finished() reports the store complete
-            (disabled by default).
-            When enabled on maru_node, chunks without credit can hold up to
-            256 MiB of device slabs outside vLLM's memory profile. Each credit job waits
-            for at most 1 second; queued jobs can retain slabs for longer.
+        maru_async_store: bool - Allow stores to finish after the forward pass
+            (enabled by default on remote nodes with staged store support).
+            Finished requests retain their GPU blocks until get_finished()
+            reports the store complete.
+            On maru_node, chunks waiting for a staging slot or local credit
+            can hold up to 256 MiB of device slabs outside vLLM's memory
+            profile. Each credit job waits for at most 1 second. Queued jobs
+            can retain slabs for longer.
         maru_credit_wait_ms: float - Engine-thread allocation wait budget
             per step on maru_node, including write-behind preparation.
             A positive value can delay the forward's save hooks (default: 0).
@@ -2419,6 +2418,9 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                     {**extra, "_maru_dp_index": _dp_index(vllm_config)}
                     if node
                     else extra
+                ),
+                enable_prefix_caching=getattr(
+                    vllm_config.cache_config, "enable_prefix_caching", False
                 ),
                 num_gpu_blocks=_async_load_budget(
                     kv_cache_config, vllm_config, lookahead
@@ -2870,6 +2872,18 @@ def _install_arrival_hint(connector: Any) -> None:
     cls.preprocess_add_request = preprocess_add_request
 
 
+@dataclass
+class _LoadingPrefix:
+    chunks: list[str]
+    blocks: list[int]
+
+
+@dataclass
+class _PrefixWait:
+    chunk_index: int
+    key: str
+
+
 class MaruSchedulerConnector:
     """Scheduler-side: checks chunk-by-chunk which prefix is cached in Maru."""
 
@@ -2894,6 +2908,7 @@ class MaruSchedulerConnector:
         layer_indices: Sequence[int] = (),
         layout_suffix: str | None = None,
         handshake_ranks: int = 0,
+        enable_prefix_caching: bool = False,
     ):
         self._block_size = block_size
         self._dp_rank = dp_rank
@@ -2944,8 +2959,7 @@ class MaruSchedulerConnector:
         # Read hints (MaruHandler.hint_read): storage hears which keys a
         # request will load once the scheduler finds them, or as soon as the
         # request arrives with maru_read_hint_on_arrival. One hint per load,
-        # ended once: when vLLM reports the load done (finished_recving), or
-        # when the request finishes if that comes first. All of it runs
+        # ended when the load completes, is skipped or is cancelled. It runs
         # only for storage that sends hints (_read_hints_on). A hint names
         # the objects the workers load (_hint_object_keys). The storage calls
         # run on one hint thread, in order, so a hint's end never passes it
@@ -2953,6 +2967,8 @@ class MaruSchedulerConnector:
         # Both are bounded by _MAX_HINTED_REQUESTS (oldest first out).
         self._hinted: OrderedDict[str, None] = OrderedDict()
         self._arrived: OrderedDict[str, None] = OrderedDict()
+        # Hinted ranges confirmed by a lookup and still awaiting allocation.
+        self._lookup_hints: dict[str, frozenset[str]] = {}
         # Chunk keys an arrival hint computed, for the request's lookup
         self._arrival_keys: dict[str, list[str]] = {}
         self._hint_lock = threading.Lock()
@@ -2971,6 +2987,20 @@ class MaruSchedulerConnector:
         # vLLM holds the request in WAITING_FOR_REMOTE_KVS until we report it ready.
         self._async_loading = bool(_get_knob(extra_config, "maru_async_load"))
         _validate_async_loading(self._async_loading)
+        self._dedupe_loads = (
+            self._node_mode
+            and self._async_loading
+            and enable_prefix_caching
+            and bool(self._kv_groups)
+            and all(
+                g.kind in (GROUP_FULL, GROUP_MLA) and g.sliding_window is None
+                for g in self._kv_groups
+            )
+        )
+        self._loading_chunks: dict[str, _LoadingPrefix] = {}
+        self._loading_chunk_counts: Counter[str] = Counter()
+        # One overlapping chunk per waiter.
+        self._prefix_waits: dict[str, _PrefixWait] = {}
         if bool(extra_config.get("maru_read_hints", False)) and not (
             self._async_loading
         ):
@@ -3005,9 +3035,7 @@ class MaruSchedulerConnector:
                 "cache groups; each request's load completes before it resumes"
             )
             self._layerwise_overlap = False
-        # Async loads registered by update_state_after_alloc, emitted once
-        # by the next build_connector_meta. req_id -> (request,
-        # num_matched_chunks, block ids per KV cache group).
+        # Allocated async loads, emitted by the next scheduling step.
         self._pending_async_loads: dict[
             str, tuple[Request, int, tuple[list[int], ...]]
         ] = {}
@@ -3200,7 +3228,11 @@ class MaruSchedulerConnector:
         self._request_hashes.clear()
         self._store_lookups.clear()
         self._clear_pass_lookups()
+        self._prefix_waits.clear()
         with self._hint_lock:
+            self._loading_chunks.clear()
+            self._loading_chunk_counts.clear()
+            self._lookup_hints.clear()
             pool, self._hint_pool = self._hint_pool, None
         if pool is not None:
             # The hint thread may still use the handler; the arrival hints
@@ -3349,16 +3381,31 @@ class MaruSchedulerConnector:
         if handler is None or not keys:
             return
         with self._hint_lock:
-            if self._shut_down or request_id in self._hinted:
+            if self._shut_down:
                 return
             if arrival:
-                if request_id not in self._arrived:
-                    return  # it ended before the hint was ready
+                if request_id not in self._arrived or request_id in self._hinted:
+                    return
                 self._arrival_keys[request_id] = keys
+            if self._dedupe_loads:
+                chunks = frozenset(keys[first:hit])
+                if request_id not in self._hinted and (
+                    not self._loading_chunk_counts.keys().isdisjoint(chunks)
+                    or any(
+                        not chunks.isdisjoint(pending)
+                        for pending in self._lookup_hints.values()
+                    )
+                ):
+                    return
+                if not arrival:
+                    self._lookup_hints[request_id] = chunks
+            if request_id in self._hinted:
+                return
             self._hinted[request_id] = None
             self._submit_hint(self._send_hint, handler, request_id, keys, first, hit)
             while len(self._hinted) > _MAX_HINTED_REQUESTS:
                 old, _ = self._hinted.popitem(last=False)
+                self._lookup_hints.pop(old, None)
                 self._submit_hint(handler.end_read_hint, old)
 
     def _send_hint(
@@ -3437,8 +3484,16 @@ class MaruSchedulerConnector:
                 objects.append(key if layer is None else _chunk_layer_key(key, layer))
         return objects
 
-    def _end_hint(self, request_id: str) -> None:
+    def _end_load(self, request_id: str) -> None:
+        """Release the scheduler's chunk claims and read hint for this attempt."""
         with self._hint_lock:
+            owner = self._loading_chunks.pop(request_id, None)
+            if owner is not None:
+                for key in owner.chunks:
+                    self._loading_chunk_counts[key] -= 1
+                    if not self._loading_chunk_counts[key]:
+                        del self._loading_chunk_counts[key]
+            self._lookup_hints.pop(request_id, None)
             self._arrived.pop(request_id, None)
             self._arrival_keys.pop(request_id, None)
             if request_id not in self._hinted:
@@ -3516,6 +3571,7 @@ class MaruSchedulerConnector:
         preemptions = self._load_preemptions.pop(req_id, None)
         if preemptions is None:
             return
+        self._end_load(req_id)
         # A layerwise-overlap load that failed is never activated.
         self._async_layerwise_waiting.discard(req_id)
         self._async_layerwise_ready.discard(req_id)
@@ -3653,8 +3709,7 @@ class MaruSchedulerConnector:
 
         Returns:
             ``(tokens, load_async)``. ``(None, False)`` asks vLLM to try the
-            request again on a later step if admitting it would leave too few
-            blocks for the waiting requests to resume.
+            request again on a later step for a shared load or block budget.
         """
         # vLLM asks only about a request that holds no async-load blocks. One
         # still on record had its load fail and its blocks freed.
@@ -3668,6 +3723,8 @@ class MaruSchedulerConnector:
             self._trace_budget_wait(request.request_id)
             return None, False
         matched, load_async = self._match(request, num_computed_tokens)
+        if matched is None:
+            return None, False
         if load_async and not self._admit_async_loads(request):
             self._last_match_result.pop(request.request_id, None)
             self._trace_budget_wait(request.request_id)
@@ -3778,7 +3835,7 @@ class MaruSchedulerConnector:
         self,
         request: Request,
         num_computed_tokens: int,
-    ) -> tuple[int, bool]:
+    ) -> tuple[int | None, bool]:
         self._load_starts.pop(request.request_id, None)
         self._maru_hits.pop(request.request_id, None)
         self._store_lookups.pop(request.request_id, None)
@@ -3802,8 +3859,20 @@ class MaruSchedulerConnector:
             self._store_lookups[request.request_id] = num_computed_tokens
             return 0, False
 
-        _t0 = time.monotonic()
+        if self._timing:
+            _t0 = time.monotonic()
         keys = self._request_chunk_keys(request.request_id, token_ids)
+        req_id = request.request_id
+        first = num_computed_tokens // ct
+        wait = self._prefix_waits.get(req_id)
+        if (
+            wait is not None
+            and first <= wait.chunk_index < len(keys)
+            and keys[wait.chunk_index] == wait.key
+            and wait.key in self._loading_chunk_counts
+        ):
+            return None, False
+
         num_matched_chunks = self._count_request_chunks(
             request.request_id, token_ids, keys
         )
@@ -3836,6 +3905,14 @@ class MaruSchedulerConnector:
         if new_matched <= 0:
             return 0, False
 
+        last = -(-matched_tokens // ct)
+        if self._loading_chunk_counts:
+            for ci in range(first, last):
+                if keys[ci] in self._loading_chunk_counts:
+                    self._prefix_waits[req_id] = _PrefixWait(ci, keys[ci])
+                    self._end_load(req_id)
+                    return None, False
+
         logger.info(
             "Maru KV hit: req=%s, %d chunks (%d tokens), new=%d beyond computed=%d",
             request.request_id,
@@ -3854,8 +3931,6 @@ class MaruSchedulerConnector:
             self._load_starts[request.request_id] = num_computed_tokens
         if self._read_hints_on():
             # The load waits for vLLM to admit it: tell storage what it reads.
-            ct = self._kv_chunk_tokens
-            first, last = num_computed_tokens // ct, -(-matched_tokens // ct)
             # Routed by the first chunk, as the load is.
             self._hint(request.request_id, keys, first=first, hit=last)
 
@@ -3900,9 +3975,12 @@ class MaruSchedulerConnector:
         blocks: KVCacheBlocks,
         num_external_tokens: int,
     ):
+        self._prefix_waits.pop(request.request_id, None)
         # vLLM gave the request its blocks: it holds its place no longer.
         self._admission_waiters.pop(request.request_id, None)
         if num_external_tokens <= 0:
+            if request.request_id not in self._awaiting_async_load_recv:
+                self._end_load(request.request_id)
             self._load_starts.pop(request.request_id, None)
             # The request was given its blocks to run: it waits no longer.
             self._resume_blocks_by_req.pop(request.request_id, None)
@@ -3925,23 +4003,33 @@ class MaruSchedulerConnector:
                 self._trace_attempts.get(request.request_id, 0) + 1
             )
             self._trace_loads.add(request.request_id)
+        req_id = request.request_id
+        start = self._load_starts.pop(req_id, 0)
+        end = start + num_external_tokens
         if self._node_mode or self._multi_group:
-            start = self._load_starts.pop(request.request_id, 0)
-            self._load_ranges[request.request_id] = (start, start + num_external_tokens)
-        if self._async_loading:
-            self._active_async_load_req_ids.add(request.request_id)
-            self._awaiting_async_load_recv.add(request.request_id)
-            if self._num_gpu_blocks is not None:
-                self._resume_blocks_by_req[request.request_id] = self._resume_blocks(
-                    request
-                )
-            self._pending_async_loads[request.request_id] = (
-                request,
-                num_chunks,
-                tuple(list(ids) for ids in blocks.get_block_ids()),
-            )
-        else:
-            self._requests_need_load[request.request_id] = (request, num_chunks)
+            self._load_ranges[req_id] = (start, end)
+        if not self._async_loading:
+            self._requests_need_load[req_id] = (request, num_chunks)
+            return
+
+        block_ids = tuple(list(ids) for ids in blocks.get_block_ids())
+        if self._dedupe_loads and num_chunks:
+            ct = self._kv_chunk_tokens
+            first, last = start // ct, -(-end // ct)
+            keys = self._request_hashes[req_id][1]
+            chunks = keys[first:last]
+            last_block = -(-end // self._block_size)
+            external = block_ids[0][start // self._block_size : last_block]
+            with self._hint_lock:
+                self._lookup_hints.pop(req_id, None)
+                self._loading_chunks[req_id] = _LoadingPrefix(chunks, external)
+                self._loading_chunk_counts.update(chunks)
+
+        self._active_async_load_req_ids.add(req_id)
+        self._awaiting_async_load_recv.add(req_id)
+        if self._num_gpu_blocks is not None:
+            self._resume_blocks_by_req[req_id] = self._resume_blocks(request)
+        self._pending_async_loads[req_id] = (request, num_chunks, block_ids)
 
     def _store_meta(
         self,
@@ -4055,39 +4143,27 @@ class MaruSchedulerConnector:
         )
         self._recv_only_finished_req_ids.clear()
 
-        # Async loads first: these requests wait in
-        # WAITING_FOR_REMOTE_KVS (not scheduled), so their load metadata is
-        # emitted exactly once here, from state stashed at allocation time.
-        # Every async hit takes the layerwise path. The transfers are
-        # serialised on one stream, so a request's own layers arrive faster
-        # than its attention consumes them however many requests are loading.
-        layerwise_load = self._layerwise_overlap
         for req_id, (
             request,
             num_chunks,
             block_ids,
         ) in self._pending_async_loads.items():
-            if layerwise_load:
+            if self._layerwise_overlap:
                 self._async_layerwise_waiting.add(req_id)
-            # A node or several-group load fills only the
-            # externally allocated tokens, as a sync load does: the blocks
-            # before them may be vLLM's own prefix cache, shared with other
-            # requests.
-            load_start, load_end = self._load_ranges.get(req_id, (0, None))
-            meta.requests.append(
-                MaruReqMeta(
-                    req_id=req_id,
-                    token_ids=list(request.prompt_token_ids or []),
-                    block_ids=block_ids[0],
-                    is_store=False,
-                    num_matched_chunks=num_chunks,
-                    load_start_token=load_start,
-                    load_end_token=load_end,
-                    async_load=True,
-                    layerwise_load=layerwise_load,
-                    group_block_ids=self._group_block_ids(block_ids),
-                )
+            start, end = self._load_ranges.get(req_id, (0, None))
+            load = MaruReqMeta(
+                req_id=req_id,
+                token_ids=list(request.prompt_token_ids or []),
+                block_ids=block_ids[0],
+                is_store=False,
+                num_matched_chunks=num_chunks,
+                load_start_token=start,
+                load_end_token=end,
+                async_load=True,
+                layerwise_load=self._layerwise_overlap,
+                group_block_ids=self._group_block_ids(block_ids),
             )
+            meta.requests.append(load)
         self._pending_async_loads.clear()
 
         for new_req in scheduler_output.scheduled_new_reqs:
@@ -4244,6 +4320,8 @@ class MaruSchedulerConnector:
         if scheduler_output.preempted_req_ids:
             stale_ids = stale_ids | (scheduler_output.preempted_req_ids - live_ids)
         for rid in stale_ids:
+            self._end_load(rid)
+            self._prefix_waits.pop(rid, None)
             self._store_lookups.pop(rid, None)
             self._load_starts.pop(rid, None)
             self._load_ranges.pop(rid, None)
@@ -4297,14 +4375,15 @@ class MaruSchedulerConnector:
     def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
         finished_recving = connector_output.finished_recving or ()
         self._awaiting_async_load_recv.difference_update(finished_recving)
-        for request_id in finished_recving:
-            # The load is over: the memory side need not keep the hinted
-            # bytes for it while the request decodes (request_finished would
-            # end the hint only much later).
-            self._end_hint(request_id)
-        if getattr(connector_output, "invalid_block_ids", None) or getattr(
-            connector_output, "failed_recving", None
-        ):
+        invalid = getattr(connector_output, "invalid_block_ids", None)
+        if invalid and not self._multi_group:
+            for rid, owner in list(self._loading_chunks.items()):
+                if not invalid.isdisjoint(owner.blocks):
+                    self._end_load(rid)
+        failed = getattr(connector_output, "failed_recving", None) or ()
+        for request_id in (*finished_recving, *failed):
+            self._end_load(request_id)
+        if invalid or failed:
             # A load failed, so some key in _known_keys may name an object
             # that is gone, and the report does not say which. Forget them
             # all: the next lookups ask MaruServer again, so neither the
@@ -4358,7 +4437,8 @@ class MaruSchedulerConnector:
         block_ids: list[int],
     ) -> tuple[bool, dict[str, Any] | None]:
         """Transfer block ownership to the worker for write-behind stores."""
-        self._end_hint(request.request_id)
+        self._prefix_waits.pop(request.request_id, None)
+        self._end_load(request.request_id)
         self._forget_load_history(request)
         self._request_hashes.pop(request.request_id, None)
         self._store_lookups.pop(request.request_id, None)

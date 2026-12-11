@@ -10,12 +10,13 @@ pytest.importorskip("torch")
 pytest.importorskip("vllm")
 
 from maru_vllm import connector
-from maru_vllm.kv_groups import GROUP_FULL, GROUP_MAMBA, KVGroup
+from maru_vllm.kv_groups import GROUP_FULL, GROUP_MAMBA, GROUP_SLIDING_WINDOW, KVGroup
 from tests.unit.vllm_connector_helpers import (
     fake_cached_reqs,
     fake_new_request_data,
     fake_scheduler_output,
     make_scheduler,
+    make_vllm_scheduler,
 )
 
 CONFIGS = [
@@ -25,8 +26,9 @@ CONFIGS = [
         id="node",
     ),
 ]
+FULL_GROUP = KVGroup(0, GROUP_FULL, "Full", ("a",), 4, 4)
 GROUPS = [
-    KVGroup(0, GROUP_FULL, "Full", ("a",), 4, 4),
+    FULL_GROUP,
     KVGroup(1, GROUP_MAMBA, "Mamba", ("b",), 4, 4),
 ]
 
@@ -202,6 +204,160 @@ def test_eight_requests_share_hashes_and_probe_without_inventing_store_hits(
     assert hashes.call_count == (1 if same_pass else 2)
     assert sched._handler.batch_exists.call_count == (1 if same_pass else 2)
     assert not sched._pass_hashes and not sched._probe_results
+
+
+@pytest.mark.parametrize(
+    "config,shared",
+    [({}, 12), (CONFIGS[-1].values[0], 12), (CONFIGS[-1].values[0], 16)],
+    ids=["cxl-partial-chunk", "node-partial-chunk", "node"],
+)
+def test_shared_async_load_resumes_from_vllm_prefix(
+    tmp_path, config, shared, monkeypatch
+):
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.outputs import KVConnectorOutput
+    from vllm.v1.request import Request, RequestStatus
+
+    from tests.unit.test_vllm_read_hints import Handler, _drain
+
+    config = {**config, "maru_async_load": True, "maru_async_store": False}
+    monkeypatch.setattr(
+        connector.MaruSchedulerConnector, "connect_node", lambda self: None
+    )
+    engine = make_vllm_scheduler(tmp_path, 4, 8, config, enable_prefix_caching=True)
+    sched = engine.connector._scheduler
+    handler = sched._handler = Handler(hits=3)
+    init_none_hash(sha256)
+    hasher = get_request_block_hasher(4, sha256)
+    requests = [
+        Request(rid, tokens, SamplingParams(max_tokens=1), None, block_hasher=hasher)
+        for rid, tokens in [
+            ("first", list(range(17))),
+            ("next", list(range(shared)) + list(range(100, 125 - shared))),
+        ]
+    ]
+    first, follower = requests
+    engine.add_request(first)
+    first_step = engine.schedule().kv_connector_metadata
+    assert [r.req_id for r in first_step.requests if r.async_load] == ["first"]
+    sched.request_arrived(follower)
+    _drain(sched)
+    engine.add_request(follower)
+    step = engine.schedule().kv_connector_metadata
+    loads = [r for r in step.requests if r.async_load]
+    if "maru_node" not in config:
+        (load,) = loads
+        assert (load.req_id, load.load_start_token, load.num_matched_chunks) == (
+            "next",
+            0,
+            3,
+        )
+        assert follower.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        sched.shutdown()
+        return
+    assert not loads and follower.status == RequestStatus.WAITING
+    assert [rid for rid, _, _ in handler.hints] == ["first"]
+
+    engine._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={"first"}))
+    next_step = engine.schedule().kv_connector_metadata
+    loads = [r for r in next_step.requests if r.async_load]
+    _drain(sched)
+    (load,) = loads
+    assert (load.req_id, load.load_start_token, load.load_end_token) == (
+        "next",
+        shared,
+        24,
+    )
+    (suffix,) = [keys for rid, keys, _ in handler.hints if rid == "next"]
+    assert (
+        suffix == connector._chunk_keys(follower.prompt_token_ids, 8)[shared // 8 : 3]
+    )
+    sched.shutdown()
+
+
+@pytest.mark.parametrize(
+    "end,cached",
+    [
+        ("slow_success", 8),
+        ("failed_recv", 0),
+        ("invalid_block", 0),
+        ("abort", 0),
+        ("preempt", 0),
+    ],
+)
+def test_shared_async_load_waits_until_owner_finishes(end, cached, monkeypatch):
+    now = 0.0
+    monkeypatch.setattr(connector, "time", SimpleNamespace(monotonic=lambda: now))
+    sched = scheduler(
+        {**CONFIGS[-1].values[0], "maru_async_load": True},
+        enable_prefix_caching=True,
+        kv_groups=[FULL_GROUP],
+    )
+    sched._handler.read_hints_enabled.return_value = False
+    first, follower = request(17, "first"), request(17, "next")
+    blocks = SimpleNamespace(get_block_ids=lambda: ([1, 2, 3, 4],))
+    assert sched.get_num_new_matched_tokens(first, 0) == (16, True)
+    sched.update_state_after_alloc(first, blocks, 16)
+    sched.build_connector_meta(fake_scheduler_output())
+    assert sched.get_num_new_matched_tokens(follower, 0) == (None, False)
+    now = 1.0
+    assert sched.get_num_new_matched_tokens(follower, 0) == (None, False)
+    if end == "slow_success":
+        unrelated = request(17, "other")
+        unrelated.prompt_token_ids[0] = 100
+        assert sched.get_num_new_matched_tokens(unrelated, 0) == (16, True)
+        sched.update_connector_output(SimpleNamespace(finished_recving={"first"}))
+    elif end == "abort":
+        sched.request_finished(first, [])
+    elif end == "preempt":
+        output = fake_scheduler_output()
+        output.preempted_req_ids = {"first"}
+        sched.build_connector_meta(output)
+    elif end == "failed_recv":
+        sched.update_connector_output(
+            SimpleNamespace(finished_recving=None, failed_recving={"first"})
+        )
+    else:
+        sched.update_connector_output(
+            SimpleNamespace(finished_recving=None, invalid_block_ids={2})
+        )
+    remaining = 16 - cached
+    assert sched.get_num_new_matched_tokens(follower, cached) == (remaining, True)
+    follower_blocks = SimpleNamespace(get_block_ids=lambda: ([5, 6, 7, 8],))
+    sched.update_state_after_alloc(follower, follower_blocks, remaining)
+    (load,) = sched.build_connector_meta(fake_scheduler_output()).requests
+    assert load.async_load
+    assert (load.req_id, load.load_start_token, load.load_end_token) == (
+        "next",
+        cached,
+        16,
+    )
+
+
+@pytest.mark.parametrize("mode", ["sync", "no_prefix_cache", "sliding_window"])
+def test_shared_load_proceeds_without_deferral(mode):
+    is_async = mode != "sync"
+    groups = [FULL_GROUP]
+    block_ids = ([1, 2, 3, 4],)
+    if mode == "sliding_window":
+        groups.append(
+            KVGroup(1, GROUP_SLIDING_WINDOW, "Window", ("b",), 4, 4, sliding_window=8)
+        )
+        block_ids += ([5, 6, 7, 8],)
+    sched = scheduler(
+        {**CONFIGS[-1].values[0], "maru_async_load": is_async},
+        enable_prefix_caching=mode != "no_prefix_cache",
+        kv_groups=groups,
+    )
+    sched._handler.read_hints_enabled.return_value = False
+    a, b = request(17, "a"), request(17, "b")
+    assert sched.get_num_new_matched_tokens(a, 0) == (16, is_async)
+    sched.update_state_after_alloc(
+        a, SimpleNamespace(get_block_ids=lambda: block_ids), 16
+    )
+    assert sched.get_num_new_matched_tokens(b, 0) == (16, is_async)
 
 
 def test_failure_report_discards_residency_hints_in_the_same_pass():

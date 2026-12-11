@@ -153,9 +153,8 @@ class NodeConfig:
         }
 
     def transfer_defaults(self) -> TransferDefaults:
-        return TransferDefaults(
-            async_load=self.top.store == "remote", async_store=False
-        )
+        remote = self.top.store == "remote"
+        return TransferDefaults(async_load=remote, async_store=remote)
 
 
 def _parse_tier(

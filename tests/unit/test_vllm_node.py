@@ -896,12 +896,12 @@ def advise(monkeypatch, defaults: TransferDefaults | Exception):
 
 
 def test_the_node_advises_unset_modes_once_per_process(monkeypatch):
-    calls = advise(monkeypatch, TransferDefaults(async_load=True, async_store=False))
+    calls = advise(monkeypatch, TransferDefaults(async_load=True, async_store=True))
     out = _node_transfer_defaults(node_extra())
-    assert out["maru_async_load"] is True and out["maru_async_store"] is False
+    assert out["maru_async_load"] is True and out["maru_async_store"] is True
     # Asked once: another connector of the process takes the same answer
-    again = _node_transfer_defaults(node_extra(maru_async_load=False))
-    assert again["maru_async_load"] is False and again["maru_async_store"] is False
+    again = _node_transfer_defaults(node_extra(maru_async_store=False))
+    assert again["maru_async_load"] is True and again["maru_async_store"] is False
     assert calls == [SOCKET]
 
 

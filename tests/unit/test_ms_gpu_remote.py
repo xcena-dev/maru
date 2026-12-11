@@ -32,6 +32,7 @@ from maru_common.node_protocol import (
     Notify,
     Peers,
     ReadJoinRequest,
+    TransferDefaults,
     WriteDoneItem,
     WriteDoneRequest,
 )
@@ -599,6 +600,9 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
 ):
     writer = pair.client()
     assert (STAGED_STORE_CAPABILITY in writer.attach_info.capabilities) == staged
+    assert writer.attach_info.transfer_defaults == TransferDefaults(
+        async_load=True, async_store=staged
+    )
     handle = writer.alloc(PAGE)
     assert (handle.location is None) == staged
     handle.buf[:] = b"a" * PAGE
