@@ -3,6 +3,7 @@
 
 import dataclasses
 import socket
+import threading
 import time
 from contextlib import ExitStack, closing
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from maru_common.serializer import op_digest
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     Key,
     OpRef,
@@ -54,8 +56,6 @@ DOMAIN = WriteDomain("gpu-a", "run-a", "instance", 1)
 
 
 def call(fn, origin, req):
-    import threading
-
     result, event = [], threading.Event()
 
     def done(answer):
@@ -165,6 +165,21 @@ class MemoryEnv:
 
 
 @pytest.fixture
+def refill_done(memory, monkeypatch):
+    done = threading.Event()
+    refill = memory.parts._refill_spare
+
+    def run():
+        try:
+            refill()
+        finally:
+            done.set()
+
+    monkeypatch.setattr(memory.parts, "_refill_spare", run)
+    return done
+
+
+@pytest.fixture
 def memory():
     reset_fake_agents()
     env = MemoryEnv()
@@ -177,7 +192,10 @@ def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
     node, parts = memory.node, memory.parts
     assert node.local is None
     conn, hello = memory.connect()
-    assert hello.status == Status.OK and hello.capabilities == [MEMORY_CAPABILITY]
+    assert hello.status == Status.OK and set(hello.capabilities) == {
+        MEMORY_CAPABILITY,
+        STAGED_STORE_CAPABILITY,
+    }
     assert hello.boot == node.server.host_boot_id
     assert hello.hint_actions == []
     assert hello.agent_name == parts.name
@@ -363,7 +381,8 @@ def test_private_writer_tracks_agent_changes_until_its_setup_deadline(
             assert (
                 reply.domain_fenced and not reply.credits and reply.write_agent is None
             )
-            assert not parts._writers and not parts._pending
+            other = memory.reserve(domain=dataclasses.replace(DOMAIN, number=2))
+            assert other.credits
         else:
             assert reply.status == Status.OK and len(reply.credits) == 1
             assert loaded == ["keep", "one", "two", "three"]

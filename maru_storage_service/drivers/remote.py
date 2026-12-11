@@ -3,6 +3,7 @@
 
 import os
 
+from maru_common.node_protocol import WorkerStaging
 from maru_common.remote_protocol import DEFAULT_WRITER_SETUP_TIMEOUT_S
 
 from ..config_fields import (
@@ -15,6 +16,8 @@ from ..config_fields import (
     parse_size,
 )
 from ..tiers import Level, Tier
+
+MAX_DEFAULT_STAGING_BYTES = 8 << 30
 
 
 def parse(raw: dict, ctx: TierContext) -> dict:
@@ -40,19 +43,19 @@ def parse(raw: dict, ctx: TierContext) -> dict:
             f"{ctx.what}.write_wait_ms: expected an integer from 0 to 10000"
         )
     page = ctx.page_size
-    # Default: max(1 GiB, 64 pages), rounded up to whole pages
-    default_staging = max(-(-(1 << 30) // page), 64) * page
-    staging = parse_size(
-        raw.get("staging_size", default_staging), f"{ctx.what}.staging_size"
-    )
-    total = parse_size(raw.get("staging_max_bytes", staging), "staging_max_bytes")
-    kept = parse_size(raw.get("quarantine_max", staging // 2), "quarantine_max")
-    if staging < 2 * ctx.page_size or staging % ctx.page_size:
+    limits = {}
+    for name in ("staging_size", "staging_max_bytes", "quarantine_max"):
+        if name in raw:
+            limits[name] = parse_size(raw[name], f"{ctx.what}.{name}")
+    size = limits.get("staging_size")
+    total = limits.get("staging_max_bytes")
+    kept = limits.get("quarantine_max", page)
+    if size is not None and (size < 2 * page or size % page):
         raise NodeConfigError("staging_size: need two or more whole pages")
-    if total < staging or not ctx.page_size <= kept <= staging:
-        raise NodeConfigError(
-            "need staging_max_bytes >= staging_size >= quarantine_max >= page_size"
-        )
+    if kept < page or (size is not None and kept > size):
+        raise NodeConfigError("need staging_size >= quarantine_max >= page_size")
+    if total is not None and total < max(size or 2 * page, kept):
+        raise NodeConfigError("staging_max_bytes is too small for one worker")
     return {
         "options": {
             "url": f"{host}:{port}",
@@ -62,11 +65,27 @@ def parse(raw: dict, ctx: TierContext) -> dict:
             "writer_setup_timeout_s": setup_timeout,
             "write_hints": write_hints,
             "write_wait_ms": wait_ms,
-            "staging_size": staging,
-            "staging_max_bytes": total,
-            "quarantine_max": kept,
+            **limits,
         }
     }
+
+
+def worker_staging(
+    options: dict, page: int, slots: int, *, dynamic: bool = False
+) -> WorkerStaging:
+    fallback = max(64, -(-(1 << 30) // page))
+    limit = max(fallback, MAX_DEFAULT_STAGING_BYTES // page)
+    kept = options.get("quarantine_max", page)
+    slots = min(limit, max(2, slots or fallback, -(-kept // page)))
+    size = options.get("staging_size", slots * page)
+    if dynamic:
+        size = size // page * page
+    return WorkerStaging(
+        size,
+        options["rdma_device"],
+        options["timeout_s"],
+        min(size, max(page, options.get("quarantine_max", size // 2))),
+    )
 
 
 class RemoteTier(Tier):

@@ -31,12 +31,14 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | GPU service | Store `dram`, `local_cxl` or `remote` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
 | Memory service | Store `dram` or `local_cxl` | `remote_server`, `region_extension` |
 | `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
-| `local_cxl` | `size` to serve | `region_size` (`max(1GiB, ceil(size / 1024))`, rounded up to a multiple of `page_size`), `rm` (`127.0.0.1:9850`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
+| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (`127.0.0.1:9850`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
 | `remote` | One `url`, `key_file` | `rdma_device` (empty), `timeout_s` (`30`), `staging_size`, `staging_max_bytes`, `quarantine_max`, `write_hints` (`false`), `write_wait_ms` (`50`) |
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
 
-`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only. Remote `staging_size` defaults to `max(1GiB, 64 * page_size)`, rounded up to a multiple of `page_size`, per worker; `staging_max_bytes` defaults to that same amount for the whole GPU node. For several workers, set `staging_max_bytes` to that per-worker size times the number of workers.
+GPU-local and memory-node DRAM and CXL allocate pools on store demand. Workers with the same object-size class can share a pool. The tier byte limit covers all its classes. A node owns at most 4,096 pools. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
+
+`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only. ATTACH derives remote staging from the step estimate, load share and negotiated stride. Write-behind includes the longest prompt for packed full-attention groups. The default is capped at 8 GiB per worker rounded down to whole slots, or the no-estimate fallback if larger. That fallback is the larger of 64 slots and 1 GiB rounded up to whole slots. Dynamic pools round an explicit `staging_size` down to whole strides and require at least two. The optional `staging_max_bytes` limits the sum of admitted worker allocations.
 
 See {doc}`../design_doc/node_storage_service` for every store and budget validation rule, derived defaults and complete JSON examples. See {doc}`../design_doc/read_hints` for extension hooks and memory generations.
 
@@ -63,12 +65,12 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 |---|---|---|
 | `maru_node` | Required for node stores | GPU service socket path |
 | `maru_engine_id` | Required | Engine identity; ranks share it |
-| `maru_cache_namespace` | Required | Immutable weights revision; connector binds it to KV geometry |
+| `maru_cache_namespace` | Required | Immutable target weights revision. The connector also identifies the stored KV format and geometry, weight and KV dtypes, quantization, dummy weights and any draft model. |
 | `maru_kv_chunk_tokens` | `256` | Tokens per stored chunk, aligned to vLLM blocks |
-| `maru_async_load` | Node advice (`false`) | Async load; required for async scheduling, TP > 1 or multiple KV groups |
-| `maru_async_store` | Node advice (`false`) | Asynchronous store completion |
+| `maru_async_load` | `true` for `remote`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
+| `maru_async_store` | `false` | Asynchronous store completion |
 | `maru_lookup_timeout_ms` | `100` | Foreground Catalog lookup timeout |
-| `maru_credit_wait_ms` | `0` | Engine-thread store credit wait budget per step |
+| `maru_credit_wait_ms` | `0` | Engine-thread credit wait per step for directly mapped stores |
 | `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across async loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
@@ -84,7 +86,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | Remote credentials and write hints | `maru_remote_cxl_agent_key_file`, `maru_write_hints`, `maru_write_wait_ms` |
 | Remote staging and RDMA | `maru_rdma_device`, `maru_rdma_staging_size`, `maru_rdma_timeout_s` |
 
-Configure remote staging size, RDMA device and timeout on the GPU StorageService. ATTACH supplies the effective values to the worker.
+ATTACH supplies the RDMA device, timeout and registered staging size. Remote workers stage the GPU copy before requesting destination pages in the background.
 
 ## MaruConfig
 
@@ -117,7 +119,7 @@ config = MaruConfig(
 | `eager_map` | `True` | Premap shared `cxl` regions |
 | `rm_address` | `127.0.0.1:9850` | Resource Manager address |
 | `store_timeout_s` | `10` | Python store publication wait on node stores |
-| `credit_wait_s` | `0` | Node store credit wait budget |
+| `credit_wait_s` | `0` | Directly mapped store credit wait budget |
 | `node_connect_timeout_s` | `30` | Initial node connection wait |
 | `read_hints`, `read_promotes`, `read_batch_hints` | `False` | Advisory hints; see {doc}`plugins` and {doc}`../design_doc/read_hints` |
 
@@ -135,6 +137,6 @@ Running `maru-server` without `--backend` selects `cxl`. MaruServer accepts thes
 | `--rm-address` | `127.0.0.1:9850` | Resource Manager address |
 | `--dax-path` | Any pool | Repeat for multiple DAX pools |
 
-The native vLLM `cxl` configuration uses `maru_server_url` (`tcp://localhost:5555`), `maru_pool_size` (`1G`), `maru_chunk_size` (`4M` unless sized from the model), `maru_instance_id` (generated) and `maru_eager_map` (`true`). These are separate from service JSON.
+The native vLLM `cxl` configuration uses `maru_server_url` (`tcp://localhost:5555`), `maru_pool_size` (`1G`), `maru_chunk_size` (`4M` unless sized from the model), `maru_instance_id` (generated) and `maru_eager_map` (`true`). These are separate from service JSON. `maru_cache_namespace` names the weights in every `cxl` object key; it defaults to the model vLLM loads (`--model`, not `--served-model-name`) and is required when vLLM loads the weights, a `--hf-config-path` directory or a draft model from a local path outside the Hugging Face cache, or applies a callable `hf_overrides` (see {ref}`vllm-chunk-keys`).
 
 For LMCache YAML settings, see {doc}`../integration/lmcache`.

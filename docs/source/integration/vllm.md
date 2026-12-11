@@ -122,6 +122,8 @@ The CXL mmap region is pinned via `cudaHostRegister` by MaruHandler's DaxMapper,
 
 If CUDA registration fails for a region, the packed connector checks each slab's actual pin status before passing a host pointer to the placement kernel. Sync loads copy an unpinned slab to the GPU and run the placement kernel on that copy, as async loads already do for every slab. Stores gather into one reusable GPU slab and copy it to CXL before publishing the keys. Pinned slabs keep the direct kernel path, including in batches that also contain unpinned slabs. This preserves caching when pinning fails, at reduced transfer performance.
 
+(vllm-chunk-keys)=
+
 ### Chunk-Based Storage
 
 Tokens are divided into fixed-size chunks (default 256 tokens) for storage:
@@ -131,7 +133,15 @@ Prompt: [tok0..tok255 | tok256..tok511 | tok512..tok767 | tok768..tok900]
          chunk 0        chunk 1          chunk 2          (incomplete, not stored)
 ```
 
-The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_c<chunk_tokens>` with DSpark off and `kv_<hash>_dspark_<digest>_c<chunk_tokens>` with DSpark on. Layerwise storage appends `_L<layer>` to that key.
+The connector hashes the prompt from its first token to each chunk end. For a single KV cache group at TP=1, the `cxl` object key is `kv_<hash>_m<namespace>_c<chunk_tokens>` with DSpark off and `kv_<hash>_m<namespace>_dspark_<digest>_c<chunk_tokens>` with DSpark on. Layerwise storage appends `_L<layer>` to that key.
+
+MaruServer keeps one key space for every engine on the `cxl` backend, so `_m<namespace>` names what makes an engine compute its KV: the weights, the changes the engine makes to the model config (`--hf-overrides`, `--hf-config-path`), the dtype, the KV cache dtype setting and the KV cache format, the layers kept out of a quantized KV cache (`kv_cache_dtype_skip_layers`), the quantization vLLM runs, dummy weights (`--load-format dummy`) and the draft model of a speculative method (its weights, commit, method and quantization). The KV cache format is the spec vLLM gives each KV cache group, its kind, dtypes and quantization, which names what the setting does not, such as a packed format the model picks as it loads. `fp8` and `fp8_e4m3` share KV on platforms with the same FP8 encoding. A `cxl` worker refuses to register a uint8 FP8 layer if its attention backend uses a different encoding from the configured one. Engines with different attention backends otherwise share FP8 KV, and KV that one backend stored can change another's output slightly; use one backend, or different `maru_cache_namespace` values, where outputs must match. The weights are named by `maru_cache_namespace` when it is set, else by the model vLLM loads, and by the commit vLLM resolves the hub revision to: an engine started after the hub moves `main` to other weights computes another namespace. Engines that differ in any of these miss each other's KV instead of loading it. The TP size, the block size and the chunk length are left out: engines of different TP sizes still share the slices that hold the same heads, and keys name the chunk length. As on node, `cxl` refuses an FP8 KV cache whose scales vLLM calculates at runtime (`calculate_kv_scales`, vLLM 0.27 and older), since every engine would calculate its own.
+
+FP8 keys on `cxl` include the effective encoding. After an upgrade, lookups for FP8 objects stored under the older keys miss and vLLM recomputes them.
+
+Under `HF_HUB_OFFLINE=1` vLLM loads a hub model from its snapshot in the Hugging Face cache (`models--<org>--<name>/snapshots/<commit>`). A snapshot holds the files of one commit, so it is named by the hub name and that commit, and shares KV with engines that load the commit online when vLLM resolves their revision to a commit, as vLLM 0.28 and later do. For files loaded from any other local path (the weights, a `--hf-config-path` directory or a draft model) and for a callable `hf_overrides`, which is named only by the function's name, the connector refuses to start without `maru_cache_namespace`: nothing else tells it that other files were written to the same path, or that another function took the same name. Set it to a name of these exact inputs, such as the weights' checkpoint revision, and give it a new value whenever they change. Engines that load those weights from different local paths then share KV. The commit of a hub revision stays part of the namespace when `maru_cache_namespace` is set, so an engine that loads the weights from the hub and one that loads a local copy do not share KV.
+
+The scheduler computes the namespace, and the workers store and load under the key suffix it sends with each step's metadata. A model can change settings where a worker loads it: vLLM's Transformers backend writes the dtype it runs into the model config, a checkpoint with an FP8 KV cache scheme turns `auto` into `fp8`, and DeepSeek-V4.1 writes its packed `fp8_ds_mla` format into the KV cache dtype setting. The scheduler sees such a change only where the worker runs in its process, as with vLLM's default executor on one GPU; under TP, DP or the `mp` and `ray` executors it keeps the settings it was given. The namespace leaves the model config out for this reason, and names the KV cache dtype setting as the scheduler holds it. For a model that changes that setting as it loads, an engine whose worker runs in the scheduler's process and an engine whose workers run in other processes therefore compute different namespaces, and miss each other's KV instead of loading it.
 
 ### Partial Prefix Reuse
 
@@ -258,11 +268,13 @@ vllm serve <model> --kv-transfer-config '{
 
 Choose a service page size that holds the largest chunk or group object. Set capacity, page size and the MaruServer address in service JSON. Configure staging size, RDMA device, timeout and remote write hints on the GPU StorageService. ATTACH supplies the effective transfer settings. See {ref}`node connector settings <node-connector-settings>` for the keys rejected by name.
 
-`maru_engine_id` and `maru_cache_namespace` are required. The namespace must identify the exact immutable weights revision; the connector binds it to model and KV geometry. All ranks share the engine name and attach with separate TP and DP indices.
+`maru_engine_id` and `maru_cache_namespace` are required. Set `maru_cache_namespace` to the immutable target checkpoint revision. The connector also includes the model configuration, weight and KV dtypes, quantization, KV geometry and stored format in the node namespace. Dummy weights have a separate namespace. Speculative decoding adds the draft model's identity when one is loaded. N-gram decoding shares the namespace of an engine without a draft model.
 
-For remote storage, start `maru-storage --role memory --config memory.json` on the memory host and configure GPU `remote.url` and `key_file`. Workers READ and WRITE directly through their own registered staging. `staging_size` defaults to `max(1GiB, 64 * page_size)`, rounded up to a multiple of `page_size`, per worker; `staging_max_bytes` defaults to that amount for the node. For several workers, set `staging_max_bytes` to that per-worker size times the number of workers. Remote nodes reject layerwise format and overlapped loads. Workers and the GPU service must share a PID namespace.
+The node namespace uses stored KV format v2. After an upgrade, lookups for objects written with the old format miss and vLLM recomputes them. All ranks share the engine name and attach with separate TP and DP indices.
 
-Both node transfer defaults are `false`. Async scheduling automatically enables async loads; an explicit `maru_async_load=false` then requires `--no-async-scheduling`. TP > 1 or multiple KV groups require async loads. Store credit waits default to zero (`maru_credit_wait_ms`), and lookup timeout defaults to 100 ms (`maru_lookup_timeout_ms`). `maru_load_read_depth` defaults to 2 and must be at least 1.
+For remote storage, start `maru-storage --role memory --config memory.json` on the memory host and configure GPU `remote.url` and `key_file`. Workers READ and WRITE directly through their own registered staging. ATTACH sizes staging from the worker’s step estimate and load share. Write-behind includes the longest prompt for packed full-attention groups. The default is capped at 8 GiB per worker, rounded down to whole pages. The cap is at least the fallback for workers without an estimate, the larger of 64 pages and 1 GiB rounded up to whole pages. An explicit `staging_size` takes precedence. By default the node admits workers without a total staging cap. Set `staging_max_bytes` to limit their combined staging. Remote nodes reject layerwise format and overlapped loads. Workers and the GPU service must share a PID namespace.
+
+Remote nodes default to async loads and synchronous stores. DRAM and local CXL nodes default to synchronous transfers. When you enable `maru_async_store` on a node, each worker can hold up to 256 MiB of device slabs outside vLLM's memory profile while waiting for credit. Async scheduling automatically enables async loads; an explicit `maru_async_load=false` then requires `--no-async-scheduling`. TP > 1 or multiple KV groups require async loads. Store credit waits default to zero (`maru_credit_wait_ms`), and lookup timeout defaults to 100 ms (`maru_lookup_timeout_ms`). `maru_load_read_depth` defaults to 2 and must be at least 1.
 
 Remote keys become visible after memory-node COMMIT. Workers discard read copies after use. See {doc}`../getting_started/deployments/memory_node` for setup and {doc}`../design_doc/node_storage_service` for service configuration, capacity and recovery.
 
@@ -308,14 +320,15 @@ Settings in `kv_connector_extra_config`:
 | `maru_pool_size` | str/int | `1G` | `cxl` allocation size; node stores set `size` in service JSON |
 | `maru_chunk_size` | str/int | `4M` | Maru page size (CXL allocation unit) |
 | `maru_instance_id` | str | auto | Unique instance ID (default: auto-generated UUID) |
+| `maru_cache_namespace` | str | model name | `cxl`: names the weights in the namespace that keys carry; required for weights loaded from a local path outside the Hugging Face cache (see {ref}`vllm-chunk-keys`); required on node stores |
 | `maru_eager_map` | bool | `true` | Pre-map other instances' CXL regions on connect |
 | `maru_kv_chunk_tokens` | int | `256` | KV cache chunk granularity (in tokens) |
 
-Asynchronous transfer settings, all opt-in:
+Asynchronous transfer settings
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `maru_async_load` | bool | `false` (`true` for async scheduling on node stores, multiple KV groups and TP>1) | Load cache hits on a background thread between steps instead of inside the forward pass |
+| `maru_async_load` | bool | `false` (`true` for remote nodes, async scheduling on node stores, multiple KV groups and TP>1) | Load cache hits on a background thread between steps instead of inside the forward pass |
 | `maru_async_store` | bool | `false` | Complete the store after the forward pass instead of on the last attention layer |
 | `maru_overlap_load_with_compute` | bool | `false` | Overlap an async load's per-layer transfers with attention compute (either storage format) |
 | `maru_overlap_release_after_layers` | int | `1` | Layers that must be copied before an overlapped load is reported complete and vLLM may schedule the request; requires `maru_overlap_load_with_compute` |
@@ -348,7 +361,7 @@ These three knobs were renamed to name the axis a deployer chooses. The former n
 
 ### Asynchronous load and store
 
-By default both the cache-hit load and the populate store run to completion inside the model worker's forward pass. The two settings below move that work off the critical path; they are independent and can be enabled separately.
+The load and store settings independently move transfers off the model worker's forward path. Remote nodes enable async loads by default. Enable `maru_async_store` to defer stores as well.
 
 `maru_async_load` holds a cache-hit request in `WAITING_FOR_REMOTE_KVS` while a background thread performs the Maru lookup and the CXL→GPU transfer, then reports completion through a CUDA event. The forward pass no longer waits on the retrieve RPC. This is the mechanism vLLM itself calls an asynchronous load: the request waits in `WAITING_FOR_REMOTE_KVS`.
 
@@ -391,23 +404,16 @@ pool, switching DSpark on or off computes any KV missing for the new layout.
 
 **Sharing KV.** Pin the same target checkpoint revision on every engine.
 DSpark readers and writers must also use the same draft checkpoint revision
-and draft quantization settings. For example, changing only draft quantization
-from unquantized to FP8 can change the KV values while leaving both the object
-keys and the node namespace unchanged. When either checkpoint revision or the
-draft quantization settings differ, use distinct `maru_cache_namespace` values
-on the node backend or separate CXL pools.
+and draft quantization method. The node namespace includes the speculative
+method and draft quantization. When the draft uses separate weights, it also
+includes their name and revision. If you replace local weights in place,
+change `maru_cache_namespace`.
+On `cxl`, the namespace includes the draft model, its commit and its quantization.
 
-**Upgrading an existing deployment.** On the node backend, DSpark engines that
-predate layout-specific keys can read or write the same keys as an upgraded
-engine with DSpark off. The same risk applies to multi-group models on `cxl`.
-For a single group on `cxl`, the upgraded engine appends `_c<chunk_tokens>`
-and misses the old keys. To share a cache across DSpark ON/OFF restarts, take
-both steps below.
-
-1. Upgrade every participating DSpark reader and writer to a version that
-   uses layout-specific keys.
-2. Start the upgraded deployment with a new `maru_cache_namespace` on the
-   node backend or a fresh CXL pool.
+**Upgrading an existing deployment.** On the node backend, stored KV format
+v2 gives upgraded engines a separate namespace from engines that predate
+layout-specific keys. On `cxl`, upgraded engines include `_m<namespace>` in
+every key and miss all keys stored by engines that omit it.
 
 Other speculative decoding methods store only from the per-layer hooks, as
 without speculative decoding. A method whose draft layers call none, as DFlash's
@@ -484,7 +490,7 @@ Controls how many tokens per chunk when storing KV cache:
 - **Default 256**: Good balance for most use cases
 - **Auto-aligned**: Automatically adjusted to a multiple of vLLM `block_size`
 
-Single-group `cxl` keys include the chunk length. Upgraded engines miss objects stored under older keys. If MaruServer keeps running, those objects still occupy CXL pages, and new stores can fail when the pool fills. Stop all engines that share the MaruServer, restart it or switch to a fresh pool, then start the upgraded engines.
+`cxl` keys include the engine namespace (see {ref}`vllm-chunk-keys`), and single-group ones the chunk length. Engines upgraded from a version whose keys lack either miss the objects stored under the older keys. If MaruServer keeps running, those objects still occupy CXL pages, and new stores can fail when the pool fills. Stop all engines that share the MaruServer, restart it or switch to a fresh pool, then start the upgraded engines.
 
 ### maru_pool_size
 
@@ -505,7 +511,7 @@ Example (Llama 7B, fp16):
 
 The `cxl` and node backends support tensor parallelism for the KV cache structures listed in {ref}`Supported Models <vllm-model-support>`. vLLM starts one connector per TP worker, and each worker stores and loads only the KV it holds. Every rank hashes a prompt to the same chunk keys, so a key must also name the slice: if all ranks registered their heads under one key, MaruServer would keep the first and every other rank would load heads that are not its own.
 
-For a single KV cache group, the `cxl` backend appends the effective chunk length after the slice name. The node backend's namespace includes the configured chunk length and the block size, so its single-group keys omit `_c<chunk_tokens>`. With DSpark enabled, insert `_dspark_<digest>` immediately after `kv_<hash>` in each example below.
+For a single KV cache group, the `cxl` backend appends the effective chunk length after the slice name. The node backend's namespace includes the configured chunk length and the block size, so its single-group keys omit `_c<chunk_tokens>`. On the `cxl` backend, insert `_m<namespace>` immediately after `kv_<hash>` in each example below (see {ref}`vllm-chunk-keys`), and with DSpark enabled `_dspark_<digest>` after it.
 
 | A worker holds | `cxl` object key | Example |
 |---|---|---|
@@ -517,7 +523,7 @@ The layerwise format appends its `_L<layer>` and `_DONE` suffixes to the complet
 
 Ranks that hold identical KV share one slice name: the MLA latent, and the heads vLLM replicates when there are more TP ranks than KV heads (4 KV heads at TP=8 put each head on two ranks). The lowest of those ranks stores the slice and the others only load it. A Mamba-type state is named by rank instead: vLLM divides every state evenly over the ranks, and a rank's Gated DeltaNet conv state gathers its share of the q, k and v channels, which no head range describes. No two ranks hold the same part, so every rank stores its own, including a rank that only loads replicated heads. A model with several attention groups, such as gpt-oss, names its attention KV by rank as well at a tensor parallel size above its KV heads: vLLM then replicates each group's heads by that group's own count, which the connector cannot tell from the model's. Every rank then stores its own copy of its heads. So does a model whose sliding-window and full-attention layers vLLM keeps in one group, as it does with its hybrid KV cache manager off (`--disable-hybrid-kv-cache-manager`, or vLLM before 0.30): one rank's object holds both kinds of layer, and two ranks that share a full-attention head can hold different sliding-window heads.
 
-Because keys name heads rather than ranks, engines of different TP sizes share exactly the slices that hold the same heads. With 8 KV heads, TP=8 and TP=16 engines share every slice, while TP=2 and TP=4 engines share none. A slice is never read as a different set of heads. Mamba-type states differ for every TP size, so a model with such a group hits only on chunks that an engine of the same TP size stored. On the node backend, the namespace includes TP size, so engines of different TP sizes do not share keys.
+Because keys name heads rather than ranks, engines of different TP sizes share exactly the slices that hold the same heads. With 8 KV heads, TP=8 and TP=16 engines share every slice, while TP=2 and TP=4 engines share none. A slice is never read as a different set of heads. Mamba-type states differ for every TP size, so a model with such a group hits only on chunks that an engine of the same TP size stored. On the node backend, engines can reuse a head slice across TP sizes when its head range, chunk length and stored KV format match. Each multi-group node object appends `_f` and 16 hex digits identifying its group's stored bytes, including Mamba slot strides and raw MLA member offsets and layouts.
 
 The scheduler reports a chunk as cached only when every slice that the hit needs is stored, so no rank is asked to load a slice the lookup did not find. It has no rank of its own, but it knows the TP size and the model's KV heads, so it lists every slice itself and checks all of them in one `batch_exists`.
 
@@ -531,7 +537,11 @@ Each worker process connects its own MaruHandler:
 - A configured `maru_instance_id` becomes `<id>-tp<rank>`, so that MaruServer sees each rank as its own owner. With data parallelism, replica `d` > 0 adds its index, as `<id>-dp<d>-tp<rank>` (`<id>-dp<d>` at TP=1). Leaving the id unset already gives every process its own UUID.
 - On the node backend, ranks share `maru_engine_id` and attach with their TP rank and DP index. Remote workers each have dedicated staging. Only ranks of the same vLLM instance attached to the same GPU-node run share a memory-node write domain; another GPU node or run has a separate domain.
 
-Under TP the scheduler's process loads no model, and a model can change its config where a worker loads it, as vLLM's Transformers backend does with the dtype. On the node backend the scheduler looks keys up in the cache namespace that the workers report through vLLM's KV connector handshake. vLLM's `MultiConnector` passes the first handshake that any sub-connector returns to all of them, and `NixlConnector` refuses any but its own: above TP=1, list `MaruKVConnector` after `NixlConnector`. The scheduler then keeps the namespace it computes itself, and a model that changes its config where the workers load it misses every lookup. The node backend uses the same handshake at TP=1 for a model with several KV cache groups: the namespace names the groups, and vLLM describes a group whose layers are packed side by side in each block (DeepSeek-V4.1, Qwen3.8-Flash-Next) to the scheduler by its first layer alone. A scheduler that keeps its own namespace misses every lookup for such a model, so do not combine it with `NixlConnector` in a `MultiConnector` on the node backend.
+On the node backend, workers report their namespace above TP=1 or with several KV groups. Multi-group workers also report their group suffixes. A single-group TP=1 worker sends a handshake only when its registered format differs from config. For per-tensor FP8, `fp8` and `fp8_e4m3` specify the platform FP8 encoding, and `fp8_e5m2` specifies E5M2. Opaque integer caches share only within the same storage dtype, backend, KV dtype setting, vLLM version and platform FP8 dtype. An unnamed backend shares only within its vLLM instance. Engines with different attention backends share FP8 KV when the backends use the same encoding. FP8 attention computes differently in each backend, so KV that one backend stored can change another's output slightly; use one backend, or different `maru_cache_namespace` values, where outputs must match.
+
+In vLLM's `MultiConnector`, list `NixlConnector` first when Maru sends a handshake. With Nixl's handshake, Maru uses the configured namespace and group suffixes for lookup. This works for standard FP8, including dense FLASHMLA, CUTLASS_MLA, TRITON_MLA and FLASHINFER_MLA. FP8 lookups miss with unverified MLA backends. Lookups miss the worker's chunks when its format differs, including models that pack several group members side by side in a block (DeepSeek-V4.1 and Qwen3.8-Flash-Next). If lookup finds another engine's chunk, the worker can fail to load it and vLLM recomputes it.
+
+On `cxl` the workers store and load under the key suffix the scheduler sends with each step's metadata (see {ref}`vllm-chunk-keys`), so `cxl` sends no handshake and runs next to `NixlConnector` in either order.
 
 Pipeline parallelism and decode or prefill context parallelism are refused at startup: a pipeline stage would have to address its layers locally in the slab and the placement kernel, which index them globally.
 

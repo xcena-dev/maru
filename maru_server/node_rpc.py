@@ -45,6 +45,9 @@ def ms_handlers(ms: "MsService") -> dict[int, Callable[[Any, dict], Any]]:
     """MsService handlers by message code; each takes (request, raw
     payload) and returns the response."""
     return {
+        MessageType.NODE_OPEN_PART.value: ms.node_open_part,
+        MessageType.NODE_POOL_LIST.value: ms.node_pool_list,
+        MessageType.NODE_POOL_ADD.value: ms.node_pool_add,
         MessageType.NODE_OPEN.value: ms.node_open,
         MessageType.NODE_ORPHANS.value: ms.node_orphans,
         MessageType.NODE_HEARTBEAT.value: ms.node_heartbeat,
@@ -187,9 +190,7 @@ class NodeRpcServer:
         return self._ms_handlers
 
     def _process_ms_frame(self, serializer: Serializer, raw_data: bytes) -> bytes:
-        """Strict decode; a malformed payload or a failed handler gets the
-        request's response with REJECTED. Raises only for a header that is
-        not a valid Maru header."""
+        """Reject malformed requests. A failed COMMIT handler may have published."""
         try:
             decoded = serializer.decode_request_payload(raw_data)
         except MessageDecodeError as e:
@@ -214,7 +215,12 @@ class NodeRpcServer:
                 exc_info=True,
             )
             _, response_cls = MS_MESSAGE_CLASSES[MessageType(decoded.header.msg_type)]
+            status = (
+                Status.UNKNOWN
+                if decoded.header.msg_type == MessageType.COMMIT
+                else Status.REJECTED
+            )
             response = response_cls(
-                status=Status.REJECTED, error=str(e) or "internal server error"
+                status=status, error=str(e) or "internal server error"
             )
         return serializer.encode_response(decoded.header, response)

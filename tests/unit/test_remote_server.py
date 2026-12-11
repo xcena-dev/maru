@@ -50,6 +50,7 @@ from maru_common.remote_protocol import (
 from maru_common.serializer import MessageDecodeError, Serializer, op_digest
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
+    POOL_GROWTH_CAPABILITY,
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
@@ -326,6 +327,13 @@ def test_ready_and_registered_metadata_and_progress(make_server):
     assert (ping(conn).room, ping(conn).limit) == h.ops.available
     assert h.ops.received == [ORIGIN] * 3
     h.progress.drain.assert_called()
+
+    h.server.capabilities.append(POOL_GROWTH_CAPABILITY)
+    _, refused = h.open()
+    assert (
+        refused.status == Status.REJECTED
+        and refused.error == "incompatible pool protocol"
+    )
 
 
 @pytest.mark.parametrize("fails", [False, True])

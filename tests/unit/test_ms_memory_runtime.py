@@ -25,7 +25,9 @@ from tests.unit.test_ms_peer_ops import fail_fence, fence, state
 
 
 @pytest.mark.parametrize("store", ["dram", "local_cxl"])
-@pytest.mark.parametrize("high,reserve", [(0.95, None), (0.95, "128MiB"), (1.0, 0)])
+@pytest.mark.parametrize(
+    "high,reserve", [(0.95, "52MiB"), (0.95, "128MiB"), (1.0, None)]
+)
 def test_credit_pressure_keeps_storing_below_high_and_preserves_pins(
     memory, monkeypatch, store, high, reserve
 ):
@@ -62,8 +64,6 @@ def test_credit_pressure_keeps_storing_below_high_and_preserves_pins(
     evict = node.store._evict_once
     monkeypatch.setattr(node.store, "_evict_once", lambda: None)
     reserve_bytes = config.budgets.transfer_reserve_bytes[store]
-    if reserve is None:
-        assert reserve_bytes == int(capacity * 0.05)
     pages = (capacity - reserve_bytes) // page_size
     pinned = Key("ns", "initial-0-0")
     memory.fake.preserve(pinned)
@@ -262,7 +262,7 @@ def test_real_catalog_exposes_only_committed_remote_locations_and_keeps_orphan_p
     from tests.unit.ms_fakes import FakeNode, FakeWorker
 
     memory.node.stop()
-    metadata = MetadataServer()
+    metadata = MetadataServer(fixed_pools=True)
     memory.config = dataclasses.replace(memory.config, server=metadata.address)
     node = memory.start()
     memory.node, memory.parts, memory.ops = node, node.role.parts, node.role.ops

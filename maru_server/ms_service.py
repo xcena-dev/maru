@@ -13,7 +13,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
 
 from maru_common.protocol import (
@@ -28,12 +28,16 @@ from maru_common.protocol import (
     NodeCloseResponse,
     NodeHeartbeatRequest,
     NodeHeartbeatResponse,
+    NodeOpenPartResponse,
     NodeOpenRequest,
     NodeOpenResponse,
     NodeOrphansRequest,
     NodeOrphansResponse,
+    NodePoolAddResponse,
+    NodePoolListResponse,
     NodeRecoverListRequest,
     NodeRecoverListResponse,
+    PoolRegistration,
     ProbeRequest,
     ProbeResponse,
     RetireRequest,
@@ -49,19 +53,22 @@ from maru_common.protocol import (
     WorkerOpenRequest,
     WorkerOpenResponse,
 )
-from maru_common.serializer import op_digest
+from maru_common.serializer import POOL_FRAME_BYTES, bounded_page, op_digest, wire_size
 from maru_common.storage_types import (
     MAX_BATCH,
+    MAX_POOLS_PER_NODE,
     NODE_OPEN_PROTOCOL,
+    POOL_GROWTH_CAPABILITY,
     ItemOutcome,
     ItemResult,
     Key,
     OpRef,
+    RmDomain,
     SessionRole,
     Status,
 )
 
-from .catalog import Catalog
+from .catalog import Catalog, PoolState
 from .node_registry import (
     NodeRegistry,
     NodeSession,
@@ -177,6 +184,8 @@ class MsService:
         self.maintenance_interval_s = maintenance_interval_s
         self.maintenance_budget = maintenance_budget
         self.lock = threading.Lock()
+        self._manifest_lock = threading.Lock()
+        self._manifests = {}
         self.pins = PinManager()
         self.catalog = Catalog(self.pins)
         self.ledger = OpLedger(op_window, op_bytes_max)
@@ -287,8 +296,7 @@ class MsService:
         n_items: int,
         run: Callable[[_Batch], R],
     ) -> R:
-        """Op rules (see OpLedger). A run that fails after changing the Catalog
-        is recorded with its applied items (the rest REJECTED), never dropped."""
+        """Record the reply for replay once application has begun."""
         error = self._op_error(op, origin[1], digest)
         if error is not None:
             return response_cls(status=Status.REJECTED, error=error)
@@ -302,12 +310,19 @@ class MsService:
                 if not batch.applying:
                     self.ledger.abort(origin, record)
                     raise
-                rest = n_items - len(batch.outcomes)
-                result = response_cls(
-                    status=Status.OK,
-                    error="internal error; items not applied are REJECTED",
-                    items=batch.outcomes + [ItemOutcome(ItemResult.REJECTED)] * rest,
-                )
+                if response_cls is CommitResponse:
+                    # A location can be published before its outcome is recorded.
+                    result = response_cls(
+                        status=Status.UNKNOWN, error="COMMIT outcome unknown"
+                    )
+                else:
+                    rest = n_items - len(batch.outcomes)
+                    result = response_cls(
+                        status=Status.OK,
+                        error="internal error; items not applied are REJECTED",
+                        items=batch.outcomes
+                        + [ItemOutcome(ItemResult.REJECTED)] * rest,
+                    )
                 self.ledger.finish(origin, record, result, result_bytes(result))
                 if not isinstance(exc, Exception):
                     raise
@@ -346,18 +361,262 @@ class MsService:
                 success=True,
                 server_epoch=self.server_epoch,
                 node_epoch=node.node_epoch if node else None,
-                capabilities=[NODE_OPEN_PROTOCOL],
+                capabilities=[NODE_OPEN_PROTOCOL, POOL_GROWTH_CAPABILITY],
+                pool_version=node.pool_version if node else 0,
             )
 
-    def node_open(self, req: NodeOpenRequest, payload: dict) -> NodeOpenResponse:
-        with self.lock:
-            now = self._clock()
-            try:
-                return self.registry.node_open(req, now)
-            except OpenError as e:
-                return NodeOpenResponse(
-                    status=e.status, error=str(e), server_epoch=self.server_epoch
+    def node_open_part(self, req, payload):
+        h = req.header
+        counts = (req.pool_count, req.domain_count, req.quarantine_count)
+        page = [*req.pools, *req.domains, *req.quarantined]
+        if (
+            not h.manifest
+            or h.pools
+            or h.rm_domains
+            or h.renew
+            or POOL_GROWTH_CAPABILITY not in h.capabilities
+            or h.expected_server_epoch != self.server_epoch
+            or min(counts) < 0
+            or counts[0] + counts[2] > MAX_POOLS_PER_NODE
+            or counts[1] > MAX_POOLS_PER_NODE
+            or len(page) > MAX_BATCH
+            or wire_size(payload) > POOL_FRAME_BYTES
+            or any(len(d.device_ids) > 1 for d in req.domains)
+        ):
+            return NodeOpenPartResponse(Status.REJECTED, "invalid manifest page")
+        if req.offset == 0:
+            with self.lock:
+                node = self.registry.nodes.get(h.node_id)
+                if (
+                    h.expected_node_epoch != (node.node_epoch if node else "")
+                    or h.prior_version != (node.pool_version if node else 0)
+                    or node
+                    and (
+                        h.node_epoch == node.node_epoch
+                        or h.node_epoch in node.retired_epochs
+                    )
+                ):
+                    return NodeOpenPartResponse(Status.REJECTED, "stale manifest")
+                with self._manifest_lock:
+                    staged = self._manifests.get(h.node_id)
+                    if staged is None or staged[0] != h:
+                        self._manifests[h.node_id] = (h, counts, [])
+        with self._manifest_lock:
+            staged = self._manifests.get(h.node_id)
+            if staged is None or staged[:2] != (h, counts):
+                return NodeOpenPartResponse(Status.REJECTED, "manifest changed")
+            rows = staged[2]
+            end = req.offset + len(page)
+            if not 0 <= req.offset <= len(rows) or end > sum(counts):
+                return NodeOpenPartResponse(Status.REJECTED, "invalid manifest offset")
+            if len(req.pools) != max(0, min(end, counts[0]) - req.offset) or len(
+                req.quarantined
+            ) != max(0, end - max(req.offset, sum(counts[:2]))):
+                return NodeOpenPartResponse(
+                    Status.REJECTED, "invalid manifest row type"
                 )
+            if req.offset == len(rows):
+                rows.extend(page)
+            elif rows[req.offset : end] != page:
+                return NodeOpenPartResponse(
+                    Status.REJECTED, "conflicting manifest page"
+                )
+        return NodeOpenPartResponse(Status.OK)
+
+    def _assemble_manifest(self, req):
+        with self._manifest_lock:
+            staged = self._manifests.get(req.node_id)
+            if not staged or staged[0] != req:
+                return None
+            _, counts, rows = staged
+            if len(rows) != sum(counts):
+                return None
+            n, d, _ = counts
+            pools, devices, quarantined = rows[:n], rows[n : n + d], rows[n + d :]
+        if (
+            op_digest(
+                {"pools": pools, "domains": devices, "quarantined": quarantined}
+            ).hex()
+            != req.manifest
+        ):
+            raise OpenError(Status.REJECTED, "manifest digest mismatch")
+        domains = {}
+        for row in devices:
+            domains.setdefault(row.rm_domain, []).extend(row.device_ids)
+        if any(
+            p.rm_domain
+            and p.device_id
+            and p.device_id not in domains.get(p.rm_domain, ())
+            for p in pools
+        ):
+            raise OpenError(Status.REJECTED, "device missing from manifest")
+        ids = {p.pool_id: p for p in pools}
+        if len(ids.keys() | set(quarantined)) != n + len(quarantined):
+            raise OpenError(Status.REJECTED, "duplicate owned pool")
+        return pools, domains, set(quarantined), ids
+
+    def _manifest(self, req, assembled):
+        if (
+            req.pools
+            or req.rm_domains
+            or POOL_GROWTH_CAPABILITY not in req.capabilities
+        ):
+            raise OpenError(Status.REJECTED, "invalid split OPEN")
+        node = self.registry.nodes.get(req.node_id)
+        if node and req.node_epoch == node.node_epoch and node.initial_open:
+            original = node.initial_open
+            if req.manifest != original.manifest:
+                raise OpenError(Status.REJECTED, "manifest changed")
+            return replace(
+                req, pools=original.pools, rm_domains=original.rm_domains
+            ), node.quarantined_pools
+        if req.prior_version != (node.pool_version if node else 0):
+            raise OpenError(Status.REJECTED, "pool version changed")
+        if assembled is None:
+            raise OpenError(Status.REJECTED, "incomplete manifest")
+        pools, domains, quarantined, ids = assembled
+        for pool in self.catalog.pools_of(req.node_id):
+            if pool.state == PoolState.REMOVING:
+                if pool.pool_id in ids:
+                    raise OpenError(Status.REJECTED, "pool is being removed")
+                continue
+            if (
+                pool.info.rm_domain
+                and pool.pool_id in ids
+                and node.host_boot_id == req.host_boot_id
+                and pool.info != ids[pool.pool_id]
+            ):
+                raise OpenError(Status.REJECTED, "claimed pool geometry changed")
+            if pool.info.rm_domain and (
+                pool.info.rm_domain not in domains or pool.pool_id in quarantined
+            ):
+                raise OpenError(Status.REJECTED, "incomplete RM ownership")
+        return replace(
+            req,
+            pools=pools,
+            rm_domains=[RmDomain(k, tuple(v)) for k, v in domains.items()],
+        ), quarantined
+
+    def node_pool_list(self, req, payload):
+        with self.lock:
+            node = self.registry.nodes.get(req.node_id)
+            if (
+                req.server_epoch != self.server_epoch
+                or req.node_epoch != (node.node_epoch if node else "")
+                or req.version != (node.pool_version if node else 0)
+            ):
+                return NodePoolListResponse(Status.EPOCH, "pool version changed")
+            rows = node.registrations if node else []
+            total = len(rows)
+            if not 0 <= req.offset <= total:
+                return NodePoolListResponse(Status.REJECTED, "invalid pool cursor")
+            rows = rows[req.offset : req.offset + MAX_BATCH]
+        return bounded_page(
+            lambda part: NodePoolListResponse(
+                Status.OK,
+                version=req.version,
+                total=total,
+                rows=part,
+                complete=req.offset + len(part) == total,
+            ),
+            rows,
+        )
+
+    def node_pool_add(self, req, payload):
+        with self.lock:
+            session = self._node_session(req, NodePoolAddResponse)
+            if not isinstance(session, NodeSession):
+                return session
+            node = self.registry.nodes[session.node_id]
+            info = req.pool
+            error = self._op_error(req.op, session.node_epoch, op_digest(payload))
+            if (
+                error
+                or req.node_epoch != session.node_epoch
+                or not node.initial_open.manifest
+            ):
+                return NodePoolAddResponse(Status.REJECTED, error or "invalid pool run")
+            error = self.registry._pool_error(
+                node.initial_open, info, set(session.rm_domains)
+            )
+            if (
+                error
+                or info.capacity % info.page_size
+                or wire_size(req) > POOL_FRAME_BYTES
+            ):
+                return NodePoolAddResponse(Status.REJECTED, error or "invalid geometry")
+            previous = node.add_ops.get(req.op.seq)
+            if previous is not None and previous != req.op.digest:
+                return NodePoolAddResponse(Status.REJECTED, "conflicting pool add op")
+            existing = self.catalog.pool(info.pool_id)
+            if existing:
+                if existing.info == info and existing.state == PoolState.ACTIVE:
+                    return NodePoolAddResponse(
+                        Status.OK, registration=existing.registration
+                    )
+                return NodePoolAddResponse(
+                    Status.REJECTED, "conflicting pool registration"
+                )
+            if req.released_pool and req.released_pool not in node.quarantined_pools:
+                return NodePoolAddResponse(Status.REJECTED, "unknown quarantined pool")
+            if (
+                info.pool_id in node.quarantined_pools
+                and info.pool_id != req.released_pool
+            ):
+                return NodePoolAddResponse(Status.REJECTED, "owned pool is quarantined")
+            if (
+                len(node.registrations)
+                + len(node.quarantined_pools)
+                - bool(req.released_pool)
+                >= MAX_POOLS_PER_NODE
+            ):
+                return NodePoolAddResponse(Status.REJECTED, "node pool limit reached")
+            pool = self.catalog.register_pool(info, session.epoch_seq)
+            node.quarantined_pools.discard(req.released_pool)
+            node.add_ops[req.op.seq] = req.op.digest
+            if info.rm_domain and info.device_id:
+                session.rm_domains[info.rm_domain] |= {info.device_id}
+            node.registrations.append(PoolRegistration(info, pool.registration, False))
+            node.pool_version += 1
+            return NodePoolAddResponse(Status.OK, registration=pool.registration)
+
+    def _check_fixed_open(self, req):
+        node = self.registry.nodes.get(req.node_id)
+        if not node or node.gone or not node.initial_open.manifest:
+            return
+        if node.quarantined_pools or len(node.registrations) > MAX_BATCH:
+            raise OpenError(Status.REJECTED, "split OPEN required")
+        if node.host_boot_id == req.host_boot_id:
+            listed = set(req.pools)
+            if any(
+                row.pool.rm_domain and row.pool not in listed
+                for row in node.registrations
+            ):
+                raise OpenError(
+                    Status.REJECTED, "fixed OPEN cannot verify existing regions"
+                )
+
+    def node_open(self, req: NodeOpenRequest, payload: dict) -> NodeOpenResponse:
+        try:
+            assembled = self._assemble_manifest(req) if req.manifest else None
+            with self.lock:
+                header = req
+                if req.manifest:
+                    req, quarantine = self._manifest(req, assembled)
+                else:
+                    self._check_fixed_open(req)
+                result = self.registry.node_open(req, self._clock())
+                if req.manifest:
+                    self.registry.nodes[req.node_id].quarantined_pools = quarantine
+                    with self._manifest_lock:
+                        staged = self._manifests.get(req.node_id)
+                        if staged and staged[0] == header:
+                            del self._manifests[req.node_id]
+                return result
+        except OpenError as e:
+            return NodeOpenResponse(
+                status=e.status, error=str(e), server_epoch=self.server_epoch
+            )
 
     def node_heartbeat(
         self, req: NodeHeartbeatRequest, payload: dict

@@ -27,9 +27,12 @@ from maru_common.protocol import (
     NodeCloseResponse,
     NodeHeartbeatRequest,
     NodeHeartbeatResponse,
+    NodeOpenPartRequest,
     NodeOpenRequest,
     NodeOpenResponse,
     NodeOrphansRequest,
+    NodePoolAddRequest,
+    NodePoolListRequest,
     NodeRecoverListRequest,
     RecoverItem,
     RetireRequest,
@@ -37,11 +40,13 @@ from maru_common.protocol import (
     WorkerExitRequest,
     WorkerExitResponse,
 )
-from maru_common.serializer import MessageDecodeError
+from maru_common.serializer import MessageDecodeError, bounded_page, op_digest
 from maru_common.storage_types import (
     EPOCH_SEQ_MAX,
     MAX_BATCH,
+    MAX_POOLS_PER_NODE,
     NODE_OPEN_PROTOCOL,
+    POOL_GROWTH_CAPABILITY,
     CloseMode,
     ExitCause,
     KeyLocation,
@@ -127,6 +132,7 @@ class ServerClient:
         capabilities: list[str] | None = None,
         *,
         observed: HandshakeResponse | None = None,
+        quarantined: list[str] | None = None,
     ) -> NodeOpenResponse:
         """NODE_OPEN until answered; NodeOpenError if refused."""
         observed = observed or self.observe_run()
@@ -143,6 +149,12 @@ class ServerClient:
             rm_domains=list(rm_domains or []),
             pid_ns=process_identity()[3],
         )
+        if POOL_GROWTH_CAPABILITY in request.capabilities:
+            if POOL_GROWTH_CAPABILITY not in observed.capabilities:
+                raise NodeOpenError("server does not support dynamic pools")
+            request = self._send_manifest(
+                request, observed.pool_version, quarantined or []
+            )
         while True:
             self._open_request = request
             response = self._startup_call(MessageType.NODE_OPEN, request)
@@ -151,7 +163,11 @@ class ServerClient:
             fresh = self.observe_run()
             # A restarted server can accept this initial open only while the
             # node is unclaimed. Never adopt a competing run's epoch on retry.
-            if fresh.server_epoch == request.expected_server_epoch or fresh.node_epoch:
+            if (
+                request.manifest
+                or fresh.server_epoch == request.expected_server_epoch
+                or fresh.node_epoch
+            ):
                 break
             request = dataclasses.replace(
                 request,
@@ -171,6 +187,14 @@ class ServerClient:
                 f"heartbeat_s {response.heartbeat_s} and session_ttl_s "
                 f"{response.session_ttl_s} must be positive"
             )
+        if request.manifest:
+            rows = self.pool_list(
+                response.server_epoch, self.node_epoch, response.pool_version
+            )
+            response.pool_registrations = {r.pool.pool_id: r.registration for r in rows}
+            if not set(pools).issubset(r.pool for r in rows):
+                raise NodeOpenError("pool registration list differs from OPEN")
+            response.adopted = [r.pool for r in rows if r.adopted]
         with self._renew_lock:
             self._take_session(response)
         logger.info(
@@ -181,6 +205,91 @@ class ServerClient:
             self.server_epoch,
         )
         return response
+
+    def _send_manifest(self, request, version, quarantined):
+        devices = [
+            RmDomain(d.rm_domain, (device,) if device is not None else ())
+            for d in request.rm_domains
+            for device in (d.device_ids or (None,))
+        ]
+        parts = {"pools": request.pools, "domains": devices, "quarantined": quarantined}
+        header = dataclasses.replace(
+            request,
+            pools=[],
+            rm_domains=[],
+            manifest=op_digest(parts).hex(),
+            prior_version=version,
+        )
+        base = NodeOpenPartRequest(
+            header,
+            0,
+            len(request.pools),
+            len(devices),
+            quarantine_count=len(quarantined),
+        )
+        offset = 0
+        for kind, rows in parts.items():
+            pos = 0
+            while pos < len(rows) or (kind == "pools" and not rows):
+
+                def make(chunk, offset=offset, kind=kind):
+                    return dataclasses.replace(base, offset=offset, **{kind: chunk})
+
+                part = bounded_page(make, rows[pos : pos + MAX_BATCH])
+                reply = self._startup_call(MessageType.NODE_OPEN_PART, part)
+                if reply.status != Status.OK:
+                    raise NodeOpenError(reply.error or "manifest page refused")
+                n = len(getattr(part, kind))
+                if n == 0:
+                    break
+                pos += n
+                offset += n
+        return header
+
+    def pool_list(self, server_epoch, node_epoch, version, *, call=None):
+        call = call or self._startup_call
+        rows = []
+        total = None
+        while True:
+            reply = call(
+                MessageType.NODE_POOL_LIST,
+                NodePoolListRequest(
+                    self.node_id, server_epoch, node_epoch or "", version, len(rows)
+                ),
+            )
+            if (
+                reply.status != Status.OK
+                or reply.version != version
+                or not 0 <= reply.total <= MAX_POOLS_PER_NODE
+                or (total is not None and reply.total != total)
+                or len(reply.rows) > MAX_BATCH
+            ):
+                raise NodeOpenError("pool list changed or refused")
+            total = reply.total
+            rows.extend(reply.rows)
+            if reply.complete:
+                if (
+                    len(rows) != total
+                    or len({r.pool.pool_id for r in rows}) != total
+                    or any(r.registration <= 0 for r in rows)
+                ):
+                    raise NodeOpenError("incomplete pool registration list")
+                return rows
+            if not reply.rows or len(rows) >= total:
+                raise NodeOpenError("invalid pool cursor")
+
+    def add_pool(self, info, released_pool=""):
+        session, epoch = self._ids()
+        reply = self._call_op(
+            MessageType.NODE_POOL_ADD,
+            NodePoolAddRequest(
+                session, epoch, self.node_epoch, info, PLACEHOLDER_OP, released_pool
+            ),
+            1,
+        )
+        if reply.status != Status.OK or reply.registration <= 0:
+            raise NodeOpenError(reply.error or "pool registration refused")
+        return reply.registration
 
     def orphans(self, opened):
         items = list(opened.orphans)
@@ -365,6 +474,16 @@ class ServerClient:
                     f"(epoch_seq {response.epoch_seq})"
                 )
                 return False
+            if request.manifest:
+                try:
+                    self.pool_list(
+                        response.server_epoch,
+                        self.node_epoch,
+                        response.pool_version,
+                        call=self._rpc.call,
+                    )
+                except (NodeOpenError, RpcUnknownError):
+                    return None
             self.session = response.node_session
             self.heartbeat_s = response.heartbeat_s or self.heartbeat_s
             self.session_ttl_s = response.session_ttl_s or self.session_ttl_s
@@ -480,10 +599,8 @@ class ServerClient:
     def _call_op(
         self, msg_type: MessageType, request, count: int, *, tracked: bool = True
     ):
-        """Stamp a new op and send it until a result (OK, REJECTED, DISABLED);
-        unknown results and BUSY are resent with the same op while the
-        session lasts (it never moves to another MaruServer run).
-        UNPIN resends pin ids without an op."""
+        """Resend unanswered requests and BUSY in the same MaruServer run.
+        UNKNOWN resolves the op with a ReplyError. UNPIN resends pin ids."""
         if not 1 <= count <= MAX_BATCH:
             raise ValueError(f"{count} items; a request carries 1..{MAX_BATCH}")
         if self.epoch_lost:
@@ -540,7 +657,13 @@ class ServerClient:
                 continue
             if tracked:
                 self._origin.resolved(seq)
-            if response.status == Status.OK and len(response.items) != count:
+            if response.status == Status.UNKNOWN:
+                raise ReplyError(response.error or f"{msg_type.name} outcome unknown")
+            if (
+                response.status == Status.OK
+                and msg_type != MessageType.NODE_POOL_ADD
+                and len(response.items) != count
+            ):
                 logger.error(
                     "%s op %s: %d results for %d items",
                     msg_type.name,

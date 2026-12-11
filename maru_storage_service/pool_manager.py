@@ -8,17 +8,17 @@ a wrong transition asked by the service is a bug (InvalidTransitionError).
 """
 
 import collections
-import heapq
 import logging
 import math
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Sequence, Set
 from dataclasses import replace
 
 from maru_common.node_protocol import Budgets
 from maru_common.storage_types import (
     GENERATION_COUNTER_MAX,
+    MAX_BATCH,
     POOL_KINDS,
     Key,
     Location,
@@ -76,14 +76,17 @@ class PoolManager:
         self._creditable: set[str] = set()
         # Pools an earlier run may still write (see quarantine_pool)
         self._quarantined: set[str] = set()
+        self.growth = None
         self._epoch_seq: int | None = None
         self._counter = 0
+        self._usage_order = []
+        self._usage_offset = 0
         self._credit_stopped: str | None = None
         # Credited bytes per holder (worker incarnation)
         self._held: collections.Counter[str] = collections.Counter()
         # Holders below their fair share, short by the node-total budget:
         # bytes still owed and when they last asked
-        self._waiting: dict[str, tuple[int, float]] = {}
+        self._waiting: dict[str, tuple[int, float, int]] = {}
         # When each holder was last asked to return credit
         self._asked: dict[str, float] = {}
         # How many times each transition ran, for tests and metrics
@@ -108,15 +111,12 @@ class PoolManager:
             raise ValueError(f"a pool starts FREE or QUARANTINED, not {state}")
         if creditable and not POOL_KINDS[info.kind].mappable:
             raise ValueError(f"pool {info.pool_id}: an unmapped pool gives no credit")
-        if info.page_size != self.page_size:
-            raise ValueError(
-                f"pool {info.pool_id}: page_size {info.page_size} is not the "
-                f"node's {self.page_size}"
-            )
+        table = PageTable(info, state, self.transitions)
         with self._lock:
             if info.pool_id in self._tables:
                 raise ValueError(f"pool {info.pool_id} added twice")
-            self._tables[info.pool_id] = PageTable(info, state, self.transitions)
+            self._tables[info.pool_id] = table
+            self._usage_order.append(info.pool_id)
             self._tier[info.pool_id] = tier
             if creditable:
                 self._creditable.add(info.pool_id)
@@ -221,43 +221,90 @@ class PoolManager:
         holder: str,
         want_bytes: int,
         tiers: str | Sequence[str] | None = None,
+        *,
+        unmapped_pools: Set[str] = frozenset(),
+        page_size: int | None = None,
     ) -> list[Location]:
-        """FREE pages for ``holder`` within every budget, from ``tiers`` in
-        order (all creditable pools when None): the first tier's
-        pages come first, and within a tier the roomiest pool gives each page.
-        Each tier keeps its transfer reserve. Empty when credit is stopped or
-        the workers' commit-pending bytes reached their cap. A short grant
-        counts its cause in ``credit_short``."""
+        """Grant FREE pages within all budgets, visiting ``tiers`` in order
+        (all tiers when None). Fill creditable pools in registration order
+        within each tier, keeping its transfer reserve. Empty when credit is
+        stopped or commit-pending bytes reach their cap. A short grant counts
+        its cause in ``credit_short``."""
+        credits, _ = self.grant(
+            holder,
+            want_bytes,
+            tiers,
+            unmapped_pools=unmapped_pools,
+            page_size=page_size,
+        )
+        return credits
+
+    def grant(
+        self,
+        holder: str,
+        want_bytes: int,
+        tiers: str | Sequence[str] | None = None,
+        *,
+        unmapped_pools: Set[str] = frozenset(),
+        page_size: int | None = None,
+        allowed: Set[str] | None = None,
+        demand: bool = False,
+    ) -> tuple[list[Location], str | None]:
+        """Allocate pages and report the limiting resource under the same lock."""
         if want_bytes <= 0:
-            return []
-        ps = self.page_size
-        want = math.ceil(want_bytes / ps)
+            return [], None
+        ps = self.page_size if page_size is None else page_size
+        if ps <= 0:
+            raise ValueError("page_size must be positive")
+        want = min(MAX_BATCH, (want_bytes + ps - 1) // ps)
         with self._lock:
             if self._credit_stopped is not None or self._epoch_seq is None:
-                self._short("stopped", want)
-                return []
+                self._short("stopped", want * ps)
+                return [], "stopped"
             if self._write_pending() >= self.budgets.commit_pending_max_bytes:
-                self._short("pending", want)
-                return []
-            rooms, space, worker_room, node_room = self._rooms(holder, tiers)
+                self._short("pending", want * ps)
+                return [], "pending"
+            rooms, space, worker_room, node_room = self._rooms(
+                holder, tiers, unmapped_pools, ps, allowed
+            )
             held = self._held[holder]
             uncapped = min(want, worker_room, space)
             granted = max(min(uncapped, node_room), 0)
             self._note_waiting(
                 holder, (uncapped - granted) * ps, held + granted * ps, ps
             )
+            cause = None
             if granted < want:
                 limits = {
                     "space": space,
                     "worker_cap": worker_room,
                     "node_cap": node_room,
                 }
-                self._short(min(limits, key=limits.__getitem__), want - granted)
+                cause = min(limits, key=limits.__getitem__)
+                if not any(tables for tables, _ in rooms):
+                    cause = "ineligible"
+                elif cause == "space" and not space and unmapped_pools:
+                    # Tier eviction cannot supply a specific mapped pool.
+                    if any(
+                        room for _, room in self._credit_tiers(tiers, frozenset(), ps)
+                    ):
+                        cause = "unmapped"
+                if demand and self.growth and min(want, worker_room, node_room) > space:
+                    goal = min(want, worker_room, node_room)
+                    physical = sum(
+                        room for _, room in self._credit_tiers(tiers, frozenset(), ps)
+                    )
+                    if physical < goal and self.growth.request(ps, goal - granted):
+                        cause = "preparing"
+                    elif physical > space and allowed is not None:
+                        cause = "mapping"
+                self._short(cause, (want - granted) * ps)
             if granted <= 0:
-                return []
+                return [], cause
             left = GENERATION_COUNTER_MAX - self._counter + 1
             if granted > left:
-                self._short("stopped", granted - max(left, 0))
+                cause = "stopped"
+                self._short(cause, (granted - max(left, 0)) * ps)
                 granted = left
                 if granted <= 0:
                     self._credit_stopped = (
@@ -265,23 +312,34 @@ class PoolManager:
                         "StorageService"
                     )
                     logger.error("New credit stopped: %s", self._credit_stopped)
-                    return []
+                    return [], cause
             out: list[Location] = []
             for tables, room in rooms:
-                # Roomiest pool first, the earlier one on a tie
-                heap = [(-t.free_count(), i) for i, t in enumerate(tables)]
-                heapq.heapify(heap)
-                for _ in range(min(room, granted - len(out))):
-                    free, i = heapq.heappop(heap)
-                    table = tables[i]
-                    page = table.take(PageState.CREDITED, self._next_generation())
-                    page.holder = holder
-                    self._held[holder] += ps
-                    out.append(table.location(page))
-                    heapq.heappush(heap, (free + 1, i))
+                target = min(granted, len(out) + room)
+                for table in tables:
+                    if len(out) == target:
+                        break
+                    for _ in range(min(table.free_count(), target - len(out))):
+                        page = table.take(PageState.CREDITED, self._next_generation())
+                        page.holder = holder
+                        self._held[holder] += ps
+                        out.append(table.location(page))
                 if len(out) >= granted:
                     break
-            return out
+            return out, cause
+
+    def available_pool(self, tiers, stride, excluded):
+        with self._lock:
+            for tables, room in self._credit_tiers(tiers, excluded, stride):
+                if room:
+                    return next(t.pool_id for t in tables if t.free_count())
+        return None
+
+    def grade_room(self, tier, stride):
+        with self._lock:
+            return sum(
+                room for _, room in self._credit_tiers(tier, frozenset(), stride)
+            )
 
     def credit_room(self, holder: str, tiers: str | Sequence[str] | None = None) -> int:
         """The bytes credit() would give ``holder`` now, at most."""
@@ -290,16 +348,22 @@ class PoolManager:
                 return 0
             if self._write_pending() >= self.budgets.commit_pending_max_bytes:
                 return 0
-            _, space, worker_room, node_room = self._rooms(holder, tiers)
+            _, space, worker_room, node_room = self._rooms(
+                holder, tiers, frozenset(), self.page_size
+            )
             return max(0, min(space, worker_room, node_room)) * self.page_size
 
     def _rooms(
-        self, holder: str, tiers: str | Sequence[str] | None
+        self,
+        holder: str,
+        tiers: str | Sequence[str] | None,
+        unmapped_pools: Set[str],
+        ps: int,
+        allowed: Set[str] | None = None,
     ) -> tuple[list[tuple[list[PageTable], int]], int, int, int]:
         """Caller holds the lock. The credit tiers' rooms, and the pages
         ``holder`` may get by space, by its own cap and by the node cap."""
-        ps = self.page_size
-        rooms = self._credit_tiers(tiers)
+        rooms = self._credit_tiers(tiers, unmapped_pools, ps, allowed)
         now = time.monotonic()
         self._waiting = {
             h: w for h, w in self._waiting.items() if now - w[1] < CREDIT_WAIT_S
@@ -313,7 +377,11 @@ class PoolManager:
         return rooms, sum(room for _, room in rooms), worker_room, node_room
 
     def _credit_tiers(
-        self, tiers: str | Sequence[str] | None
+        self,
+        tiers: str | Sequence[str] | None,
+        unmapped_pools: Set[str],
+        ps: int,
+        allowed: Set[str] | None = None,
     ) -> list[tuple[list[PageTable], int]]:
         """Caller holds the lock. Per tier in credit order: its creditable
         pools and the pages it may give (FREE less its transfer reserve)."""
@@ -338,7 +406,16 @@ class PoolManager:
                 continue
             reserve = self.budgets.transfer_reserve_bytes.get(tier, 0)
             free = sum(t.bytes[PageState.FREE] for t in tables)
-            out.append((tables, max(0, (free - reserve) // self.page_size)))
+            room = max(0, (free - reserve) // ps)
+            tables = [
+                t
+                for t in tables
+                if t.page_size == ps
+                and t.pool_id not in unmapped_pools
+                and (allowed is None or t.pool_id in allowed)
+            ]
+            room = min(room, sum(t.free_count() for t in tables))
+            out.append((tables, room))
         return out
 
     def write_pending_bytes(self) -> int:
@@ -350,10 +427,10 @@ class PoolManager:
         """Caller holds the lock."""
         return sum(t.bytes[PageState.PENDING] for t in self._tables.values())
 
-    def _short(self, cause: str, pages: int) -> None:
+    def _short(self, cause: str, nbytes: int) -> None:
         """Caller holds the lock."""
         self.credit_short[cause] += 1
-        self.credit_short_bytes[cause] += pages * self.page_size
+        self.credit_short_bytes[cause] += nbytes
 
     def _fair_share(self, holder: str, ps: int) -> int:
         """The node-total budget split among holders and waiting holders."""
@@ -366,7 +443,7 @@ class PoolManager:
         ``short`` bytes less than it asked for (beyond its own limits)."""
         owed = min(short, self._fair_share(holder, ps) - held)
         if owed > 0:
-            self._waiting[holder] = (owed, time.monotonic())
+            self._waiting[holder] = (owed, time.monotonic(), ps)
         else:
             self._waiting.pop(holder, None)
 
@@ -379,7 +456,7 @@ class PoolManager:
             if waiting is None:
                 return []
             need = waiting[0]
-            ps = self.page_size
+            ps = waiting[2]
             fair = self._fair_share(holder, ps)
             now = time.monotonic()
             asks = []
@@ -690,8 +767,14 @@ class PoolManager:
                 return self._tables[pool_id].bytes[state]
             return self._bytes(state)
 
-    def usage(self) -> list[PoolUsage]:
+    def usage(self, *, page: bool = False) -> list[PoolUsage]:
         with self._lock:
+            ids = self._usage_order
+            if page:
+                ids = ids[self._usage_offset : self._usage_offset + MAX_BATCH]
+                self._usage_offset += len(ids)
+                if self._usage_offset >= len(self._usage_order):
+                    self._usage_offset = 0
             return [
                 PoolUsage(
                     pool_id=table.pool_id,
@@ -704,7 +787,8 @@ class PoolManager:
                     retiring=table.bytes[PageState.RETIRING],
                     quarantined=table.bytes[PageState.QUARANTINED],
                 )
-                for table in self._tables.values()
+                for pool_id in ids
+                for table in (self._tables[pool_id],)
             ]
 
     def check(self) -> None:

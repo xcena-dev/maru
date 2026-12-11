@@ -16,6 +16,7 @@ import os
 import socket
 import stat
 import threading
+import uuid
 
 from maru_common.node_protocol import (
     NODE_MESSAGE_CLASSES,
@@ -40,14 +41,18 @@ from maru_common.serializer import DecodedRequest, MessageDecodeError, Serialize
 from maru_common.storage_types import (
     HINT_CAPABILITY,
     MS_PROTOCOL,
+    POOL_GROWTH_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
+    NotifyKind,
     PoolDescriptor,
     SessionRole,
     Status,
 )
 
+from ..drivers.remote import worker_staging
 from ..ownership import FileLock, LocalServerError, NodeOwnership
-from .worker_registry import AttachIdentity, WorkerRecord
+from .worker_registry import AttachIdentity, AttachRefusal, WorkerRecord
 from .workers import WorkerOps
 
 logger = logging.getLogger("maru_storage_service.local_server")
@@ -67,6 +72,12 @@ class Connection:
         self.sock = sock
         self.send_lock = threading.Lock()
         self.worker: WorkerRecord | None = None
+        self.writer_id = uuid.uuid4().hex
+        self.peer_subscribed = False
+        self.pool_cursor = None
+        self.map_pending = None
+        self.mapped = set()
+        self.failed_mappings = {}
         self.peer_pid, self.peer_uid, _ = peer_credentials(sock)
         self._closed = threading.Event()
         self._outbox: collections.deque = collections.deque()
@@ -121,6 +132,14 @@ class Connection:
                 seq=NOTIFY_SEQUENCE,
             )
         )
+
+    def post_pool(self, notice, fd):
+        frame = self.server.serializer.encode(
+            NodeMessageType.NOTIFY, notice, seq=NOTIFY_SEQUENCE
+        )
+        with self._outbox_cv:
+            self._outbox.append((frame, () if fd is None else (fd,)))
+            self._outbox_cv.notify()
 
     def _post(self, frame: bytes) -> None:
         """Sent by this thread if nothing posted is ahead and the socket
@@ -214,7 +233,10 @@ class Connection:
             if rest is not None:
                 self._send_rest(rest)
             else:
-                self.send(frame)
+                if isinstance(frame, tuple):
+                    self.send(*frame)
+                else:
+                    self.send(frame)
             with self._outbox_cv:
                 self._sending = False
 
@@ -292,6 +314,7 @@ class LocalServer:
         self.serializer = Serializer(NODE_MESSAGE_CLASSES)
         self._lock = threading.Lock()
         self._conns: set[Connection] = set()
+        self._registered = []
         self._sock: socket.socket | None = None
         self._ownership = ownership or FileLock(f"{path}.lock")
         self._owns_ownership = ownership is None
@@ -387,6 +410,36 @@ class LocalServer:
         with self._lock:
             return list(self._conns)
 
+    def register_pool(self, pool, registration):
+        fd = pool.worker_fd()
+        descriptor = pool.descriptor(memfd=0 if fd is not None else None)
+        with self._lock:
+            self._registered.append((descriptor, fd, registration))
+            for conn in self._conns:
+                self._send_pool(conn)
+
+    def _send_pool(self, conn):
+        pos = conn.pool_cursor
+        if (
+            pos is None
+            or pos >= len(self._registered)
+            or conn.map_pending
+            or conn.closed
+        ):
+            return
+        descriptor, fd, registration = self._registered[pos]
+        conn.map_pending = (descriptor.pool.pool_id, registration, pos + 1)
+        conn.post_pool(
+            Notify(
+                NotifyKind.POOL_ADD,
+                pool=descriptor,
+                node_epoch=self.node_epoch,
+                registration=registration,
+                cursor=pos + 1,
+            ),
+            fd,
+        )
+
     def forget(self, conn: Connection) -> None:
         with self._lock:
             self._conns.discard(conn)
@@ -443,7 +496,7 @@ class LocalServer:
             )
             return
         rec = conn.worker
-        if rec is None or rec.detached or rec.exited:
+        if rec is None or rec.conn is not conn or rec.detached or rec.exited:
             conn.respond(
                 header, response_cls(status=Status.REJECTED, error="not attached")
             )
@@ -459,7 +512,46 @@ class LocalServer:
                 response_cls(status=Status.REJECTED, error="a probe only detaches"),
             )
             return
-        if code == NodeMessageType.HINT:
+        if code == NodeMessageType.MAP_ACK:
+            with self._lock:
+                pending = conn.map_pending == (
+                    request.pool_id,
+                    request.registration,
+                    request.cursor,
+                )
+                received = (
+                    conn.pool_cursor is not None
+                    and 0 < request.cursor <= conn.pool_cursor
+                )
+                ok = (
+                    request.incarnation == rec.incarnation
+                    and request.node_epoch == self.node_epoch
+                    and (pending or received)
+                )
+                if ok:
+                    descriptor, _, reg = self._registered[request.cursor - 1]
+                    ok = (
+                        reg == request.registration
+                        and descriptor.pool.pool_id == request.pool_id
+                    )
+                if ok:
+                    if request.installed and request.pool_id in conn.failed_mappings:
+                        ok = False
+                    elif request.installed:
+                        conn.mapped.add(request.pool_id)
+                    else:
+                        conn.mapped.discard(request.pool_id)
+                        conn.failed_mappings[request.pool_id] = (
+                            descriptor.pool.page_size
+                        )
+                    if pending:
+                        conn.pool_cursor = request.cursor
+                        conn.map_pending = None
+                        self._send_pool(conn)
+            conn.respond(
+                header, response_cls(status=Status.OK if ok else Status.REJECTED)
+            )
+        elif code == NodeMessageType.HINT:
             hint = getattr(manager, "hint", None)
             if hint is None or HINT_CAPABILITY not in self.capabilities:
                 conn.respond(header, response_cls(status=Status.DISABLED))
@@ -470,8 +562,20 @@ class LocalServer:
                 )
             else:
                 conn.respond(header, hint(rec, request))
+        elif code == NodeMessageType.PEERS_PAGE:
+            if POOL_GROWTH_CAPABILITY in rec.capabilities and hasattr(
+                manager, "remote"
+            ):
+                conn.respond(header, manager.remote.page(request))
+            else:
+                conn.respond(header, response_cls(status=Status.REJECTED))
         elif code == NodeMessageType.CREDIT:
-            conn.respond(header, manager.credit(rec, decoded))
+            if hasattr(manager, "request_credit"):
+                manager.request_credit(
+                    rec, decoded, lambda response: conn.post_response(header, response)
+                )
+            else:
+                conn.respond(header, manager.credit(rec, decoded))
         elif code == NodeMessageType.CREDIT_RETURN:
             conn.respond(header, manager.credit_return(rec, request))
         elif code == NodeMessageType.WRITE_DONE:
@@ -503,9 +607,11 @@ class LocalServer:
         header = decoded.header
         req: AttachRequest = decoded.request
 
-        def reject(why: str) -> None:
+        def reject(why: str, status: Status = Status.REJECTED) -> None:
             logger.warning("ATTACH from pid %d refused: %s", conn.peer_pid, why)
-            conn.respond(header, AttachResponse(status=Status.REJECTED, error=why))
+            conn.respond(
+                header, AttachResponse(status=status, error=why, node_id=self.node_id)
+            )
 
         if conn.worker is not None:
             return reject("this connection is already attached")
@@ -513,16 +619,29 @@ class LocalServer:
             return reject(f"protocol {req.protocol!r}; this node speaks {MS_PROTOCOL}")
         if not req.incarnation:
             return reject("incarnation is empty")
+        if req.staging_load_slots < 0:
+            return reject("negative staging load slots")
         if req.step_objects < 0:
             return reject(f"step_objects {req.step_objects} is negative")
         probe = req.role == SessionRole.PROBE
+        page_size = self.page_size
+        dynamic = POOL_GROWTH_CAPABILITY in self.capabilities
         if not probe:
             if not req.groups:
                 return reject("groups is empty")
             if any(g.object_bytes <= 0 for g in req.groups):
                 return reject("a group has no object bytes")
             largest = max(g.object_bytes for g in req.groups)
-            if largest > self.page_size:
+            if dynamic:
+                if POOL_GROWTH_CAPABILITY not in req.capabilities:
+                    return reject("dynamic pools require pool_growth_v1")
+                if (
+                    WORKER_RDMA_CAPABILITY in self.capabilities
+                    and STAGED_STORE_CAPABILITY not in req.capabilities
+                ):
+                    return reject("dynamic remote pools require staged_store_v1")
+                page_size = largest
+            elif largest > self.page_size:
                 return reject(
                     f"object_bytes {largest} is larger than the page size "
                     f"{self.page_size}"
@@ -532,7 +651,7 @@ class LocalServer:
             node_pid = conn.peer_pid
             pid_start = process_start_time(node_pid)
         except OSError as e:
-            return reject(f"cannot read the peer process: {e}")
+            return reject(f"cannot read the peer process: {e}", Status.BUSY)
         if (
             not probe
             and WORKER_RDMA_CAPABILITY in req.capabilities
@@ -555,18 +674,34 @@ class LocalServer:
             namespace=req.namespace,
             instance=req.instance,
             staging_id=req.staging_id,
+            page_size=page_size,
         )
         manager = self._manager()
         if WORKER_RDMA_CAPABILITY in self.capabilities:
             if not probe and WORKER_RDMA_CAPABILITY not in req.capabilities:
                 return reject("remote requires worker_rdma_v1")
-        if probe:
-            rec, why = manager.workers.attach_probe(conn, ident)
-        else:
-            rec, why = manager.workers.attach(conn, ident)
-        if rec is None:
-            return reject(why)
         agreed = [c for c in req.capabilities if c in self.capabilities]
+        staging = None
+        if probe:
+            rec = manager.workers.attach_probe(conn, ident)
+        elif hasattr(manager, "remote"):
+            slots = (
+                req.step_objects + req.staging_load_slots
+                if req.step_objects and STAGED_STORE_CAPABILITY in agreed
+                else 0
+            )
+            staging = worker_staging(
+                manager.remote.options, page_size, slots, dynamic=dynamic
+            )
+            if dynamic and staging.size < 2 * page_size:
+                return reject("worker staging does not fit the object stride")
+            if staging.size > (1 << 63) - 1:
+                return reject("worker staging too large")
+            rec = manager.workers.attach(conn, ident, staging.size)
+        else:
+            rec = manager.workers.attach(conn, ident)
+        if isinstance(rec, AttachRefusal):
+            return reject(rec.error, rec.status)
         rec.capabilities = frozenset(agreed)
         conn.worker = rec
         budgets = None if probe else self.budgets
@@ -575,7 +710,7 @@ class LocalServer:
             node_id=self.node_id,
             node_epoch=self.node_epoch,
             server=self.server_address,
-            page_size=self.page_size,
+            page_size=page_size,
             pools=[] if probe else [descriptor for descriptor, _ in self.pools],
             budgets=budgets,
             transfer_defaults=self.transfer_defaults,
@@ -583,12 +718,25 @@ class LocalServer:
             pid=node_pid,
             pid_start=pid_start,
             capabilities=agreed,
-            peers=manager.remote.peers if hasattr(manager, "remote") else [],
-            staging=manager.remote.staging if hasattr(manager, "remote") else None,
+            peers=manager.remote.peers
+            if hasattr(manager, "remote") and not dynamic
+            else [],
+            staging=staging,
         )
         fds = [] if probe else [fd for _, fd in self.pools if fd is not None]
         if not conn.respond(header, response, fds):
             return
+        if dynamic and not probe and hasattr(manager, "remote"):
+            with manager.remote.lock:
+                conn.peer_subscribed = True
+                if manager.remote.peers:
+                    conn.post_notify(
+                        Peers([], version=len(manager.remote.peers[0].pools))
+                    )
+        if dynamic and not probe:
+            with self._lock:
+                conn.pool_cursor = 0
+                self._send_pool(conn)
         logger.info(
             "%s %s attached: engine %s dp %d tp %d pid %d%s",
             req.role.value,
@@ -599,6 +747,8 @@ class LocalServer:
             node_pid,
             ""
             if budgets is None
+            else f"; staging {staging.size} bytes"
+            if staging
             else f"; credit {budgets.credit_refill_high // self.page_size} pages "
             f"at hand, up to {budgets.credit_max_bytes // self.page_size} pages",
         )

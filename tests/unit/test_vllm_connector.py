@@ -1121,16 +1121,8 @@ class TestKVLayerRoundtripAllLayouts:
 
 class TestCountMatchedChunks:
     def _make_scheduler(self, chunk_tokens=256):
-        from maru_vllm.connector import MaruSchedulerConnector
-
-        sched = MaruSchedulerConnector.__new__(MaruSchedulerConnector)
-        sched._block_size = 16
-        sched._kv_chunk_tokens = chunk_tokens
-        sched._extra_config = {}
+        sched = make_scheduler(block_size=16, kv_chunk_tokens=chunk_tokens)
         sched._handler = MagicMock()
-        sched._known_keys = set()
-        sched._timing = False
-        sched._use_layerwise = False
         return sched
 
     def test_all_cached(self):

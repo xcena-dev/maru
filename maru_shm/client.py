@@ -322,7 +322,7 @@ class MaruShmClient:
 
                 except (ConnectionError, OSError):
                     self._close_conn()
-                    if attempt == 1:
+                    if attempt == 1 or msg_type == MsgType.NODE_ALLOC_REQ:
                         raise
 
     def _check_error(self, hdr: MsgHeader, payload: bytes, context: str) -> None:
@@ -744,7 +744,7 @@ class MaruShmClient:
         resp = AllocResp.unpack(payload)
         self._check_node_status(resp.status, "Node alloc failed")
         if resp.handle is None:
-            raise RuntimeError("Node alloc failed: the RM sent no handle")
+            raise ConnectionError("Node alloc failed: the RM sent no handle")
         self._cache_path(resp.handle, resp.dax_path, resp.device_uuid, "node_alloc")
         return NodeRegion(
             handle=resp.handle,
