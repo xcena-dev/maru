@@ -26,6 +26,7 @@ static void onRescan(int) { gRescan = 1; }
 int main(int argc, char **argv) {
     maru::ServerConfig cfg = maru::parseArgs(argc, argv);
     maru::setLogLevel(cfg.logLevel);
+    if (maru::resolveSocketGroup(cfg) != 0) return 1;
 
     // Ensure state directory exists
     maru::ensureDirExists(cfg.stateDir);
@@ -49,6 +50,13 @@ int main(int argc, char **argv) {
     // Startup banner
     maru::logf(maru::LogLevel::Info, "maru-resource-manager starting");
     maru::logf(maru::LogLevel::Info, "  listen     : %s:%u", cfg.host.c_str(), cfg.port);
+    if (cfg.socketPath.empty()) {
+        maru::logf(maru::LogLevel::Info, "  socket     : off");
+    } else {
+        maru::logf(maru::LogLevel::Info, "  socket     : %s (%s)", cfg.socketPath.c_str(),
+                   cfg.socketGroup ? ("mode 0660, group " + *cfg.socketGroupName).c_str()
+                                   : "mode 0600");
+    }
     maru::logf(maru::LogLevel::Info, "  state dir  : %s", cfg.stateDir.c_str());
     maru::logf(maru::LogLevel::Info, "  log level  : %s", maru::logLevelStr(cfg.logLevel));
     maru::logf(maru::LogLevel::Info, "  workers    : %d", cfg.numWorkers);
@@ -80,7 +88,6 @@ int main(int argc, char **argv) {
                     "or skipped; see maru-rm-ctl status)");
     }
 
-    // maru-rm-ctl endpoint. Started while this is the only thread (see start()).
     maru::AdminServer admin(pm, cfg.stateDir + "/admin.sock");
     rc = admin.start();
     if (rc != 0) {
@@ -89,9 +96,13 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    maru::TcpServer server(pm, cfg.host, cfg.port, cfg.numWorkers, cfg.maxClients);
+    maru::TcpServer server(pm, cfg.host, cfg.port, cfg.numWorkers, cfg.maxClients,
+                           cfg.socketPath, cfg.socketGroup);
     rc = server.start();
     if (rc != 0) {
+        if (server.unixSocketFailed()) {
+            return 1;
+        }
         if (rc == -EADDRINUSE) {
             maru::logf(maru::LogLevel::Error,
                         "port %u is already in use — "

@@ -5,9 +5,13 @@ The daemon must be the CMake test-only target, never an installed/live RM.
 """
 
 import errno
+import fcntl
+import grp
 import os
+import resource
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -43,7 +47,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         (self.root / ".rm-test-fixture").touch()
         self.state = self.root / "state"
-        self.state.mkdir()
+        self.state.mkdir(mode=0o755)
         self.sysfs = self.root / "sys/bus/dax/devices"
         self.sysfs.mkdir(parents=True)
         (self.root / "sys/class/block").mkdir(parents=True)
@@ -87,6 +91,12 @@ class ProcessRecoveryTest(unittest.TestCase):
         grace_period=None,
         node_lease=None,
         hold_grace=None,
+        socket_group=None,
+        socket_name=None,
+        socket_argument=None,
+        deny_socket_probe=False,
+        umask=-1,
+        expect_tcp_bind=False,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -105,14 +115,30 @@ class ProcessRecoveryTest(unittest.TestCase):
             env["MARU_TEST_NODE_LEASE"] = str(node_lease)
         if hold_grace is not None:
             env["MARU_TEST_HOLD_GRACE"] = str(hold_grace)
+        env.pop("MARU_TEST_SOCKET_GROUP", None)
+        if socket_group is not None:
+            env["MARU_TEST_SOCKET_GROUP"] = str(socket_group)
+        env.pop("MARU_TEST_SOCKET_NAME", None)
+        if socket_name is not None:
+            env["MARU_TEST_SOCKET_NAME"] = socket_name
+        env.pop("MARU_TEST_SOCKET_ARGUMENT", None)
+        if socket_argument is not None:
+            env["MARU_TEST_SOCKET_ARGUMENT"] = socket_argument
+        env.pop("MARU_TEST_DENY_SOCKET_PROBE", None)
+        if deny_socket_probe:
+            env["MARU_TEST_DENY_SOCKET_PROBE"] = "1"
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
-                [str(DAEMON)], env=env, stdout=log, stderr=subprocess.STDOUT
+                [str(DAEMON)],
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                umask=umask,
             )
         if expected_failure:
             self.assertEqual(self.process.wait(timeout=STOP_S), 1, self.log.read_text())
             self.assertNotIn("ready — listening", self.log.read_text())
-            self.assertFalse((self.root / "port").exists(), "bound a port on failure")
+            self.assertEqual((self.root / "port").exists(), expect_tcp_bind)
             return
         deadline = time.monotonic() + START_S
         while time.monotonic() < deadline:
@@ -1002,6 +1028,295 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertEqual(self.node_status(23, b"node-a", b"e1", 3), -errno.EKEYEXPIRED)
         self.assertEqual(self.node_status(23, b"node-a", b"e1", 4), -errno.EKEYEXPIRED)
         self.stop()
+
+    def connect_unix(self, path):
+        """A connection to the RM's Unix socket, in place of the TCP one;
+        returns the TCP one."""
+        unix = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix.settimeout(REQUEST_S)
+        try:
+            unix.connect(str(path))
+        except OSError:
+            unix.close()
+            raise
+        tcp, self.connection = self.connection, unix
+        return tcp
+
+    def test_unix_socket_is_off_until_requested(self):
+        path = self.state / "rm.sock"
+        self.start()
+        self.assertFalse(path.exists())
+        self.assertTrue((self.state / "admin.sock").is_socket())
+        self.assertIn("socket     : off", self.log.read_text())
+        self.assertNotIn("socket=", (self.state / "rm.conf").read_text())
+        self.check_stats()
+        self.stop()
+
+        self.start(socket_name="state/rm.sock")
+        self.assertTrue(path.is_socket())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertIn(f"socket={path}\n", (self.state / "rm.conf").read_text())
+        self.check_stats()
+        self.stop()
+
+    def test_tcp_and_admin_start_in_a_group_writable_state_directory(self):
+        self.state.chmod(0o775)
+        self.start()
+        self.assertFalse((self.state / "rm.sock").exists())
+        self.assertTrue((self.state / "admin.sock").is_socket())
+        self.check_stats()
+        self.stop()
+
+    def test_unix_socket_ignores_group_while_off(self):
+        self.start(socket_group="unused/group")
+        self.assertFalse((self.state / "rm.sock").exists())
+        self.assertEqual(
+            self.log.read_text().count("socket off, --socket-group unused"), 1
+        )
+        self.check_stats()
+        self.stop()
+
+    def test_unix_socket_serves_the_tcp_protocol(self):
+        self.start(socket_name="state/rm.sock")
+        handle = self.allocate()
+        over_tcp = self.stats()
+        tcp = self.connect_unix(self.state / "rm.sock")
+        self.addCleanup(tcp.close)
+        self.assertEqual(self.stats(), over_tcp)
+        self.access(handle)
+        self.free(handle)
+        self.check_stats()
+        self.stop()
+        self.assertFalse((self.state / "rm.sock").exists())
+
+    def test_unix_socket_can_use_a_custom_path(self):
+        path = self.root / ("r" * (106 - len(os.fsencode(self.root))))
+        self.start(socket_name=path.name)
+        self.assertFalse((self.state / "rm.sock").exists())
+        tcp = self.connect_unix(path)
+        self.addCleanup(tcp.close)
+        self.check_stats()
+        self.stop()
+        self.assertFalse(path.exists())
+
+    def test_unix_socket_can_use_former_lock_names(self):
+        for name in (
+            "admin.sock.lock",
+            ".maru-socket-lock-admin.sock",
+            ".MARU-SOCKET-LOCK-ADMIN.SOCK",
+        ):
+            with self.subTest(name=name):
+                path = self.state / name
+                self.start(socket_name=str(path.relative_to(self.root)))
+                tcp = self.connect_unix(path)
+                self.addCleanup(tcp.close)
+                self.check_stats()
+                self.stop()
+                self.assertFalse(path.exists())
+
+    def test_unix_socket_starts_with_a_restrictive_umask(self):
+        self.start(socket_name="state/rm.sock", umask=0o200)
+        mode = stat.S_IMODE((self.state / "rm.sock").stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        self.check_stats()
+        self.stop()
+
+    def test_unix_socket_is_owner_only_unless_a_group_is_given(self):
+        gid = os.getegid()
+        candidates = set(os.getgroups()) - {gid}
+        if os.geteuid() == 0:
+            candidates.add(gid + 1)
+        gid_map = [
+            tuple(map(int, line.split()))
+            for line in Path("/proc/self/gid_map").read_text().splitlines()
+        ]
+        inherited = next(
+            (
+                group
+                for group in sorted(candidates)
+                if any(start <= group < start + count for start, _, count in gid_map)
+            ),
+            None,
+        )
+        if inherited is not None:
+            os.chown(self.state, -1, inherited)
+            self.state.chmod(0o2755)
+        self.start(socket_name="state/rm.sock", umask=0)
+        sock = os.lstat(self.state / "rm.sock")
+        self.assertEqual(stat.S_IMODE(sock.st_mode), 0o600)
+        if inherited is not None:
+            self.assertEqual(sock.st_gid, inherited)
+        self.stop()
+        groups = [gid]
+        try:
+            groups.append(grp.getgrgid(gid).gr_name)
+        except KeyError:
+            pass  # A gid without a group entry, as under docker run --user uid:gid.
+        for group in groups:
+            self.start(socket_name="state/rm.sock", socket_group=group, umask=0)
+            sock = os.lstat(self.state / "rm.sock")
+            self.assertEqual(stat.S_IMODE(sock.st_mode), 0o660, group)
+            self.assertEqual(sock.st_gid, gid, group)
+            self.stop()
+
+    def test_unix_socket_needs_an_absolute_path(self):
+        for argument in ("rm.sock", "./rm.sock", "state/rm.sock", ""):
+            with self.subTest(argument=argument):
+                self.start(socket_argument=argument, expected_failure=True)
+                self.assertIn("--socket needs an absolute path", self.log.read_text())
+                self.assertFalse((self.state / "rm.conf").exists())
+
+    def test_unix_socket_group_must_be_a_name_or_plain_digits(self):
+        gid = os.getgid()
+        for group in (f" {gid}", f"+{gid}", f"{gid} ", ""):
+            with self.subTest(group=group):
+                self.start(
+                    socket_name="state/rm.sock",
+                    socket_group=group,
+                    expected_failure=True,
+                )
+                self.assertIn("unknown socket-group", self.log.read_text())
+                self.assertFalse((self.state / "rm.sock").exists())
+
+    def test_unix_socket_rejects_line_breaks_before_writing_config(self):
+        for separator in ("\r", "\n"):
+            with self.subTest(separator=separator):
+                self.start(socket_name=f"rm{separator}.sock", expected_failure=True)
+                self.assertIn("path must not contain line breaks", self.log.read_text())
+                self.assertFalse((self.state / "rm.conf").exists())
+
+    def test_unix_socket_refuses_a_writable_parent(self):
+        self.state.chmod(0o775)
+        self.start(
+            socket_name="state/rm.sock", expected_failure=True, expect_tcp_bind=True
+        )
+        self.assertIn("cannot create socket", self.log.read_text())
+        self.assertFalse((self.state / "rm.sock").exists())
+
+    def test_unix_socket_does_not_replace_an_endpoint_on_probe_error(self):
+        path = self.root / "custom.sock"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as existing:
+            existing.bind(str(path))
+            existing.listen(1)
+            inode = path.stat().st_ino
+            self.start(
+                expected_failure=True,
+                socket_name=path.name,
+                deny_socket_probe=True,
+                expect_tcp_bind=True,
+            )
+            self.assertIn("cannot create socket", self.log.read_text())
+            self.assertEqual(path.stat().st_ino, inode)
+
+    def test_unix_socket_does_not_lock_the_public_parent(self):
+        path = self.root / "custom.sock"
+        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            self.start(socket_name=path.name)
+            self.stop()
+            self.assertFalse(path.exists())
+        finally:
+            os.close(directory)
+
+    @staticmethod
+    def leave_socket(directory):
+        # A /proc/self/fd path stays within sun_path however long the temp root is.
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as left:
+                left.bind(f"/proc/self/fd/{fd}/socket")
+        finally:
+            os.close(fd)
+
+    def test_unix_socket_removes_a_stage_left_by_a_killed_rm(self):
+        path = self.root / "custom.sock"
+        stage = self.root / ".maru-socket-stage-dead00"
+        stage.mkdir(mode=0o700)
+        self.leave_socket(stage)
+        self.start(socket_name=path.name)
+        self.assertFalse(stage.exists())
+        self.assertEqual(
+            sorted(entry.name for entry in self.root.glob(".maru-socket-*")),
+            [".maru-socket-locks"],
+        )
+        self.stop()
+        self.assertFalse(path.exists())
+
+    def test_unix_socket_keeps_what_is_not_a_stage(self):
+        path = self.root / "custom.sock"
+        regular = self.root / ".maru-socket-stage-file00"
+        regular.mkdir(mode=0o700)
+        (regular / "socket").write_text("not a socket")
+        public = self.root / ".maru-socket-stage-open00"
+        public.mkdir()
+        public.chmod(0o755)
+        self.leave_socket(public)
+        self.start(socket_name=path.name)
+        self.stop()
+        self.assertEqual((regular / "socket").read_text(), "not a socket")
+        self.assertTrue((public / "socket").is_socket())
+
+    def test_unix_socket_refuses_a_public_lock_directory(self):
+        path = self.root / "custom.sock"
+        lock_dir = self.root / ".maru-socket-locks"
+        lock_dir.mkdir()
+        lock_dir.chmod(0o755)
+        self.start(
+            expected_failure=True,
+            socket_name=path.name,
+            expect_tcp_bind=True,
+        )
+        self.assertIn("Permission denied", self.log.read_text())
+        self.assertFalse(path.exists())
+
+    def test_unix_socket_bounds_lock_wait_at_start_and_stop(self):
+        path = self.root / "custom.sock"
+        lock_dir = self.root / ".maru-socket-locks"
+        lock_dir.mkdir(mode=0o700)
+        directory = os.open(lock_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            self.start(
+                expected_failure=True,
+                socket_name=path.name,
+                expect_tcp_bind=True,
+            )
+            self.assertIn("Connection timed out", self.log.read_text())
+            self.assertFalse(path.exists())
+            fcntl.flock(directory, fcntl.LOCK_UN)
+            self.start(socket_name=path.name)
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            self.stop()
+            self.assertIn(f"cannot remove Unix socket {path}", self.log.read_text())
+            self.assertIn("Connection timed out", self.log.read_text())
+            self.assertTrue(path.is_socket())
+        finally:
+            os.close(directory)
+        self.start(socket_name=path.name)
+        self.stop()
+        self.assertFalse(path.exists())
+
+    def test_unix_socket_shutdown_leaves_a_replaced_entry_alone(self):
+        path = self.root / "custom.sock"
+        self.start(socket_name=path.name)
+        path.unlink()
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as replacement:
+            replacement.bind(str(path))
+            replacement.listen(1)
+            inode = path.stat().st_ino
+            self.stop()
+            self.assertEqual(path.stat().st_ino, inode)
+
+    def test_unix_socket_shutdown_needs_no_new_descriptors(self):
+        self.start(socket_name="state/rm.sock")
+        self.allocate()
+        _, hard = resource.prlimit(self.process.pid, resource.RLIMIT_NOFILE)
+        resource.prlimit(self.process.pid, resource.RLIMIT_NOFILE, (0, hard))
+        self.stop(expected_status=1)
+        self.assertIn("shutdown checkpoint not written", self.log.read_text())
+        for name in ("rm.sock", "admin.sock"):
+            self.assertFalse((self.state / name).exists(), name)
 
     def test_second_instance_is_refused(self):
         self.start()

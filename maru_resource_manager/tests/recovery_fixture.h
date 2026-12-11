@@ -49,6 +49,8 @@ protected:
         fakeOpenHook = recordOpen;
         state = fakeRoot + "/state";
         fs::create_directories(state);
+        fs::permissions(state, fs::perms::group_write | fs::perms::others_write,
+                        fs::perm_options::remove);
         fs::create_directories(fakeRoot + "/dev");
         fs::create_directories(fakeRoot + "/sys/bus/dax/devices");
         fs::create_directories(fakeRoot + "/sys/class/block");
