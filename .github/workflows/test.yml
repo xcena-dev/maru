@@ -121,7 +121,7 @@ jobs:
           # several-fold. The three matrix jobs share one host; nproc shows
           # how many CPUs it has, for tuning -n.
           echo "CPUs: $(nproc)"
-          pytest -x -n 8 --durations=20 -m "not integration" \
+          pytest -x -n 4 --durations=20 -m "not integration" \
             --cov=maru_handler \
             --cov=maru_server \
             --cov=maru_common \
