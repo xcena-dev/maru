@@ -1749,6 +1749,7 @@ def handlers(nodes):
         store_timeout_s=10.0,
         timeout_ms=300,
         pin_pools=False,
+        background=False,
         **options,
     ):
         handler = MaruHandler(
@@ -1765,8 +1766,10 @@ def handlers(nodes):
                 **{"lookup_timeout_ms": LOOKUP_TIMEOUT_MS, **options},
             )
         )
-        handler.connect()
+        handler.connect(wait=not background)
         made.append(handler)
+        if background:
+            assert handler.wait_connected(5)
         return handler
 
     yield make
@@ -2810,12 +2813,122 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
             got = w.credit(PAGE).credits
             assert len(got) == 1 and got[0].pool_id == n.pool.pool.pool_id
             assert w.write_done(got, [f"k{i}"]).items[0].result == ItemResult.ADDED
-        resume.set()
         h = handlers(node)
         stack.callback(h.close)
-        h.want_credit(1)
+        assert h.get_stats()["maru_node"]["credit_target_bytes"] == 4 * PAGE
+        with pytest.raises(CreditUnavailableError, match="preparing"):
+            h.alloc(8)
+        resume.set()
         wait_credit(h)
         assert put(h, "newest", b"seventeenth")
         hit = h.retrieve("newest")
         assert bytes(hit.view) == b"seventeenth"
         h.release_retrieved([hit])
+        full = handlers(node, engine="full")
+        stack.callback(full.close)
+        with pytest.raises(CreditUnavailableError, match="space"):
+            full.alloc(8)
+        assert (
+            full.get_stats()["maru_node"]["counters"]["store_skipped_no_credit_space"]
+            == 1
+        )
+
+
+def test_local_steps_refill_and_lend_only_unused_pages(sockdir, handlers, monkeypatch):
+    from contextlib import ExitStack
+
+    from maru_handler.client.credit_cache import CreditCache
+    from maru_storage_service.config import parse_node_config
+    from maru_storage_service.drivers.dram import DramTier
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = parse_node_config(
+            {
+                "node_id": "local-step",
+                "socket": f"{sockdir}/node.sock",
+                "state_dir": sockdir,
+                "server": catalog.address,
+                "page_size": PAGE,
+                "tiers": [
+                    {
+                        "store": "dram",
+                        "size": 8 * PAGE,
+                        "region_size": 4 * PAGE,
+                        "hugepage": False,
+                    }
+                ],
+                "budgets": {"credit_total_max_bytes": 4 * PAGE},
+            }
+        )
+        preparing, resume = threading.Event(), threading.Event()
+        map_extent = DramTier.map_for_transfers
+
+        def prepare(tier, pool):
+            if tier.owned_bytes == config.top.size:
+                preparing.set()
+                assert resume.wait(30)
+            return map_extent(tier, pool)
+
+        monkeypatch.setattr(DramTier, "map_for_transfers", prepare)
+        node = start_node(config)
+        stack.callback(node.stop)
+        stack.callback(resume.set)
+        assert preparing.wait(5)
+        x = handlers(node, engine="x", step_objects=2, background=True)
+        stack.callback(x.close)
+        assert x.get_stats()["maru_node"]["unused_credit_bytes"] == 2 * PAGE
+
+        supplied = threading.Event()
+        put = CreditCache.put
+
+        def receive(cache, pages, epoch):
+            ok = put(cache, pages, epoch)
+            if pages and ok:
+                supplied.set()
+            return ok
+
+        def two_pages_at_hand(handler):
+            while True:
+                supplied.clear()
+                if handler.get_stats()["maru_node"]["unused_credit_bytes"] == 2 * PAGE:
+                    return
+                assert supplied.wait(5)
+
+        monkeypatch.setattr(CreditCache, "put", receive)
+        active = [x.alloc(8)]
+        two_pages_at_hand(x)
+        x.want_credit(2)
+        active.append(x.alloc(8))
+        two_pages_at_hand(x)
+        loans = [x.alloc(8), x.alloc(8)]
+        old = {
+            (h.location.pool_id, h.location.offset): h.location.generation
+            for h in loans
+        }
+        for h in loans:
+            x.free(h)
+
+        y = handlers(node, engine="y", step_objects=3)
+        stack.callback(y.close)
+        assert y.get_stats()["maru_node"]["credit_target_bytes"] == 2 * PAGE
+        with pytest.raises(CreditUnavailableError, match="space|node_cap"):
+            y.alloc(8)
+        y.want_credit(2)
+        two_pages_at_hand(y)
+        for _ in range(2):
+            h = y.alloc(8)
+            assert h.location.generation > old.pop(
+                (h.location.pool_id, h.location.offset)
+            )
+            assert y.store(str(h.location.offset), h)
+        for i, h in enumerate(active):
+            assert x.store(f"active-{i}", h)
+        resume.set()
+        y.want_credit(2)
+        two_pages_at_hand(y)
+        y.want_credit(0, idle=True)
+        assert y.get_stats()["maru_node"]["unused_credit_bytes"] == 0
+        assert x.get_stats()["maru_node"]["unused_credit_bytes"] == 0

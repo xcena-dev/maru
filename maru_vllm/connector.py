@@ -57,7 +57,7 @@ from maru_common.kv_shard import (
     tp_part_shard,
     tp_part_shards,
 )
-from maru_common.storage_types import StorageUnavailableError
+from maru_common.storage_types import LOCAL_CREDIT_CAPABILITY, StorageUnavailableError
 from maru_handler.client import CreditUnavailableError
 from maru_handler.storage.lease import ReadLease
 from maru_vllm.kv_groups import (
@@ -1935,6 +1935,9 @@ class MaruReqMeta:
     _chunk_keys_memo: dict[tuple[int, str, bool], list[str]] = field(
         default_factory=dict, compare=False, repr=False
     )
+    _store_keys_memo: dict[tuple, dict[int, str]] = field(
+        default_factory=dict, init=False, compare=False, repr=False
+    )
 
 
 @dataclass(frozen=True)
@@ -1953,7 +1956,6 @@ class _SlabTarget:
         dtype: KV element type.
         device: Device of the paged KV tensors.
         group: The group, or None for a single-group model.
-        chunk_tokens: Tokens per chunk, which a group's key names.
     """
 
     num_layers: int
@@ -1961,12 +1963,6 @@ class _SlabTarget:
     dtype: torch.dtype
     device: torch.device
     group: KVGroup | None = None
-    chunk_tokens: int = 0
-
-    def key(self, chunk_key: str) -> str:
-        if self.group is None:
-            return chunk_key
-        return self.group.object_key(chunk_key, self.chunk_tokens)
 
     def block_ids(self, req_meta: MaruReqMeta) -> list[int]:
         """Block ids to read this step's completed chunks from.
@@ -2124,6 +2120,7 @@ class MaruConnectorMetadata(KVConnectorMetadata):
     # scheduler does not see where the worker runs in another process (TP,
     # DP, the mp and ray executors). None on the node backend.
     layout_suffix: str | None = None
+    worker_idle: bool = False
 
 
 @dataclass
@@ -4133,6 +4130,10 @@ class MaruSchedulerConnector:
         if self._timing:
             self._trace_schedule_step(scheduler_output)
         meta = MaruConnectorMetadata(
+            worker_idle=not live_ids
+            and bool(
+                scheduler_output.finished_req_ids or scheduler_output.preempted_req_ids
+            ),
             preempted_req_ids=set(scheduler_output.preempted_req_ids or ()),
             finished_req_ids=set(scheduler_output.finished_req_ids or ()),
             recv_only_finished_req_ids=set(self._recv_only_finished_req_ids),
@@ -8060,42 +8061,46 @@ class MaruWorkerConnector:
         self._raise_if_stopped()
         if not self._node_mode or self._handler is None or not self._stores_anything():
             return
-        ct = self._kv_chunk_tokens
-        step = behind = requests = 0
-        for req_meta in self._store_entries(metadata):
-            total = len(req_meta.token_ids) // ct
-            chunks = _step_chunks(req_meta, ct, total)
-            step += len(chunks)
-            requests += len(chunks) > 0
-            if chunks and chunks.stop >= total:
-                behind += max(0, chunks.stop - req_meta.store_start_token // ct)
-
-        # Write-behind holds a prompt's chunks for its last step on the store
-        # kernel only; the per-layer path stores each step's chunks
-        behind_ok = self._write_behind and not self._store_kernel_unusable
-
-        def count(full: bool) -> int:
-            return behind if behind_ok and full else step
-
-        if self._multi_group:
-            caches = {c.group.group_id: c for c in self._group_caches}
-            pages = sum(
-                requests
-                if g.kind == GROUP_MAMBA
-                else count(g.kind == GROUP_FULL)
-                * self._group_chunk_pages(g, len(caches[g.group_id].spans))
-                for g in self._kv_groups
-                if g.kind != GROUP_SKIP and self._stores(g) and g.group_id in caches
+        groups = (
+            [
+                (cache.group, self._group_chunk_pages(cache.group, len(cache.spans)))
+                for cache in self._group_caches
+                if self._stores(cache.group)
+            ]
+            if self._multi_group
+            else [(None, self._num_layers + 1 if self._use_layerwise else 1)]
+        )
+        pages = 0
+        entries = self._store_entries(metadata)
+        for group, objects in groups:
+            behind = (
+                self._write_behind
+                and not self._store_kernel_unusable
+                and (
+                    (group is None and not self._use_layerwise)
+                    or (
+                        group is not None
+                        and group.kind == GROUP_FULL
+                        and self._group_kernels.get(group.group_id, True) is not None
+                    )
+                )
             )
-        elif self._use_layerwise:
-            pages = step * (self._num_layers + 1)
-        else:
-            pages = count(True)
-        if pages:
-            try:
+            bases = {
+                key
+                for req in entries
+                for key in self._store_chunk_keys(req, group, behind).values()
+            }
+            pages += objects * sum(
+                not self._store_pending(_chunk_done_key(key) if objects > 1 else key)
+                for key in bases
+            )
+        try:
+            if pages:
                 self._handler.want_credit(pages)
-            except Exception:
-                logger.debug("asking for the step's credit failed", exc_info=True)
+            elif self._uses_local_credit():
+                self._handler.want_credit(0, idle=metadata.worker_idle)
+        except Exception:
+            logger.debug("asking for the step's credit failed", exc_info=True)
 
     def _store_entries(self, metadata: MaruConnectorMetadata) -> list[MaruReqMeta]:
         """The store entries of ``metadata``, but none of a request whose load
@@ -9497,28 +9502,25 @@ class MaruWorkerConnector:
         layer_idx = self._get_layer_index(layer_name)
         ct = self._kv_chunk_tokens
         for req_meta in self._store_entries(metadata):
-            chunk_keys = self._slice_chunk_keys(req_meta)
-            chunks = _step_chunks(req_meta, ct, len(chunk_keys)) if chunk_keys else None
+            chunks = self._store_chunk_keys(req_meta)
             if not chunks:
                 continue
-            slot_mapping = self._build_slot_mapping(
-                req_meta.block_ids, chunks.stop * ct
-            )
-            if slot_mapping.shape[0] < chunks.stop * ct:
+            end_chunk = next(reversed(chunks)) + 1
+            slot_mapping = self._build_slot_mapping(req_meta.block_ids, end_chunk * ct)
+            if slot_mapping.shape[0] < end_chunk * ct:
                 logger.error(
                     "Maru store: block_ids cover %d tokens but chunks up to %d "
                     "need %d for req %s; skipping",
                     slot_mapping.shape[0],
-                    chunks.stop,
-                    chunks.stop * ct,
+                    end_chunk,
+                    end_chunk * ct,
                     req_meta.req_id,
                 )
                 continue
 
-            for ci in chunks:
+            for ci, base_key in chunks.items():
                 if self._stopped is not None:
                     return
-                base_key = chunk_keys[ci]
                 if base_key in self._skipped_slabs:
                     continue
                 entry = self._pending_layer_objects.get(base_key)
@@ -9722,14 +9724,10 @@ class MaruWorkerConnector:
             return
 
         for req_meta in self._store_entries(metadata):
-            chunk_keys = self._slice_chunk_keys(req_meta)
-            if not chunk_keys:
-                continue
-
-            chunks = _step_chunks(req_meta, self._kv_chunk_tokens, len(chunk_keys))
+            chunks = self._store_chunk_keys(req_meta)
             if not chunks:
                 continue
-            start_chunk, end_chunk = chunks.start, chunks.stop
+            end_chunk = next(reversed(chunks)) + 1
 
             needed_tokens = end_chunk * self._kv_chunk_tokens
             slot_mapping = self._build_slot_mapping(req_meta.block_ids, needed_tokens)
@@ -9746,10 +9744,9 @@ class MaruWorkerConnector:
 
             ready_keys: list[str] = []
             ready_handles: list = []
-            for ci in range(start_chunk, end_chunk):
+            for ci, base_key in chunks.items():
                 if self._stopped is not None:
                     break
-                base_key = chunk_keys[ci]
                 if self._is_stored(base_key) or base_key in self._skipped_slabs:
                     continue
 
@@ -10042,7 +10039,6 @@ class MaruWorkerConnector:
             first.dtype,
             first.device,
             cache.group,
-            self._kv_chunk_tokens,
         )
 
     def _slice(self, group: KVGroup | None) -> KVShard:
@@ -10088,6 +10084,60 @@ class MaruWorkerConnector:
                     for key in memo[bare]
                 ]
         return memo[scope]
+
+    def _store_chunk_keys(self, req, group=None, behind=False):
+        """Base object keys for this step, indexed by absolute chunk position."""
+        ct = self._kv_chunk_tokens
+        scope = (
+            ct,
+            self._layout_suffix,
+            self._slice(group).suffix,
+            group.group_id if group else None,
+            behind,
+            self._node_mode,
+        )
+        memo = req._store_keys_memo
+        if scope not in memo:
+            memo[scope] = self._build_store_chunk_keys(req, group, behind)
+        candidates = memo[scope]
+        if behind and self._node_mode:
+            with self._async_load_lock:
+                loaded = self._loaded_request_keys.get(req.req_id)
+                if loaded and loaded[1]:
+                    slices = self._slice_chunk_keys(req, group)
+                    return {
+                        i: key
+                        for i, key in candidates.items()
+                        if slices[i] not in loaded[1]
+                    }
+        return candidates
+
+    def _build_store_chunk_keys(self, req, group, behind):
+        ct = self._kv_chunk_tokens
+        keys = self._slice_chunk_keys(req, group)
+        chunks = _step_chunks(req, ct, len(keys))
+        if group is not None and group.kind == GROUP_MAMBA:
+            end = req.num_computed_tokens + req.num_scheduled_tokens
+            ids = req.group_block_ids[group.group_id]
+            position = end // group.block_size - 1
+            chunks = (
+                (end // ct - 1,)
+                if (
+                    req.num_scheduled_tokens > 0
+                    and end % ct == 0
+                    and end <= len(req.token_ids)
+                    and 0 <= position < len(ids)
+                    and ids[position]
+                )
+                else ()
+            )
+        elif behind:
+            chunks = (
+                range(req.store_start_token // ct, chunks.stop)
+                if chunks.stop == len(keys)
+                else ()
+            )
+        return {i: group.object_key(keys[i], ct) if group else keys[i] for i in chunks}
 
     def _group_kernel(self, cache: GroupCache) -> tuple | None:
         """Kernel ctx for an attention group's stores and loads.
@@ -10153,11 +10203,11 @@ class MaruWorkerConnector:
         ct = self._kv_chunk_tokens
         slab_bytes = target.layer_bytes * target.num_layers
         for req_meta in self._store_entries(metadata):
-            chunk_keys = self._slice_chunk_keys(req_meta, target.group)
-            chunks = _step_chunks(req_meta, ct, len(chunk_keys))
+            chunks = self._store_chunk_keys(req_meta, target.group)
             if not chunks:
                 continue
-            needed_tokens = chunks.stop * ct
+            end_chunk = next(reversed(chunks)) + 1
+            needed_tokens = end_chunk * ct
             slot_mapping = self._build_slot_mapping(
                 target.block_ids(req_meta), needed_tokens
             )
@@ -10166,15 +10216,14 @@ class MaruWorkerConnector:
                     "Maru group store: block_ids cover %d tokens but chunks up to "
                     "%d need %d for req %s; skipping",
                     slot_mapping.shape[0],
-                    chunks.stop,
+                    end_chunk,
                     needed_tokens,
                     req_meta.req_id,
                 )
                 continue
-            for ci in chunks:
+            for ci, key in chunks.items():
                 if self._stopped is not None:
                     return
-                key = target.key(chunk_keys[ci])
                 if self._store_pending(key) or key in keys:
                     continue
                 handle = None
@@ -10234,20 +10283,13 @@ class MaruWorkerConnector:
         for req_meta in self._store_entries(metadata):
             if self._stopped is not None:
                 return
-            if req_meta.num_scheduled_tokens <= 0:
+            chunks = self._store_chunk_keys(req_meta, group)
+            if not chunks:
                 continue
-            end = req_meta.num_computed_tokens + req_meta.num_scheduled_tokens
-            if end % ct or end > len(req_meta.token_ids):
-                continue
-            block_ids = req_meta.group_block_ids[group.group_id]
-            position = end // group.block_size - 1
-            if position >= len(block_ids) or block_ids[position] == 0:
-                continue
-            block = block_ids[position]
-            key = group.object_key(
-                self._slice_chunk_keys(req_meta, group)[end // ct - 1],
-                ct,
-            )
+            ((ci, key),) = chunks.items()
+            block = req_meta.group_block_ids[group.group_id][
+                (ci + 1) * ct // group.block_size - 1
+            ]
             if self._store_pending(key) or key in keys:
                 continue
             handle = None
@@ -10312,12 +10354,10 @@ class MaruWorkerConnector:
         spans = cache.spans if self._use_layerwise else ((0, group.group_page_bytes),)
         queued = set(keys)  # the keys already queued, for constant-time lookups
         for req_meta in self._store_entries(metadata):
-            chunk_keys = self._slice_chunk_keys(req_meta, group)
             block_ids = req_meta.group_block_ids[group.group_id]
-            for ci in _step_chunks(req_meta, ct, len(chunk_keys)):
+            for ci, base in self._store_chunk_keys(req_meta, group).items():
                 if self._stopped is not None:
                     return
-                base = group.object_key(chunk_keys[ci], ct)
                 if self._node_mode and self._use_layerwise:
                     done_key = _chunk_done_key(base)
                     if done_key in queued or self._store_pending(done_key):
@@ -10575,14 +10615,12 @@ class MaruWorkerConnector:
                 for req_meta in self._store_entries(metadata):
                     if self._stopped is not None:
                         break
-                    chunk_keys = self._slice_chunk_keys(req_meta, slab_target.group)
-                    if not chunk_keys:
-                        continue
-                    chunks = _step_chunks(req_meta, ct, len(chunk_keys))
+                    chunks = self._store_chunk_keys(req_meta, slab_target.group)
                     if not chunks:
                         continue
+                    end_chunk = next(reversed(chunks)) + 1
 
-                    needed_tokens = chunks.stop * ct
+                    needed_tokens = end_chunk * ct
                     slot_mapping = self._build_slot_mapping(
                         slab_target.block_ids(req_meta), needed_tokens
                     )
@@ -10591,7 +10629,7 @@ class MaruWorkerConnector:
                             "Maru packed store: block_ids covers %d tokens but "
                             "chunks up to %d need %d for req %s; skipping",
                             slot_mapping.shape[0],
-                            chunks.stop,
+                            end_chunk,
                             needed_tokens,
                             req_meta.req_id,
                         )
@@ -10601,10 +10639,9 @@ class MaruWorkerConnector:
                     )
                     slot_devs.append(slot_dev)
 
-                    for ci in chunks:
+                    for ci, base_key in chunks.items():
                         if self._stopped is not None:
                             break
-                        base_key = slab_target.key(chunk_keys[ci])
                         if self._store_pending(base_key) or base_key in seen_keys:
                             continue
                         seen_keys.add(base_key)
@@ -10699,37 +10736,10 @@ class MaruWorkerConnector:
         # retain every request ID even though only one physical copy is queued.
         key_entries: dict[str, tuple[torch.Tensor, set[str]]] = {}
         for req_meta in self._store_entries(metadata):
-            chunk_keys = self._slice_chunk_keys(req_meta, target.group)
-            if not chunk_keys:
-                continue
-            end_chunk = _step_chunks(req_meta, ct, len(chunk_keys)).stop
-            # Chunked-prefill intermediate steps have not produced a first
-            # token yet. Defer them and, on the prompt-completing step, store
-            # every chunk the request computed from the full accumulated block
-            # list. This avoids competing with the remaining prefill and
-            # coalesces all chunks into one write-behind batch. The chunks
-            # before store_start_token are already covered by the Maru hit;
-            # a GPU prefix-cache hit alone does not establish that coverage.
-            if end_chunk < len(chunk_keys):
-                continue
-            start_chunk = req_meta.store_start_token // ct
-            if start_chunk >= end_chunk:
-                continue
-
-            loaded_keys: frozenset[str] = frozenset()
-            if self._node_mode:
-                with self._async_load_lock:
-                    loaded = self._loaded_request_keys.get(req_meta.req_id)
-                    if loaded is not None:
-                        loaded_keys = frozenset(loaded[1])
-            chunks = [
-                ci
-                for ci in range(start_chunk, end_chunk)
-                if chunk_keys[ci] not in loaded_keys
-            ]
+            chunks = self._store_chunk_keys(req_meta, target.group, behind=True)
             if not chunks:
                 continue
-
+            end_chunk = next(reversed(chunks)) + 1
             needed_tokens = end_chunk * ct
             slot_mapping = self._build_slot_mapping(
                 target.block_ids(req_meta), needed_tokens
@@ -10744,8 +10754,7 @@ class MaruWorkerConnector:
                     req_meta.req_id,
                 )
                 continue
-            for ci in chunks:
-                base_key = target.key(chunk_keys[ci])
+            for ci, base_key in chunks.items():
                 chunk_slots = slot_mapping[ci * ct : (ci + 1) * ct]
                 entry = key_entries.get(base_key)
                 if entry is None:
@@ -11079,9 +11088,15 @@ class MaruWorkerConnector:
             self._complete_write_behind_keys(later, [False] * len(later), reported=True)
         self._publish_on_node(keys, handles)
 
+    def _uses_local_credit(self):
+        info = getattr(getattr(self._handler, "_cpu", None), "attach_info", None)
+        return info is not None and LOCAL_CREDIT_CAPABILITY in info.capabilities
+
     def _reserve_credit_wait(self, nbytes: int) -> bool:
         """Room on the device for a chunk to wait for credit; none while
         credit is scarce, past the cap, or once shutdown started."""
+        if self._uses_local_credit():
+            return False
         with self._credit_wait_lock:
             if (
                 self._credit_drought

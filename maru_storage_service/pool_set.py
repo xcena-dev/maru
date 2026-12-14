@@ -82,10 +82,33 @@ class PoolSet:
         with self._cv:
             if not self.can_grow(stride):
                 return False
-            if self._busy != stride:
+            if self._busy != stride or self.run.config.role == "gpu":
                 self._requests[stride] = max(pages, self._requests.get(stride, 0))
                 self._cv.notify_all()
             return True
+
+    def assign_ready(self, stride, pages):
+        """Register up to the startup target from already prepared extents."""
+        with self._cv:
+            ready = len(self._ready)
+        for _ in range(ready):
+            if self.run.pools.grade_room(self.tier.name, stride) >= pages:
+                break
+            with self._cv:
+                if self._busy or not self._ready or not self.can_grow(stride):
+                    break
+                self._busy = stride
+                pool = self._ready.popleft()
+            try:
+                self._assign(pool, stride)
+            except Exception as exc:
+                with self._cv:
+                    self._assign_backoff.fail(exc)
+                break
+            finally:
+                with self._cv:
+                    self._busy = None
+                    self._cv.notify_all()
 
     def _prepare_extents(self):
         while True:
@@ -120,6 +143,8 @@ class PoolSet:
                 with self._cv:
                     self._ready.append(pool)
                     self._prepare_backoff.reset()
+                if self.run.config.role == "gpu":
+                    self.run.pools.notify_room()
             finally:
                 with self._cv:
                     self._preparing = False
@@ -129,7 +154,10 @@ class PoolSet:
         while True:
             with self._cv:
                 self._cv.wait_for(
-                    lambda: self._stopped or (self._requests and self._ready)
+                    lambda: (
+                        self._stopped
+                        or (self._requests and self._ready and not self._busy)
+                    )
                 )
                 if self._stopped:
                     return
@@ -179,6 +207,8 @@ class PoolSet:
         for thread in self._threads:
             if thread.ident is not None:
                 thread.join()
+        with self._cv:
+            self._cv.wait_for(lambda: self._busy is None)
 
     def close(self):
         for mapping in self._mappings:

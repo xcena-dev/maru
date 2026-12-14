@@ -43,6 +43,7 @@ HINT_CAPABILITY = "hint_v1"
 REMOTE_CAPABILITY = "remote_v1"
 MEMORY_CAPABILITY = "memory_v1"
 WORKER_RDMA_CAPABILITY = "worker_rdma_v1"
+LOCAL_CREDIT_CAPABILITY = "local_credit_v1"
 POOL_GROWTH_CAPABILITY = "pool_growth_v1"
 STAGED_STORE_CAPABILITY = "staged_store_v1"
 # Items in one multi-storage request
@@ -182,7 +183,8 @@ class WaitLevel(StrEnum):
 @unique
 class NotifyKind(StrEnum):
     CREDIT_RETURN = "credit_return"
-    POOL_ADD = "pool_add"  # Reserved. Nodes do not send it.
+    CREDIT_ROOM = "credit_room"
+    POOL_ADD = "pool_add"
     POOL_REMOVE = "pool_remove"
 
 

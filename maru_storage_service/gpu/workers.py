@@ -25,12 +25,12 @@ from maru_common.node_protocol import (
 from maru_common.protocol import CommitItem
 from maru_common.serializer import DecodedRequest, op_digest
 from maru_common.storage_types import (
+    LOCAL_CREDIT_CAPABILITY,
     MAX_BATCH,
     POOL_GROWTH_CAPABILITY,
     ExitCause,
     ItemOutcome,
     ItemResult,
-    Location,
     NotifyKind,
     OpRef,
     PoolKind,
@@ -228,26 +228,39 @@ class WorkerOps(NodeStore):
         if not isinstance(entry, LedgerEntry):
             return entry
 
-        def grant() -> tuple[list[Location], list[tuple[WorkerEndpoint, int]]]:
+        def grant():
             rec.worker_session = req.worker_session
             dynamic = POOL_GROWTH_CAPABILITY in rec.capabilities
-            credits, _ = self.pools.grant(
-                rec.incarnation,
-                req.want_bytes,
-                self.credit_tiers,
-                unmapped_pools=set(req.unmapped_pools),
-                page_size=rec.ident.page_size,
-                allowed=rec.conn.mapped if dynamic else None,
-                demand=dynamic
-                and req.store_demand
-                and rec.ident.page_size not in rec.conn.failed_mappings.values(),
-            )
+            cause = None
+            if LOCAL_CREDIT_CAPABILITY in rec.capabilities:
+                credits, cause, donors = self.pools.grant_local(
+                    rec.incarnation,
+                    req.want_bytes,
+                    req.demand_bytes,
+                    self.credit_tiers,
+                    rec.conn.mapped,
+                    rec.ident.page_size in rec.conn.failed_mappings.values(),
+                    self.workers,
+                )
+            else:
+                credits, _ = self.pools.grant(
+                    rec.incarnation,
+                    req.want_bytes,
+                    self.credit_tiers,
+                    unmapped_pools=set(req.unmapped_pools),
+                    page_size=rec.ident.page_size,
+                    allowed=rec.conn.mapped if dynamic else None,
+                    demand=dynamic
+                    and req.store_demand
+                    and rec.ident.page_size not in rec.conn.failed_mappings.values(),
+                )
+                donors = self.pools.credit_asks(rec.incarnation)
             asks = [
                 (conn, nbytes)
-                for incarnation, nbytes in self.pools.credit_asks(rec.incarnation)
+                for incarnation, nbytes in donors
                 if (conn := self.workers.endpoint(incarnation)) is not None
             ]
-            return credits, asks
+            return credits, cause, asks
 
         asks: list[tuple[WorkerEndpoint, int]] = []
         try:
@@ -255,8 +268,10 @@ class WorkerOps(NodeStore):
             if granted is None:
                 response = CreditResponse(status=Status.REJECTED, error="ended")
             else:
-                credits, asks = granted
-                response = CreditResponse(status=Status.OK, credits=credits)
+                credits, cause, asks = granted
+                response = CreditResponse(
+                    status=Status.OK, credits=credits, short_reason=cause
+                )
         except Exception as e:
             logger.exception("CREDIT failed")
             response = CreditResponse(status=Status.REJECTED, error=f"internal: {e}")

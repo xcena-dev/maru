@@ -17,6 +17,7 @@ import socket
 import stat
 import threading
 import uuid
+from dataclasses import replace
 
 from maru_common.node_protocol import (
     NODE_MESSAGE_CLASSES,
@@ -40,6 +41,7 @@ from maru_common.protocol import MessageHeader
 from maru_common.serializer import DecodedRequest, MessageDecodeError, Serializer
 from maru_common.storage_types import (
     HINT_CAPABILITY,
+    LOCAL_CREDIT_CAPABILITY,
     MS_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
     STAGED_STORE_CAPABILITY,
@@ -301,6 +303,7 @@ class LocalServer:
         self.path = path
         # ATTACH capabilities this endpoint serves
         self.capabilities = capabilities
+        self.refill_overrides = frozenset()
         self.socket_group = socket_group
         self.manager = manager
         self.node_id = node_id
@@ -705,6 +708,36 @@ class LocalServer:
         rec.capabilities = frozenset(agreed)
         conn.worker = rec
         budgets = None if probe else self.budgets
+        local_credit = not probe and LOCAL_CREDIT_CAPABILITY in agreed
+        initial_cursor = 0
+        low_override = None
+        if local_credit:
+            goal = max(req.step_objects, 1) * page_size
+            if "credit_refill_high" in self.refill_overrides:
+                goal = budgets.credit_refill_high
+            elif "credit_refill_low" in self.refill_overrides:
+                goal = max(goal, budgets.credit_refill_low)
+            target = manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.admit_local(rec.incarnation, page_size, goal),
+                conn=conn,
+            )
+            if target is None:
+                return reject("worker connection ended", Status.BUSY)
+            if "credit_refill_low" in self.refill_overrides:
+                low_override = budgets.credit_refill_low
+            low = target if low_override is None else min(low_override, target)
+            budgets = replace(budgets, credit_refill_low=low, credit_refill_high=target)
+            manager.pools.growth.assign_ready(page_size, target // page_size)
+            with self._lock:
+                initial_cursor = max(
+                    (
+                        i
+                        for i, (d, _, _) in enumerate(self._registered, 1)
+                        if d.pool.page_size == page_size
+                    ),
+                    default=0,
+                )
         response = AttachResponse(
             status=Status.OK,
             node_id=self.node_id,
@@ -713,6 +746,8 @@ class LocalServer:
             page_size=page_size,
             pools=[] if probe else [descriptor for descriptor, _ in self.pools],
             budgets=budgets,
+            initial_pool_cursor=initial_cursor,
+            local_refill_low=low_override,
             transfer_defaults=self.transfer_defaults,
             local_pin=False,
             pid=node_pid,
@@ -726,6 +761,18 @@ class LocalServer:
         fds = [] if probe else [fd for _, fd in self.pools if fd is not None]
         if not conn.respond(header, response, fds):
             return
+        if local_credit:
+
+            def room_changed(amount):
+                conn.post_notify(Notify(NotifyKind.CREDIT_ROOM, bytes=amount))
+
+            manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.subscribe_local(
+                    rec.incarnation, target, room_changed
+                ),
+                conn=conn,
+            )
         if dynamic and not probe and hasattr(manager, "remote"):
             with manager.remote.lock:
                 conn.peer_subscribed = True
@@ -749,6 +796,6 @@ class LocalServer:
             if budgets is None
             else f"; staging {staging.size} bytes"
             if staging
-            else f"; credit {budgets.credit_refill_high // self.page_size} pages "
-            f"at hand, up to {budgets.credit_max_bytes // self.page_size} pages",
+            else f"; credit {budgets.credit_refill_high // page_size} pages "
+            f"at hand, up to {budgets.credit_max_bytes // page_size} pages",
         )

@@ -1172,7 +1172,8 @@ def test_a_step_asks_for_its_stores_credit(workers, monkeypatch, start, layerwis
         num_computed_tokens=start,
         store_start_token=start,
     )
-    worker.want_step_credit(MaruConnectorMetadata(requests=[meta]))
+    shared = dataclasses.replace(meta, req_id="r2")
+    worker.want_step_credit(MaruConnectorMetadata(requests=[meta, shared]))
     chunks = (PROMPT - start) // CHUNK
     assert asked == [chunks * (NUM_LAYERS + 1) if layerwise else chunks]
     # a step that stores nothing asks for nothing; loads do not ask

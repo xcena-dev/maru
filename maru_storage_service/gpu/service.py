@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 
 from maru_common.storage_types import (
     HINT_CAPABILITY,
+    LOCAL_CREDIT_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
     REMOTE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
@@ -96,6 +97,9 @@ class GpuNode:
                 self.local.transfer_defaults.async_store = False
         if run.dynamic:
             self.local.capabilities |= {POOL_GROWTH_CAPABILITY}
+            if not self.remote:
+                self.local.capabilities |= {LOCAL_CREDIT_CAPABILITY}
+                self.local.refill_overrides = run.config.refill_overrides
         from .orphans import OrphanWatch
 
         self.orphans = OrphanWatch(run.store, run.server.host_boot_id)

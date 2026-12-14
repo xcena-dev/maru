@@ -184,6 +184,8 @@ class AttachResponse:
     capabilities: list[str] = field(default_factory=list)
     peers: list[ReadPeer] = field(default_factory=list)
     staging: WorkerStaging | None = None
+    initial_pool_cursor: int = 0
+    local_refill_low: int | None = None
 
 
 @dataclass
@@ -253,6 +255,7 @@ class CreditRequest:
     store_demand: bool = False
     installed: int = 0
     installed_domain: WriteDomain | None = None
+    demand_bytes: int = 0
 
 
 @dataclass
@@ -262,6 +265,7 @@ class CreditResponse:
     credits: list[Location] = field(default_factory=list)
     write_agent: WriteAgent | None = None
     space_limited: bool = False
+    short_reason: str | None = None
 
 
 @dataclass
@@ -377,8 +381,8 @@ class UnmapAckResponse:
 class Notify:
     """NOTIFY (0x30), StorageService to worker, no response.
 
-    Fields by kind: credit_return (bytes), pool_add (pool), pool_remove
-    (pool_id, pool_generation).
+    CREDIT_ROOM carries the approved target in bytes. CREDIT_RETURN asks for
+    unused bytes. Pool notices identify a mapping to install or remove.
     """
 
     kind: NotifyKind
