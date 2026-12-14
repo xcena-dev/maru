@@ -14,7 +14,7 @@
 Maru supports two kinds of pool. A **CXL memory pool** is CXL memory that CXL-attached nodes reach through a CXL switch and map directly. An **RDMA memory pool** is the DRAM or CXL memory of a memory node, which GPU nodes without CXL reach over one-sided RDMA. Engines on one GPU node can also share a DRAM or CXL store that the node owns.
 
 <p align="center">
-  <img src="docs/source/image/maru_shared_kv_cache.png" alt="Node A stores the KV of request 1 in a shared KV cache, and nodes B and C load that KV for requests 2 and 3. The shared KV cache holds a CXL memory pool, CXL memory behind a CXL switch, and an RDMA memory pool, CXL memory in memory pool nodes reached over an RDMA network">
+  <img src="docs/source/image/maru_shared_kv_cache.png" alt="Engine A stores the KV of request 1 in a shared KV cache, and engines B and C load it for requests 2 and 3. The shared KV cache is one of three setups: shared CXL memory that CXL-attached nodes map directly (cxl), a DRAM or local CXL store that one GPU node owns (node), or a memory node's DRAM or CXL pool that GPU nodes reach over RDMA (node with a remote store)">
 </p>
 
 | [**Documentation**](https://xcena-dev.github.io/maru/) | [**Quick Start**](docs/source/getting_started/quick_start.md) | [**Deployments**](docs/source/getting_started/deployments/index.md) |
@@ -27,10 +27,6 @@ Maru supports two kinds of pool. A **CXL memory pool** is CXL memory that CXL-at
 - **vLLM, LMCache and SGLang** — The native vLLM connector (`MaruKVConnector`) supports every backend. LMCache and SGLang use the directly mapped `cxl` backend.
 
 ## Architecture
-
-<p align="center">
-  <img src="docs/source/image/maru_paths.png" alt="On the node backend, workers map local DRAM or CXL, or transfer KV over RDMA between worker staging and a registered pool on the memory node. On the cxl backend, workers map shared CXL directly. Each backend uses its own MaruServer instance." width="860">
-</p>
 
 The connector configuration of a vLLM worker selects one backend.
 
@@ -71,6 +67,10 @@ source .venv/bin/activate
 ```
 
 ### Choose a setup
+
+<p align="center">
+  <img src="docs/source/image/quick_start_setups.png" alt="Three setups, each with one MaruServer as the Catalog. Shared CXL: two nodes map one shared CXL memory through a CXL switch, with one Resource Manager. Node store on one GPU node: two vLLM engines map and copy to one DRAM or local CXL pool that maru-storage owns. Node store with a memory node: the vLLM engine on each GPU node reads and writes the memory node's DRAM or CXL pool over RDMA, and maru-storage on each GPU node exchanges control messages with maru-storage --role memory." width="860">
+</p>
 
 | Your setup | Start here |
 |---|---|
