@@ -107,6 +107,18 @@ class L1Tier(Tier):
         if it takes none."""
 
 
+class RegionTier(L1Tier):
+    """Owned extents and the pools with an assigned page size."""
+
+    def __init__(self):
+        self.pools = []
+        self.unassigned = {}
+
+    def assign(self, pool, stride):
+        pool.page_size = stride
+        self.pools.append(self.unassigned.pop(pool.pool_id))
+
+
 class Leased(ABC):
     """Hooks of a tier whose pools the node leases (an RM's regions): taken
     before NODE_OPEN, renewed while the run lasts, given back on leave."""

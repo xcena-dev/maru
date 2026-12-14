@@ -432,7 +432,9 @@ class NodeRun:
             if self._stopped.is_set():
                 return
             tier = self.pools.tier_of(pool_id)
-            if tier is None:  # left out of the run
+            if tier is None:  # returned to the RM
+                if self.pool_set is not None:
+                    self.pool_set.capacity_changed()
                 return
             creditable = tier in self._credit_tiers and not self.store.is_invalid(
                 pool_id

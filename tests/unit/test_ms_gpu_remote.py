@@ -82,6 +82,9 @@ def pair(monkeypatch, request):
     reset_fake_agents()
     directory = short_tmpdir()
     profile = getattr(request, "param", "dram")
+    initial_extents = None
+    if isinstance(profile, tuple):
+        profile, initial_extents = profile
     catalog = MetadataServer(fixed_pools=not profile.startswith("growth"))
     key = f"{directory}/maru.key"
     write_key(key)
@@ -198,6 +201,19 @@ def pair(monkeypatch, request):
         evict_interval_s=100,
         **options,
     )
+    resume_preparation = threading.Event()
+    prepared = threading.Event()
+    if profile.startswith("growth"):
+        prepare = memory.role.prepare_pool
+
+        def prepare_extent(tier, pool):
+            if initial_extents is not None and tier.owned_count > initial_extents:
+                assert resume_preparation.wait(30)
+            prepare(tier, pool)
+            if tier.owned_bytes == tier.tier.size:
+                prepared.set()
+
+        monkeypatch.setattr(memory.role, "prepare_pool", prepare_extent)
     memory.start()
     if profile == "legacy_memory":
         memory.role.parts.server.capabilities.remove(STAGED_STORE_CAPABILITY)
@@ -311,6 +327,8 @@ def pair(monkeypatch, request):
         gpu=gpu,
         memory=memory,
         memory_options=options,
+        resume_preparation=resume_preparation,
+        prepared=prepared,
         catalog=catalog,
         client=client,
         raw=raw,
@@ -318,6 +336,7 @@ def pair(monkeypatch, request):
         start_gpu=start_gpu,
         config=gpu_config,
     )
+    resume_preparation.set()
     for c in reversed(clients):
         c.close()
     for node in reversed(nodes):
@@ -584,9 +603,49 @@ def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, rea
 
 
 @pytest.mark.parametrize("pair", ["growth_dram"], indirect=True)
-def test_dynamic_remote_pools_require_a_staged_worker(pair):
+def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
+    from maru_storage_service.drivers.dram import DramTier
+    from tests.unit.remote_fakes import FakeNixlAgent
+
+    assert pair.prepared.wait(5)
+    memory = pair.memory
+    top = memory.config.top
+    parts = memory.role.parts
+    read_ranges = set(parts.transport.agent.registered)
+    assert sum(size for _, size in read_ranges) == top.size
+    [spare] = [
+        a
+        for a in FakeNixlAgent.registry.values()
+        if set(a.registered) == read_ranges and a.name != parts.name
+    ]
+    assert not memory.pools.pool_ids()
+    observed = memory.server.observe_run()
+    assert not memory.server.pool_list(
+        observed.server_epoch, observed.node_epoch, observed.pool_version
+    )
+    assert not pair.gpu.store.remote.peers[0].pools
+
     with pytest.raises(AttachRefusedError, match="staged_store_v1"):
         pair.client(legacy=True)
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("first store allocated or registered memory")
+
+    monkeypatch.setattr(DramTier, "allocate", unexpected)
+    for agent in (parts.transport.agent, spare):
+        monkeypatch.setattr(agent, "register_memory", unexpected)
+    stride = PAGE - 1
+    writer = pair.client(chunk_size_bytes=stride)
+    handle = writer.alloc(stride)
+    handle.buf[:] = b"a" * stride
+    assert writer.batch_store(["kv"], [handle]) == [True]
+    wait_until(lambda: read_value(writer, "kv") == b"a" * stride)
+    [stored] = pair.catalog.server.ms_service.catalog.locations(Key("ns", "kv"))
+    pool = next(p for p in parts.remote_pools() if p.pool_id == stored.location.pool_id)
+    assert (pool.base, top.region_size) in read_ranges
+    assert (
+        pool.page_size == stride and pool.capacity == top.region_size // stride * stride
+    )
 
 
 @pytest.mark.parametrize(
@@ -594,8 +653,8 @@ def test_dynamic_remote_pools_require_a_staged_worker(pair):
     [
         ("dram", True),
         ("legacy_memory", False),
-        ("growth_dram", True),
-        ("growth_cxl", True),
+        (("growth_dram", 2), True),
+        (("growth_cxl", 2), True),
     ],
     indirect=["pair"],
 )
@@ -671,6 +730,7 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
                 _,
             ):
                 pending = writer.store_async(keys, handles)
+                pair.resume_preparation.set()
                 assert registering.wait(10)
                 other.close()
                 assert fencing.wait(5)
@@ -1248,7 +1308,7 @@ def test_failed_read_join_preserves_another_workers_store(pair, monkeypatch, rep
         ("dram", "stop"),
         ("dram", "rollback_failure"),
         ("growth_recovery", "stop"),
-        ("growth_reset", "reset"),
+        (("growth_reset", 1), "reset"),
     ],
     indirect=["pair"],
 )
@@ -1269,6 +1329,7 @@ def test_memory_restart_uses_new_pool_registrations(pair, monkeypatch, restart):
             pending = writer.store_async(
                 [str(i) for i in range(4)], [writer.alloc(PAGE) for _ in range(4)]
             )
+            pair.resume_preparation.set()
             assert registering.wait(5)
             pair.memory.role.extension.generation = "g2"
             assert not pair.memory.role.check_generation()

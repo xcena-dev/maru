@@ -72,9 +72,8 @@ def add_pool(memory, name):
     (pool_id,) = memory.node.pools.pool_ids()
     info = dataclasses.replace(memory.node.pools.pool_info(pool_id), pool_id=name)
     mapping, _ = mapped(info.capacity)
-    parts.attach(info, mapping)
-    registration = max(parts.pool_registrations.values()) + 1
-    parts.pool_registrations[name] = registration
+    parts.attach(info.pool_id, mapping)
+    registration = max(p.pool_registration for p in parts.remote_pools()) + 1
     return parts.publish(info, registration)
 
 

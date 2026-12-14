@@ -25,7 +25,7 @@ from ..config_fields import (
     _bool,
     parse_size,
 )
-from ..tiers import L1Pool, L1Tier, Level, TierEnv
+from ..tiers import L1Pool, Level, RegionTier, TierEnv
 from . import PoolAccess
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,7 @@ class DramPool:
     pool_id: str
     node_id: str
     capacity: int
-    page_size: int
+    page_size: int | None
     fd: int
     hugepage: bool
     pool_generation: int = 1
@@ -91,6 +91,7 @@ class DramPool:
         return PoolAccess.MAPPED
 
     def info(self) -> PoolInfo:
+        assert self.page_size is not None
         return PoolInfo(
             pool_id=self.pool_id,
             kind=PoolKind.DRAM,
@@ -116,16 +117,15 @@ def create_dram_pool(
     node_id: str,
     node_epoch: str,
     size: int,
-    page_size: int,
+    page_size: int | None,
     hugepage: bool,
     *,
     extent: int | None = None,
 ) -> DramPool:
-    """Create the pool (whole pages). With ``hugepage`` it must get huge pages;
-    there is no fallback to normal pages."""
-    if page_size <= 0:
+    """Allocate a sealed memfd, rounded to whole pages when a page size is set."""
+    if page_size is not None and page_size <= 0:
         raise DramPoolError(f"page_size must be positive, got {page_size}")
-    capacity = size // page_size * page_size
+    capacity = size if page_size is None else size // page_size * page_size
     if capacity <= 0:
         raise DramPoolError(
             f"the dram tier ({size} bytes) holds no page of {page_size} bytes"
@@ -211,38 +211,40 @@ class DramDriver:
         raise DramPoolError(f"{info.pool_id}: a DRAM pool ends with its run")
 
 
-class DramTier(L1Tier):
-    """The run's memfd pool, created by open(); DramPoolError (``short``:
-    memory may come free) if it cannot be."""
+class DramTier(RegionTier):
+    """The run's memfd extents and assigned pools."""
 
     name = "dram"
 
     def __init__(
         self, tier: TierConfig, *, node_id: str, node_epoch: str, page_size: int
     ):
+        super().__init__()
         self.tier = tier
         self.node_id = node_id
         self.node_epoch = node_epoch
         self.page_size = page_size
-        self.pools: list[DramPool] = []
         self.owned_bytes = 0
         self.owned_count = 0
         self.extent = tier.region_size or min(1 << 30, tier.size)
 
-    def allocate(self, stride):
+    def allocate(self):
         pool = create_dram_pool(
             self.node_id,
             self.node_epoch,
             self.extent,
-            stride,
+            None,
             bool(self.tier.hugepage),
-            extent=self.extent,
         )
         self.owned_count += 1
         self.owned_bytes += self.extent
         pool.pool_id += f":{self.owned_count}"
-        self.pools.append(pool)
+        self.unassigned[pool.pool_id] = pool
         return pool
+
+    def assign(self, pool, stride):
+        pool.capacity = pool.capacity // stride * stride
+        super().assign(pool, stride)
 
     @property
     def pool(self) -> DramPool | None:
@@ -269,7 +271,7 @@ class DramTier(L1Tier):
         )
 
     def close(self) -> None:
-        for pool in self.pools:
+        for pool in (*self.pools, *self.unassigned.values()):
             pool.close()
 
     def describe(self, adopted: set[str]) -> str:

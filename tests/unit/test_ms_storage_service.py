@@ -2727,6 +2727,7 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
     from types import SimpleNamespace
 
     from maru_common.storage_types import POOL_GROWTH_CAPABILITY
+    from maru_storage_service.drivers.dram import DramTier
     from tests.unit.ms_node_helpers import MetadataServer
 
     with ExitStack() as stack:
@@ -2741,8 +2742,20 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
         config = dataclasses.replace(
             config, tiers=(dataclasses.replace(config.top, region_size=PAGE),)
         )
+        last_extent, resume = threading.Event(), threading.Event()
+        map_extent = DramTier.map_for_transfers
+
+        def map_pool(tier, pool):
+            if tier.owned_bytes == config.top.size:
+                last_extent.set()
+                assert resume.wait(30)
+            return map_extent(tier, pool)
+
+        monkeypatch.setattr(DramTier, "map_for_transfers", map_pool)
         node = start_node(config)
         stack.callback(node.stop)
+        stack.callback(resume.set)
+        assert last_extent.wait(5)
         w = RawWorker(config.socket)
         stack.callback(w.close)
         notices = []
@@ -2797,6 +2810,7 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
             got = w.credit(PAGE).credits
             assert len(got) == 1 and got[0].pool_id == n.pool.pool.pool_id
             assert w.write_done(got, [f"k{i}"]).items[0].result == ItemResult.ADDED
+        resume.set()
         h = handlers(node)
         stack.callback(h.close)
         h.want_credit(1)

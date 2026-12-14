@@ -19,7 +19,6 @@ from maru_common.remote_protocol import DEFAULT_WRITER_SETUP_TIMEOUT_S, AgentsRe
 from maru_common.serializer import POOL_FRAME_BYTES
 from maru_common.storage_types import (
     STAGED_STORE_CAPABILITY,
-    PoolInfo,
     RemotePool,
     WriteAgent,
     WriteDomain,
@@ -107,8 +106,6 @@ class RemoteParts:
         self._lock = threading.Condition()
         self._maps: dict[str, mmap.mmap] = {}
         self._failed_maps: list[mmap.mmap] = []
-        self._infos: list[PoolInfo] = []
-        self.pool_registrations: dict[str, int] = {}
         self._writers: dict[WriteDomain, _Writer] = {}
         # In-progress writers own their registrations until their cleanup ends.
         self._pending: dict[WriteDomain, float] = {}
@@ -129,25 +126,24 @@ class RemoteParts:
         except Exception:
             logger.exception("Could not prepare initial spare writer")
 
-    def attach(self, info: PoolInfo, memory: mmap.mmap) -> None:
+    def attach(self, pool_id: str, memory: mmap.mmap) -> None:
         with self._lock:
             if self._closed:
                 raise WriterClosedError("registration closed")
             self._registering = self._read_registering = True
         try:
             try:
-                self._attach_range(self.exporter, info.pool_id, memory)
+                self._attach_range(self.exporter, pool_id, memory)
             except Exception:
                 # A partial registration owns the mapping until the transport closes.
                 self._failed_maps.append(memory)
                 raise
             with self._lock:
-                self._maps[info.pool_id] = memory
-                self._infos.append(info)
+                self._maps[pool_id] = memory
                 self._read_registering = False
                 if self._closed:
                     raise WriterClosedError("registration closed")
-                self._prepared.append((info.pool_id, memory))
+                self._prepared.append((pool_id, memory))
                 writers = list(self._writers.items())
             for domain, entry in writers:
                 with self._lock:
@@ -157,7 +153,7 @@ class RemoteParts:
                         continue
                     self._extending = domain
                 try:
-                    self._attach_range(entry.exporter, info.pool_id, memory)
+                    self._attach_range(entry.exporter, pool_id, memory)
                 finally:
                     with self._lock:
                         self._extending = None
@@ -184,8 +180,7 @@ class RemoteParts:
         if len(exporter.export(pool_id).metadata) > POOL_FRAME_BYTES - (64 << 10):
             raise ValueError("pool metadata exceeds frame budget")
 
-    @staticmethod
-    def _descriptor(info, registration, exporter):
+    def _descriptor(self, info, registration, exporter):
         export = exporter.export(info.pool_id)
         return RemotePool(
             info.pool_id,
@@ -195,7 +190,7 @@ class RemoteParts:
             export.base,
             export.metadata,
             registration,
-            info.page_size,
+            info.page_size if self.dynamic else 0,
         )
 
     def publish(self, info, registration):
@@ -214,30 +209,9 @@ class RemoteParts:
             self._check_domain(domain)
             return self._writers[domain].pools[pool_id]
 
-    def _pools(self, exporter: NixlExporter) -> list[RemotePool]:
-        pools = []
-        for info in self._infos:
-            export = exporter.export(info.pool_id)
-            if export is not None:
-                pools.append(
-                    RemotePool(
-                        info.pool_id,
-                        info.kind,
-                        info.pool_generation,
-                        info.capacity,
-                        export.base,
-                        export.metadata,
-                        self.pool_registrations[info.pool_id],
-                    )
-                )
-        return pools
-
     def remote_pools(self) -> list[RemotePool]:
-        return (
-            list(self._published.values())
-            if self.dynamic
-            else self._pools(self.exporter)
-        )
+        with self._lock:
+            return list(self._published.values())
 
     def _check_domain(self, domain: WriteDomain | None) -> None:
         if self._closed or domain in self._closed_domains:
@@ -376,16 +350,12 @@ class RemoteParts:
                         raise TimeoutError("writer setup timed out")
                     ranges = self._prepared[registered:]
                     if agent is not None and not ranges and installed == self._agents:
-                        for info in self._infos:
-                            published = self._published.get(info.pool_id)
-                            if published:
-                                entry.publish(
-                                    self._descriptor(
-                                        info,
-                                        published.pool_registration,
-                                        entry.exporter,
-                                    )
+                        for pool in self._published.values():
+                            entry.publish(
+                                self._descriptor(
+                                    pool, pool.pool_registration, entry.exporter
                                 )
+                            )
                         self._writers[domain] = entry
                         self._schedule_refill()
                         del self._pending[domain]
@@ -437,7 +407,13 @@ class RemoteParts:
         if self.dynamic:
             return WriteAgent(domain, entry.name, b"", [], incremental=True)
         return WriteAgent(
-            domain, entry.name, entry.transport.metadata(), self._pools(entry.exporter)
+            domain,
+            entry.name,
+            entry.transport.metadata(),
+            [
+                self._descriptor(p, p.pool_registration, entry.exporter)
+                for p in self.remote_pools()
+            ],
         )
 
     @contextmanager
