@@ -629,6 +629,7 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
             patch.setattr(reader, "gate", ContendedLock())
         else:
             patch.setattr(reader.transport, "_lock", ContendedLock())
+            patch.setattr(reader.transport, "_released", threading.Condition(lock))
         with lock:
             result = threads.submit(transfer)
             assert contended.wait(5)

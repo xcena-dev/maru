@@ -921,7 +921,9 @@ class WorkerRdma:
                     if previous is None:
                         try:
                             if not self.transport.add_range(
-                                agent.agent_name, pool.metadata, blocking=wait
+                                agent.agent_name,
+                                pool.metadata,
+                                wait_s=self.config.rdma_timeout_s if wait else None,
                             ):
                                 return None
                         except Exception:

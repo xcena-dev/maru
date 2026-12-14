@@ -58,7 +58,7 @@ class RemoteWorkers(WorkerRegistry):
                     return AttachRefusal(Status.REJECTED, "worker staging size changed")
                 size = admission.size
             else:
-                available = _available_memory()
+                available = _available_memory(staging_headroom=True)
                 if available is None:
                     return AttachRefusal(Status.BUSY, "host staging budget unknown")
                 room = available - sum(

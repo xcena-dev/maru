@@ -1534,7 +1534,9 @@ def test_chunks_waiting_for_credit_stay_with_an_unconfirmed_batch():
     wait_on(worker, "r", "k")
     wait_on(worker, "r2", "d")
     slab = torch.zeros(4)
-    worker._finish_write_behind_store(FailedWait(), ["k"], [page()], [], [("d", slab)])
+    worker._finish_write_behind_store(
+        FailedWait(), ["k"], [page()], [], [("d", slab, None)]
+    )
     assert "r" in worker._request_pending_store_keys
     assert "r2" in worker._request_pending_store_keys
     worker._release_credit_wait.assert_not_called()
@@ -1549,7 +1551,7 @@ def test_a_batch_without_a_handler_still_waits_for_its_copies(ended):
     worker = write_behind_worker()
     wait_on(worker, "r", "k", "d")
     handler, worker._handler = worker._handler, None
-    credit_waiting = [("d", torch.zeros(4))]
+    credit_waiting = [("d", torch.zeros(4), None)]
     worker._finish_write_behind_store(
         Done() if ended else FailedWait(), ["k"], [page()], [], credit_waiting
     )
@@ -4841,14 +4843,14 @@ def test_a_failed_credit_copy_keeps_its_page_slab_and_room_once_queued(
     else:
         handle = SimpleNamespace(buf=memoryview(bytearray(8)))  # too short
     worker._handler.alloc.return_value = handle
-    waiting = [("k", slab), ("k2", behind)]
+    waiting = [("k", slab, None), ("k2", behind, None)]
     worker._store_after_credit(worker._handler, waiting)
     if queued:
         worker._handler.free.assert_not_called()
         worker._handler.store_async.assert_not_called()
         assert worker._credit_wait_bytes == 32
         assert holds(worker, handle) and holds(worker, slab)
-        assert waiting == [("k2", behind)] and holds(worker, behind)
+        assert waiting == [("k2", behind, None)] and holds(worker, behind)
         assert stopped(worker, UNCONFIRMED)
     else:
         assert worker._handler.free.call_args_list == [mock.call(handle)] * 2

@@ -694,16 +694,16 @@ class LocalServer:
                 if req.step_objects and STAGED_STORE_CAPABILITY in agreed
                 else 0
             )
-            if req.staging_slots and GRANT_PROGRESS_CAPABILITY in agreed:
+            resize = GRANT_PROGRESS_CAPABILITY in agreed
+            if req.staging_slots and resize:
                 slots = req.staging_slots
             staging = worker_staging(
-                manager.remote.options, page_size, slots, dynamic=dynamic
+                manager.remote.options, page_size, slots, dynamic=dynamic, resize=resize
             )
-            if dynamic and staging.size < 2 * page_size:
+            if staging.size < 2 * page_size:
                 return reject("worker staging does not fit the object stride")
             if staging.size > (1 << 63) - 1:
                 return reject("worker staging too large")
-            resize = GRANT_PROGRESS_CAPABILITY in agreed
             if resize and req.registered_staging:
                 if (
                     req.registered_staging > staging.size

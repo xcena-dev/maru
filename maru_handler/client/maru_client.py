@@ -1230,6 +1230,8 @@ class MaruClient:
                 "the StorageService is unreachable; skipping this store"
             )
         if self._staged_store:
+            if wait_s is None and not self.grant_progress:
+                wait_s = 0.0
             with self._lock:
                 epoch = self.node_epoch
             remote = self._rdma.alloc_write(None, size, wait_s)
@@ -1280,7 +1282,7 @@ class MaruClient:
         )
         if dynamic and not local and taken is None and not self._demand:
             self.want_credit(1)
-        if taken is None and wait_s > 0 and not local:
+        if taken is None and wait_s is not None and wait_s > 0 and not local:
             self._refill_wake.set()
             taken = self.credits.take(wait_s)
         elif taken is None and not dynamic:

@@ -648,6 +648,45 @@ def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
         pool.page_size == stride and pool.capacity == top.region_size // stride * stride
     )
 
+    transport = writer._rdma.transport
+    installing = threading.Event()
+    add_range = transport.add_range
+
+    def install(peer, *args, **kwargs):
+        if peer == handle.remote.agent.agent_name:
+            installing.set()
+        return add_range(peer, *args, **kwargs)
+
+    monkeypatch.setattr(transport, "add_range", install)
+    send = writer._send_write_done
+    writer.config.rdma_timeout_s = 5
+    with ThreadPoolExecutor(max_workers=1) as sender:
+
+        def concurrent_write(keys, handles, future):
+            if keys[0] == "in-flight":
+                sender.submit(send, keys, handles, future)
+            else:
+                send(keys, handles, future)
+
+        monkeypatch.setattr(writer, "_send_write_done", concurrent_write)
+        with pause_call(monkeypatch, transport, "poll_nowait") as (posted, _, _):
+            transport.stall()
+            prior = writer.store_async(["in-flight"], [writer.alloc(stride)])
+            assert posted.wait(5)
+            transport.stall(False)
+            keys = ["second", "third", "fourth"]
+            handles = [writer.alloc(stride) for _ in keys]
+            for h in handles:
+                h.buf[:] = b"b" * stride
+            batch = writer.store_async(keys, handles)
+            try:
+                assert installing.wait(5) and not batch.done()
+            finally:
+                transport.finish_stalled()
+        assert prior.result(5) == [True]
+        assert batch.result(5) == [True] * len(keys)
+    wait_until(lambda: read_value(writer, keys[-1]) == b"b" * stride)
+
 
 @pytest.mark.parametrize(
     ("pair", "staged"),
@@ -1521,12 +1560,28 @@ def test_staging_budget_for_concurrent_workers(pair, capped):
             pair.client("extra", step_objects=1)
     else:
         pair.client("extra", step_objects=1)
+        old = RawWorker(pair.config.socket)
+        try:
+            attached = old.attach(
+                capabilities=[WORKER_RDMA_CAPABILITY, STAGED_STORE_CAPABILITY],
+                instance="old",
+                step_objects=(9 << 30) // PAGE,
+            )
+            assert attached.status == Status.OK and attached.staging.size == 8 << 30
+        finally:
+            old.close()
 
 
-def test_concurrent_staging_registration_reports_reduced_write_range(pair, monkeypatch):
-    monkeypatch.setattr(
-        "maru_storage_service.gpu.remote_workers._available_memory", lambda: 12 * PAGE
+@pytest.mark.parametrize(("total_gib", "headroom_gib"), [(20, 4), (80, 8)])
+def test_concurrent_staging_registration_reports_reduced_write_range(
+    pair, monkeypatch, tmp_path, total_gib, headroom_gib
+):
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        f"MemTotal: {total_gib << 20} kB\n"
+        f"MemAvailable: {(headroom_gib << 20) + 12 * PAGE // 1024} kB\n"
     )
+    monkeypatch.setattr("maru_handler.storage.cpu._MEMINFO", str(meminfo))
     entered, resume = threading.Event(), threading.Event()
     register = FakeTransport.register
 
@@ -1548,6 +1603,8 @@ def test_concurrent_staging_registration_reports_reduced_write_range(pair, monke
         first = pending.result(5)
     monkeypatch.setattr(FakeTransport, "register", register)
     third = pair.client("third", rdma_load_reserve=0.5)
+    with pytest.raises(AttachRefusedError, match="staging budget"):
+        pair.client("extra")
     for worker in (first, second, third):
         approved = worker.attach_info.staging
         assert (approved.size, approved.write_slots) == (4 * PAGE, 2)
