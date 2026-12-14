@@ -10,7 +10,7 @@
 
 CI runs the core unit tests on Python 3.12, 3.13, and 3.14. Each version uploads its own coverage report; Python 3.12 retains the `coverage-report` artifact name for PR comments, while newer versions use a version suffix. SGLang tests and integration tests are excluded, and tests requiring optional dependencies may be skipped.
 
-CI runs the suite in eight worker processes (`-n 8`, pytest-xdist). Most tests wait on timeouts and retry intervals rather than use the CPU, so this cuts the run several-fold. A test that starts a TCP server takes its port from `free_port()` in `tests/unit/ms_node_helpers.py`, which keeps other workers from being given the same port.
+CI runs the suite in eight worker processes (`-n 8`, pytest-xdist). Most tests wait on timeouts and retry intervals rather than use the CPU, so this cuts the run several-fold. A test that needs its server's port before the server starts takes it from `free_port()` in `tests/unit/ms_node_helpers.py`, which keeps other workers from being given the same port; a server that binds port 0 itself is safe as is.
 
 To reproduce a CI test run locally, choose a version from the matrix:
 
