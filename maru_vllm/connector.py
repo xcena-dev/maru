@@ -573,42 +573,34 @@ def _token_rows(
     return src_kv_data.reshape(-1, *row_shape)[:ntok]
 
 
+class _ChunkKeyPrefix:
+    """Rolling hash and keys of a request's completed prompt chunks."""
+
+    def __init__(self):
+        self.hasher = hashlib.blake2b(digest_size=8)
+        self.keys: list[str] = []
+        self.slices: dict[tuple[int, str], list[str]] = {}
+
+    def extend_to(
+        self, token_ids: list[int], chunk_tokens: int, stop: int
+    ) -> list[str]:
+        start = len(self.keys)
+        if start < stop:
+            # Native int64 bytes, as torch.tensor(...).numpy() gave, without torch.
+            raw = array("q", token_ids[start * chunk_tokens : stop * chunk_tokens])
+            data = memoryview(raw).cast("B")
+            step = chunk_tokens * raw.itemsize
+            for i in range(stop - start):
+                self.hasher.update(data[i * step : (i + 1) * step])
+                self.keys.append(f"kv_{self.hasher.hexdigest()}")
+        return self.keys
+
+
 def _chunk_keys(token_ids: list[int], chunk_tokens: int) -> list[str]:
-    """Generate maru keys for each chunk of the token prefix.
-
-    Each chunk's key = hash of all tokens from the beginning up to the end of
-    that chunk, so chunk N's key encodes the full prefix context (not just its
-    own tokens) — prefixes that diverge produce different keys from the
-    divergence point on.
-
-    Uses one **incremental** blake2b: each chunk feeds only its own tokens and
-    the running digest reflects the whole prefix so far. This is O(n) total,
-    replacing the previous O(n²) (re-hash the growing prefix per chunk), which
-    measured ~5 ms on a 15k-token prompt on the scheduler's TTFT critical path
-    (design note: if1 gap decomposition). The digest is deterministic
-    (hashlib, PYTHONHASHSEED-independent) and self-consistent across the store
-    and load paths; it is opaque to Maru so the algorithm choice is free.
-
-    Args:
-        token_ids: Full list of prompt token IDs.
-        chunk_tokens: Number of tokens per chunk.
-
-    Returns:
-        List of maru key strings, one per full chunk.
-    """
-    num_full_chunks = len(token_ids) // chunk_tokens
-    if num_full_chunks == 0:
-        return []
-    # Native int64 bytes, as torch.tensor(...).numpy() gave, without torch.
-    raw = array("q", token_ids[: num_full_chunks * chunk_tokens])
-    data = memoryview(raw).cast("B")
-    step = chunk_tokens * raw.itemsize
-    hasher = hashlib.blake2b(digest_size=8)  # 8 bytes → 16 hex chars
-    keys = []
-    for i in range(num_full_chunks):
-        hasher.update(data[i * step : (i + 1) * step])
-        keys.append(f"kv_{hasher.hexdigest()}")
-    return keys
+    """Hash the token prefix ending at each full chunk."""
+    return _ChunkKeyPrefix().extend_to(
+        token_ids, chunk_tokens, len(token_ids) // chunk_tokens
+    )
 
 
 _REMOVED_STORAGE_KNOBS = (
@@ -1933,9 +1925,8 @@ class MaruReqMeta:
     # first entry). Empty for a single-group model.
     group_block_ids: tuple[list[int], ...] = ()
     trace_attempt: int = 0
-    # Hash once per step and chunk length. Reuse keys across layers by slice
-    # and whether the single-group CXL length suffix is present.
-    _chunk_keys_memo: dict[tuple[int, str, bool], list[str]] = field(
+    # Keys by chunk length and object suffix.
+    _chunk_keys_memo: dict[tuple[int, str], list[str]] = field(
         default_factory=dict, compare=False, repr=False
     )
     _store_keys_memo: dict[tuple, dict[int, str]] = field(
@@ -4634,6 +4625,7 @@ class MaruWorkerConnector:
         # the load metadata identity so an abandoned/replaced load cannot
         # publish a late result into another request's state.
         self._loaded_request_keys: dict[str, tuple[MaruReqMeta, set[str]]] = {}
+        self._store_prefixes: dict[str, _ChunkKeyPrefix] = {}
         self._async_load_executor: ThreadPoolExecutor | None = None
         self._async_load_stream: torch.cuda.Stream | None = None
         self._async_load_stream_device: torch.device | None = None
@@ -8078,7 +8070,11 @@ class MaruWorkerConnector:
         stores take, so the credit is at hand when they come (maru_node).
         Write-behind stores a prompt's chunks in the step that completes it."""
         self._raise_if_stopped()
-        if not self._node_mode or self._handler is None or not self._stores_anything():
+        if (
+            not self._node_mode
+            or not self._uses_local_credit()
+            or not self._stores_anything()
+        ):
             return
         groups = (
             [
@@ -8116,7 +8112,7 @@ class MaruWorkerConnector:
         try:
             if pages:
                 self._handler.want_credit(pages)
-            elif self._uses_local_credit():
+            else:
                 self._handler.want_credit(0, idle=metadata.worker_idle)
         except Exception:
             logger.debug("asking for the step's credit failed", exc_info=True)
@@ -8338,18 +8334,17 @@ class MaruWorkerConnector:
         recv_only = self._recv_only_finished_req_ids & finished_req_ids
         self._recv_only_finished_req_ids.difference_update(recv_only)
         finished_req_ids = finished_req_ids - recv_only
-        if not self._write_behind:
-            with self._async_load_lock:
-                for req_id in finished_req_ids | recv_only:
-                    self._loaded_request_keys.pop(req_id, None)
-            return None
-        queued = self._queued_store_batches
-        self._queued_store_batches = []
-        for kernel, metadata in queued:
-            self._store_packed_slabs_write_behind(kernel, metadata)
+        if self._write_behind:
+            queued = self._queued_store_batches
+            self._queued_store_batches = []
+            for kernel, metadata in queued:
+                self._store_packed_slabs_write_behind(kernel, metadata)
         with self._async_load_lock:
             for req_id in finished_req_ids | recv_only:
                 self._loaded_request_keys.pop(req_id, None)
+                self._store_prefixes.pop(req_id, None)
+        if not self._write_behind:
+            return None
         with self._store_lock:
             self._finished_store_requests.update(finished_req_ids)
             done = {
@@ -8393,6 +8388,7 @@ class MaruWorkerConnector:
                 | metadata.recv_only_finished_req_ids
             ):
                 self._loaded_request_keys.pop(req_id, None)
+                self._store_prefixes.pop(req_id, None)
         # A preempted request loads again when it resumes.
         self._unsound_kv_req_ids.difference_update(
             metadata.preempted_req_ids | metadata.finished_req_ids
@@ -10082,27 +10078,35 @@ class MaruWorkerConnector:
         return self._stores()
 
     def _slice_chunk_keys(
-        self, req_meta: MaruReqMeta, group: KVGroup | None = None
+        self,
+        req_meta: MaruReqMeta,
+        group: KVGroup | None = None,
+        *,
+        store_end: int | None = None,
     ) -> list[str]:
         """Single-group object keys, or sliced hashes for a multi-group key."""
         ct = self._kv_chunk_tokens
+        if store_end is not None and self._node_mode and self._uses_local_credit():
+            prefix = self._store_prefixes.get(req_meta.req_id)
+            if prefix is None:
+                prefix = self._store_prefixes[req_meta.req_id] = _ChunkKeyPrefix()
+            keys = prefix.extend_to(req_meta.token_ids, ct, store_end)
+            memo = prefix.slices
+        else:
+            memo = req_meta._chunk_keys_memo
+            if (ct, "") not in memo:
+                memo[ct, ""] = _chunk_keys(req_meta.token_ids, ct)
+            keys = memo[ct, ""]
+
         suffix = self._layout_suffix + self._slice(group).suffix
-        memo = req_meta._chunk_keys_memo
-        scope = (ct, suffix, not self._multi_group and not self._node_mode)
-        if scope in memo:
-            return memo[scope]
-        bare = (ct, "", False)
-        if bare not in memo:
-            memo[bare] = _chunk_keys(req_meta.token_ids, ct)
-        if scope != bare:
-            if self._multi_group:
-                memo[scope] = [key + suffix for key in memo[bare]]
-            else:
-                memo[scope] = [
-                    single_group_object_key(key, suffix, ct, node_mode=self._node_mode)
-                    for key in memo[bare]
-                ]
-        return memo[scope]
+        if not self._multi_group:
+            suffix = single_group_object_key("", suffix, ct, node_mode=self._node_mode)
+        if not suffix:
+            return keys
+        sliced = memo.setdefault((ct, suffix), [])
+        if len(sliced) < len(keys):
+            sliced.extend(key + suffix for key in keys[len(sliced) :])
+        return sliced
 
     def _store_chunk_keys(self, req, group=None, behind=False):
         """Base object keys for this step, indexed by absolute chunk position."""
@@ -10119,11 +10123,13 @@ class MaruWorkerConnector:
         if scope not in memo:
             memo[scope] = self._build_store_chunk_keys(req, group, behind)
         candidates = memo[scope]
-        if behind and self._node_mode:
+        if behind and candidates and self._node_mode:
             with self._async_load_lock:
                 loaded = self._loaded_request_keys.get(req.req_id)
                 if loaded and loaded[1]:
-                    slices = self._slice_chunk_keys(req, group)
+                    slices = self._slice_chunk_keys(
+                        req, group, store_end=next(reversed(candidates)) + 1
+                    )
                     return {
                         i: key
                         for i, key in candidates.items()
@@ -10133,8 +10139,9 @@ class MaruWorkerConnector:
 
     def _build_store_chunk_keys(self, req, group, behind):
         ct = self._kv_chunk_tokens
-        keys = self._slice_chunk_keys(req, group)
-        chunks = _step_chunks(req, ct, len(keys))
+        num_chunks = len(req.token_ids) // ct
+        chunks = _step_chunks(req, ct, num_chunks)
+        step_end = chunks.stop
         if group is not None and group.kind == GROUP_MAMBA:
             end = req.num_computed_tokens + req.num_scheduled_tokens
             ids = req.group_block_ids[group.group_id]
@@ -10152,10 +10159,15 @@ class MaruWorkerConnector:
             )
         elif behind:
             chunks = (
-                range(req.store_start_token // ct, chunks.stop)
-                if chunks.stop == len(keys)
+                range(req.store_start_token // ct, step_end)
+                if step_end == num_chunks
                 else ()
             )
+        # Local credit carries the hash through every completed chunk, even
+        # while write-behind defers the store until the last prefill step.
+        if not chunks and not (self._node_mode and self._uses_local_credit()):
+            return {}
+        keys = self._slice_chunk_keys(req, group, store_end=step_end)
         return {i: group.object_key(keys[i], ct) if group else keys[i] for i in chunks}
 
     def _group_kernel(self, cache: GroupCache) -> tuple | None:
@@ -11508,6 +11520,7 @@ class MaruWorkerConnector:
             self._inflight_async_load_req_ids.clear()
             self._abandoned_req_ids.clear()
             self._loaded_request_keys.clear()
+        self._store_prefixes.clear()
         handler = self._handler or self._node_handler
         self._handler = self._node_handler = None
         if handler is not None:

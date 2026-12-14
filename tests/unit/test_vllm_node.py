@@ -36,7 +36,13 @@ import maru_vllm.connector as connector_module
 from maru_common.kv_shard import WHOLE_MODEL, tp_kv_shard
 from maru_common.node_protocol import AttachResponse, TransferDefaults
 from maru_common.protocol import MessageType
-from maru_common.storage_types import Key, Status, StorageUnavailableError
+from maru_common.storage_types import (
+    LOCAL_CREDIT_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
+    Key,
+    Status,
+    StorageUnavailableError,
+)
 from maru_handler.client import CreditUnavailableError
 from maru_handler.memory.types import MemoryInfo
 from maru_handler.storage.cpu import CpuReadLease
@@ -58,6 +64,7 @@ from maru_vllm.kv_groups import describe_kv_groups, group_object_key
 from tests.unit.ms_fake_server import FakeMaruServer
 from tests.unit.ms_node_helpers import (
     PAGE,
+    MetadataServer,
     node_config,
     remove_tree,
     short_tmpdir,
@@ -1156,13 +1163,19 @@ def test_only_expected_miss_reasons_make_a_warning(reasons, expected):
     assert error.expected is expected
 
 
+def credit_worker(capability=LOCAL_CREDIT_CAPABILITY, **extra):
+    worker = make_worker(BLOCK, CHUNK, node_extra(**extra))
+    worker._num_layers = NUM_LAYERS
+    worker._handler = Mock()
+    worker._handler._cpu.attach_info.capabilities = [capability]
+    worker._handler.has_local.return_value = False
+    return worker
+
+
 @pytest.mark.parametrize("start, layerwise", [(0, False), (CHUNK, False), (0, True)])
-def test_a_step_asks_for_its_stores_credit(workers, monkeypatch, start, layerwise):
-    """want_step_credit asks the node for the pages the step's stores take:
-    one per chunk the step completes, or one per layer and its marker."""
-    worker = workers(maru_use_layerwise=layerwise)
-    asked = []
-    monkeypatch.setattr(worker._handler, "want_credit", asked.append)
+def test_a_step_asks_for_its_stores_credit(start, layerwise):
+    """Each distinct completed chunk takes one page or its layers plus a marker."""
+    worker = credit_worker(maru_use_layerwise=layerwise)
     meta = MaruReqMeta(
         req_id="r1",
         token_ids=list(range(PROMPT)),
@@ -1175,22 +1188,18 @@ def test_a_step_asks_for_its_stores_credit(workers, monkeypatch, start, layerwis
     shared = dataclasses.replace(meta, req_id="r2")
     worker.want_step_credit(MaruConnectorMetadata(requests=[meta, shared]))
     chunks = (PROMPT - start) // CHUNK
-    assert asked == [chunks * (NUM_LAYERS + 1) if layerwise else chunks]
-    # a step that stores nothing asks for nothing; loads do not ask
-    asked.clear()
+    worker._handler.want_credit.assert_called_with(
+        chunks * (NUM_LAYERS + 1) if layerwise else chunks
+    )
     load_only = dataclasses.replace(meta, is_store=False)
     worker.want_step_credit(MaruConnectorMetadata(requests=[load_only]))
-    dst = [torch.zeros_like(layer) for layer in rank_kv(0, 2)]
-    worker.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
-    assert asked == []
+    worker._handler.want_credit.assert_called_with(0, idle=False)
 
 
-def test_write_behind_asks_on_the_step_that_completes_the_prompt(workers, monkeypatch):
+def test_write_behind_asks_on_the_step_that_completes_the_prompt():
     """Write-behind stores a chunked prefill's chunks in its last step."""
-    worker = workers(maru_async_store=True)
+    worker = credit_worker(maru_async_store=True)
     assert worker._write_behind
-    asked = []
-    monkeypatch.setattr(worker._handler, "want_credit", asked.append)
 
     def step(computed: int, scheduled: int) -> None:
         meta = MaruReqMeta(
@@ -1203,10 +1212,52 @@ def test_write_behind_asks_on_the_step_that_completes_the_prompt(workers, monkey
         )
         worker.want_step_credit(MaruConnectorMetadata(requests=[meta]))
 
-    step(0, CHUNK)  # the prompt goes on: nothing stored yet
-    assert asked == []
-    step(CHUNK, PROMPT - CHUNK)  # completes it: every chunk at once
-    assert asked == [PROMPT // CHUNK]
+    step(0, CHUNK)
+    worker._handler.want_credit.assert_called_with(0, idle=False)
+    step(CHUNK, PROMPT - CHUNK)
+    worker._handler.want_credit.assert_called_with(PROMPT // CHUNK)
+
+
+@pytest.mark.parametrize("preempted", [False, True])
+def test_credit_hashes_only_newly_completed_chunks(preempted):
+    worker = credit_worker()
+    tokens = list(range(32 * CHUNK + 1))
+    expected = _chunk_keys(tokens, CHUNK)
+    step = 2 * CHUNK + 1
+    for start in range(0, len(tokens), step):
+        end = min(start + step, len(tokens))
+        first, stop = start // CHUNK, end // CHUNK
+        # Only the newly completed chunks can be read in this step.
+        visible = [None] * len(tokens)
+        visible[first * CHUNK : stop * CHUNK] = tokens[first * CHUNK : stop * CHUNK]
+        req = MaruReqMeta(
+            "r",
+            visible,
+            [],
+            True,
+            num_computed_tokens=start,
+            num_scheduled_tokens=end - start,
+        )
+        worker.want_step_credit(MaruConnectorMetadata(requests=[req]))
+        assert list(worker._store_chunk_keys(req).values()) == expected[first:stop]
+
+    if preempted:
+        worker.handle_preemptions(MaruConnectorMetadata(preempted_req_ids={"r"}))
+    else:
+        worker.get_finished_saving({"r"})
+    reused = store_meta("r", 1000)
+    worker.want_step_credit(MaruConnectorMetadata(requests=[reused]))
+    assert list(worker._store_chunk_keys(reused).values()) == _chunk_keys(
+        reused.token_ids, CHUNK
+    )
+
+
+def test_staged_step_skips_credit_demand():
+    worker = credit_worker(STAGED_STORE_CAPABILITY)
+    req = store_meta("r", 0)
+    req.token_ids = Mock(spec=list)
+    worker.want_step_credit(MaruConnectorMetadata(requests=[req]))
+    worker._handler.want_credit.assert_not_called()
 
 
 def test_the_connector_asks_when_vllm_binds_the_steps_metadata(monkeypatch):
@@ -4345,50 +4396,45 @@ def test_vllm_scheduler_limits_reach_the_worker(monkeypatch):
     assert (extra["_maru_step_tokens"], extra["_maru_step_seqs"]) == (8192, 256)
 
 
-def test_one_step_of_32_chunks_is_stored_on_the_credit_it_asks_for(fake, monkeypatch):
-    """The credit at hand (16 pages, as at 32 MiB pages) holds half the step;
-    what the step asks for as it starts holds all of it before the stores."""
-    import maru_storage_service.config as node_config_module
-    from maru_storage_service.config import parse_node_config
-
-    monkeypatch.setattr(node_config_module, "CREDIT_MAX_MIN_BYTES", 0)
-    requests = [store_meta(f"r{i}", 1000 * i) for i in range(16)]  # 32 chunks
-    sockdir = short_tmpdir()
-    config = parse_node_config(
-        {
-            "node_id": "gpu-step",
-            "state_dir": sockdir,
-            "socket": f"{sockdir}/node.sock",
-            "server": fake.url,
-            "page_size": PAGE,
-            "tiers": [{"store": "dram", "size": 256 * PAGE, "hugepage": False}],
-            "budgets": {
-                "credit_total_max_bytes": 64 * PAGE,
-                "commit_pending_max_bytes": 64 * PAGE,
-                "transfer_reserve_bytes": PAGE,
+def test_one_step_of_32_chunks_is_stored_on_the_credit_it_asks_for():
+    """A local writer resumes from idle with enough credit for all 32 chunks."""
+    requests = [store_meta(f"r{i}", 1000 * i) for i in range(16)]
+    with contextlib.ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        sockdir = short_tmpdir()
+        stack.callback(remove_tree, sockdir)
+        stride = 2 * CHUNK * 2 * HEAD_SIZE * 4 * NUM_LAYERS
+        config = node_config(
+            catalog.address,
+            f"{sockdir}/node.sock",
+            budgets={
+                "credit_refill_low": 16 * stride,
+                "credit_refill_high": 32 * stride,
             },
-        }
-    )
-    service = start_node(config)
-    writer = make_worker(BLOCK, CHUNK, node_extra(config.socket), head_size=HEAD_SIZE)
-    writer._num_layers = NUM_LAYERS
-    writer._page_size_bytes = 2 * CHUNK * 2 * HEAD_SIZE * 4 * NUM_LAYERS
-    try:
+        )
+        service = start_node(config)
+        stack.callback(service.stop)
+        writer = make_worker(
+            BLOCK, CHUNK, node_extra(config.socket), head_size=HEAD_SIZE
+        )
+        stack.callback(writer.shutdown)
+        writer._num_layers = NUM_LAYERS
+        writer._page_size_bytes = stride
         writer._take_node_handler(wait=True)
         client = writer._handler._cpu
-        wait_until(lambda: client.credits.unused_bytes == 16 * PAGE, what="credit")
+        writer.want_step_credit(MaruConnectorMetadata(worker_idle=True))
+        assert client.credits.unused_bytes == 0
         writer.want_step_credit(MaruConnectorMetadata(requests=requests))
         wait_until(
-            lambda: client.credits.unused_bytes == 32 * PAGE, what="the step's credit"
+            lambda: client.credits.unused_bytes == 32 * stride,
+            what="the step's credit",
         )
         save_step(writer, rank_kv(1, 2), requests)
         drain(writer)
-        assert len(fake.keys()) == 32
+        keys = [key for req in requests for key in _chunk_keys(req.token_ids, CHUNK)]
+        assert all(writer._handler.batch_exists(keys))
         assert client.stats["store_skipped_no_credit"] == 0
-    finally:
-        writer.shutdown()
-        service.stop()
-        remove_tree(sockdir)
 
 
 # =============================================================================
