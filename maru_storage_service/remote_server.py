@@ -765,7 +765,13 @@ class TcpRemoteServer(RemoteServer):
 
             def progress(error=None):
                 conn.post_response(
-                    notice, GrantReady(req.worker, req.progress_seq, error)
+                    notice,
+                    GrantReady(
+                        req.worker,
+                        req.progress_seq,
+                        error,
+                        req.domain if error == "fenced" else None,
+                    ),
                 )
 
             method = partial(method, progress=progress)

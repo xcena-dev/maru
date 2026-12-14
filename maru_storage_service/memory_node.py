@@ -54,6 +54,12 @@ class RunOps:
     def __init__(self) -> None:
         self.target: Any = None
 
+    def peer_lost(self, origin):
+        self.target.end_peer(origin, retired=False, background=True)
+
+    def peer_retired(self, origin):
+        self.target.end_peer(origin, retired=True, background=True)
+
     def __getattr__(self, name: str) -> Any:
         if self.target is None:
             raise RuntimeError("memory node not ready")
@@ -111,6 +117,7 @@ class RemoteParts:
         # In-progress writers own their registrations until their cleanup ends.
         self._pending: dict[WriteDomain, float] = {}
         self._failed_writers: dict[WriteDomain, _Writer] = {}
+        self._revoking = set()
         self._closed_domains: set[WriteDomain] = set()
         self._agents: dict[str, tuple[str, bytes]] = {}
         self._closed = False
@@ -233,7 +240,12 @@ class RemoteParts:
                 or domain in self._failed_writers
                 or sum(
                     d.node_id == domain.node_id
-                    for d in (*self._writers, *self._pending, *self._failed_writers)
+                    for d in (
+                        *self._writers,
+                        *self._pending,
+                        *self._failed_writers,
+                        *self._revoking,
+                    )
                 )
                 >= self.domains_max
             ):
@@ -434,8 +446,21 @@ class RemoteParts:
                 return False
             if domain in self._failed_writers:
                 raise RuntimeError("private write registration cleanup failed")
-            self._revoke_writer(domain)
-            return True
+            entry = self._writers.pop(domain, None)
+            if entry is None:
+                return domain not in self._revoking
+            self._revoking.add(domain)
+        try:
+            self._close_writer(entry)
+        except BaseException:
+            with self._lock:
+                self._writers[domain] = entry
+            raise
+        finally:
+            with self._lock:
+                self._revoking.remove(domain)
+                self._lock.notify_all()
+        return True
 
     def _close_writer(self, entry):
         for pool_id in list(self._maps):
@@ -468,7 +493,11 @@ class RemoteParts:
     def _targets(self):
         return [
             (self.transport, self.progress),
-            *[(w.transport, w.progress) for w in self._writers.values()],
+            *[
+                (w.transport, w.progress)
+                for d, w in self._writers.items()
+                if d not in self._closed_domains
+            ],
         ]
 
     def agents(self, origin: str, request: AgentsRequest) -> None:
@@ -576,6 +605,7 @@ class RemoteParts:
 
     def _revoke(self) -> None:
         self._closed = True
+        self._lock.wait_for(lambda: not self._revoking)
         # Revoke the credentials already visible to peers immediately. Private
         # setup cannot publish after _closed and owns its in-progress cleanup.
         for domain in list(self._writers):

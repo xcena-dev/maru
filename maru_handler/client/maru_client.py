@@ -2234,7 +2234,9 @@ class MaruClient:
             )
             if not bound:
                 self._count("credit_bad_domain")
-                self._return_credits(credits)
+                self._return_credits(
+                    credits, grant_seq=request.op.seq if response.waiting else 0
+                )
                 if (
                     not self.grant_progress
                     and valid
@@ -2283,6 +2285,11 @@ class MaruClient:
                     or storage.closed
                     or self.off
                 ):
+                    if not storage.closed and not self._stopped.is_set():
+                        storage.submit(
+                            NodeMessageType.CREDIT_RETURN,
+                            CreditReturnRequest([], grant_seq=request.op.seq),
+                        )
                     return
                 if seq != request.op.seq or error:
                     self._refused_staged(error or "unavailable", len(batch))
@@ -2337,7 +2344,7 @@ class MaruClient:
             self._staged.clear()
         self._finish_staged(remaining)
 
-    def _return_credits(self, credits: list[Location]) -> None:
+    def _return_credits(self, credits: list[Location], *, grant_seq=0) -> None:
         if self._stopped.is_set():
             return
         with self._lock:
@@ -2349,7 +2356,8 @@ class MaruClient:
         for i in range(0, len(credits), MAX_BATCH):
             batch = credits[i : i + MAX_BATCH]
             reply = storage.submit(
-                NodeMessageType.CREDIT_RETURN, CreditReturnRequest(credits=batch)
+                NodeMessageType.CREDIT_RETURN,
+                CreditReturnRequest(credits=batch, grant_seq=grant_seq),
             )
 
             def done(f: Future, batch=batch) -> None:

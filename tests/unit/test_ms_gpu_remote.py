@@ -2099,7 +2099,10 @@ def test_dispatched_request_cannot_recreate_terminal_worker(pair, monkeypatch, c
     }[code]
     if code != NodeMessageType.READ_JOIN:
         request = worker.stamp(request)
-    method = "_write_done" if code == NodeMessageType.WRITE_DONE else code.name.lower()
+    method = {
+        NodeMessageType.CREDIT: "request_credit",
+        NodeMessageType.WRITE_DONE: "_write_done",
+    }.get(code, code.name.lower())
     replies = []
     send_name = (
         "post_response"
@@ -2627,17 +2630,17 @@ def test_exit_before_first_grant_releases_writer_capacity(pair, monkeypatch):
     monkeypatch.setattr(parts, "domains_max", 1)
     reserved, resume = threading.Event(), threading.Event()
     call = service.remote.call
-    cancelled = []
 
     def hold_reply(code, request, **kwargs):
         answer = call(code, request, **kwargs)
-        if code == RemoteMessageType.RESERVE and not reserved.is_set():
+        if (
+            code == RemoteMessageType.RESERVE
+            and answer.credits
+            and not reserved.is_set()
+        ):
             assert len(answer.credits) == 4
             reserved.set()
             assert resume.wait(10)
-        if code == RemoteMessageType.CANCEL:
-            assert answer.freed == len(request.locations)
-            cancelled.extend(request.locations)
         return answer
 
     monkeypatch.setattr(service.remote, "call", hold_reply)
@@ -2694,7 +2697,6 @@ client.batch_store(["child"] * 4, [client.alloc(int(sys.argv[2])) for _ in range
             resume.set()
             if child.poll() is None:
                 child.kill()
-    wait_until(lambda: len(set(cancelled)) == 4)
     wait_until(lambda: domain in parts._closed_domains)
     assert not service._credits
     assert pair.memory.pools.bytes_in(PageState.CREDITED) == 0

@@ -169,7 +169,9 @@ class WorkerOps(NodeStore):
         decoded: DecodedRequest,
         response_cls: Callable[..., R],
         stale: Callable[[], R],
-    ) -> LedgerEntry | R:
+        *,
+        reply=None,
+    ) -> LedgerEntry | R | None:
         """Op rules for a synchronous request: a new LedgerEntry to run it,
         or the response to answer now."""
         digest, reason = self._check_op(rec, op, decoded)
@@ -182,7 +184,14 @@ class WorkerOps(NodeStore):
         if verdict == Verdict.NEW and entry is not None:
             return entry
         if verdict == Verdict.REPLAY and entry is not None:
-            entry.done.wait()
+            if reply is not None:
+                waiting, displaced = self.ledger.attach(entry, reply, rec.conn)
+                if displaced:
+                    displaced(response_cls(Status.BUSY, error="too many resends"))
+                if waiting:
+                    return None
+            else:
+                entry.done.wait()
             replay: R = entry.response
             return replay
         if verdict == Verdict.STALE:

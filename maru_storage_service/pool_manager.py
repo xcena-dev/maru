@@ -78,11 +78,16 @@ class GrantChanges:
         self._lock = threading.Lock()
         self.enabled = False
         self.version = 0
+        self._versions = {}
         self._waiting = {}
+
+    def advanced(self, key, version):
+        with self._lock:
+            return self._versions.get(key, 0) > version
 
     def watch(self, owner, key, version, notify):
         with self._lock:
-            if self.version == version:
+            if self._versions.get(key, 0) <= version:
                 self._waiting[owner] = (key, notify)
                 return
         notify()
@@ -92,10 +97,28 @@ class GrantChanges:
             return
         with self._lock:
             self.version += 1
+            for key in keys:
+                self._versions[key] = self.version
             ready = [owner for owner, (key, _) in self._waiting.items() if key in keys]
             callbacks = [self._waiting.pop(owner)[1] for owner in ready]
         for notify in callbacks:
             notify(error)
+
+    def end_domain(self, domain, error):
+        with self._lock:
+            callbacks = [
+                self._waiting.pop(owner)[1]
+                for owner in list(self._waiting)
+                if owner[3] == domain
+            ]
+        for notify in callbacks:
+            notify(error)
+
+    def cancel(self, origin, worker, seq):
+        with self._lock:
+            for owner in list(self._waiting):
+                if owner[:2] == (origin, worker) and (not seq or owner[2] == seq):
+                    del self._waiting[owner]
 
     def forget(self, origin):
         with self._lock:
@@ -395,6 +418,8 @@ class PoolManager:
         allowed: Set[str] | None = None,
         demand: bool = False,
         local: bool = False,
+        remote: bool = False,
+        probe: bool = False,
     ) -> tuple[list[Location], str | None]:
         """Allocate pages and report the limiting resource under the same lock."""
         if want_bytes <= 0:
@@ -411,12 +436,14 @@ class PoolManager:
                 self._short("pending", want * ps)
                 return [], "pending"
             rooms, space, worker_room, node_room = self._rooms(
-                holder, tiers, unmapped_pools, ps, allowed
+                holder, tiers, unmapped_pools, ps, allowed, remote=remote
             )
             held = self._held[holder]
             uncapped = min(want, worker_room, space)
             granted = max(min(uncapped, node_room), 0)
-            if not local:
+            if probe and granted > 0:
+                return [], None
+            if not local and not remote:
                 self._note_waiting(
                     holder, (uncapped - granted) * ps, held + granted * ps, ps
                 )
@@ -507,6 +534,8 @@ class PoolManager:
         unmapped_pools: Set[str],
         ps: int,
         allowed: Set[str] | None = None,
+        *,
+        remote: bool = False,
     ) -> tuple[list[tuple[list[PageTable], int]], int, int, int]:
         """Caller holds the lock. The credit tiers' rooms, and the pages
         ``holder`` may get by space, by its own cap and by the node cap."""
@@ -516,7 +545,9 @@ class PoolManager:
             h: w for h, w in self._waiting.items() if now - w[1] < CREDIT_WAIT_S
         }
         # Room owed to other waiting holders is not given away
-        owed = sum(w[0] for h, w in self._waiting.items() if h != holder)
+        owed = (
+            0 if remote else sum(w[0] for h, w in self._waiting.items() if h != holder)
+        )
         worker_room = (self.budgets.credit_max_bytes - self._held[holder]) // ps
         node_room = (
             self.budgets.credit_total_max_bytes - self._bytes(PageState.CREDITED) - owed

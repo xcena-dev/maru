@@ -282,6 +282,7 @@ class CreditReturnRequest:
     request."""
 
     credits: list[Location]
+    grant_seq: int = 0
 
 
 @dataclass

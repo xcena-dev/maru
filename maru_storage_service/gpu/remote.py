@@ -66,6 +66,7 @@ from maru_common.storage_types import (
 from maru_handler.hints import MAX_HINT_RANGES, MemoryHints
 from maru_remote.auth import load_key
 
+from ..grant_turns import GrantTurns
 from ..op_ledger import LedgerEntry
 from ..ports import ServerStopped
 from ..remote_client import RemoteConnection
@@ -360,6 +361,7 @@ class RemoteWorkerOps(WorkerOps):
         self._credits = {}
         self._reserves = {}
         self._ready_writers = set()
+        self._turns = GrantTurns(run.config.page_size or (1 << 20))
         self._reserving = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="maru-reserve"
         )
@@ -452,6 +454,13 @@ class RemoteWorkerOps(WorkerOps):
 
     def _notify(self, notice):
         if isinstance(notice, GrantReady):
+            if notice.fenced:
+                with self.remote.lock:
+                    self.workers.withdraw(notice.fenced)
+                    self._forget_fenced(notice.fenced)
+            rec = self.workers.get(notice.worker)
+            if rec is not None and notice.error:
+                self._turns.cancel(rec.ident.instance, rec.incarnation, notice.seq)
             conn = self.workers.endpoint(notice.worker)
             if conn is not None:
                 conn.post_notify(
@@ -527,21 +536,61 @@ class RemoteWorkerOps(WorkerOps):
                 del self._reserves[key]
 
     def request_credit(self, rec, decoded, reply):
-        self._reserving.submit(lambda: reply(self.credit(rec, decoded)))
-
-    def credit(self, rec, decoded):
         req = decoded.request
         if req.want_bytes <= 0 or not req.worker_session or "kind" in decoded.payload:
-            return CreditResponse(Status.REJECTED, error="invalid credit request")
+            reply(CreditResponse(Status.REJECTED, error="invalid credit request"))
+            return
         entry = self._begin_sync(
             rec,
             req.op,
             decoded,
             CreditResponse,
             lambda: CreditResponse(Status.REJECTED, error="stale op"),
+            reply=reply,
         )
         if not isinstance(entry, LedgerEntry):
-            return entry
+            if entry is not None:
+                reply(entry)
+            return
+        stride = rec.ident.page_size or self.pools.page_size
+        want = min(MAX_BATCH, (req.want_bytes + stride - 1) // stride)
+        allowed = want
+        demand = None
+        conn = rec.conn
+
+        def wake():
+            if conn:
+                conn.post_notify(Notify(NotifyKind.GRANT_READY, grant_seq=req.op.seq))
+
+        if {STAGED_STORE_CAPABILITY, GRANT_PROGRESS_CAPABILITY} <= rec.capabilities:
+            demand, allowed = self._turns.request(
+                rec.ident.instance, rec.incarnation, stride, want, req.op.seq, wake
+            )
+            if not allowed:
+                reply(
+                    self._finish_op(
+                        rec,
+                        entry,
+                        CreditResponse(Status.OK, waiting=True, short_reason="turn"),
+                    )
+                )
+                return
+
+        def grant():
+            answer = self._credit(rec, req, allowed)
+            if demand:
+                issued = len(answer.credits)
+                if issued == allowed < want:
+                    answer.short_reason = "turn"
+                    answer.waiting = True
+                    self._turns.finish(demand, issued, more=True, ready=wake)
+                else:
+                    self._turns.finish(demand, issued, more=answer.waiting)
+            reply(self._finish_op(rec, entry, answer))
+
+        self._reserving.submit(grant)
+
+    def _credit(self, rec, req, pages):
         try:
             with self.remote.lock:
                 self._acked(rec, req.op)
@@ -549,11 +598,6 @@ class RemoteWorkerOps(WorkerOps):
                 answer = CreditResponse(Status.REJECTED, error="worker not ready")
             else:
                 rec.worker_session = req.worker_session
-                stride = rec.ident.page_size or self.pools.page_size
-                pages = min(
-                    MAX_BATCH,
-                    (req.want_bytes + stride - 1) // stride,
-                )
                 answer = self._reserve(rec, req, pages)
         except (ConnectionError, TimeoutError):
             answer = CreditResponse(
@@ -566,12 +610,16 @@ class RemoteWorkerOps(WorkerOps):
         except Exception:
             logger.exception("remote credit request failed")
             answer = CreditResponse(Status.REJECTED, error="credit request failed")
-        return self._finish_op(rec, entry, answer)
+        return answer
 
     def _reserve(self, rec, req, pages):
         seq, unmapped = req.op.seq, req.unmapped_pools
         conn = rec.conn
-        domain = self.workers.reserve_domain(rec, preparing=self.remote.run.dynamic)
+        domain = self.workers.reserve_domain(
+            rec,
+            preparing=self.remote.run.dynamic
+            or {GRANT_PROGRESS_CAPABILITY, STAGED_STORE_CAPABILITY} <= rec.capabilities,
+        )
         if domain is None:
             return CreditResponse(Status.REJECTED, error="worker has ended")
         # Keep the worker op paired with the RESERVE sequence before sending.
@@ -706,7 +754,18 @@ class RemoteWorkerOps(WorkerOps):
             outcomes.append(ItemOutcome(ItemResult.OK if ok else ItemResult.REJECTED))
         return outcomes
 
+    def _cancel_wait(self, rec, seq=0):
+        if GRANT_PROGRESS_CAPABILITY in rec.capabilities:
+            self._turns.cancel(rec.ident.instance, rec.incarnation, seq)
+            self.remote.call(
+                Code.CANCEL,
+                CancelRequest(PLACEHOLDER_OP, worker=rec.incarnation, progress_seq=seq),
+                op=True,
+            )
+
     def credit_return(self, rec, req):
+        if req.grant_seq:
+            self._cancel_wait(rec, req.grant_seq)
         return CreditReturnResponse(Status.OK, items=self._cancel(rec, req.credits))
 
     def abort(self, rec, decoded):
@@ -837,6 +896,7 @@ class RemoteWorkerOps(WorkerOps):
 
     def _end_worker(self, rec, domains):
         try:
+            self._cancel_wait(rec)
             for domain in domains:
                 self._fence(domain)
             with self._agent_lock:
@@ -848,12 +908,14 @@ class RemoteWorkerOps(WorkerOps):
         self._forget_released(rec)
 
     def _finish_op(self, rec, entry, answer):
-        self.ledger.finish(
+        waiting = self.ledger.finish(
             rec.incarnation,
             entry,
             answer,
             retryable=answer.status == Status.BUSY and answer.error == OP_WINDOW_FULL,
         )
+        for reply in waiting:
+            reply(answer)
         self._forget_released(rec)
         return answer
 

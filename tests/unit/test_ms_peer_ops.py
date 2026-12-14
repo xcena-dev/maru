@@ -2,7 +2,9 @@
 """Credit ownership, COMMIT boundaries and registration revocation."""
 
 import dataclasses
+import queue
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -22,6 +24,7 @@ from maru_common.remote_protocol import (
 )
 from maru_common.storage_types import MAX_BATCH, ItemResult, Key, Status
 from maru_remote.transport import TransferState
+from maru_storage_service.grant_turns import GrantTurns
 from maru_storage_service.pool_manager import PageRef, PageState
 from tests.unit.ms_node_helpers import PAGE, wait_until
 from tests.unit.remote_fakes import FakeNixlAgent
@@ -65,6 +68,99 @@ def test_reserve_tracks_credit_per_origin_across_instance_domains(memory):
     assert a.write_agent.agent_name != b.write_agent.agent_name
     assert memory.reserve(1, dataclasses.replace(DOMAIN, node_id="gpu-b")).credits == []
     memory.node.pools.check()
+
+
+@pytest.mark.parametrize("ranks", [1, 4])
+def test_backlogged_gpu_runs_share_new_grant_bytes(memory, monkeypatch, ranks):
+    other = dataclasses.replace(DOMAIN, node_id="gpu-b")
+    memory.node.pools.budgets.commit_pending_max_bytes = PAGE
+    first = memory.reserve().credits
+    original = memory.reserve(domain=other)
+    origin_b = peer_origin(other.node_id, other.node_epoch)
+    assert (
+        call(
+            memory.ops.cancel,
+            origin_b,
+            CancelRequest(
+                memory.op(origin_b), locations=original.credits, domain=other
+            ),
+        ).freed
+        == 1
+    )
+    ready = queue.Queue()
+
+    def ask(domain, worker):
+        origin = peer_origin(domain.node_id, domain.node_epoch)
+        op = memory.op(origin)
+        request = ReserveRequest(
+            op, 8, domain=domain, worker=worker, progress_seq=op.seq
+        )
+        result = []
+        memory.ops.reserve(
+            origin,
+            request,
+            result.append,
+            progress=lambda error=None: ready.put((domain, worker, error)),
+        )
+        return result.pop()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with pause_call(monkeypatch, memory.node.store.metadata, "commit") as (
+            entered,
+            _,
+            _,
+        ):
+            settling = executor.submit(memory.write, first)
+            assert entered.wait(5)
+            for domain, count in ((DOMAIN, ranks), (other, 1)):
+                for rank in range(count):
+                    short = ask(domain, str(rank))
+                    assert short.waiting and not short.credits
+        assert settling.result(5).items[0].result == ItemResult.ADDED
+    granted = Counter()
+    seen = set()
+    for _ in range(2 * max(ranks, 2)):
+        domain, worker, error = ready.get(timeout=5)
+        assert error is None
+        reply = ask(domain, worker)
+        assert reply.credits and reply.waiting
+        seen.add((domain, worker))
+        granted[domain] += sum(c.length for c in reply.credits)
+        assert abs(granted[DOMAIN] - granted[other]) <= PAGE
+        origin = peer_origin(domain.node_id, domain.node_epoch)
+        assert call(
+            memory.ops.cancel,
+            origin,
+            CancelRequest(memory.op(origin), locations=reply.credits, domain=domain),
+        ).freed == len(reply.credits)
+    assert len(seen) == ranks + 1
+
+
+def test_byte_turns_carry_deficit_to_a_larger_page_and_drop_idle_demand():
+    turns = GrantTurns(PAGE)
+    strides = {"small": PAGE, "large": PAGE * 3}
+    selected = queue.SimpleQueue()
+    issued = Counter()
+
+    def ask(group):
+        return turns.request(
+            group, "worker", strides[group], 24, 1, lambda: selected.put(group)
+        )
+
+    first, _ = ask("small")
+    _, pages = ask("large")
+    assert pages == 0
+    turns.finish(first, 1, more=True, ready=lambda: selected.put("small"))
+    issued["small"] = PAGE
+    while min(issued[group] for group in strides) < 9 * PAGE:
+        group = selected.get_nowait()
+        demand, pages = ask(group)
+        assert pages > 0
+        issued[group] += pages * strides[group]
+        assert abs(issued["small"] - issued["large"]) <= strides["large"]
+        turns.finish(demand, pages, more=True, ready=lambda g=group: selected.put(g))
+    turns.cancel("small")
+    assert ask("large")[1] == 24
 
 
 def add_pool(memory, name):
@@ -851,23 +947,28 @@ def test_conflicting_done_and_unknown_for_the_same_credit_never_publish(
 def test_write_done_cannot_cross_a_fence_in_progress(memory, monkeypatch):
     (credit,) = memory.reserve().credits
     entered, release = threading.Event(), threading.Event()
-    original = memory.parts.fence
+    transport = memory.parts._writers[DOMAIN].transport
+    original = transport.deregister
 
-    def blocked(domain):
+    def blocked(registration):
         entered.set()
         assert release.wait(5)
-        original(domain)
+        original(registration)
 
-    monkeypatch.setattr(memory.parts, "fence", blocked)
+    monkeypatch.setattr(transport, "deregister", blocked)
     with ThreadPoolExecutor(max_workers=2) as executor:
         fencing = executor.submit(fence, memory)
         try:
             assert entered.wait(5)
             assert state(memory, credit) == PageState.QUARANTINED
-            writing = executor.submit(memory.write, [credit])
-            assert not writing.done()
+            assert memory.write([credit]).status == Status.REJECTED
+            other = dataclasses.replace(DOMAIN, node_id="gpu-b")
+            independent = memory.reserve(domain=other)
+            assert (
+                memory.write(independent.credits, other).items[0].result
+                == ItemResult.ADDED
+            )
         finally:
             release.set()
         assert fencing.result(5).result == FenceResult.SUCCESS
-        assert writing.result(5).status == Status.REJECTED
-    assert not memory.fake.keys()
+        assert state(memory, credit) == PageState.FREE

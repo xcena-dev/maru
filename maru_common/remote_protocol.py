@@ -280,6 +280,7 @@ class GrantReady:
     worker: str
     seq: int
     error: str | None = None
+    fenced: WriteDomain | None = None
 
 
 @dataclass
@@ -313,6 +314,8 @@ class CancelRequest:
     reserve_seq: int | None = None
     locations: list[Location] = field(default_factory=list)
     domain: WriteDomain | None = None
+    worker: str = ""
+    progress_seq: int = 0
 
 
 @dataclass
