@@ -29,6 +29,13 @@ On a single GPU node, engines can also share a node-owned DRAM or local CXL stor
 
 ## Architecture
 
+:::{image} source/image/maru_paths.png
+:alt: On the node backend, workers map local DRAM or CXL, or transfer KV over RDMA between worker staging and a registered pool on the memory node. On the cxl backend, workers map shared CXL directly. Each backend uses its own MaruServer instance.
+:align: center
+:::
+
+The connector configuration of a vLLM worker selects one backend. On the node backend (`maru_node`), each GPU node owns one `dram`, `local_cxl` or `remote` store. On `cxl`, workers map shared CXL directly. Each backend uses its own MaruServer instance, and the Resource Manager runs only where CXL memory is used.
+
 | KV access | `cxl` | node, `remote` |
 |---|---|---|
 | Worker access to the pool | Direct CXL mapping on a CXL-attached node | One-sided RDMA to DRAM or CXL on a memory node |
@@ -37,45 +44,6 @@ On a single GPU node, engines can also share a node-owned DRAM or local CXL stor
 | Metadata traffic | RPC to MaruServer (`maru-server --backend cxl`) | RPC to MaruServer plus GPU and memory StorageService control |
 
 The table compares two cross-host setups. Connector packing, CUDA registration and fallback copies can add temporary buffers; neither backend eliminates GPU data movement.
-
-The diagram shows two example pools and how workers access them. Workers share KV with other workers using the same pool and backend. Each control-plane box groups the pool's metadata and allocation services; it does not represent one process or one physical node. RM means Resource Manager.
-
-```mermaid
-flowchart TB
-    subgraph Direct["cxl"]
-        direction LR
-        CW["GPU worker<br/>MaruHandler<br/>CXL attached"]
-        CC["Control plane<br/>MaruServer + RM"]
-        CM[("CXL pool")]
-        CW <-.->|"metadata RPC"| CC
-        CC -.->|"alloc/free"| CM
-        CW <==>|"GPU copy"| CM
-    end
-
-    subgraph Remote["maru_node remote"]
-        direction LR
-        RW["GPU worker<br/>MaruHandler<br/>no local CXL"]
-        ST["registered staging<br/>(on worker)"]
-        RC["Control plane<br/>MaruServer + maru-storage"]
-        AG["maru-storage --role memory<br/>(memory node)"]
-        RM[("RDMA pool<br/>DRAM or CXL on memory node")]
-        RW <-.->|"metadata RPC"| RC
-        RC <-.->|"reserve, commit, fence"| AG
-        RW <==>|"GPU copy"| ST
-        ST <==>|"RDMA READ/WRITE"| RM
-        AG -.->|"map + NIC register"| RM
-    end
-
-    Direct ~~~ Remote
-    style Direct fill:#eff6ff,stroke:#3b82f6
-    style Remote fill:#f0fdf4,stroke:#22c55e
-    style AG fill:#fff7ed,stroke:#f97316
-    style RM fill:#fff7ed,stroke:#f97316
-```
-
-> **Control Plane** (dashed arrows) — KV metadata operations and region allocation.
->
-> **Data Plane** (thick solid arrows) — `cxl` copies KV between GPU memory and mapped CXL. `maru_node` with a `remote` store copies it between GPU memory and worker registered staging, then transfers it between staging and the memory-node pool over RDMA. Payload arrows bypass the control plane and the memory-node service.
 
 GPU nodes that share KV through a memory node use a `remote` store. Their KV stays in an RDMA memory pool, the DRAM or CXL memory of a memory node: `maru-storage --role memory` maps its pool and registers it with the node's NIC, and workers read and write it with one-sided RDMA (NIXL/UCX) through their own registered staging. The memory-node service is needed because one-sided RDMA reaches only memory that a process on the memory node has mapped and registered with its NIC, and a worker without CXL cannot map that memory itself. Only control messages go to MaruServer and the node services.
 
