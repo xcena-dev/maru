@@ -565,7 +565,7 @@ class MaruHandler:
         self,
         size: int,
         route_key: str | None = None,
-        wait_s: float = 0.0,
+        wait_s: float | None = 0.0,
         retry_later: bool = False,
     ) -> AllocHandle | CreditHandle:
         """Allocate a page and return a handle with a writable memoryview.

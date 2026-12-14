@@ -122,6 +122,7 @@ class PeerOps:
     ):
         self.manager, self.registrations = manager, registrations
         self.pools = manager.pools
+        self.pools.grant_changes.enabled = True
         self.page_size = self.pools.page_size
         self.reserve_ttl_s = reserve_ttl_s
         self.peer_quarantine_max, self.quarantine_max = (
@@ -133,6 +134,7 @@ class PeerOps:
         self._lock = threading.Lock()
         self.quarantined: collections.Counter[str] = collections.Counter()
         self._tags = itertools.count()
+        self._sending = {}
         self._setup = ThreadPoolExecutor(thread_name_prefix="maru-writer-setup")
         self._setup_jobs: dict[Future, float] = {}
         self._wait_pool = ThreadPoolExecutor(
@@ -210,6 +212,7 @@ class PeerOps:
         done: Callable[[ReserveResponse], None],
         *,
         write_wait: Callable[[list[Location]], None] | None = None,
+        progress=None,
     ) -> None:
         if not self.check_memory():
             done(
@@ -219,11 +222,53 @@ class PeerOps:
             )
             return
         with self._lock:
+            version = self.pools.grant_changes.version
             answer = self._reserve(origin, request, write_wait, done)
+            if progress and answer is not None:
+                self._watch_short(origin, request, answer, version, progress)
             if self._start_write_wait(origin, request, write_wait, done, answer):
                 return
         if answer is not None:
             done(answer)
+
+    def _watch_short(self, origin, request, answer, version, notify):
+        if answer.status != Status.OK or len(answer.credits) >= request.pages:
+            return
+        reason = answer.short_reason
+        stride = request.stride or self.page_size
+        key = None
+        if reason == "writer":
+            key = ("writer", request.domain)
+        elif reason == "preparing":
+            key = ("growth", stride)
+        elif reason == "pending" and self.pools.write_pending_bytes():
+            key = "pending"
+        elif reason == "node_cap" and self._sending:
+            key = "credit"
+        elif reason == "worker_cap" and origin in self._sending.values():
+            key = ("credit", origin)
+        elif reason in ("space", "ineligible"):
+            excluded = set(request.unmapped_pools)
+            if (
+                self.manager.request_remote_retire(stride, excluded)
+                or self.pools.pending_for(stride, excluded)
+                or any(
+                    c.length == stride and c.pool_id not in excluded
+                    for c in self._sending
+                )
+            ):
+                key = ("space", stride)
+        if key is not None:
+            answer.waiting = True
+            self.pools.grant_changes.watch(
+                (origin, request.worker), key, version, notify
+            )
+        elif (
+            reason in ("pending", "space", "worker_cap", "node_cap", "ineligible")
+            and self.pools.grant_changes.version != version
+        ):
+            answer.waiting = True
+            notify()
 
     def _start_write_wait(self, origin, request, write_wait, done, answer) -> bool:
         if (
@@ -308,10 +353,14 @@ class PeerOps:
             return ReserveResponse(Status.REJECTED, error="worker and stride required")
         room, limit = self._room(origin)
         if limit is not None:
-            return ReserveResponse(Status.OK, room=room, limit=limit)
+            return ReserveResponse(
+                Status.OK, room=room, limit=limit, short_reason=limit.value
+            )
         entry = self._domains.get(domain)
         if entry is not None and entry.state == "preparing":
-            return ReserveResponse(Status.OK, space_limited=dynamic)
+            return ReserveResponse(
+                Status.OK, space_limited=dynamic, short_reason="writer"
+            )
         if entry is not None and entry.state != "open":
             return self._closed_reply(entry)
         if dynamic and entry is not None:
@@ -330,6 +379,7 @@ class PeerOps:
             if not credits:
                 return ReserveResponse(
                     Status.OK,
+                    short_reason=cause,
                     space_limited=cause
                     in ("space", "worker_cap", "node_cap", "pending"),
                 )
@@ -355,10 +405,16 @@ class PeerOps:
                 f: d for f, d in self._setup_jobs.items() if not f.done()
             }
             self._setup_jobs[job] = deadline
-            return ReserveResponse(Status.OK, space_limited=True) if dynamic else None
+            return (
+                ReserveResponse(Status.OK, space_limited=True, short_reason="writer")
+                if dynamic
+                else None
+            )
         try:
             agent = self.registrations.writer(domain)
-            return self._grant(origin, request, entry, credits, agent)
+            answer = self._grant(origin, request, entry, credits, agent)
+            answer.short_reason = cause
+            return answer
         except Exception:
             logger.exception("write registration failed")
             return self._registration_failed(domain, entry)
@@ -383,7 +439,9 @@ class PeerOps:
         if credits:
             for credit in credits:
                 entry.credits[_page_key(credit)] = credit
-            return self._grant(origin, request, entry, credits, agent)
+            answer = self._grant(origin, request, entry, credits, agent)
+            answer.short_reason = cause
+            return answer
         if cause in (
             "mapping",
             "ineligible",
@@ -402,11 +460,13 @@ class PeerOps:
                     Status.OK,
                     space_limited=True,
                     write_agent=replace(agent, pools=[pool]),
+                    short_reason="mapping",
                 )
         if cause == "space":
             self.manager.wake_eviction()
         return ReserveResponse(
             Status.OK,
+            short_reason=cause,
             space_limited=cause
             in ("space", "worker_cap", "node_cap", "pending", "preparing", "mapping"),
         )
@@ -434,6 +494,10 @@ class PeerOps:
                     answer = self._registration_failed(request.domain, entry)
                 if origin in self._last_received and not self._stop.is_set():
                     self._last_received[origin] = self._clock()
+                self.pools.grant_changes.changed(
+                    ("writer", request.domain),
+                    error=(None if entry.state == "open" else "domain"),
+                )
                 if done is not None and self._start_write_wait(
                     origin, request, write_wait, done, answer
                 ):
@@ -468,7 +532,7 @@ class PeerOps:
             for credit in credits:
                 self.pools.abort(origin, credit)
             del self._domains[domain]
-            return ReserveResponse(Status.OK)
+            return ReserveResponse(Status.OK, short_reason="domain_cap")
         if self.pools.growth is not None:
             entry.state = "open"
             return ReserveResponse(Status.OK, space_limited=True)
@@ -479,6 +543,7 @@ class PeerOps:
         return ReserveResponse(
             Status.REJECTED,
             error="write registration failed",
+            short_reason="domain",
             domain_fenced=result == FenceResult.SUCCESS,
         )
 
@@ -491,6 +556,8 @@ class PeerOps:
                     self.pools.abort(origin, credit)
                     del entry.credits[_page_key(credit)]
                 return ReserveResponse(Status.OK, limit=limit)
+            if request.progress_seq:
+                self._sending.update((credit, origin) for credit in credits)
             self._reserves[origin, request.op.seq] = request.domain, list(credits)
             return ReserveResponse(
                 Status.OK, credits=credits, room=room, limit=limit, write_agent=agent
@@ -550,6 +617,7 @@ class PeerOps:
                         )
                         if ref is not None and location is not None:
                             del entry.credits[_page_key(item.location)]
+                            self._sending.pop(item.location, None)
                             outcomes[i] = None
                             pages[i] = (
                                 ref,
@@ -605,6 +673,7 @@ class PeerOps:
                             and self.pools.abort(origin, location)[0]
                         ):
                             del entry.credits[_page_key(location)]
+                            self._sending.pop(location, None)
                             freed += 1
                 answer = CancelResponse(Status.OK, freed=freed)
         done(answer)
@@ -645,9 +714,15 @@ class PeerOps:
     def _quarantine(self, domain: WriteDomain, entry: _Domain) -> None:
         origin = peer_origin(domain.node_id, domain.node_epoch)
         for location in entry.credits.values():
+            self._sending.pop(location, None)
             if self.pools.quarantine_credit(origin, location, entry.tag) is not None:
                 self.quarantined[domain.node_id] += location.length
                 entry.quarantined_bytes += location.length
+        self.pools.grant_changes.changed(
+            "credit",
+            ("credit", origin),
+            *(("space", c.length) for c in entry.credits.values()),
+        )
 
     def extension_finished(self, domain):
         with self._lock:
@@ -714,6 +789,7 @@ class PeerOps:
     def peer_lost(self, origin: str) -> None:
         with self._lock:
             self._last_received.pop(origin, None)
+            self.pools.grant_changes.forget(origin)
             for domain, entry in self._domains.items():
                 if peer_origin(
                     domain.node_id, domain.node_epoch
@@ -723,6 +799,7 @@ class PeerOps:
     def peer_retired(self, origin: str) -> None:
         with self._lock:
             self._retired.add(origin)
+            self.pools.grant_changes.forget(origin)
             for domain, entry in self._domains.items():
                 if peer_origin(
                     domain.node_id, domain.node_epoch

@@ -126,6 +126,10 @@ def _transport(config, name):
     return NixlTransport(name, agent=agent)
 
 
+class StagingAllocationError(RuntimeError):
+    """Staging allocation or registration failed with confirmed cleanup."""
+
+
 class WorkerRdma:
     def __init__(
         self,
@@ -141,14 +145,19 @@ class WorkerRdma:
         # Protect slots and credit bindings independently of native posts.
         self._slot_available = threading.Condition()
         self._slot_mode = "wait"
+        self._device_sources = 0
+        self._submitted_writes = set()
         self.generation = 0
         self.stopped = threading.Event()
         self.closed = False
         self.stats = Counter()
         self.name = f"maru-direct-{uuid.uuid4().hex}"
-        self.staging = StagingBuffer(
-            config.rdma_staging_size or max(1 << 30, 64 * page_size), page_size
-        )
+        try:
+            self.staging = StagingBuffer(
+                config.rdma_staging_size or max(1 << 30, 64 * page_size), page_size
+            )
+        except (MemoryError, OSError) as exc:
+            raise StagingAllocationError("cannot allocate worker staging") from exc
         self.kept_limit = max(
             1,
             min(
@@ -185,16 +194,21 @@ class WorkerRdma:
             self.transport = (
                 transport_factory or (lambda name: _transport(config, name))
             )(self.name)
-            self.transport.register(
-                self.staging.address, self.staging.nbytes, "worker-staging"
-            )
+            try:
+                self.transport.register(
+                    self.staging.address, self.staging.nbytes, "worker-staging"
+                )
+            except Exception as exc:
+                raise StagingAllocationError("cannot register worker staging") from exc
         except BaseException:
             try:
                 if self.transport is not None:
                     self.transport.close()
-                self.staging.close()
-            except Exception:
+                if not self.staging.close():
+                    raise RuntimeError("worker staging still owned")
+            except Exception as exc:
                 _KEPT_UNTIL_EXIT.append(self)
+                raise RuntimeError("worker staging cleanup unconfirmed") from exc
             raise
         if progress:
             self._thread = threading.Thread(
@@ -205,6 +219,10 @@ class WorkerRdma:
     @property
     def slot_count(self):
         return self.staging.count
+
+    @property
+    def write_slots(self):
+        return self.slot_count - int(self.slot_count * self.config.rdma_load_reserve)
 
     def _acquire_gate(self, deadline=None):
         remaining = (
@@ -299,7 +317,9 @@ class WorkerRdma:
                 self._set_connection(None)
 
     def _set_connection(self, conn):
-        self._connection = conn
+        with self._slot_available:
+            self._connection = conn
+            self._slot_available.notify_all()
         self.installed = (None, 0)
         self._write_ranges.clear()
         self._peers = {}
@@ -333,6 +353,7 @@ class WorkerRdma:
     def stop(self):
         """Record CUDA stop immediately, including during a post."""
         self.stopped.set()
+        self.stop_slot_waits()
         for flight in tuple(self._flights):
             for request in tuple(flight.waiters):
                 request.ready.set()
@@ -686,8 +707,11 @@ class WorkerRdma:
         try:
             if self.stopped.is_set():
                 return False
-            for _ in range(len(self._releases)):
-                self._release_read(self._releases.popleft())
+            with self._slot_available:
+                if self._releases:
+                    while self._releases:
+                        self._release_read(self._releases.popleft())
+                    self._slot_available.notify_all()
             for flight in list(self._flights):
                 if flight.consumers:
                     continue
@@ -832,7 +856,8 @@ class WorkerRdma:
         if self.stopped.is_set() or read._released:
             return
         if not self.gate.acquire(False):
-            self._releases.append(read)
+            with self._slot_available:
+                self._releases.append(read)
             self._wake.set()
             return
         try:
@@ -848,7 +873,9 @@ class WorkerRdma:
         read.flight.consumers.discard(read)
         self._reclaim(read.flight)
 
-    def bind_credits(self, credits, agent, node_id, node_epoch, conn=_STANDALONE):
+    def bind_credits(
+        self, credits, agent, node_id, node_epoch, conn=_STANDALONE, *, wait=False
+    ):
         agent = copy.deepcopy(agent)
         domain = agent.domain
         if (
@@ -894,7 +921,7 @@ class WorkerRdma:
                     if previous is None:
                         try:
                             if not self.transport.add_range(
-                                agent.agent_name, pool.metadata
+                                agent.agent_name, pool.metadata, blocking=wait
                             ):
                                 return None
                         except Exception:
@@ -971,6 +998,30 @@ class WorkerRdma:
             self._credit_agents.pop(credit, None)
             return True
 
+    def at_write_limit(self):
+        with self._slot_available:
+            return len(self._writing) + self._device_sources >= self.write_slots
+
+    def submitting_write(self, buffer):
+        with self._slot_available:
+            self._submitted_writes.add(buffer)
+
+    def reserve_device_source(self):
+        with self._slot_available:
+            if self._slot_mode != "wait" or self._connection is None:
+                return "no_staging"
+            if len(self._writing) + self._device_sources >= self.write_slots:
+                return "approved_range"
+            if not (self._free or self._submitted_writes or self._releases):
+                return "no_staging"
+            self._device_sources += 1
+            return None
+
+    def release_device_sources(self, count):
+        with self._slot_available:
+            self._device_sources -= count
+            self._slot_available.notify_all()
+
     def stop_slot_waits(self):
         with self._slot_available:
             if self._slot_mode == "wait":
@@ -981,15 +1032,25 @@ class WorkerRdma:
         if not 0 < size <= self.staging.slot_bytes or (credit and size > credit.length):
             return None
         with self._slot_available:
-            reserve = int(self.slot_count * self.config.rdma_load_reserve)
+            connection = self._connection
+            promoting = wait_s is None
 
             def room():
-                return self._free and len(self._writing) < self.slot_count - reserve
+                sources = len(self._writing) + self._device_sources
+                if promoting and self._device_sources:
+                    sources -= 1
+                return self._free and sources < self.write_slots
 
-            if wait_s > 0:
+            if promoting or wait_s > 0:
                 self._slot_available.wait_for(
                     lambda: (
-                        room() or self._slot_mode != "wait" or self.stopped.is_set()
+                        room()
+                        or self._connection is not connection
+                        or (
+                            promoting and not (self._submitted_writes or self._releases)
+                        )
+                        or self._slot_mode != "wait"
+                        or self.stopped.is_set()
                     ),
                     wait_s,
                 )
@@ -997,7 +1058,7 @@ class WorkerRdma:
                 if credit is None:
                     raise StorageUnavailableError("remote staging closed")
                 return None
-            if not room():
+            if not room() or self._connection is not connection:
                 return None
             agent = self._credit_agents.get(credit)
             if credit is not None and (
@@ -1104,6 +1165,8 @@ class WorkerRdma:
             ends.update(dict.fromkeys(posted, end))
             if end == TransferEnd.UNKNOWN and not stopped:
                 self._retired_domains.update(buffer.agent.domain for buffer in posted)
+                self._submitted_writes.difference_update(posted)
+                self._slot_available.notify_all()
             if pending.finished and not stopped:
                 for buffer in posted:
                     self._release_write_slot(buffer)
@@ -1117,6 +1180,7 @@ class WorkerRdma:
             buffer.released = True
             buffer.view = RELEASED_VIEW
             self._writing.discard(buffer)
+            self._submitted_writes.discard(buffer)
             self._free.append(buffer.slot)
             self._slot_available.notify_all()
 

@@ -18,6 +18,7 @@ from typing import Any
 from maru_common.remote_protocol import DEFAULT_WRITER_SETUP_TIMEOUT_S, AgentsRequest
 from maru_common.serializer import POOL_FRAME_BYTES
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     RemotePool,
     WriteAgent,
@@ -632,7 +633,11 @@ def make_remote_parts(run) -> RemoteParts:
         key,
         node_id=config.node_id,
         node_epoch=run.node_epoch,
-        capabilities=[*run.capabilities(), STAGED_STORE_CAPABILITY],
+        capabilities=[
+            *run.capabilities(),
+            STAGED_STORE_CAPABILITY,
+            GRANT_PROGRESS_CAPABILITY,
+        ],
         page_size=config.page_size,
         agent_name=parts.name,
         agent_metadata=parts.transport.metadata,

@@ -376,9 +376,9 @@ class NixlTransport:
                 transfer.poll()
             time.sleep(min(_POLL_SLEEP_S, max(0.0, deadline - time.monotonic())))
 
-    def add_range(self, name: str, metadata: bytes) -> bool:
+    def add_range(self, name: str, metadata: bytes, *, blocking: bool = False) -> bool:
         """Install one partial registration when the peer has no active handles."""
-        if not self._lock.acquire(False):
+        if not self._lock.acquire(blocking):
             return False
         try:
             if any(p.peer == name for p in self._pending.values()):

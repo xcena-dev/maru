@@ -46,6 +46,7 @@ from maru_common.node_protocol import (
 )
 from maru_common.remote_protocol import WRITE_DOMAIN_CLOSED, TransferEnd
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     HINT_CAPABILITY,
     LOCAL_CREDIT_CAPABILITY,
     MAX_BATCH,
@@ -87,7 +88,7 @@ from .storage_conn import (
     StorageConn,
     close_fds,
 )
-from .worker_rdma import WorkerRdma
+from .worker_rdma import StagingAllocationError, WorkerRdma
 
 logger = logging.getLogger(__name__)
 
@@ -353,6 +354,8 @@ class MaruClient:
         self._handles: set[CreditHandle] = set()
         self._write_handoff = threading.Lock()
         self._staged = collections.deque()
+        self._grant_notice = (0, None)
+        self._end_grant_waits = False
         self._reads: set[PinnedRead] = set()
         self._staging_id = uuid.uuid4().hex
         self._rdma: WorkerRdma | None = None
@@ -412,6 +415,8 @@ class MaruClient:
         self._lost.set()
         with self._sends_cv:
             self._sends_cv.notify_all()
+        with self._cv:
+            self._cv.notify_all()
         if self._rdma is not None:
             self._rdma.stop()
         if self._server is not None:
@@ -493,6 +498,9 @@ class MaruClient:
 
     def stop_credit_waits(self) -> None:
         """End every wait for credit, now and later; allocations go on."""
+        with self._cv:
+            self._end_grant_waits = True
+            self._cv.notify_all()
         self.credits.close()
         if self._rdma is not None:
             self._rdma.stop_slot_waits()
@@ -654,6 +662,7 @@ class MaruClient:
                 HINT_CAPABILITY,
                 POOL_GROWTH_CAPABILITY,
                 STAGED_STORE_CAPABILITY,
+                GRANT_PROGRESS_CAPABILITY,
             ]
             + ([LOCAL_CREDIT_CAPABILITY] if self._writes else []),
             instance=self.config.instance_id,
@@ -661,6 +670,8 @@ class MaruClient:
             role=self.role,
             step_objects=objects,
             staging_load_slots=total - objects,
+            staging_slots=2 * self.config.staging_objects,
+            registered_staging=self._rdma.staging.nbytes if self._rdma else 0,
         )
 
     def _first_attach(self) -> tuple[StorageConn, AttachResponse, list[int]]:
@@ -774,19 +785,52 @@ class MaruClient:
                     ):
                         raise AttachRefusedError("worker staging settings changed")
                     self.config.rdma_staging_size = settings.size
+                    if (
+                        self.config.staging_objects
+                        and GRANT_PROGRESS_CAPABILITY in response.capabilities
+                    ):
+                        self.config.rdma_load_reserve = 0.5
                     self.config.rdma_device = settings.rdma_device
                     self.config.rdma_timeout_s = settings.timeout_s
                 if self._rdma is None:
-                    self._rdma = WorkerRdma(
-                        self.config,
-                        response.page_size,
-                        quarantine_max=response.staging.quarantine_max
-                        if response.staging
-                        else None,
-                    )
+                    while True:
+                        try:
+                            self._rdma = WorkerRdma(
+                                self.config,
+                                response.page_size,
+                                quarantine_max=response.staging.quarantine_max
+                                if response.staging
+                                else None,
+                            )
+                            break
+                        except StagingAllocationError:
+                            if (
+                                GRANT_PROGRESS_CAPABILITY not in response.capabilities
+                                or response.staging is None
+                            ):
+                                raise
+                            slots = self.config.rdma_staging_size // response.page_size
+                            if slots <= 2:
+                                conn.request(
+                                    NodeMessageType.DETACH,
+                                    DetachRequest(staging_released=True),
+                                    self.rpc_timeout_s,
+                                )
+                                raise
+                            self.config.rdma_staging_size = (
+                                max(2, slots // 2) * response.page_size
+                            )
+                            logger.warning(
+                                "worker staging registration reduced from %d to %d bytes",
+                                slots * response.page_size,
+                                self.config.rdma_staging_size,
+                            )
                 elif self._rdma.staging.slot_bytes != response.page_size:
                     raise AttachRefusedError("RDMA page size changed")
                 join = ReadJoinRequest(self._rdma.name, self._rdma.transport.metadata())
+                if GRANT_PROGRESS_CAPABILITY in response.capabilities:
+                    join.staging_bytes = self._rdma.staging.nbytes
+                    join.write_slots = self._rdma.write_slots
                 timeout_s = max(self.config.node_connect_timeout_s, self.rpc_timeout_s)
                 join_error = AttachRefusedError if first else StorageUnavailableError
                 try:
@@ -809,6 +853,22 @@ class MaruClient:
                 if joined.status != Status.OK:
                     raise join_error(
                         f"READ_JOIN refused: {joined.error or joined.status}"
+                    )
+                if join.staging_bytes:
+                    if (joined.staging_bytes, joined.write_slots) != (
+                        join.staging_bytes,
+                        join.write_slots,
+                    ):
+                        raise join_error("worker staging approval changed")
+                    settings.size = joined.staging_bytes
+                    settings.write_slots = joined.write_slots
+                    settings.quarantine_max = min(
+                        settings.quarantine_max, settings.size
+                    )
+                    logger.info(
+                        "registered worker staging %d bytes, %d write slots",
+                        settings.size,
+                        settings.write_slots,
                     )
             same_run = response.node_epoch == self.node_epoch
             with self._lock:
@@ -851,6 +911,7 @@ class MaruClient:
             closed = self._closing.is_set() or conn.closed
             if not closed:
                 if not same_run:
+                    self._grant_notice = (0, None)
                     self.credits.reset(response.node_epoch)
                     if self.node_epoch is not None:
                         logger.warning(
@@ -921,6 +982,7 @@ class MaruClient:
             connecting = self._connecting
             connect_thread = self._connect_thread
         if self._rdma is not None:
+            self._rdma.stop_slot_waits()
             self._rdma.advance()
         self._hints.close(timeout_s=1, end_open=True)
         if connecting is not None:
@@ -1018,8 +1080,6 @@ class MaruClient:
             self._connected = False
             # A later connect() starts as a new run: its pools get mapped
             self.node_epoch = None
-            if self._rdma is not None:
-                self._rdma.connection_lost(storage)
             old_ops, self._ops = self._ops, None
             self.attach_info = None
             for handle in self._handles:
@@ -1027,6 +1087,8 @@ class MaruClient:
                     handle.buf = RELEASED_VIEW
             self._handles.clear()
             self._cv.notify_all()
+        if self._rdma is not None:
+            self._rdma.connection_lost(storage)
         self._end_unresolved_writes(old_ops)
         if storage is not None:
             storage.close()
@@ -1067,6 +1129,7 @@ class MaruClient:
 
     def local_stats(self) -> dict:
         """This client's counters and holdings (no MaruServer call)."""
+        rdma = self._rdma.snapshot() if self._rdma else None
         with self._lock:
             return {
                 "node_epoch": self.node_epoch,
@@ -1083,7 +1146,7 @@ class MaruClient:
                 "allocations": len(self._handles),
                 "pinned_reads": len(self._reads),
                 "pools": self.pools.pool_ids(),
-                "rdma": self._rdma.snapshot() if self._rdma else None,
+                "rdma": rdma,
                 "counters": self._counters(),
             }
 
@@ -1117,11 +1180,30 @@ class MaruClient:
             and STAGED_STORE_CAPABILITY in self.attach_info.capabilities
         )
 
+    @property
+    def grant_progress(self):
+        return (
+            self._staged_store
+            and GRANT_PROGRESS_CAPABILITY in self.attach_info.capabilities
+        )
+
+    def release_device_sources(self, count):
+        self._rdma.release_device_sources(count)
+
+    def reserve_device_source(self):
+        reason = self._rdma.reserve_device_source()
+        if reason is None:
+            return True
+        if reason == "approved_range":
+            self._count("store_skipped_approved_range")
+        self._count("store_skipped_no_staging")
+        return False
+
     def alloc(
         self,
         size: int,
         route_key: str | None = None,
-        wait_s: float = 0.0,
+        wait_s: float | None = 0.0,
         retry_later: bool = False,
     ) -> CreditHandle:
         """Take a mapped page or a remote staging slot. Only a background
@@ -1152,6 +1234,12 @@ class MaruClient:
                 epoch = self.node_epoch
             remote = self._rdma.alloc_write(None, size, wait_s)
             if remote is None:
+                if (
+                    self.grant_progress
+                    and not retry_later
+                    and self._rdma.at_write_limit()
+                ):
+                    self._count("store_skipped_approved_range")
                 self._count(
                     "store_deferred_no_staging"
                     if retry_later
@@ -1394,9 +1482,15 @@ class MaruClient:
             ):
                 items = list(group)
                 if staged:
-                    deadline = time.monotonic() + self.config.store_timeout_s
+                    deadline = (
+                        float("inf")
+                        if self.grant_progress
+                        else time.monotonic() + self.config.store_timeout_s
+                    )
                     for i, handle in items:
                         handle.grant_deadline = deadline
+                        if self.grant_progress:
+                            self._rdma.submitting_write(handle.remote)
                         future = Future()
                         self._staged.append((keys[i], handle, future))
                         chunks.append((i, future))
@@ -1496,7 +1590,11 @@ class MaruClient:
                 return
             ends = {i: written[buffer] for i, buffer in remote.items()}
             unposted = [i for i, end in ends.items() if end == TransferEnd.NOT_POSTED]
+            unknown = sum(end == TransferEnd.UNKNOWN for end in ends.values())
+            if unknown:
+                self._count("store_skipped_write_unknown", unknown)
             if unposted:
+                self._count("store_skipped_write_not_posted", len(unposted))
                 self._abort([handles[i].location for i in unposted])
                 with self._lock:
                     for i in unposted:
@@ -2085,17 +2183,40 @@ class MaruClient:
             return
         credits = response.credits
         if response.status == Status.REJECTED and response.error == WRITE_DOMAIN_CLOSED:
-            self._retry_staged(batch, wait=True)
+            if self.grant_progress:
+                self._refused_staged("domain", len(batch))
+            else:
+                self._retry_staged(batch, wait=True)
             return
-        if response.status != Status.OK or (not credits and not response.space_limited):
-            self._count("store_skipped_grant_refused", len(batch))
+        if response.status != Status.OK or (
+            not credits and not response.space_limited and not response.waiting
+        ):
+            self._refused_staged(
+                response.short_reason
+                or (
+                    "unknown"
+                    if response.error == "RESERVE result unknown"
+                    else "ineligible"
+                ),
+                len(batch),
+            )
             return
         if not credits and response.write_agent and response.write_agent.incremental:
-            prepared = self._rdma.bind_credits(
-                [], response.write_agent, info.node_id, ops.node_epoch, conn
-            )
-            if prepared is False:
-                self._count("store_skipped_grant_refused", len(batch))
+            args = ([], response.write_agent, info.node_id, ops.node_epoch, conn)
+            if self.grant_progress:
+                mapped = Future()
+
+                def install():
+                    try:
+                        mapped.set_result(self._rdma.bind_credits(*args, wait=True))
+                    except Exception as exc:
+                        mapped.set_exception(exc)
+
+                prepared = self._post(install) and mapped.result()
+            else:
+                prepared = self._rdma.bind_credits(*args)
+            if prepared is False or self.grant_progress and not prepared:
+                self._refused_staged("mapping", len(batch))
                 return
         if credits:
             agent = response.write_agent
@@ -2114,10 +2235,14 @@ class MaruClient:
             if not bound:
                 self._count("credit_bad_domain")
                 self._return_credits(credits)
-                if valid and self._rdma.domain_retired(agent.domain):
+                if (
+                    not self.grant_progress
+                    and valid
+                    and self._rdma.domain_retired(agent.domain)
+                ):
                     self._retry_staged(batch, wait=True)
                 else:
-                    self._count("store_skipped_grant_refused", len(batch))
+                    self._refused_staged("domain", len(batch))
                 return
             keys, handles, futures = zip(*batch[: len(credits)], strict=True)
             for credit, handle in zip(credits, handles, strict=True):
@@ -2134,7 +2259,44 @@ class MaruClient:
             self._queue_store(keys, handles, written)
         elif batch:
             self._count("store_grant_space_limited")
-        self._retry_staged(batch, wait=not credits)
+        if not self.grant_progress:
+            self._retry_staged(batch, wait=not credits)
+            return
+        if not batch:
+            return
+        if response.waiting:
+            with self._cv:
+                self._cv.wait_for(
+                    lambda: (
+                        self._grant_notice[0] == request.op.seq
+                        or self._closing.is_set()
+                        or self._end_grant_waits
+                        or self.off
+                        or storage is not self._storage
+                        or storage.closed
+                    )
+                )
+                seq, error = self._grant_notice
+                if (
+                    self._closing.is_set()
+                    or self._end_grant_waits
+                    or storage.closed
+                    or self.off
+                ):
+                    return
+                if seq != request.op.seq or error:
+                    self._refused_staged(error or "unavailable", len(batch))
+                    return
+        elif not response.write_agent or (
+            credits and response.short_reason not in (None, "mapping", "turn")
+        ):
+            self._refused_staged(response.short_reason or "space", len(batch))
+            return
+        self._retry_staged(batch, wait=False)
+
+    def _refused_staged(self, reason, count):
+        self._count("store_skipped_grant_refused", count)
+        self._count(f"store_skipped_grant_{reason}", count)
 
     def _retry_staged(self, batch, *, wait):
         if batch and wait:
@@ -2147,7 +2309,9 @@ class MaruClient:
 
     def _refill_loop(self) -> None:
         while not self._closing.is_set():
-            self._refill_wake.wait(None if self._local_credit else REFILL_IDLE_S)
+            self._refill_wake.wait(
+                None if self._local_credit or self.grant_progress else REFILL_IDLE_S
+            )
             self._refill_wake.clear()
             if self._closing.is_set() or self.off is not None:
                 break
@@ -2672,6 +2836,7 @@ class MaruClient:
         with self._lock:
             if conn is self._storage:
                 self._storage = None
+                self._refill_wake.set()
                 self._cv.notify_all()
         self._lost.set()
 
@@ -2743,6 +2908,7 @@ class MaruClient:
                 return
             self.off = error
             self.refused = error
+            self._cv.notify_all()
             self._ready.set()
         if self._rdma is not None:
             self._rdma.advance()
@@ -2760,14 +2926,14 @@ class MaruClient:
     def _end_session_when_off(self) -> None:
         """With Maru off, end the MaruServer session once nothing is read
         or written (only then may WORKER_CLOSE go)."""
+        if self.off is None or (self._rdma is not None and self._rdma.has_owners()):
+            return
         with self._lock:
             if (
-                self.off is None
-                or self._server is None
+                self._server is None
                 or self._closing.is_set()
                 or self._reads
                 or self._stopped.is_set()
-                or (self._rdma is not None and self._rdma.has_owners())
                 or any(h.state == "writing" for h in self._handles)
             ):
                 return
@@ -2863,7 +3029,12 @@ class MaruClient:
                         self._peer_target = conn, notify.version
                     self._lost.set()
             return
-        if notify.kind == NotifyKind.CREDIT_ROOM:
+        if notify.kind == NotifyKind.GRANT_READY:
+            with self._cv:
+                if conn is self._storage and notify.grant_seq >= self._grant_notice[0]:
+                    self._grant_notice = (notify.grant_seq, notify.error)
+                    self._cv.notify_all()
+        elif notify.kind == NotifyKind.CREDIT_ROOM:
             with self._lock:
                 if conn is self._storage and not conn.closed and self._local_credit:
                     target = notify.bytes or 0

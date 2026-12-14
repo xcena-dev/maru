@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     HINT_CAPABILITY,
     LOCAL_CREDIT_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
@@ -93,6 +94,8 @@ class GpuNode:
         if self.remote:
             if run.store.remote.staged_store:
                 self.local.capabilities |= {STAGED_STORE_CAPABILITY}
+                if run.store.remote.grant_progress:
+                    self.local.capabilities |= {GRANT_PROGRESS_CAPABILITY}
             else:
                 self.local.transfer_defaults.async_store = False
         if run.dynamic:

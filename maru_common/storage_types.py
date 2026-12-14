@@ -45,6 +45,7 @@ MEMORY_CAPABILITY = "memory_v1"
 WORKER_RDMA_CAPABILITY = "worker_rdma_v1"
 LOCAL_CREDIT_CAPABILITY = "local_credit_v1"
 POOL_GROWTH_CAPABILITY = "pool_growth_v1"
+GRANT_PROGRESS_CAPABILITY = "grant_progress_v1"
 STAGED_STORE_CAPABILITY = "staged_store_v1"
 # Items in one multi-storage request
 MAX_BATCH = MAX_STORAGE_BATCH
@@ -184,6 +185,7 @@ class WaitLevel(StrEnum):
 class NotifyKind(StrEnum):
     CREDIT_RETURN = "credit_return"
     CREDIT_ROOM = "credit_room"
+    GRANT_READY = "grant_ready"
     POOL_ADD = "pool_add"
     POOL_REMOVE = "pool_remove"
 

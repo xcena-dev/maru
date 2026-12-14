@@ -17,8 +17,6 @@ from ..config_fields import (
 )
 from ..tiers import Level, Tier
 
-MAX_DEFAULT_STAGING_BYTES = 8 << 30
-
 
 def parse(raw: dict, ctx: TierContext) -> dict:
     url = _str(raw, "url", ctx.what)
@@ -74,9 +72,8 @@ def worker_staging(
     options: dict, page: int, slots: int, *, dynamic: bool = False
 ) -> WorkerStaging:
     fallback = max(64, -(-(1 << 30) // page))
-    limit = max(fallback, MAX_DEFAULT_STAGING_BYTES // page)
     kept = options.get("quarantine_max", page)
-    slots = min(limit, max(2, slots or fallback, -(-kept // page)))
+    slots = max(2, slots or fallback, -(-kept // page))
     size = options.get("staging_size", slots * page)
     if dynamic:
         size = size // page * page

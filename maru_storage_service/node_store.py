@@ -84,6 +84,8 @@ class NodeStore:
         self._lock = threading.RLock()
         self._cv = threading.Condition(self._lock)
         self._tickets: collections.deque[_Ticket] = collections.deque()
+        self._demand_retire = collections.deque()
+        self._active_retire = collections.Counter()
         self._retiring: set[PageRef] = set()
         # Pages of block requests to RETIRE at a time (they stay blocked)
         self._retire_queue: dict[PageRef, float] = {}
@@ -284,6 +286,11 @@ class NodeStore:
         if result == ItemResult.ADDED:
             self.pools.commit_added(ticket.ref)
             self.placement.on_ready(ticket.ref)
+            if self.pools.grant_changes.enabled:
+                self.pools.grant_changes.changed(
+                    "pending",
+                    ("space", self.pools.pool_info(ticket.ref.pool_id).page_size),
+                )
             return outcome, True
         if result in (ItemResult.DUPLICATE, ItemResult.REJECTED):
             self.pools.commit_freed(ticket.ref)
@@ -308,6 +315,11 @@ class NodeStore:
             try:
                 self._reclaim_retiring()
                 if run:
+                    with self._lock:
+                        demand = list(self._demand_retire)
+                        self._demand_retire.clear()
+                    for refs, items in demand:
+                        self.retire(refs, items)
                     self._retire_queued()
                     self._evict_once()
             except ServerStopped:
@@ -337,6 +349,37 @@ class NodeStore:
                 self._evict_pools(name, group, traits.credit, stride)
 
     def _evict_pools(self, name, pools, credit, stride=None):
+        refs, items = self._eviction_batch(name, pools, credit, stride)
+        if refs:
+            self.retire(refs, items)
+
+    def request_remote_retire(self, stride, excluded):
+        for name, traits in self.traits.items():
+            if not traits.evicts or not traits.credit:
+                continue
+            pools = [
+                p
+                for p in self._evictable_pools(name)
+                if p not in excluded and self.pools.pool_info(p).page_size == stride
+            ]
+            if not pools:
+                continue
+            with self._lock:
+                if any(self._active_retire[p] for p in pools):
+                    return True
+            if self.placement.retiring_from(pools):
+                return True
+            refs, items = self._eviction_batch(name, pools, True, stride)
+            if refs:
+                with self._lock:
+                    self._demand_retire.append((refs, items))
+                self.wake_eviction()
+                return True
+            if self.placement.retiring_from(pools):
+                return True
+        return False
+
+    def _eviction_batch(self, name, pools, credit, stride):
         capacity, free, retiring, strides = self._tier_usage(pools)
         page_size = min(strides.values())
         reserve = self.pools.budgets.transfer_reserve_bytes.get(name, 0)
@@ -354,9 +397,7 @@ class NodeStore:
             strides=strides,
             demand_bytes=(reserve + page_size if credit else 0),
         )
-        refs, items = self._ready_items(candidates)
-        if refs:
-            self.retire(refs, items)
+        return self._ready_items(candidates)
 
     def _halted(self) -> bool:
         """Nothing may go to MaruServer now."""
@@ -432,6 +473,20 @@ class NodeStore:
         """Block local pins, RETIRE, act on each result; returns the results,
         None if there are none. A result left unknown holds the pages (never
         reused) and ends the run."""
+        if not self.pools.grant_changes.enabled:
+            return self._retire(refs, items)
+        pools = {r.pool_id for r in refs}
+        with self._lock:
+            self._active_retire.update(pools)
+        try:
+            return self._retire(refs, items)
+        finally:
+            with self._lock:
+                self._active_retire.subtract(pools)
+            strides = {self.pools.pool_info(r.pool_id).page_size for r in refs}
+            self.pools.grant_changes.changed(*(("space", stride) for stride in strides))
+
+    def _retire(self, refs, items):
         with self._lock:
             paused = self._paused()
         if paused or self.metadata.epoch_lost:

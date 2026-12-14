@@ -40,6 +40,7 @@ from maru_common.node_protocol import (
 from maru_common.protocol import MessageHeader
 from maru_common.serializer import DecodedRequest, MessageDecodeError, Serializer
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     HINT_CAPABILITY,
     LOCAL_CREDIT_CAPABILITY,
     MS_PROTOCOL,
@@ -622,7 +623,7 @@ class LocalServer:
             return reject(f"protocol {req.protocol!r}; this node speaks {MS_PROTOCOL}")
         if not req.incarnation:
             return reject("incarnation is empty")
-        if req.staging_load_slots < 0:
+        if min(req.staging_load_slots, req.staging_slots, req.registered_staging) < 0:
             return reject("negative staging load slots")
         if req.step_objects < 0:
             return reject(f"step_objects {req.step_objects} is negative")
@@ -693,6 +694,8 @@ class LocalServer:
                 if req.step_objects and STAGED_STORE_CAPABILITY in agreed
                 else 0
             )
+            if req.staging_slots and GRANT_PROGRESS_CAPABILITY in agreed:
+                slots = req.staging_slots
             staging = worker_staging(
                 manager.remote.options, page_size, slots, dynamic=dynamic
             )
@@ -700,7 +703,27 @@ class LocalServer:
                 return reject("worker staging does not fit the object stride")
             if staging.size > (1 << 63) - 1:
                 return reject("worker staging too large")
-            rec = manager.workers.attach(conn, ident, staging.size)
+            resize = GRANT_PROGRESS_CAPABILITY in agreed
+            if resize and req.registered_staging:
+                if (
+                    req.registered_staging > staging.size
+                    or req.registered_staging < 2 * page_size
+                    or req.registered_staging % page_size
+                ):
+                    return reject("registered staging does not fit the worker budget")
+                staging.size = req.registered_staging
+            rec = manager.workers.attach(
+                conn, ident, staging.size, resize=resize and not req.registered_staging
+            )
+            if resize and not isinstance(rec, AttachRefusal):
+                if rec.staging_bytes < staging.size:
+                    logger.warning(
+                        "worker staging admission reduced from %d to %d bytes",
+                        staging.size,
+                        rec.staging_bytes,
+                    )
+                staging.size = rec.staging_bytes
+                staging.quarantine_max = min(staging.quarantine_max, staging.size)
         else:
             rec = manager.workers.attach(conn, ident)
         if isinstance(rec, AttachRefusal):

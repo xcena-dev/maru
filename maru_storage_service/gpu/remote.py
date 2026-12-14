@@ -18,6 +18,7 @@ from maru_common.node_protocol import (
     CreditResponse,
     CreditReturnResponse,
     HintResponse,
+    Notify,
     PeerClosedError,
     PeerPageResponse,
     Peers,
@@ -33,6 +34,7 @@ from maru_common.remote_protocol import (
     CancelRequest,
     FenceDomainRequest,
     FenceResult,
+    GrantReady,
     HelloRefusal,
     HelloRequest,
     PingRequest,
@@ -48,6 +50,7 @@ from maru_common.remote_protocol import (
 )
 from maru_common.serializer import bounded_page
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     MAX_BATCH,
     MAX_POOLS_PER_NODE,
     MEMORY_CAPABILITY,
@@ -56,6 +59,7 @@ from maru_common.storage_types import (
     HintAction,
     ItemOutcome,
     ItemResult,
+    NotifyKind,
     ReadPeer,
     Status,
 )
@@ -96,6 +100,7 @@ class RemoteControl:
         )
         self.origin = OpOrigin(peer_origin(run.config.node_id, run.node_epoch))
         self.peers = []
+        self.grant_progress = False
         self.staged_store = False
         self.hint_actions = []
         self._wait_retry_at = 0.0
@@ -118,6 +123,7 @@ class RemoteControl:
             run.config.page_size,
             1,
             run.capabilities(),
+            grant_progress=True,
         )
         conn, hello = RemoteConnection.open(
             self.options["url"],
@@ -155,6 +161,8 @@ class RemoteControl:
             raise ConnectionError("memory node HELLO incomplete")
         # Full agent metadata includes every registered pool.
         self.staged_store = STAGED_STORE_CAPABILITY in hello.capabilities
+        self.grant_progress = GRANT_PROGRESS_CAPABILITY in hello.capabilities
+        conn.on_grant_ready = self.notify
         self.hint_actions = hello.hint_actions
         self.peers = [
             ReadPeer(
@@ -443,11 +451,32 @@ class RemoteWorkerOps(WorkerOps):
         return answer.status == Status.OK
 
     def _notify(self, notice):
+        if isinstance(notice, GrantReady):
+            conn = self.workers.endpoint(notice.worker)
+            if conn is not None:
+                conn.post_notify(
+                    Notify(
+                        NotifyKind.GRANT_READY, grant_seq=notice.seq, error=notice.error
+                    )
+                )
+            return
         for conn in self.workers.mapping().values():
             if conn is not None and (notice.version is None or conn.peer_subscribed):
                 conn.post_notify(notice)
 
     def read_join(self, rec, request):
+        if (
+            request.staging_bytes or GRANT_PROGRESS_CAPABILITY in rec.capabilities
+        ) and (
+            GRANT_PROGRESS_CAPABILITY not in rec.capabilities
+            or not 0
+            < request.write_slots
+            <= request.staging_bytes // rec.ident.page_size
+            or not self.workers.confirm_staging(rec, request.staging_bytes)
+        ):
+            return ReadJoinResponse(
+                Status.REJECTED, error="invalid staging confirmation"
+            )
         with self._agent_lock:
             old = self._agents.get(rec.incarnation)
 
@@ -470,7 +499,19 @@ class RemoteWorkerOps(WorkerOps):
                 )
                 if answer.status != Status.OK and old is None:
                     self._agents.pop(rec.incarnation, None)
-                return ReadJoinResponse(answer.status, error=answer.error)
+                if answer.status == Status.OK and request.staging_bytes:
+                    logger.info(
+                        "registered worker staging %d bytes, %d write slots for %s",
+                        request.staging_bytes,
+                        request.write_slots,
+                        rec.incarnation,
+                    )
+                return ReadJoinResponse(
+                    answer.status,
+                    error=answer.error,
+                    staging_bytes=request.staging_bytes,
+                    write_slots=request.write_slots,
+                )
             except (ConnectionError, TimeoutError):
                 return ReadJoinResponse(
                     Status.REJECTED, error="memory node unavailable"
@@ -515,7 +556,13 @@ class RemoteWorkerOps(WorkerOps):
                 )
                 answer = self._reserve(rec, req, pages)
         except (ConnectionError, TimeoutError):
-            answer = CreditResponse(Status.BUSY, error="RESERVE result unknown")
+            answer = CreditResponse(
+                Status.REJECTED
+                if GRANT_PROGRESS_CAPABILITY in rec.capabilities
+                else Status.BUSY,
+                error="RESERVE result unknown",
+                short_reason="unknown",
+            )
         except Exception:
             logger.exception("remote credit request failed")
             answer = CreditResponse(Status.REJECTED, error="credit request failed")
@@ -536,7 +583,15 @@ class RemoteWorkerOps(WorkerOps):
                 pages,
                 unmapped_pools=unmapped,
                 stride=rec.ident.page_size if self.remote.run.dynamic else 0,
-                worker=conn.writer_id if self.remote.run.dynamic else "",
+                worker=rec.incarnation
+                if GRANT_PROGRESS_CAPABILITY in rec.capabilities
+                else conn.writer_id
+                if self.remote.run.dynamic
+                else "",
+                progress_seq=seq
+                if GRANT_PROGRESS_CAPABILITY in rec.capabilities
+                and STAGED_STORE_CAPABILITY in rec.capabilities
+                else 0,
                 installed=req.installed if req.installed_domain == domain else 0,
                 hint=hint,
                 wait_ms=options["write_wait_ms"]
@@ -583,7 +638,11 @@ class RemoteWorkerOps(WorkerOps):
                 eligible = not any(c.pool_id in unmapped for c in got.credits)
                 if eligible and self.workers.grant(rec, domain):
                     return CreditResponse(
-                        Status.OK, credits=got.credits, write_agent=got.write_agent
+                        Status.OK,
+                        credits=got.credits,
+                        write_agent=got.write_agent,
+                        short_reason=got.short_reason,
+                        waiting=got.waiting,
                     )
             self._cancel(rec, got.credits)
             with self.remote.lock:
@@ -607,6 +666,8 @@ class RemoteWorkerOps(WorkerOps):
             else got.status,
             error=got.error,
             space_limited=got.space_limited,
+            short_reason=got.short_reason or (got.limit.value if got.limit else None),
+            waiting=got.waiting,
             write_agent=got.write_agent,
         )
 

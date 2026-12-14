@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 from maru_common.node_protocol import DetachResponse
 from maru_common.storage_types import SessionRole, Status, WriteDomain
+from maru_handler.storage.cpu import _available_memory
 
 from .worker_registry import AttachRefusal, WorkerRecord, WorkerRegistry
 
@@ -14,6 +15,7 @@ class RemoteWorker(WorkerRecord):
     issued: set[WriteDomain] = field(default_factory=set)
     preparing: WriteDomain | None = None
     staging_released: bool = False
+    staging_bytes: int = 0
 
     @property
     def staging_key(self):
@@ -24,6 +26,7 @@ class RemoteWorker(WorkerRecord):
 @dataclass
 class StagingAdmission:
     size: int
+    confirmed: bool = False
     owners: set[str] = field(default_factory=set)
 
 
@@ -31,13 +34,14 @@ class RemoteWorkers(WorkerRegistry):
     def __init__(self, *, staging_limit, on_terminal, node_id, **kwargs):
         super().__init__(**kwargs)
         self._staging_limit = staging_limit
+        self._host_budget = 0
         self._on_terminal = on_terminal
         self._node_id = node_id
         self._number = 0
         self.domains = {}
         self.admissions = {}
 
-    def attach(self, conn, ident, size):
+    def attach(self, conn, ident, size, *, resize=False):
         with self._lock:
             if ident.incarnation in self._probes or any(
                 ident.incarnation in watch.incarnations
@@ -48,20 +52,53 @@ class RemoteWorkers(WorkerRegistry):
                 )
             rec = RemoteWorker(ident, conn)
             admission = self.admissions.get(rec.staging_key)
-            if admission is not None and admission.size != size:
-                return AttachRefusal(Status.REJECTED, "worker staging size changed")
-            if admission is None and self._staging_limit is not None:
-                if (
-                    size + sum(a.size for a in self.admissions.values())
-                    > self._staging_limit
-                ):
-                    return AttachRefusal(Status.BUSY, "worker staging budget exhausted")
+            if admission is not None:
+                if size < admission.size or (not resize and size != admission.size):
+                    return AttachRefusal(Status.REJECTED, "worker staging size changed")
+                size = admission.size
+            else:
+                available = _available_memory()
+                if available is None:
+                    return AttachRefusal(Status.BUSY, "host staging budget unknown")
+                room = available - sum(
+                    a.size for a in self.admissions.values() if not a.confirmed
+                )
+                if not self.admissions:
+                    self._host_budget = available
+                limit = self._host_budget
+                if self._staging_limit is not None:
+                    limit = min(limit, self._staging_limit)
+                room = min(room, limit - sum(a.size for a in self.admissions.values()))
+                if size > room:
+                    if not resize or room < 2 * ident.page_size:
+                        return AttachRefusal(
+                            Status.BUSY, "worker staging budget exhausted"
+                        )
+                    size = room // ident.page_size * ident.page_size
+            rec.staging_bytes = size
             if not self.watch_process(ident.pid, ident.pid_start, rec):
                 return AttachRefusal(Status.BUSY, "the process has ended")
             self.admissions.setdefault(
                 rec.staging_key, StagingAdmission(size)
             ).owners.add(rec.incarnation)
             return rec
+
+    def confirm_staging(self, rec, size):
+        with self._lock:
+            admission = self.admissions.get(rec.staging_key)
+            if (
+                rec.detached
+                or rec.exited
+                or admission is None
+                or not 2 * rec.ident.page_size <= size <= admission.size
+                or size % rec.ident.page_size
+                or size != admission.size
+                and (admission.confirmed or len(admission.owners) != 1)
+            ):
+                return False
+            admission.size = rec.staging_bytes = size
+            admission.confirmed = True
+            return True
 
     def begin_op(self, rec, op, digest):
         return self.while_attached(

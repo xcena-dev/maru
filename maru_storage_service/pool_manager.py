@@ -71,6 +71,39 @@ class LocalHolder:
     waiting: bool = False
 
 
+class GrantChanges:
+    """One-shot subscriptions to the work named by a short remote grant."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.enabled = False
+        self.version = 0
+        self._waiting = {}
+
+    def watch(self, owner, key, version, notify):
+        with self._lock:
+            if self.version == version:
+                self._waiting[owner] = (key, notify)
+                return
+        notify()
+
+    def changed(self, *keys, error=None):
+        if not self.enabled:
+            return
+        with self._lock:
+            self.version += 1
+            ready = [owner for owner, (key, _) in self._waiting.items() if key in keys]
+            callbacks = [self._waiting.pop(owner)[1] for owner in ready]
+        for notify in callbacks:
+            notify(error)
+
+    def forget(self, origin):
+        with self._lock:
+            for owner in list(self._waiting):
+                if owner[0] == origin:
+                    del self._waiting[owner]
+
+
 class PoolManager:
     """The pools of this node and their PageTables. Thread safe."""
 
@@ -86,6 +119,7 @@ class PoolManager:
         # Pools an earlier run may still write (see quarantine_pool)
         self._quarantined: set[str] = set()
         self.growth = None
+        self.grant_changes = GrantChanges()
         self._local: dict[str, LocalHolder] = {}
         self._epoch_seq: int | None = None
         self._counter = 0
@@ -531,6 +565,16 @@ class PoolManager:
             out.append((tables, room))
         return out
 
+    def pending_for(self, stride, excluded):
+        with self._lock:
+            return any(
+                t.page_size == stride
+                and p in self._creditable
+                and p not in excluded
+                and t.bytes[PageState.PENDING]
+                for p, t in self._tables.items()
+            )
+
     def write_pending_bytes(self) -> int:
         """Bytes waiting for a COMMIT result."""
         with self._lock:
@@ -650,6 +694,9 @@ class PoolManager:
             page.holder = None
             page.key = key
             page.location = replace(credit, length=logical_bytes)
+            self.grant_changes.changed(
+                "credit", ("credit", holder), ("space", table.page_size)
+            )
             self.notify_room()
             return table.ref(page), page.location, ""
 
@@ -691,6 +738,9 @@ class PoolManager:
         table = self._tables[pool_id]
         table.free(page, PageState.CREDITED)
         self._held[holder] -= table.page_size
+        self.grant_changes.changed(
+            "credit", ("credit", holder), ("space", table.page_size)
+        )
         self.notify_room()
 
     # ------------------------------------------------ service-side transitions
@@ -937,4 +987,6 @@ class PoolManager:
                 table.quarantine(page, src, RECOVERY_TAG)
         else:
             table.free(page, src)
+        if src == PageState.PENDING:
+            self.grant_changes.changed("pending", ("space", table.page_size))
         self.notify_room()

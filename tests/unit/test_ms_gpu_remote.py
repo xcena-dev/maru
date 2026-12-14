@@ -39,6 +39,7 @@ from maru_common.node_protocol import (
 from maru_common.protocol import NodeHeartbeatRequest
 from maru_common.remote_protocol import RemoteMessageType, TransferEnd
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     MAX_BATCH,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
@@ -50,7 +51,7 @@ from maru_common.storage_types import (
     Status,
     StorageUnavailableError,
 )
-from maru_handler.client import AttachRefusedError
+from maru_handler.client import AttachRefusedError, CreditUnavailableError
 from maru_handler.client.maru_client import MaruClient
 from maru_remote.auth import write_key
 from maru_storage_service.cli import config_to_dict
@@ -791,6 +792,39 @@ def test_remote_credit_keeps_up_with_consecutive_store_steps(pair, monkeypatch):
     assert pair.memory.pools.bytes_in(PageState.READY) == 72 * PAGE
 
 
+def test_full_pool_resumes_staged_write_after_retire(pair, monkeypatch):
+    writer = pair.client()
+    waiting = threading.Event()
+    remote_call = pair.gpu.store.remote.call
+
+    def observe(code, req, **kwargs):
+        reply = remote_call(code, req, **kwargs)
+        if (
+            code == RemoteMessageType.RESERVE
+            and reply.short_reason == "space"
+            and reply.waiting
+        ):
+            waiting.set()
+        return reply
+
+    monkeypatch.setattr(pair.gpu.store.remote, "call", observe)
+    usable = pair.memory.pools.grade_room(pair.memory.store.credit_tiers, PAGE)
+    with pause_call(monkeypatch, pair.memory.store.metadata, "retire") as (
+        retiring,
+        _,
+        _,
+    ):
+        for i in range(usable):
+            assert writer.batch_store([str(i)], [writer.alloc(PAGE)]) == [True]
+        source = writer.alloc(PAGE)
+        source.buf[:] = b"r" * PAGE
+        pending = writer.store_async(["after-retire"], [source])
+        assert waiting.wait(5) and retiring.wait(5)
+        assert not pending.done()
+    assert pending.result(5) == [True]
+    assert read_value(writer, "after-retire") == b"r" * PAGE
+
+
 @pytest.mark.parametrize("pair", ["store_batches"], indirect=True)
 def test_worker_stages_the_next_step_while_reserve_is_in_flight(pair, monkeypatch):
     writer = pair.client()
@@ -917,10 +951,34 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
     assert pair.gpu.ended is None and other.ended is None
 
 
-def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch):
+@pytest.mark.parametrize("pending_cap", [False, True])
+def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch, pending_cap):
     writer = pair.client()
     held, release = threading.Event(), threading.Event()
     real = pair.memory.store.metadata.commit
+    if pending_cap:
+        pair.memory.pools.budgets.commit_pending_max_bytes = PAGE
+        other, _ = pair.raw()
+        grant = other.credit(2 * PAGE)
+        waiting = threading.Event()
+        remote_call = pair.gpu.store.remote.call
+
+        def observe(code, req, **kwargs):
+            reply = remote_call(code, req, **kwargs)
+            if (
+                code == RemoteMessageType.RESERVE
+                and reply.waiting
+                and reply.short_reason == "pending"
+            ):
+                waiting.set()
+            return reply
+
+        monkeypatch.setattr(pair.gpu.store.remote, "call", observe)
+        now = time.monotonic()
+        monkeypatch.setattr(
+            "maru_handler.client.maru_client.time",
+            SimpleNamespace(monotonic=lambda: now),
+        )
 
     def commit(items):
         held.set()
@@ -937,12 +995,36 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch):
         second = writer.alloc(PAGE)
         second.buf[:] = b"s" * PAGE
         next_commit = writer.store_async(["next"], [second])
+        if pending_cap:
+            assert waiting.wait(5)
+            now += writer.config.store_timeout_s + 1
+            assert not next_commit.done()
+            returned = other.request(
+                NodeMessageType.CREDIT_RETURN, CreditReturnRequest(grant.credits[:1])
+            )
+            assert returned.items[0].result == ItemResult.OK
+            req = other.stamp(
+                WriteDoneRequest(
+                    PLACEHOLDER_OP,
+                    [
+                        WriteDoneItem(
+                            Key("ns", "independent"),
+                            grant.credits[1],
+                            8,
+                            domain=grant.write_agent.domain,
+                        )
+                    ],
+                )
+            )
+            independent = other.conn.submit(NodeMessageType.WRITE_DONE, req)
         wait_until(lambda: pair.memory.pools.bytes_in(PageState.PENDING) == 2 * PAGE)
         assert handle.location != second.location
         assert writer.batch_exists(["kv", "next"]) == [False, False]
     finally:
         release.set()
     assert pending.result(5) == [True]
+    if pending_cap:
+        assert independent.result(5).items[0].result == ItemResult.ADDED
     assert next_commit.result(5) == [True]
     assert writer.batch_exists(["kv", "next"]) == [True, True]
 
@@ -1400,18 +1482,59 @@ def test_memory_restart_uses_new_pool_registrations(pair, monkeypatch, restart):
     indirect=["pair"],
 )
 def test_staging_budget_for_concurrent_workers(pair, capped):
-    for rank, (objects, load_share, slots) in enumerate(
-        ((3, 0, 3), (5, 0, 5), (4, 0.5, 8), (8, 0.5, 16))
+    for rank, (objects, longest, load_share, slots) in enumerate(
+        ((3, 0, 0, 3), (5, 0, 0, 5), (4, 0, 0.5, 8), (1, 8, 0, 16))
     ):
         worker = pair.client(
-            tp_rank=rank, step_objects=objects, rdma_load_reserve=load_share
+            tp_rank=rank,
+            step_objects=objects,
+            staging_objects=longest,
+            rdma_load_reserve=load_share,
         )
         assert worker.attach_info.staging.size == slots * PAGE
+        if longest:
+            assert worker.attach_info.staging.write_slots == longest
     if capped:
         with pytest.raises(AttachRefusedError, match="staging budget"):
             pair.client("extra", step_objects=1)
     else:
         pair.client("extra", step_objects=1)
+
+
+def test_concurrent_staging_registration_reports_reduced_write_range(pair, monkeypatch):
+    monkeypatch.setattr(
+        "maru_storage_service.gpu.remote_workers._available_memory", lambda: 12 * PAGE
+    )
+    entered, resume = threading.Event(), threading.Event()
+    register = FakeTransport.register
+
+    def limited(transport, addr, nbytes, tag=""):
+        if tag == "worker-staging" and nbytes > 4 * PAGE:
+            entered.set()
+            assert resume.wait(5)
+            raise MemoryError("registration limit")
+        return register(transport, addr, nbytes, tag)
+
+    monkeypatch.setattr(FakeTransport, "register", limited)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        pending = executor.submit(pair.client, "first", rdma_load_reserve=0.5)
+        try:
+            assert entered.wait(5)
+            second = pair.client("second", rdma_load_reserve=0.5)
+        finally:
+            resume.set()
+        first = pending.result(5)
+    monkeypatch.setattr(FakeTransport, "register", register)
+    third = pair.client("third", rdma_load_reserve=0.5)
+    for worker in (first, second, third):
+        approved = worker.attach_info.staging
+        assert (approved.size, approved.write_slots) == (4 * PAGE, 2)
+        handles = [worker.alloc(PAGE) for _ in range(2)]
+        for wait in (0, None):
+            with pytest.raises(CreditUnavailableError):
+                worker.alloc(PAGE, wait_s=wait)
+        for handle in handles:
+            worker.free(handle)
 
 
 @pytest.mark.parametrize("pair", ["local_cxl"], indirect=True)
@@ -2269,7 +2392,7 @@ def test_disconnect_before_batch_post_discards_the_snapshot(pair, monkeypatch):
     assert not posts
 
 
-@pytest.mark.parametrize("end", ["close", "timeout"])
+@pytest.mark.parametrize("end", ["refused", "close", "timeout"])
 def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(
     pair, monkeypatch, end
 ):
@@ -2278,13 +2401,26 @@ def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(
     assert held and pools.credit_room("empty") == 0
     parts = pair.memory.role.parts
     monkeypatch.setattr(parts, "domains_max", 1)
+    if end != "refused":
+        attach = MaruClient._attach_request
+
+        def legacy_attach(client):
+            req = attach(client)
+            req.capabilities.remove(GRANT_PROGRESS_CAPABILITY)
+            return req
+
+        monkeypatch.setattr(MaruClient, "_attach_request", legacy_attach)
     first = pair.client("empty")
     now = time.monotonic()
     monkeypatch.setattr(
         "maru_handler.client.maru_client.time", SimpleNamespace(monotonic=lambda: now)
     )
     waiting = first.store_async(["waiting"], [first.alloc(PAGE)])
-    wait_until(lambda: first.stats["store_grant_space_limited"])
+    if end == "refused":
+        assert waiting.result(3) == [False]
+        assert first.stats["store_skipped_grant_node_cap"]
+    else:
+        wait_until(lambda: first.stats["store_grant_space_limited"])
     assert not parts._writers
     if end == "timeout":
         now += first.config.store_timeout_s + 1

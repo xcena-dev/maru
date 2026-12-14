@@ -47,6 +47,7 @@ class RemoteMessageType(IntEnum):
     """Message codes of the RemoteServer endpoint."""
 
     HELLO = 0x01
+    GRANT_READY = 0x1B
     PING = 0x02
     GOODBYE = 0x03
     AGENTS = 0x04
@@ -142,6 +143,7 @@ class HelloRequest:
     conn_gen: int
     capabilities: list[str] = field(default_factory=list)
     ack: int = 0
+    grant_progress: bool = False
 
 
 @dataclass
@@ -254,6 +256,7 @@ class ReserveRequest:
     stride: int = 0
     worker: str = ""
     installed: int = 0
+    progress_seq: int = 0
 
 
 @dataclass
@@ -268,6 +271,15 @@ class ReserveResponse:
     write_agent: WriteAgent | None = None
     domain_fenced: bool = False  # the memory node confirmed revocation
     space_limited: bool = False
+    short_reason: str | None = None
+    waiting: bool = False
+
+
+@dataclass
+class GrantReady:
+    worker: str
+    seq: int
+    error: str | None = None
 
 
 @dataclass
@@ -329,6 +341,7 @@ class RemoteHintResponse:
 
 
 REMOTE_MESSAGE_CLASSES = {
+    RemoteMessageType.GRANT_READY: (GrantReady, GrantReady),
     RemoteMessageType.AGENTS: (AgentsRequest, AgentsResponse),
     RemoteMessageType.FENCE_DOMAIN: (FenceDomainRequest, FenceDomainResponse),
     RemoteMessageType.HELLO: (HelloRequest, HelloResponse),

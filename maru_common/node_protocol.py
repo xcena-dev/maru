@@ -145,6 +145,8 @@ class AttachRequest:
     instance: str = ""
     staging_id: str = ""
     staging_load_slots: int = 0
+    staging_slots: int = 0
+    registered_staging: int = 0
 
     def __post_init__(self):
         if (
@@ -161,6 +163,7 @@ class WorkerStaging:
     rdma_device: str
     timeout_s: float
     quarantine_max: int
+    write_slots: int = 0
 
 
 @dataclass
@@ -194,12 +197,16 @@ class ReadJoinRequest:
 
     agent_name: str
     agent_metadata: bytes
+    staging_bytes: int = 0
+    write_slots: int = 0
 
 
 @dataclass
 class ReadJoinResponse:
     status: Status
     error: str | None = None
+    staging_bytes: int = 0
+    write_slots: int = 0
 
 
 @dataclass
@@ -266,6 +273,7 @@ class CreditResponse:
     write_agent: WriteAgent | None = None
     space_limited: bool = False
     short_reason: str | None = None
+    waiting: bool = False
 
 
 @dataclass
@@ -393,6 +401,8 @@ class Notify:
     registration: int = 0
     node_epoch: str = ""
     cursor: int = 0
+    grant_seq: int = 0
+    error: str | None = None
 
 
 @dataclass

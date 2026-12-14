@@ -1775,6 +1775,7 @@ def _create_node_handler(
         step_objects=0
         if metadata_only
         else int(extra_config.get("_maru_step_objects", 0)),
+        staging_objects=int(extra_config.get("_maru_staging_objects", 0)),
         credit_wait_s=float(extra_config.get("maru_credit_wait_ms", 0)) / 1000,
         lookup_timeout_ms=int(
             extra_config.get("maru_lookup_timeout_ms", MaruConfig.lookup_timeout_ms)
@@ -4959,8 +4960,24 @@ class MaruWorkerConnector:
                 "_maru_object_bytes": object_bytes,
                 "_maru_storage_schema": layout,
                 "_maru_step_objects": self._step_objects(),
+                "_maru_staging_objects": self._staging_objects(),
             },
             load_only=not self._stores_anything(),
+        )
+
+    def _staging_objects(self) -> int:
+        prompt = int(self._extra_config.get("_maru_max_model_len", 0))
+        if prompt <= 0:
+            return 0
+        chunks = -(-prompt // self._kv_chunk_tokens)
+        if not self._multi_group:
+            return chunks * (self._num_layers + 1 if self._use_layerwise else 1)
+        return sum(
+            1
+            if g.kind == GROUP_MAMBA
+            else chunks * self._group_chunk_pages(g, len(g.layer_names))
+            for g in self._kv_groups
+            if g.kind != GROUP_SKIP
         )
 
     def _step_objects(self) -> int:
@@ -10816,6 +10833,12 @@ class MaruWorkerConnector:
                     except CreditUnavailableError:
                         if not reserved:
                             raise
+                        if (
+                            self._grant_progress
+                            and not handler._cpu.reserve_device_source()
+                        ):
+                            self._release_credit_wait(slab_bytes)
+                            raise
                         try:
                             slab_dev = torch.empty(
                                 slab_bytes // dtype.itemsize, dtype=dtype, device=dev
@@ -10833,7 +10856,7 @@ class MaruWorkerConnector:
                                 head_size=head_size,
                             )
                         except BaseException:
-                            self._release_credit_wait(slab_bytes)
+                            self._release_credit_wait(slab_bytes, sources=1)
                             raise
                         credit_waiting.append((base_key, slab_dev))
                         continue
@@ -11034,13 +11057,11 @@ class MaruWorkerConnector:
     def _store_after_credit(
         self, handler: Any, credit_waiting: list[tuple[str, torch.Tensor]]
     ) -> None:
-        """Store chunks the engine thread found no credit for (maru-credit-wait
-        thread): wait up to ``_STORE_CREDIT_WAIT_S`` in all for credit, copy
-        each from the device to its page and publish them; skip the rest. A
-        wait that times out skips such chunks until credit comes again, and
-        nothing waits once shutdown started. A copy's CUDA error stops the
-        worker and keeps its page, its slab and the chunks still waiting."""
-        deadline = time.monotonic() + _STORE_CREDIT_WAIT_S
+        """Publish device sources as staging becomes available. A CUDA error
+        keeps the page, slab and remaining sources with the stopped worker."""
+        deadline = (
+            None if self._grant_progress else time.monotonic() + _STORE_CREDIT_WAIT_S
+        )
         keys: list[str] = []
         handles: list[Any] = []
         while credit_waiting:
@@ -11054,7 +11075,11 @@ class MaruWorkerConnector:
             try:
                 handle = handler.alloc(
                     nbytes,
-                    wait_s=0.0 if hurry else max(0.0, deadline - time.monotonic()),
+                    wait_s=None
+                    if deadline is None
+                    else 0.0
+                    if hurry
+                    else max(0.0, deadline - time.monotonic()),
                 )
                 page = torch.frombuffer(handle.buf[:nbytes], dtype=slab.dtype)
                 page.view(slab.shape).copy_(slab)
@@ -11081,12 +11106,19 @@ class MaruWorkerConnector:
                     handles.append(handle)
             finally:
                 del slab  # its device memory goes now, unless kept
-                self._release_credit_wait(nbytes)
+                self._release_credit_wait(nbytes, sources=int(nbytes > 0))
         if credit_waiting:
             # Stopped: these stay on the device, unstored
             later = [key for key, *_ in credit_waiting]
             self._complete_write_behind_keys(later, [False] * len(later), reported=True)
         self._publish_on_node(keys, handles)
+
+    @property
+    def _grant_progress(self):
+        return (
+            getattr(getattr(self._handler, "_cpu", None), "grant_progress", False)
+            is True
+        )
 
     def _uses_local_credit(self):
         info = getattr(getattr(self._handler, "_cpu", None), "attach_info", None)
@@ -11107,7 +11139,9 @@ class MaruWorkerConnector:
             self._credit_wait_bytes += nbytes
             return True
 
-    def _release_credit_wait(self, nbytes: int) -> None:
+    def _release_credit_wait(self, nbytes: int, *, sources=0) -> None:
+        if sources and self._grant_progress:
+            self._handler._cpu.release_device_sources(sources)
         with self._credit_wait_lock:
             self._credit_wait_bytes -= nbytes
 
@@ -11120,7 +11154,7 @@ class MaruWorkerConnector:
             return keys
         nbytes = sum(slab.numel() * slab.element_size() for _, slab in credit_waiting)
         credit_waiting.clear()
-        self._release_credit_wait(nbytes)
+        self._release_credit_wait(nbytes, sources=len(keys))
         return keys
 
     def _set_credit_drought(self, drought: bool) -> None:

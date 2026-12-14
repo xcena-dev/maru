@@ -148,7 +148,12 @@ class PoolSet:
             finally:
                 with self._cv:
                     self._preparing = False
+                    waiting = list(self._requests)
                     self._cv.notify_all()
+                if self.run.config.role == "memory":
+                    self.run.pools.grant_changes.changed(
+                        *(("growth", s) for s in waiting)
+                    )
 
     def _work(self):
         while True:
@@ -174,12 +179,21 @@ class PoolSet:
             except Exception as exc:
                 with self._cv:
                     self._assign_backoff.fail(exc)
+                    waiting = list(self._requests)
                     self._requests.clear()
+                self.run.pools.grant_changes.changed(*(("growth", s) for s in waiting))
                 self.run.store.wake_eviction()
             finally:
                 with self._cv:
                     self._busy = None
                     self._cv.notify_all()
+
+                if self.run.config.role == "memory":
+                    with self._cv:
+                        waiting = [stride, *self._requests]
+                    self.run.pools.grant_changes.changed(
+                        *(("growth", s) for s in waiting)
+                    )
 
     def _assign(self, pool, stride):
         self.tier.assign(pool, stride)
