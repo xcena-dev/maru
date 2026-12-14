@@ -345,6 +345,9 @@ class RemoteWorkerOps(WorkerOps):
     def __init__(self, *, run, **kwargs):
         self.remote = RemoteControl(run, self._notify)
         cap = self.remote.options.get("staging_max_bytes")
+        self._turns = GrantTurns.for_budget(
+            run.config.page_size, run.config.budgets.credit_total_max_bytes
+        )
         super().__init__(
             **kwargs,
             registry_factory=partial(
@@ -352,6 +355,7 @@ class RemoteWorkerOps(WorkerOps):
                 staging_limit=cap,
                 node_id=run.config.node_id,
                 on_terminal=self._queue_cleanup,
+                on_withdraw=self._end_domain_turns,
             ),
         )
         self._hints = MemoryHints(lambda keys: [], self._hint_send)
@@ -361,7 +365,6 @@ class RemoteWorkerOps(WorkerOps):
         self._credits = {}
         self._reserves = {}
         self._ready_writers = set()
-        self._turns = GrantTurns(run.config.page_size or (1 << 20))
         self._reserving = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="maru-reserve"
         )
@@ -460,7 +463,7 @@ class RemoteWorkerOps(WorkerOps):
                     self._forget_fenced(notice.fenced)
             rec = self.workers.get(notice.worker)
             if rec is not None and notice.error:
-                self._turns.cancel(rec.ident.instance, rec.incarnation, notice.seq)
+                self._turns.cancel(rec.ident.instance, rec.incarnation, seq=notice.seq)
             conn = self.workers.endpoint(notice.worker)
             if conn is not None:
                 conn.post_notify(
@@ -558,14 +561,29 @@ class RemoteWorkerOps(WorkerOps):
         demand = None
         conn = rec.conn
 
-        def wake():
+        def wake(error=None):
             if conn:
-                conn.post_notify(Notify(NotifyKind.GRANT_READY, grant_seq=req.op.seq))
+                conn.post_notify(
+                    Notify(NotifyKind.GRANT_READY, grant_seq=req.op.seq, error=error)
+                )
 
         if {STAGED_STORE_CAPABILITY, GRANT_PROGRESS_CAPABILITY} <= rec.capabilities:
-            demand, allowed = self._turns.request(
-                rec.ident.instance, rec.incarnation, stride, want, req.op.seq, wake
+            selected = self.workers.while_attached(
+                rec,
+                lambda: self._turns.request(
+                    rec.ident.instance, rec.incarnation, stride, want, req.op.seq, wake
+                ),
             )
+            if selected is None:
+                reply(
+                    self._finish_op(
+                        rec,
+                        entry,
+                        CreditResponse(Status.REJECTED, error="worker has ended"),
+                    )
+                )
+                return
+            demand, allowed = selected
             if not allowed:
                 reply(
                     self._finish_op(
@@ -666,11 +684,24 @@ class RemoteWorkerOps(WorkerOps):
             ):
                 self.remote._wait_retry_at = time.monotonic() + 5.0
         self.remote.origin.resolved(request.op.seq)
+        try:
+            answer = self._reserve_reply(rec, request, got, key, locations)
+        except Exception:
+            if got.waiting:
+                self._cancel_wait(rec, seq)
+            raise
+        if got.waiting and (answer.status != Status.OK or not answer.waiting):
+            self._cancel_wait(rec, seq)
+            answer.waiting = False
+        return answer
+
+    def _reserve_reply(self, rec, request, got, key, locations):
+        domain = request.domain
         if got.status == Status.OK and got.credits:
             if (
                 got.write_agent is None
                 or got.write_agent.domain != domain
-                or len(got.credits) > pages
+                or len(got.credits) > request.pages
                 or len(set(got.credits)) != len(got.credits)
             ):
                 self.remote.connection.close()
@@ -683,7 +714,9 @@ class RemoteWorkerOps(WorkerOps):
                 self._credits.update(
                     (c, (rec.incarnation, domain)) for c in got.credits
                 )
-                eligible = not any(c.pool_id in unmapped for c in got.credits)
+                eligible = not any(
+                    c.pool_id in request.unmapped_pools for c in got.credits
+                )
                 if eligible and self.workers.grant(rec, domain):
                     return CreditResponse(
                         Status.OK,
@@ -705,6 +738,12 @@ class RemoteWorkerOps(WorkerOps):
             )
         with self.remote.lock:
             self._reserves.pop(key, None)
+            if got.waiting and (
+                rec.detached
+                or rec.exited
+                or self.workers.domains.get(domain.instance) != domain
+            ):
+                return CreditResponse(Status.REJECTED, error=WRITE_DOMAIN_CLOSED)
             if got.domain_fenced:
                 self.workers.withdraw(domain)
                 self._forget_fenced(domain)
@@ -756,12 +795,14 @@ class RemoteWorkerOps(WorkerOps):
 
     def _cancel_wait(self, rec, seq=0):
         if GRANT_PROGRESS_CAPABILITY in rec.capabilities:
-            self._turns.cancel(rec.ident.instance, rec.incarnation, seq)
-            self.remote.call(
+            self._turns.cancel(rec.ident.instance, rec.incarnation)
+            answer = self.remote.call(
                 Code.CANCEL,
                 CancelRequest(PLACEHOLDER_OP, worker=rec.incarnation, progress_seq=seq),
                 op=True,
             )
+            if answer.status != Status.OK:
+                self.remote.connection.close()
 
     def credit_return(self, rec, req):
         if req.grant_seq:
@@ -891,6 +932,10 @@ class RemoteWorkerOps(WorkerOps):
             if held_domain == domain:
                 del self._reserves[key]
 
+    def _end_domain_turns(self, domain):
+        for notify in self._turns.cancel(domain.instance):
+            notify("domain")
+
     def _queue_cleanup(self, rec, domains):
         self._control_tasks.submit(self._end_worker, rec, domains)
 
@@ -928,6 +973,14 @@ class RemoteWorkerOps(WorkerOps):
             ) and all(owner != rec.incarnation for owner, _ in self._reserves):
                 self.workers.forget_released(rec)
 
+    def on_heartbeat(self, response):
+        super().on_heartbeat(response)
+        self._turns.release_unclaimed(self.remote.options["timeout_s"])
+
+    def end_run(self, reason):
+        self._turns.clear()
+        super().end_run(reason)
+
     def stats(self):
         result = super().stats()
         if self.orphans is not None:
@@ -940,6 +993,7 @@ class RemoteWorkerOps(WorkerOps):
         return result
 
     def stop(self):
+        self._turns.clear()
         self.remote.close()
         self._hints.close(timeout_s=1, end_open=False)
         self._reserving.shutdown(wait=True)

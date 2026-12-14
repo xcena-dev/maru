@@ -792,9 +792,22 @@ def test_remote_credit_keeps_up_with_consecutive_store_steps(pair, monkeypatch):
     assert pair.memory.pools.bytes_in(PageState.READY) == 72 * PAGE
 
 
-def test_full_pool_resumes_staged_write_after_retire(pair, monkeypatch):
+@pytest.mark.parametrize("reader_held", [False, True])
+def test_full_pool_resumes_staged_write_after_retire(pair, monkeypatch, reader_held):
     writer = pair.client()
     waiting = threading.Event()
+    waiting_on_reader = threading.Event()
+    release_reader = threading.Event()
+    if reader_held:
+        pools = pair.memory.pools
+        pools.budgets.transfer_reserve_bytes["dram"] = (
+            pools.bytes_in(PageState.FREE) - PAGE
+        )
+        monkeypatch.setattr(
+            pair.memory.store.local_pins,
+            "readers",
+            lambda ref: int(not release_reader.is_set()),
+        )
     remote_call = pair.gpu.store.remote.call
 
     def observe(code, req, **kwargs):
@@ -805,6 +818,8 @@ def test_full_pool_resumes_staged_write_after_retire(pair, monkeypatch):
             and reply.waiting
         ):
             waiting.set()
+            if pair.memory.pools.bytes_in(PageState.RETIRING):
+                waiting_on_reader.set()
         return reply
 
     monkeypatch.setattr(pair.gpu.store.remote, "call", observe)
@@ -821,8 +836,15 @@ def test_full_pool_resumes_staged_write_after_retire(pair, monkeypatch):
         pending = writer.store_async(["after-retire"], [source])
         assert waiting.wait(5) and retiring.wait(5)
         assert not pending.done()
+    if reader_held:
+        try:
+            assert waiting_on_reader.wait(5) and not pending.done()
+        finally:
+            release_reader.set()
+            pair.memory.store.wake_eviction()
     assert pending.result(5) == [True]
-    assert read_value(writer, "after-retire") == b"r" * PAGE
+    if not reader_held:
+        assert read_value(writer, "after-retire") == b"r" * PAGE
 
 
 @pytest.mark.parametrize("pair", ["store_batches"], indirect=True)
@@ -2273,6 +2295,49 @@ def test_writer_recovers_on_new_run_with_same_staging(pair, monkeypatch, join_ti
     assert writer.batch_store(["new"], [new]) == [True]
     assert new.remote.agent.domain.node_epoch == pair.gpu.node_epoch
     assert writer.batch_exists(["old", "new"]) == [False, True]
+
+
+def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch):
+    independent = pair.start_gpu(
+        dataclasses.replace(
+            pair.config, node_id="gpu-b", socket=pair.config.socket + ".b"
+        )
+    )
+    other = pair.client("other", path=independent.config.socket)
+    sibling, _ = pair.raw()
+    grant = sibling.credit(PAGE)
+    writer = pair.client()
+    pair.memory.pools.budgets.credit_total_max_bytes = 2 * PAGE
+    with pause_call(
+        monkeypatch,
+        pair.gpu.store,
+        "_reserve_reply",
+        when=lambda rec, req, got, *args: got.waiting and got.credits,
+    ) as (partial, _, _):
+        stored = writer.store_async(
+            ["x", "y"], [writer.alloc(PAGE), writer.alloc(PAGE)]
+        )
+        assert partial.wait(5)
+        req = sibling.stamp(
+            WriteDoneRequest(
+                PLACEHOLDER_OP,
+                [
+                    WriteDoneItem(
+                        Key("ns", "unknown"),
+                        grant.credits[0],
+                        8,
+                        end=TransferEnd.UNKNOWN,
+                        domain=grant.write_agent.domain,
+                    )
+                ],
+            )
+        )
+        assert (
+            sibling.request(NodeMessageType.WRITE_DONE, req).items[0].result
+            == ItemResult.OK
+        )
+    assert stored.result(5) == [False, False]
+    assert other.batch_store(["live"], [other.alloc(PAGE)]) == [True]
 
 
 @pytest.mark.parametrize("return_credit", [False, True])

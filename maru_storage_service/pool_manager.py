@@ -104,26 +104,16 @@ class GrantChanges:
         for notify in callbacks:
             notify(error)
 
-    def end_domain(self, domain, error):
-        with self._lock:
-            callbacks = [
-                self._waiting.pop(owner)[1]
-                for owner in list(self._waiting)
-                if owner[3] == domain
-            ]
-        for notify in callbacks:
-            notify(error)
-
-    def cancel(self, origin, worker, seq):
+    def forget_domain(self, domain):
         with self._lock:
             for owner in list(self._waiting):
-                if owner[:2] == (origin, worker) and (not seq or owner[2] == seq):
+                if owner[3] == domain:
                     del self._waiting[owner]
 
-    def forget(self, origin):
+    def cancel(self, origin, worker=None):
         with self._lock:
             for owner in list(self._waiting):
-                if owner[0] == origin:
+                if owner[0] == origin and worker in (None, owner[1]):
                     del self._waiting[owner]
 
 
@@ -596,13 +586,13 @@ class PoolManager:
             out.append((tables, room))
         return out
 
-    def pending_for(self, stride, excluded):
+    def settling_for(self, stride, excluded):
         with self._lock:
             return any(
                 t.page_size == stride
                 and p in self._creditable
                 and p not in excluded
-                and t.bytes[PageState.PENDING]
+                and (t.bytes[PageState.PENDING] or t.bytes[PageState.RETIRING])
                 for p, t in self._tables.items()
             )
 
@@ -1018,6 +1008,7 @@ class PoolManager:
                 table.quarantine(page, src, RECOVERY_TAG)
         else:
             table.free(page, src)
+            self.grant_changes.changed(("space", table.page_size))
         if src == PageState.PENDING:
-            self.grant_changes.changed("pending", ("space", table.page_size))
+            self.grant_changes.changed("pending")
         self.notify_room()

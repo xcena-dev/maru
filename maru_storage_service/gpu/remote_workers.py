@@ -31,11 +31,12 @@ class StagingAdmission:
 
 
 class RemoteWorkers(WorkerRegistry):
-    def __init__(self, *, staging_limit, on_terminal, node_id, **kwargs):
+    def __init__(self, *, staging_limit, on_terminal, on_withdraw, node_id, **kwargs):
         super().__init__(**kwargs)
         self._staging_limit = staging_limit
         self._host_budget = 0
         self._on_terminal = on_terminal
+        self._on_withdraw = on_withdraw
         self._node_id = node_id
         self._number = 0
         self.domains = {}
@@ -143,6 +144,7 @@ class RemoteWorkers(WorkerRegistry):
             if self.domains.get(domain.instance) != domain:
                 return False
             del self.domains[domain.instance]
+            self._on_withdraw(domain)
             return True
 
     def withdraw_unissued(self, domain):

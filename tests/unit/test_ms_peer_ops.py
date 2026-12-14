@@ -6,6 +6,7 @@ import queue
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import pytest
 
@@ -33,6 +34,16 @@ from tests.unit.test_ms_gpu_remote import pause_call
 from tests.unit.test_ms_memory_role import DOMAIN, A, call
 from tests.unit.test_ms_memory_role import memory as memory
 from tests.unit.test_ms_memory_role import refill_done as refill_done
+
+
+def ask_progress(memory, domain, worker, pages, notify):
+    origin = peer_origin(domain.node_id, domain.node_epoch)
+    op = memory.op(origin)
+    return call(
+        partial(memory.ops.reserve, progress=notify),
+        origin,
+        ReserveRequest(op, pages, domain=domain, worker=worker, progress_seq=op.seq),
+    )
 
 
 def state(memory, location):
@@ -90,19 +101,13 @@ def test_backlogged_gpu_runs_share_new_grant_bytes(memory, monkeypatch, ranks):
     ready = queue.Queue()
 
     def ask(domain, worker):
-        origin = peer_origin(domain.node_id, domain.node_epoch)
-        op = memory.op(origin)
-        request = ReserveRequest(
-            op, 8, domain=domain, worker=worker, progress_seq=op.seq
+        return ask_progress(
+            memory,
+            domain,
+            worker,
+            8,
+            lambda error=None: ready.put((domain, worker, error)),
         )
-        result = []
-        memory.ops.reserve(
-            origin,
-            request,
-            result.append,
-            progress=lambda error=None: ready.put((domain, worker, error)),
-        )
-        return result.pop()
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pause_call(monkeypatch, memory.node.store.metadata, "commit") as (
@@ -126,7 +131,9 @@ def test_backlogged_gpu_runs_share_new_grant_bytes(memory, monkeypatch, ranks):
         assert reply.credits and reply.waiting
         seen.add((domain, worker))
         granted[domain] += sum(c.length for c in reply.credits)
-        assert abs(granted[DOMAIN] - granted[other]) <= PAGE
+        quantum = memory.node.pools.budgets.credit_total_max_bytes // 2
+        assert PAGE < len(reply.credits) * PAGE <= quantum
+        assert abs(granted[DOMAIN] - granted[other]) <= PAGE + quantum
         origin = peer_origin(domain.node_id, domain.node_epoch)
         assert call(
             memory.ops.cancel,
@@ -134,6 +141,15 @@ def test_backlogged_gpu_runs_share_new_grant_bytes(memory, monkeypatch, ranks):
             CancelRequest(memory.op(origin), locations=reply.credits, domain=domain),
         ).freed == len(reply.credits)
     assert len(seen) == ranks + 1
+    leaving, worker, _ = ready.get(timeout=5)
+    origin = peer_origin(leaving.node_id, leaving.node_epoch)
+    cancel = CancelRequest(
+        memory.op(origin), worker=worker, progress_seq=memory.op(origin).seq
+    )
+    assert call(memory.ops.cancel, origin, cancel).status == Status.OK
+    next_domain, next_worker, _ = ready.get(timeout=5)
+    assert (leaving, worker) != (next_domain, next_worker)
+    assert ask(next_domain, next_worker).credits
 
 
 def test_byte_turns_carry_deficit_to_a_larger_page_and_drop_idle_demand():
@@ -161,6 +177,68 @@ def test_byte_turns_carry_deficit_to_a_larger_page_and_drop_idle_demand():
         turns.finish(demand, pages, more=True, ready=lambda g=group: selected.put(g))
     turns.cancel("small")
     assert ask("large")[1] == 24
+
+
+@pytest.mark.parametrize("end", ["worker_cancel", "domain_close", "unanswered_notice"])
+def test_an_unclaimed_turn_releases_the_other_run(end):
+    now = 0
+    turns = GrantTurns(PAGE, clock=lambda: now)
+    ready = threading.Event()
+    other_ready = threading.Event()
+    first, pages = turns.request("A", "a", PAGE, 4, 10, ready.set)
+    assert pages == 4
+    _, pages = turns.request("B", "b", PAGE, 4, 20, other_ready.set, domain=DOMAIN)
+    assert pages == 0
+    turns.finish(first, 4)
+    assert other_ready.is_set()
+    _, pages = turns.request("A", "a", PAGE, 4, 11, ready.set)
+    assert pages == 0
+    if end == "worker_cancel":
+        turns.cancel("B", "b")
+    elif end == "domain_close":
+        turns.cancel("B", domain=DOMAIN)
+    else:
+        now += 30
+        turns.release_unclaimed(30)
+    assert ready.is_set()
+    assert turns.request("A", "a", PAGE, 4, 12, ready.set)[1] == 4
+
+
+def test_replacing_the_grant_connection_releases_its_selected_turn(memory):
+    old, _ = memory.connect(grant_progress=True)
+    ready = threading.Event()
+    old.on_grant_ready = lambda notice: ready.set()
+    other = dataclasses.replace(DOMAIN, node_id="gpu-b")
+    other_origin = peer_origin(other.node_id, other.node_epoch)
+    seed = memory.reserve(domain=other).credits
+    assert call(
+        memory.ops.cancel,
+        other_origin,
+        CancelRequest(memory.op(other_origin), domain=other, locations=seed),
+    ).freed
+    seed = memory.reserve().credits
+    op = memory.op()
+    request = ReserveRequest(op, 12, domain=DOMAIN, worker="old", progress_seq=op.seq)
+    granted = memory.send(old, RemoteMessageType.RESERVE, request)
+    assert granted.waiting and granted.credits
+    assert memory.send(
+        old,
+        RemoteMessageType.CANCEL,
+        CancelRequest(memory.op(), domain=DOMAIN, locations=seed),
+    ).freed
+    assert ready.wait(5)
+    next_run = threading.Event()
+    assert (
+        ask_progress(
+            memory, other, "live", 1, lambda error=None: next_run.set()
+        ).short_reason
+        == "turn"
+    )
+    new, hello = memory.connect(grant_progress=True)
+    assert hello.status == Status.OK and next_run.wait(5)
+    assert ask_progress(memory, other, "live", 1, lambda error=None: None).credits
+    replay = memory.send(new, RemoteMessageType.RESERVE, request)
+    assert replay.credits == granted.credits and not replay.waiting
 
 
 def add_pool(memory, name):
@@ -944,8 +1022,31 @@ def test_conflicting_done_and_unknown_for_the_same_credit_never_publish(
     assert state(memory, credit) == PageState.FREE
 
 
-def test_write_done_cannot_cross_a_fence_in_progress(memory, monkeypatch):
-    (credit,) = memory.reserve().credits
+@pytest.mark.parametrize("full", [False, True])
+def test_write_done_cannot_cross_a_fence_in_progress(memory, monkeypatch, full):
+    other = dataclasses.replace(DOMAIN, node_id="gpu-b")
+    origin = peer_origin(other.node_id, other.node_epoch)
+    for domain in (DOMAIN, other):
+        holder = peer_origin(domain.node_id, domain.node_epoch)
+        initial = memory.reserve(domain=domain).credits
+        assert call(
+            memory.ops.cancel,
+            holder,
+            CancelRequest(memory.op(holder), domain=domain, locations=initial),
+        ).freed
+    if full:
+        pools = memory.node.pools
+        pools.budgets.transfer_reserve_bytes["dram"] = (
+            pools.bytes_in(PageState.FREE) - PAGE
+        )
+    (credit,) = ask_progress(
+        memory, DOMAIN, "writer", 1, lambda error=None: None
+    ).credits
+    before, during = threading.Event(), threading.Event()
+    if full:
+        assert ask_progress(
+            memory, other, "before", 1, lambda error=None: before.set()
+        ).waiting
     entered, release = threading.Event(), threading.Event()
     transport = memory.parts._writers[DOMAIN].transport
     original = transport.deregister
@@ -962,13 +1063,30 @@ def test_write_done_cannot_cross_a_fence_in_progress(memory, monkeypatch):
             assert entered.wait(5)
             assert state(memory, credit) == PageState.QUARANTINED
             assert memory.write([credit]).status == Status.REJECTED
-            other = dataclasses.replace(DOMAIN, node_id="gpu-b")
-            independent = memory.reserve(domain=other)
-            assert (
-                memory.write(independent.credits, other).items[0].result
-                == ItemResult.ADDED
-            )
+            if full:
+                short = ask_progress(
+                    memory, other, "during", 1, lambda error=None: during.set()
+                )
+                assert short.waiting and not short.credits
+                assert not before.is_set() and not during.is_set()
+            else:
+                independent = memory.reserve(domain=other)
+                assert (
+                    memory.write(independent.credits, other).items[0].result
+                    == ItemResult.ADDED
+                )
         finally:
             release.set()
         assert fencing.result(5).result == FenceResult.SUCCESS
         assert state(memory, credit) == PageState.FREE
+    if full:
+        assert before.wait(5)
+        granted = ask_progress(memory, other, "before", 1, lambda error=None: None)
+        assert granted.credits
+        assert call(
+            memory.ops.cancel,
+            origin,
+            CancelRequest(memory.op(origin), domain=other, locations=granted.credits),
+        ).freed
+        assert during.wait(5)
+        assert ask_progress(memory, other, "during", 1, lambda error=None: None).credits
