@@ -393,20 +393,33 @@ def test_cancel_before_reserve_tombstones_and_ack_forgets(memory):
     assert not memory.ops._tombstones
 
 
-def test_fence_precedes_reuse_and_rejects_old_domain(memory, monkeypatch):
+@pytest.mark.parametrize("quarantined_pool", [False, True])
+def test_fence_precedes_reuse_and_rejects_old_domain(
+    memory, monkeypatch, quarantined_pool
+):
     (credit,) = memory.reserve().credits
-    original = memory.parts.fence
-    observed = []
-
-    def checked(domain):
-        observed.append(state(memory, credit))
-        assert memory.node.pools.bytes_in(PageState.FREE) == 15 * PAGE
-        original(domain)
-
-    monkeypatch.setattr(memory.parts, "fence", checked)
-    assert fence(memory).result == FenceResult.SUCCESS
-    assert observed == [PageState.QUARANTINED]
-    assert state(memory, credit) == PageState.FREE
+    pools = memory.node.pools
+    pools.budgets.transfer_reserve_bytes["dram"] = 15 * PAGE
+    other = dataclasses.replace(DOMAIN, node_id="gpu-b")
+    ready = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pause_call(monkeypatch, memory.parts, "fence") as (fencing, _, _):
+            result = pool.submit(fence, memory)
+            assert fencing.wait(5)
+            assert state(memory, credit) == PageState.QUARANTINED
+            assert pools.bytes_in(PageState.FREE) == 15 * PAGE
+            waiting = ask_progress(memory, other, "waiting", 1, ready.set)
+            assert waiting.waiting and waiting.short_reason == "space"
+            if quarantined_pool:
+                pools.quarantine_pool(credit.pool_id)
+        assert result.result(5).result == FenceResult.SUCCESS
+    assert ready.wait(5)
+    if quarantined_pool:
+        assert state(memory, credit) == PageState.QUARANTINED
+        refused = ask_progress(memory, other, "waiting", 1, ready.set)
+        assert not refused.waiting and not refused.credits
+    else:
+        assert state(memory, credit) == PageState.FREE
     assert memory.write([credit]).status == Status.REJECTED
     rejected = memory.reserve()
     assert rejected.status == Status.REJECTED and rejected.domain_fenced

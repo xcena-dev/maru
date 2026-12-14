@@ -845,6 +845,7 @@ class PeerOps:
         finally:
             self._lock.acquire()
             self._lock.notify_all()
+        space_keys = {("space", c.length) for c in entry.credits.values()}
         if self._domains.get(domain) is not entry:
             result = FenceResult.FAILURE
             entry.state = "failed"
@@ -863,12 +864,8 @@ class PeerOps:
             entry.quarantined_bytes = 0
             entry.credits.clear()
             entry.state = "fenced"
-        if result == FenceResult.FAILURE:
-            self.pools.grant_changes.changed(
-                *{("space", c.length) for c in entry.credits.values()}
-            )
         if result is not None:
-            self.pools.grant_changes.changed("quarantine")
+            self.pools.grant_changes.changed("quarantine", *space_keys)
         for notify in waiters:
             notify("fenced" if result == FenceResult.SUCCESS else "domain")
         return result

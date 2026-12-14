@@ -511,6 +511,14 @@ class RemoteWorkerOps(WorkerOps):
                 )
                 if answer.status != Status.OK and old is None:
                     self._agents.pop(rec.incarnation, None)
+                if (
+                    answer.status == Status.OK
+                    and not request.staging_bytes
+                    and not self.workers.confirm_staging(rec, rec.staging_bytes)
+                ):
+                    return ReadJoinResponse(
+                        Status.REJECTED, error="invalid staging confirmation"
+                    )
                 if answer.status == Status.OK and request.staging_bytes:
                     logger.info(
                         "registered worker staging %d bytes, %d write slots for %s",
@@ -796,13 +804,16 @@ class RemoteWorkerOps(WorkerOps):
     def _cancel_wait(self, rec, seq=0):
         if GRANT_PROGRESS_CAPABILITY in rec.capabilities:
             self._turns.cancel(rec.ident.instance, rec.incarnation)
-            answer = self.remote.call(
-                Code.CANCEL,
-                CancelRequest(PLACEHOLDER_OP, worker=rec.incarnation, progress_seq=seq),
-                op=True,
+            request = CancelRequest(
+                PLACEHOLDER_OP, worker=rec.incarnation, progress_seq=seq
             )
-            if answer.status != Status.OK:
-                self.remote.connection.close()
+            for _ in range(2):
+                answer = self.remote.call(Code.CANCEL, request, op=True)
+                if answer.status == Status.OK:
+                    return
+                if answer.status != Status.BUSY or answer.error != OP_WINDOW_FULL:
+                    self.remote.connection.close()
+                    return
 
     def credit_return(self, rec, req):
         if req.grant_seq:

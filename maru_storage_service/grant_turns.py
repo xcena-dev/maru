@@ -168,8 +168,7 @@ class GrantTurns:
                     and seq in (None, demand.seq)
                     and domain in (None, demand.domain)
                 ):
-                    if demand is not self._active or self._notified_at is not None:
-                        waiters.append(demand.notify)
+                    waiters.append(demand.notify)
                     self._remove(demand)
             wake = self._select()
         if wake:

@@ -175,6 +175,7 @@ class WorkerRdma:
         self._connection = _STANDALONE
         self._pin_waiters: deque[ReadRequest] = deque()
         self._peer_lock = threading.Lock()
+        self._write_range_lock = threading.Lock()
         self._loaded: dict[str, bytes] = {}
         self._read_ranges = {}
         self._write_ranges = {}
@@ -885,25 +886,31 @@ class WorkerRdma:
             or domain.number <= 0
         ):
             return False
-        with self._peer_lock:
+
+        def current():
+            old = self._domain_agents.get(domain)
+            return (
+                not self.stopped.is_set()
+                and not self.closed
+                and self._connection is conn
+                and domain not in self._retired_domains
+                and self._agent_domains.get(agent.agent_name, domain) == domain
+                and (
+                    old is None
+                    or (
+                        old.agent_name == agent.agent_name
+                        and (agent.incremental or old == agent)
+                    )
+                )
+            )
+
+        with self._write_range_lock if agent.incremental else self._peer_lock:
             with self.gate:
-                old = self._domain_agents.get(domain)
-                if old is not None and (
-                    old.agent_name != agent.agent_name
-                    or (not agent.incremental and old != agent)
-                ):
-                    return False
-                if (
-                    self.stopped.is_set()
-                    or self.closed
-                    or self._connection is not conn
-                    or domain in self._retired_domains
-                    or self._agent_domains.get(agent.agent_name, domain) != domain
-                ):
+                if not current():
                     return False
                 if agent.incremental:
-                    known = self._write_ranges.setdefault(domain, {})
-            registration = None
+                    known = self._write_ranges.get(domain, {})
+            install = None
             if agent.incremental:
                 if (credits and agent.pools) or len(agent.pools) > 1:
                     return False
@@ -928,8 +935,7 @@ class WorkerRdma:
                                 return None
                         except Exception:
                             return False
-                        known[pool.pool_id] = pool
-                    registration = pool.pool_registration
+                    install = pool
                 if any(c.pool_id not in known for c in credits):
                     return False
                 agent.pools = [
@@ -939,12 +945,7 @@ class WorkerRdma:
                 return False
             pools = {p.pool_id: p for p in agent.pools}
             with self.gate, self._slot_available:
-                if (
-                    self.stopped.is_set()
-                    or self.closed
-                    or self._connection is not conn
-                    or domain in self._retired_domains
-                ):
+                if not current():
                     return False
                 for credit in credits:
                     pool = pools.get(credit.pool_id)
@@ -969,8 +970,9 @@ class WorkerRdma:
                     for c in credits
                 ):
                     return False
-                if registration is not None:
-                    self.installed = (domain, registration)
+                if install is not None:
+                    self._write_ranges.setdefault(domain, {})[install.pool_id] = install
+                    self.installed = (domain, install.pool_registration)
                 self._domain_agents[domain] = agent
                 self._agent_domains[agent.agent_name] = domain
                 self._credit_agents.update((credit, agent) for credit in credits)
@@ -1201,7 +1203,7 @@ class WorkerRdma:
         self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=1)
-        with self._peer_lock:
+        with self._write_range_lock, self._peer_lock:
             if not keep and not self.stopped.is_set():
                 try:
                     self.transport.close()

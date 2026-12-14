@@ -37,7 +37,12 @@ from maru_common.node_protocol import (
     WriteDoneRequest,
 )
 from maru_common.protocol import NodeHeartbeatRequest
-from maru_common.remote_protocol import RemoteMessageType, TransferEnd
+from maru_common.remote_protocol import (
+    OP_WINDOW_FULL,
+    CancelResponse,
+    RemoteMessageType,
+    TransferEnd,
+)
 from maru_common.storage_types import (
     GRANT_PROGRESS_CAPABILITY,
     MAX_BATCH,
@@ -56,6 +61,7 @@ from maru_handler.client.maru_client import MaruClient
 from maru_remote.auth import write_key
 from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import RemoteServerConfig, parse_node_config
+from maru_storage_service.grant_turns import GrantTurns
 from maru_storage_service.pool_manager import PageState
 from maru_storage_service.ports import ServerStopped
 from maru_storage_service.service import Node, StorageService
@@ -660,7 +666,7 @@ def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
     monkeypatch.setattr(transport, "add_range", install)
     send = writer._send_write_done
     writer.config.rdma_timeout_s = 5
-    with ThreadPoolExecutor(max_workers=1) as sender:
+    with ThreadPoolExecutor(max_workers=2) as sender:
 
         def concurrent_write(keys, handles, future):
             if keys[0] == "in-flight":
@@ -681,6 +687,7 @@ def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
             batch = writer.store_async(keys, handles)
             try:
                 assert installing.wait(5) and not batch.done()
+                sender.submit(writer._rdma.refresh_peers).result(3)
             finally:
                 transport.finish_stalled()
         assert prior.result(5) == [True]
@@ -1988,13 +1995,22 @@ def test_clean_close_reuses_budget(pair, monkeypatch, mode):
         again.close()
 
 
-def test_same_staging_and_legacy_workers_have_distinct_admissions(pair):
+def test_same_staging_and_legacy_workers_have_distinct_admissions(pair, monkeypatch):
+    available = 32 * PAGE
+    monkeypatch.setattr(
+        "maru_storage_service.gpu.remote_workers._available_memory",
+        lambda **kwargs: available,
+    )
     registry = pair.gpu.store.workers
     a, _ = pair.raw(staging_id="shared")
+    available -= a.response.staging.size
     b, _ = pair.raw(staging_id="shared")
     legacy, _ = pair.raw()
+    available -= legacy.response.staging.size
     other, _ = pair.raw()
+    available -= other.response.staging.size
     last, _ = pair.raw()
+    available -= last.response.staging.size
     with pytest.raises(AttachRefusedError, match="staging budget"):
         pair.raw()
     rec = registry.get(a.incarnation)
@@ -2006,6 +2022,7 @@ def test_same_staging_and_legacy_workers_have_distinct_admissions(pair):
     with pytest.raises(AttachRefusedError, match="staging budget"):
         pair.raw()
     assert b.request(NodeMessageType.DETACH, DetachRequest(True)).status == Status.OK
+    available += b.response.staging.size
     assert pair.raw()[0].credit(PAGE).credits
     assert all(worker.credit(PAGE).credits for worker in (legacy, other, last))
 
@@ -2354,6 +2371,41 @@ def test_writer_recovers_on_new_run_with_same_staging(pair, monkeypatch, join_ti
     assert writer.batch_exists(["old", "new"]) == [False, True]
 
 
+def test_domain_withdrawal_wakes_rank_with_partial_grant_in_flight(pair, monkeypatch):
+    sibling, _ = pair.raw()
+    assert sibling.credit(PAGE).credits
+    writer = pair.client(rdma_load_reserve=0)
+    other = pair.client("contender")
+    with pause_call(
+        monkeypatch,
+        pair.memory.role.parts,
+        "writer",
+        when=lambda domain, deadline=None: domain.instance == "contender" and deadline,
+    ) as (preparing, _, _):
+        contending = other.store_async(["other"], [other.alloc(PAGE)])
+        assert preparing.wait(5)
+        with pause_call(
+            monkeypatch,
+            GrantTurns,
+            "finish",
+            when=lambda turns, demand, issued, **kw: (
+                demand.group == "instance"
+                and issued == 4
+                and kw.get("ready") is not None
+            ),
+        ) as (partial, _, _):
+            keys = [f"partial-{i}" for i in range(8)]
+            pending = writer.store_async(keys, [writer.alloc(PAGE) for _ in keys])
+            assert partial.wait(5)
+            assert (
+                sibling.request(NodeMessageType.DETACH, DetachRequest(True)).status
+                == Status.OK
+            )
+        assert pending.result(5) == [False] * len(keys)
+    assert contending.result(5) == [True]
+    assert writer.batch_store(["next"], [writer.alloc(PAGE)]) == [True]
+
+
 def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch):
     independent = pair.start_gpu(
         dataclasses.replace(
@@ -2364,6 +2416,21 @@ def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch
     sibling, _ = pair.raw()
     grant = sibling.credit(PAGE)
     writer = pair.client()
+    busy, cancelled = threading.Event(), threading.Event()
+    cancel = pair.memory.role.ops.cancel
+
+    def cancel_wait(origin, req, done):
+        if req.worker == writer.identity.incarnation and req.progress_seq:
+            if not busy.is_set():
+                busy.set()
+                done(CancelResponse(Status.BUSY, error=OP_WINDOW_FULL))
+                return
+            cancel(origin, req, done)
+            cancelled.set()
+        else:
+            cancel(origin, req, done)
+
+    monkeypatch.setattr(pair.memory.role.ops, "cancel", cancel_wait)
     pair.memory.pools.budgets.credit_total_max_bytes = 2 * PAGE
     with pause_call(
         monkeypatch,
@@ -2394,6 +2461,8 @@ def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch
             == ItemResult.OK
         )
     assert stored.result(5) == [False, False]
+    assert busy.is_set() and cancelled.wait(5)
+    assert sibling.credit(PAGE).credits
     assert other.batch_store(["live"], [other.alloc(PAGE)]) == [True]
 
 
