@@ -68,7 +68,7 @@ sglang serve \
 | `maru_chunk_size_bytes` | `1M` | Chunk size for memory allocation |
 | `maru_instance_id` | auto UUID | Unique client instance identifier |
 | `maru_timeout_ms` | `2000` | ZMQ socket timeout (ms) |
-| `maru_use_async_rpc` | `true` | Async DEALER-ROUTER RPC |
+| `maru_use_async_rpc` | `true` | Async DEALER client (`false`: blocking REQ client) |
 | `maru_max_inflight` | `64` | Max concurrent in-flight async requests |
 | `maru_eager_map` | `true` | Pre-map all shared regions on connect |
 
