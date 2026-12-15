@@ -1,6 +1,6 @@
 # CXL System Setup
 
-This page covers path-backed CXL pools. Set up **DEV_DAX** (`/dev/dax*`) on each host that maps such a pool, including CXL-attached workers and memory nodes using path-backed `local_cxl`.
+This page covers path-backed CXL pools. Clients open a DAX file using the path the Resource Manager provides, such as `/dev/dax0.0`. Set up **DEV_DAX** on each host that maps such a pool, including CXL-attached workers and memory nodes using path-backed `local_cxl`.
 
 For allocator-backed `local_cxl`, follow your allocator's platform instructions and {ref}`configure the Resource Manager's Unix socket <allocator-plugin-deployment>`. GPU workers using remote storage and nodes using only DRAM can continue to {doc}`installation`.
 

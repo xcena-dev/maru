@@ -49,7 +49,7 @@ For allocator-backed `local_cxl`, StorageService and workers map FD regions thro
 - Python: 3.12+
 - gcc: 13.3.0+, cmake: 3.28.3+
 - [uv](https://docs.astral.sh/uv/) (recommended; `install.sh` falls back to pip)
-- For path-backed CXL pools, a DAX device (`/dev/dax*`) or emulation environment on the nodes that hold or read the pool over CXL
+- For a [path-backed CXL pool](docs/source/getting_started/installation.md#prerequisites), clients open a DAX file by path (for example, `/dev/dax0.0`). Nodes that hold or read the pool over CXL need a DAX device or an emulation environment.
 - For node remote storage: an RDMA NIC and compatible NIXL/UCX runtime on GPU workers and memory nodes; see the [NIXL stack instructions](docs/source/getting_started/installation.md#nixl-stack)
 
 ```bash
