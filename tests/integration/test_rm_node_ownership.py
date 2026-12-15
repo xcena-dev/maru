@@ -134,7 +134,7 @@ def test_fd_region_worker_maps_twice_and_reads_adopted_data(fd_node_config):
     from maru_handler import MaruHandler
     from maru_handler.client.pool_maps import _HOLDS, CxlRegionMapping, RegionHolder
     from maru_shm.types import AccessType
-    from tests.unit.ms_node_helpers import PAGE, start_node
+    from tests.unit.ms_node_helpers import PAGE, start_node, wait_until
 
     address, config = fd_node_config
     options = config("gpu")
@@ -152,7 +152,7 @@ def test_fd_region_worker_maps_twice_and_reads_adopted_data(fd_node_config):
     def region_holders(rm, run):
         (region,) = rm.node_holds(options.node_id, run.node_epoch)
         assert region.access_type == AccessType.FD and region.dax_path == ""
-        return [holder.holder for holder in region.holders]
+        return sorted(holder.holder for holder in region.holders)
 
     with ExitStack() as cleanup, closing(MaruShmClient(address=address)) as rm:
         first = start_node(options)
@@ -160,29 +160,37 @@ def test_fd_region_worker_maps_twice_and_reads_adopted_data(fd_node_config):
         with closing(MaruHandler(worker_options)) as worker:
             worker.connect()
             client = worker._cpu
-            (descriptor,) = client.attach_info.pools
-            pool_id = descriptor.pool.pool_id
-            assert descriptor.dax.rm_address == address
+            assert not client.attach_info.pools
+            assert rm.node_holds(options.node_id, first.node_epoch) == []
+            handle = worker.alloc(5, wait_s=10)
+            assert handle.location is not None
+            pool_id = handle.location.pool_id
+            mapped = client.pools.get(pool_id)
+            assert mapped is not None
+            mapping = mapped.mapping
+            assert isinstance(mapping, CxlRegionMapping)
+            dax = mapping._dax
+            assert dax.rm_address == address
             who = RegionHolder.this_process(client.identity.incarnation)
-            expected_hold = f"{who.holder}@{first.node_epoch}"
-            assert region_holders(rm, first) == [expected_hold]
-            with closing(
-                CxlRegionMapping(descriptor.pool, descriptor.dax, who)
-            ) as second_map:
+            expected_holds = sorted(
+                (first.own_holder, f"{who.holder}@{first.node_epoch}")
+            )
+            assert region_holders(rm, first) == expected_holds
+            with closing(CxlRegionMapping(mapped.info, dax, who)) as second_map:
                 with second_map.view(0, 4) as view:
                     view[:] = b"same"
-                with client.pools.get(pool_id).mapping.view(0, 4) as view:
+                with mapping.view(0, 4) as view:
                     assert bytes(view) == b"same"
-                assert region_holders(rm, first) == [expected_hold]
+                assert region_holders(rm, first) == expected_holds
             assert _HOLDS.unholds.flush(5)
-            assert region_holders(rm, first) == [expected_hold]
-            handle = worker.alloc(5)
+            assert region_holders(rm, first) == expected_holds
             handle.buf[:] = b"value"
             assert worker.store("key", handle)
             del handle
         assert _HOLDS.unholds.flush(5)
-        assert region_holders(rm, first) == []
+        assert region_holders(rm, first) == [first.own_holder]
         first.stop()
+        assert region_holders(rm, first) == []
 
         restarted = start_node(options)
         cleanup.callback(restarted.stop)
@@ -190,10 +198,16 @@ def test_fd_region_worker_maps_twice_and_reads_adopted_data(fd_node_config):
         assert restarted.adopted == [pool_id]
         with closing(MaruHandler(worker_options)) as worker:
             worker.connect()
-            with worker.retrieve("key") as read:
+            wait_until(
+                lambda: worker._cpu.pools.get(pool_id) is not None,
+                what="worker to map the adopted FD pool",
+            )
+            read = worker.retrieve("key")
+            assert read is not None
+            with read:
                 assert bytes(read.view) == b"value"
         assert _HOLDS.unholds.flush(5)
-        assert region_holders(rm, restarted) == []
+        assert region_holders(rm, restarted) == [restarted.own_holder]
 
 
 def test_fd_region_memory_node_registers_again_after_adopt(fd_node_config, tmp_path):
@@ -201,7 +215,7 @@ def test_fd_region_memory_node_registers_again_after_adopt(fd_node_config, tmp_p
     from maru_remote.auth import write_key
     from maru_remote.transport import buffer_address
     from maru_storage_service.config import RemoteServerConfig
-    from tests.unit.ms_node_helpers import PAGE, publish, start_node
+    from tests.unit.ms_node_helpers import PAGE, publish, start_node, wait_until
     from tests.unit.remote_transport_fakes import FakeTransport
 
     address, config = fd_node_config
@@ -229,6 +243,13 @@ def test_fd_region_memory_node_registers_again_after_adopt(fd_node_config, tmp_p
     with ExitStack() as cleanup, closing(MaruShmClient(address=address)) as rm:
         first = start_node(options, make_transport=make_transport)
         cleanup.callback(first.stop)
+        assert not first.role.parts.exporter.exports()
+        assert rm.node_holds(options.node_id, first.node_epoch) == []
+        assert first.pool_set.request(PAGE, 1)
+        wait_until(
+            lambda: first.pools.grade_room("local_cxl", PAGE) > 0,
+            what="FD pool published after registration",
+        )
         pool_id, mapping = assert_registered(first)
         mapping[:4] = b"keep"
         assert publish(first, "key").result is ItemResult.ADDED
