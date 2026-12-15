@@ -302,7 +302,7 @@ bool parseRegionIndexFromDaxName(const std::string &devName, uint32_t &outIndex)
     }
     char *end = nullptr;
     unsigned long v = std::strtoul(p, &end, 10);
-    if (end == p || *end != '.' ||
+    if (v >= kChunkPoolId || end == p || *end != '.' ||
         !std::isdigit(static_cast<unsigned char>(end[1])))
     {
         return false;
@@ -364,10 +364,10 @@ static bool getRegionIndexForPmem(const std::string &blockName,
 }
 
 PoolManager::PoolManager(const std::string &stateDir, int gracePeriodSec, int nodeLeaseSec,
-                         int holdGraceSec)
+                         int holdGraceSec, std::unique_ptr<ChunkSource> chunkSource)
     : stateDir_(stateDir), gracePeriodSec_(gracePeriodSec),
       slots_(std::make_shared<DeviceSlots>()), holdGrace_(std::chrono::seconds(holdGraceSec)),
-      nodeLease_(std::chrono::seconds(nodeLeaseSec))
+      nodeLease_(std::chrono::seconds(nodeLeaseSec)), chunkSource_(std::move(chunkSource))
 {
     struct stat ns{};
     if (::stat("/proc/self/ns/pid", &ns) == 0) ownPidNs_ = ns.st_ino;
@@ -395,6 +395,11 @@ bool isDeviceDaxBound(const std::string &sysfsDevicePath)
 
 int PoolManager::scanDevices(std::vector<DeviceInfo> &outDevices)
 {
+    if (chunkSource_)
+    {
+        outDevices.clear();
+        return 0;
+    }
     // Scan for DEV_DAX devices
     std::map<uint32_t, std::string> byRegion;
     DIR *dir = ::opendir(kSysBusDaxDevices);
@@ -419,7 +424,7 @@ int PoolManager::scanDevices(std::vector<DeviceInfo> &outDevices)
                 continue;
             }
             uint32_t regionId = 0;
-            if (!getRegionIndexForDax(name, regionId))
+            if (!getRegionIndexForDax(name, regionId) || regionId == kChunkPoolId)
             {
                 // Skipping silently here is what made an undiscoverable device
                 // look like an absent one: the daemon only reports "no CXL/DAX
@@ -469,12 +474,13 @@ int PoolManager::scanDevices(std::vector<DeviceInfo> &outDevices)
                 }
                 char *end = nullptr;
                 unsigned long v = std::strtoul(p, &end, 10);
-                if (end == p)
+                if (end == p || v >= kChunkPoolId)
                 {
                     continue;
                 }
                 poolId = static_cast<uint32_t>(v);
             }
+            if (poolId == kChunkPoolId) continue;
             std::string mountPoint;
             if (!findMountPoint(name, mountPoint))
             {
@@ -1465,6 +1471,10 @@ int PoolManager::releaseAllocation(uint64_t regionId)
         insertExtentSorted(*targetPool, alloc.realOffset, alloc.allocLength);
         targetPool->freeSize += alloc.allocLength;
     }
+    if (alloc.poolId == kChunkPoolId)
+    {
+        retireChunkLocked(regionId);
+    }
 
     // A draining region dropped its owner's count when it was freed.
     if (draining_.erase(regionId) == 0)
@@ -1504,6 +1514,10 @@ int PoolManager::verifyAndGetPathLocked(const Handle &handle, std::string &outPa
     if (handle.authToken != expectedToken)
     {
         return -EACCES;
+    }
+    if (alloc.poolId == kChunkPoolId)
+    {
+        return -EOPNOTSUPP;
     }
 
     PoolState *pool = findPoolById(alloc.poolId);
@@ -1568,6 +1582,8 @@ static std::string ownerProcessInfo(const char *clientId)
 
 int PoolManager::adminStatus(std::string &out)
 {
+    if (chunkSource_)
+        out += "allocator_plugin=" + chunkSource_->path() + "\n" + chunkSource_->status();
     std::lock_guard<std::mutex> lock(mu_);
     std::map<uint32_t, size_t> counts;
     for (const auto &[id, a] : allocations_) ++counts[a.poolId];
@@ -1612,8 +1628,8 @@ int PoolManager::adminAllocations(const std::string &device, std::string &out)
         return -EINVAL;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    // The ledger holds every pool's allocations, served or not.
-    auto deviceOf = [&](uint32_t poolId) -> std::string {
+    auto deviceOf = [&](uint32_t poolId, uint64_t regionId) -> std::string {
+        if (poolId == kChunkPoolId) return "plugin chunk=" + std::to_string(chunks_.at(regionId).id);
         if (const PoolState *pool = findPoolById(poolId)) return pool->devPath;
         for (const auto &[path, u] : unserved_)
             if (u.poolId == poolId)
@@ -1632,7 +1648,7 @@ int PoolManager::adminAllocations(const std::string &device, std::string &out)
     for (const auto &[id, a] : allocations_)
         if (device.empty() || a.poolId == poolFilter)
             out += "region=" + std::to_string(a.handle.regionId) +
-                   " pool=" + std::to_string(a.poolId) + " device=" + deviceOf(a.poolId) +
+                   " pool=" + std::to_string(a.poolId) + " device=" + deviceOf(a.poolId, id) +
                    " size=" + std::to_string(a.allocLength) +
                    " offset=" + std::to_string(a.realOffset) + " client=" + a.clientId +
                    " owner=" + ownerState(a.clientId) + nodeOf(a.clientId) + holdState(id) +
@@ -1671,8 +1687,15 @@ static std::string unsyncedExclusionNote(const std::string &stateDir, int syncRc
            "' until it succeeds\n";
 }
 
+static constexpr char kPluginManagedDevices[] = "devices are managed by the allocator plugin\n";
+
 int PoolManager::adminExclude(const std::string &device, std::string &out)
 {
+    if (chunkSource_)
+    {
+        out = kPluginManagedDevices;
+        return -EOPNOTSUPP;
+    }
     std::string name;
     uint32_t poolId = 0;
     if (!normalizeDaxName(device, name) || !parseRegionIndexFromDaxName(name, poolId))
@@ -1780,6 +1803,11 @@ int PoolManager::adminExclude(const std::string &device, std::string &out)
 
 int PoolManager::adminInclude(const std::string &device, IncludeMode mode, std::string &out)
 {
+    if (chunkSource_)
+    {
+        out = kPluginManagedDevices;
+        return -EOPNOTSUPP;
+    }
     std::string name;
     uint32_t poolId = 0;
     if (!normalizeDaxName(device, name) || !parseRegionIndexFromDaxName(name, poolId))
@@ -1951,6 +1979,11 @@ int PoolManager::adminRelease(uint64_t regionId, bool confirmed, bool force, std
 int PoolManager::adminDiscard(const std::string &device, bool confirmed, bool force,
                               std::string &out)
 {
+    if (chunkSource_)
+    {
+        out = kPluginManagedDevices;
+        return -EOPNOTSUPP;
+    }
     std::string name;
     uint32_t poolId = 0;
     if (!normalizeDaxName(device, name) || !parseRegionIndexFromDaxName(name, poolId))
@@ -2035,6 +2068,11 @@ int PoolManager::adminDiscard(const std::string &device, bool confirmed, bool fo
 int PoolManager::adminWipe(const std::string &device, bool confirmed, std::string &out,
                            const std::function<bool()> &cancelled)
 {
+    if (chunkSource_)
+    {
+        out = kPluginManagedDevices;
+        return -EOPNOTSUPP;
+    }
     std::string name;
     if (!normalizeDaxName(device, name))
     {
