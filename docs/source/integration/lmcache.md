@@ -28,6 +28,8 @@ The full stack from inference engine to shared memory:
 
 The **integration boundary** sits at MaruBackend + CxlMemoryAdapter. Everything above is LMCache; everything below is Maru. These two classes are the only components that import from both projects.
 
+Since LMCache 0.5.8, `MaruBackend` lives in [LMCache_inprocess](https://github.com/LMCache/LMCache_inprocess) (`lmcache/inprocess/v1/storage_backend/maru_backend.py`), which holds LMCache's in-process storage backends. LMCache 0.5.7 and earlier include it in LMCache itself. `CxlMemoryAdapter` lives in Maru (`maru_lmcache/adapter.py`).
+
 ## Backend Design
 
 ### Two-layer integration

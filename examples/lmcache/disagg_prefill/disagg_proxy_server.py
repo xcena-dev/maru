@@ -21,11 +21,20 @@ from fastapi import FastAPI, Request
 from fastapi.responses import StreamingResponse
 
 # First Party
-from lmcache.logging import init_logger
-from lmcache.v1.storage_backend.pd_backend import (
-    PDMsg,
-    ProxyNotif,
-)
+try:
+    from lmcache.v1.common.logging import init_logger
+except ImportError:  # LMCache 0.5.8 and earlier
+    from lmcache.logging import init_logger
+try:
+    from lmcache.inprocess.v1.storage_backend.pd_backend import (
+        PDMsg,
+        ProxyNotif,
+    )
+except ImportError:  # LMCache 0.5.7 and earlier
+    from lmcache.v1.storage_backend.pd_backend import (
+        PDMsg,
+        ProxyNotif,
+    )
 
 logger = init_logger(__name__)
 
