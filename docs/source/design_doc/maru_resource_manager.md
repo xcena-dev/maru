@@ -249,8 +249,9 @@ MaruServer and MaruHandler need to know the resource manager's address:
 # MaruServer — pass RM address
 maru-server --port 5555 --rm-address 192.168.1.100:9850
 
-# MaruHandler — configure via MaruConfig
-# maru_rm_address: "192.168.1.100:9850"
+# MaruHandler — takes the address MaruServer advertises when it connects.
+# MaruConfig.rm_address is used for a local unix:/path socket,
+# or when the server advertises none.
 ```
 
 Default `127.0.0.1:9850` works for single-node setups without explicit configuration.
