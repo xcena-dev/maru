@@ -218,7 +218,9 @@ def pair(monkeypatch, request):
                     ),
                     **({} if profile == "default_staging_budget" else staging_budget),
                     "quarantine_max": 2 * PAGE,
-                    "timeout_s": 0.5,
+                    # A PING answered past it ends the run; slow_writer checks
+                    # the timeout itself
+                    "timeout_s": 0.5 if profile == "slow_writer" else 5,
                     **(
                         {"writer_setup_timeout_s": 4}
                         if profile == "slow_writer"

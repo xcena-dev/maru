@@ -102,7 +102,8 @@ def world(extension_env, monkeypatch):
                     chunk_size_bytes=PAGE,
                     pin_pools=False,
                     auto_connect=False,
-                    **kwargs,
+                    # A lookup answered past it misses
+                    **{"lookup_timeout_ms": 5000, **kwargs},
                 ),
                 rpc_timeout_s=1,
                 reconnect_s=0.02,

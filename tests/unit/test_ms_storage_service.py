@@ -1824,7 +1824,7 @@ class TestReconnect:
         self, fake, nodes, handlers
     ):
         node = nodes()
-        h = handlers(node)
+        h = handlers(node, lookup_timeout_ms=5000)
         client = h._cpu
         wait_credit(h, 2)
         epoch = client.node_epoch
@@ -1848,6 +1848,8 @@ class TestReconnect:
         fake.resume()
         wait_until(lambda: not client._ops.unresolved(), what="the same op resolved")
         assert fake.executed[MessageType.COMMIT] == 1
+        # Lookups miss until the heartbeat finds MaruServer back
+        wait_until(lambda: not client.server_conn.down, what="lookups back")
         read = h.retrieve("r")
         assert bytes(read.view) == b"hello"
         h.release_retrieved([read])
