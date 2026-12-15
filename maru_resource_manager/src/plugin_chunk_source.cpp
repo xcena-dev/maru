@@ -52,7 +52,10 @@ static int openPluginDirectory(const std::string &root, std::string_view path) {
         if (::fstat(directory.get(), &st) != 0) return -errno;
         const bool writable = writableByOthers(st);
         if (!trustedOwner(st) || (writable && (leaf || !(st.st_mode & S_ISVTX)))) {
-            logf(LogLevel::Error, "unsafe allocator plugin directory owner or mode: %s",
+            logf(LogLevel::Error,
+                 "unsafe allocator plugin directory owner or mode: %s. "
+                 "Fix the directory ownership or permissions, or on a DAX host start with "
+                 "--allocator-plugin=none.",
                  pluginPath(root, path.substr(0, end)).c_str());
             return -EACCES;
         }

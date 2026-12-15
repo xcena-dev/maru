@@ -1039,6 +1039,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         parent = self.plugins.parent
         parent.chmod(0o775)
         self.assert_plugin_refused("unsafe allocator plugin directory")
+        log = self.log.read_text()
+        self.assertIn("Fix the directory ownership or permissions", log)
+        self.assertIn("--allocator-plugin=none", log)
 
     def test_allocator_plugin_rejects_missing_directory_under_sticky_ancestor(self):
         self.plugins.parent.chmod(0o1777)
