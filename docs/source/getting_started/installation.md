@@ -40,6 +40,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 The Maru source code for released versions can be obtained from our GitHub repository: [https://github.com/xcena-dev/maru](https://github.com/xcena-dev/maru)
 ```bash
 git clone https://github.com/xcena-dev/maru
+cd maru
 ```
 
 <br/>

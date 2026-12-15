@@ -420,7 +420,7 @@ every key and miss all keys stored by engines that omit it.
 Other speculative decoding methods store only from the per-layer hooks, as
 without speculative decoding. A method whose draft layers call none, as DFlash's
 likely do since vLLM runs its draft step the way it runs DSpark's, is not
-covered and was not run.
+covered.
 
 `maru_load_admission_window` bounds how many asynchronous loads may be in
 flight at once. The default `0` submits every load immediately. Set a
@@ -487,7 +487,7 @@ The count is read only by the overlap path, so `maru_overlap_load_with_compute` 
 
 Controls how many tokens per chunk when storing KV cache:
 
-- **Smaller** (64, 128): Finer prefix reuse granularity, more maru keys
+- **Smaller** (64, 128): Finer prefix reuse granularity, more Maru keys
 - **Larger** (512, 1024): Fewer keys, but coarser reuse granularity
 - **Default 256**: Good balance for most use cases
 - **Auto-aligned**: Automatically adjusted to a multiple of vLLM `block_size`
@@ -531,7 +531,7 @@ The scheduler reports a chunk as cached only when every slice that the hit needs
 
 The ranks do not talk to each other. vLLM sends every worker the same metadata and treats a load or store as finished only once every worker reports it. A load that fails on any rank is handled for the whole request by `kv_load_failure_policy`: under vLLM's default `"fail"` the request fails; under `"recompute"` vLLM recomputes it from the first block any worker reports as failed, or from its first token for a model with several KV cache groups (see {ref}`vllm-load-failures`).
 
-Above TP=1 every load is async (`maru_async_load=true`, which needs vLLM 0.16+). The connector turns it on unless it is set, and refuses `maru_async_load=false`. An async load finishes on every rank, and vLLM merges every rank's result, before the request computes. A sync load runs in the step that computes its request, and a rank whose load fails is the only one that knows: the all-reduce in every layer would spread its unfilled KV to every rank, and the other ranks would store what they computed from it ([#135](https://github.com/xcena-dev/maru/issues/135)). For the same reason, a layerwise-overlap load (`maru_overlap_load_with_compute`) whose per-layer copies the loader thread cannot queue fails while the request waits for KV, instead of having the forward issue them as it does at TP=1.
+Above TP=1 every load is async (`maru_async_load=true`, which needs vLLM 0.16+). The connector turns it on unless it is set, and refuses `maru_async_load=false`. An async load finishes on every rank, and vLLM merges every rank's result, before the request computes. A sync load runs in the step that computes its request, and a rank whose load fails is the only one that knows: the all-reduce in every layer would spread its unfilled KV to every rank, and the other ranks would store what they computed from it. For the same reason, a layerwise-overlap load (`maru_overlap_load_with_compute`) whose per-layer copies the loader thread cannot queue fails while the request waits for KV, instead of having the forward issue them as it does at TP=1.
 
 Each worker process connects its own MaruHandler:
 
@@ -668,7 +668,7 @@ vLLM's `kv_load_failure_policy` decides what happens to a request whose KV load 
 - `fail` (vLLM's default) ends the request with an error.
 - `recompute` computes the request again; with several groups vLLM restarts it from the first token.
 
-With several groups every load is async, and Maru reports a failed async load by its request. A sync load could be reported only by its blocks: vLLM 0.31 and later stop the engine on a block-level failure of a model with several groups, whatever the policy, since block ids are unique only within a group ([#126](https://github.com/xcena-dev/maru/issues/126)), and under `recompute` vLLM 0.30's V2 model runner resumes the recomputed request from the wrong position and can return wrong output ([vllm-project/vllm#49250](https://github.com/vllm-project/vllm/issues/49250)). The connector therefore turns `maru_async_load` on for such a model and refuses `maru_async_load=false`.
+With several groups every load is async, and Maru reports a failed async load by its request. A sync load could be reported only by its blocks: vLLM 0.31 and later stop the engine on a block-level failure of a model with several groups, whatever the policy, since block ids are unique only within a group, and under `recompute` vLLM 0.30's V2 model runner resumes the recomputed request from the wrong position and can return wrong output ([vllm-project/vllm#49250](https://github.com/vllm-project/vllm/issues/49250)). The connector therefore turns `maru_async_load` on for such a model and refuses `maru_async_load=false`.
 
 After a failure is reported, the scheduler checks keys with MaruServer again instead of trusting earlier lookups. When vLLM asks again about a request whose load failed, the request is computed without Maru, with every backend.
 
