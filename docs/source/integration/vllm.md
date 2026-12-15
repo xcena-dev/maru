@@ -694,8 +694,8 @@ A model whose extra groups are sliding-window or chunked-local attention can run
 | Aspect | Via LMCache | Direct (this connector) |
 |--------|-------------|------------------------|
 | Dependencies | vLLM + LMCache + maru | vLLM + maru |
-| Middleware | LMCache Engine, StorageManager, RemoteBackend | None |
-| Serialization | LMCache MemoryObj conversion | torch tensor ↔ bytes direct |
+| Middleware | LMCache Engine, StorageManager, MaruBackend | None |
+| Data copies | LMCache's allocator hands out mapped CXL pages as `MemoryObj`s; a store or load copies KV between GPU memory and the mapping, with no extra host copy | GPU ↔ mapped CXL copies; CUDA registration, cache layout and the available placement kernels determine the copy path |
 | Prefix matching | LMCache CacheEngineKey hashing | vLLM token prefix hashing |
 | Configuration | LMCACHE_CONFIG_FILE YAML | kv_connector_extra_config JSON |
 | Storage backends | `cxl` | `cxl`, `maru_node` (`dram`, `local_cxl`, `remote`) |
