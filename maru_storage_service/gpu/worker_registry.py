@@ -29,6 +29,12 @@ R = TypeVar("R")
 
 
 @dataclass
+class AttachRefusal:
+    status: Status
+    error: str
+
+
+@dataclass
 class AttachIdentity:
     """A checked worker; pid and pid_start in this node's pid namespace."""
 
@@ -41,6 +47,7 @@ class AttachIdentity:
     namespace: str
     instance: str = ""
     staging_id: str = ""
+    page_size: int | None = None
 
 
 @dataclass(eq=False)
@@ -151,33 +158,37 @@ class WorkerRegistry:
 
     def attach(
         self, conn: WorkerEndpoint, ident: AttachIdentity
-    ) -> tuple[WorkerRecord | None, str]:
-        """Register or re-bind an attaching worker; (None, reason) to refuse."""
+    ) -> WorkerRecord | AttachRefusal:
+        """Register or re-bind an attaching worker."""
         with self._lock:
             if ident.incarnation in self._probes:
-                return None, "the incarnation is attached as a probe"
+                return AttachRefusal(
+                    Status.REJECTED, "the incarnation is attached as a probe"
+                )
             rec = self._workers.get(ident.incarnation)
             if rec is not None:
                 return self._rebind(rec, conn, ident)
             rec = WorkerRecord(ident=ident, conn=conn)
             if not self.watch_process(ident.pid, ident.pid_start, rec):
-                return None, "the process has ended"
-            return rec, ""
+                return AttachRefusal(Status.BUSY, "the process has ended")
+            return rec
 
     def attach_probe(
         self, conn: WorkerEndpoint, ident: AttachIdentity
-    ) -> tuple[WorkerRecord | None, str]:
+    ) -> WorkerRecord | AttachRefusal:
         """Record a probe (a scheduler): no pidfd or credit; it is
         forgotten when its connection closes."""
         with self._lock:
             if ident.incarnation in self._workers:
-                return None, "the incarnation is attached as a worker"
+                return AttachRefusal(
+                    Status.REJECTED, "the incarnation is attached as a worker"
+                )
             rec = self._probes.get(ident.incarnation)
             if rec is not None:
                 return self._rebind(rec, conn, ident)
             rec = WorkerRecord(ident=ident, conn=conn, role=SessionRole.PROBE)
             self._probes[ident.incarnation] = rec
-            return rec, ""
+            return rec
 
     def probes(self) -> list[str]:
         """Incarnations of the attached probes."""
@@ -195,19 +206,20 @@ class WorkerRegistry:
 
     def _rebind(
         self, rec: WorkerRecord, conn: WorkerEndpoint, ident: AttachIdentity
-    ) -> tuple[WorkerRecord | None, str]:
+    ) -> WorkerRecord | AttachRefusal:
         """Caller holds the lock. The same incarnation attaches again."""
         if rec.exited:
-            return None, "this incarnation has ended"
+            return AttachRefusal(Status.BUSY, "this incarnation has ended")
         if rec.ident != ident:
-            return None, (
-                f"the incarnation is attached with another identity (pid {rec.ident.pid})"
+            return AttachRefusal(
+                Status.REJECTED,
+                f"the incarnation is attached with another identity (pid {rec.ident.pid})",
             )
         old_conn, rec.conn = rec.conn, conn
         rec.detached = False
         if old_conn is not None and old_conn is not conn:
             old_conn.close()  # only shuts the socket down; no lock taken
-        return rec, ""
+        return rec
 
     def connection_lost(self, rec: WorkerRecord, conn: WorkerEndpoint) -> None:
         """The UDS closed; the credit stays until the process exits. A probe

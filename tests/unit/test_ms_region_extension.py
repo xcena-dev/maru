@@ -72,7 +72,7 @@ class FakeExtension:
 class ExtensionEnv(MemoryEnv):
     def __init__(self, monkeypatch, extension, **options):
         self.extension, self.rm = extension, FakeRm()
-        self.metadata = MetadataServer()
+        self.metadata = MetadataServer(fixed_pools=True)
         super().__init__()
         self.node.stop()
         config = node_config(

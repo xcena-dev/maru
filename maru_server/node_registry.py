@@ -24,6 +24,7 @@ from maru_common.protocol import (
     NodeOpenResponse,
     NodeOrphansResponse,
     NodeRecoverListResponse,
+    PoolRegistration,
     RecoverItem,
     WorkerOpenRequest,
     WorkerOpenResponse,
@@ -31,9 +32,11 @@ from maru_common.protocol import (
 from maru_common.storage_types import (
     EPOCH_SEQ_MAX,
     MAX_BATCH,
+    MAX_POOLS_PER_NODE,
     MEMORY_CAPABILITY,
     MS_PROTOCOL,
     NODE_OPEN_PROTOCOL,
+    POOL_GROWTH_CAPABILITY,
     POOL_KINDS,
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
@@ -64,7 +67,12 @@ logger = logging.getLogger(__name__)
 
 NODE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 NODE_CAPABILITIES = frozenset(
-    {REMOTE_CAPABILITY, MEMORY_CAPABILITY, WORKER_RDMA_CAPABILITY}
+    {
+        REMOTE_CAPABILITY,
+        MEMORY_CAPABILITY,
+        WORKER_RDMA_CAPABILITY,
+        POOL_GROWTH_CAPABILITY,
+    }
 )
 # ended node_epochs kept per node, so a late old process cannot come back
 RETIRED_EPOCHS_KEPT = 4096
@@ -166,6 +174,10 @@ class NodeRecord:
     retired_epochs: deque[str] = field(
         default_factory=lambda: deque(maxlen=RETIRED_EPOCHS_KEPT)
     )
+    add_ops: dict[int, bytes] = field(default_factory=dict)
+    quarantined_pools: set[str] = field(default_factory=set)
+    pool_version: int = 0
+    registrations: list[PoolRegistration] = field(default_factory=list)
     initial_open: NodeOpenRequest | None = None
     gone: bool = False  # left or given up: no locations, no session
     adopted: list[str] = field(default_factory=list)
@@ -397,7 +409,8 @@ class NodeRegistry:
             raise OpenError(Status.REJECTED, "node_epoch and host_boot_id are needed")
         if req.pid_ns < 0:
             raise OpenError(Status.REJECTED, "pid_ns must be nonnegative")
-        if len(req.pools) > MAX_BATCH or len(req.rm_domains) > MAX_BATCH:
+        limit = MAX_POOLS_PER_NODE if req.manifest else MAX_BATCH
+        if len(req.pools) > limit or len(req.rm_domains) > limit:
             raise OpenError(Status.REJECTED, f"more than {MAX_BATCH} pools or domains")
         domains = {d.rm_domain for d in req.rm_domains}
         if len(domains) < len(req.rm_domains):
@@ -405,6 +418,8 @@ class NodeRegistry:
         seen = set()
         for info in req.pools:
             error = self._pool_error(req, info, domains)
+            if req.manifest and error is None and info.capacity % info.page_size:
+                error = "capacity must contain whole pages"
             if error is None and info.pool_id in seen:
                 error = "listed twice"
             if error is not None:
@@ -425,6 +440,10 @@ class NodeRegistry:
             return "needs page_size > 0 and capacity >= page_size"
         if info.kind == PoolKind.DRAM:
             expected = f"dram:{req.node_id}:{req.node_epoch}"
+            if req.manifest and info.pool_id.startswith(expected + ":"):
+                suffix = info.pool_id[len(expected) + 1 :]
+                if suffix.isascii() and suffix.isdecimal():
+                    expected = info.pool_id
         else:
             if not info.rm_domain or info.region_id is None:
                 return "a CXL pool needs its rm_domain and region_id"
@@ -441,10 +460,9 @@ class NodeRegistry:
         RM list it with whatever devices their regions are on."""
         for info in req.pools:
             pool = self.catalog.pool(info.pool_id)
-            if (
-                pool is not None
-                and pool.node_id != req.node_id
-                and pool.state != PoolState.REMOVING
+            if pool is not None and (
+                (pool.node_id != req.node_id and pool.state != PoolState.REMOVING)
+                or (req.manifest and pool.state == PoolState.REMOVING)
             ):
                 raise OpenError(
                     Status.REJECTED,
@@ -473,6 +491,7 @@ class NodeRegistry:
         if not req.renew and old.valid(now):
             return self._open_reply(node, old)
         session = self._new_session(node, req, now)
+        session.rm_domains = old.rm_domains.copy()
         self.pins.move_holder(old.token, session.token)
         old.ended = True
         self._node_sessions.pop(old.token, None)
@@ -514,6 +533,8 @@ class NodeRegistry:
             self.catalog.renew_registration(pool)
         node.node_epoch = req.node_epoch
         node.initial_open = req
+        node.add_ops.clear()
+        node.quarantined_pools.clear()
         node.gone = False
         node.adopted = sorted(pool.pool_id for pool in adopt)
         adopted_ids = set(node.adopted)
@@ -521,6 +542,15 @@ class NodeRegistry:
         for info in req.pools:
             if info.pool_id not in adopted_ids:
                 self.catalog.register_pool(info, node.epoch_seq)
+        node.pool_version += 1
+        node.registrations = [
+            PoolRegistration(
+                info,
+                self.catalog.pool(info.pool_id).registration,
+                info.pool_id in adopted_ids,
+            )
+            for info in req.pools
+        ]
         session = self._new_session(node, req, now)
         logger.info(
             "node %s opened node_epoch %s (epoch_seq %d): %d pools adopted, %d "
@@ -567,6 +597,8 @@ class NodeRegistry:
             and info.region_id == was.region_id
             and info.capacity == was.capacity
             and info.page_size == was.page_size
+            and info.device_id == was.device_id
+            and (not req.manifest or info.pool_generation == was.pool_generation)
         )
 
     def _new_session(
@@ -611,7 +643,7 @@ class NodeRegistry:
     def _open_reply(self, node: NodeRecord, session: NodeSession) -> NodeOpenResponse:
         page = self.node_orphans(session, None)
         adopted = []
-        for pool_id in node.adopted:
+        for pool_id in () if node.initial_open.manifest else node.adopted:
             pool = self.catalog.pool(pool_id)
             if pool is not None and pool.state == PoolState.ACTIVE:
                 adopted.append(pool.info)
@@ -626,7 +658,10 @@ class NodeRegistry:
             capabilities=list(session.capabilities),
             orphans=page.orphans,
             next_cursor=page.next_cursor,
-            pool_registrations={
+            pool_version=node.pool_version,
+            pool_registrations={}
+            if node.initial_open.manifest
+            else {
                 p.pool_id: p.registration
                 for p in self.catalog.pools_of(node.node_id)
                 if p.state == PoolState.ACTIVE
@@ -755,6 +790,8 @@ class NodeRegistry:
         if node.dropping:
             self._dropping.append(node)
         node.initial_open = None
+        node.pool_version += 1
+        node.registrations.clear()
         node.gone = True
         node.adopted = []
         self._free(node.blocks, BLOCK_FREES_PER_UNIT)

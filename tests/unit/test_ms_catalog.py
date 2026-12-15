@@ -65,22 +65,19 @@ def results(response):
 
 
 class TestLookupOrder:
-    def test_several_locations_are_chosen_in_cost_order(self, env):
-        clock, service, wire = env
+    @pytest.mark.parametrize("local_cxl", [False, True])
+    def test_several_locations_are_chosen_in_cost_order(self, env, local_cxl):
+        _, _, wire = env
         a, m = gpu_and_memory(wire, cxl=True)
-        b = open_node(wire, "b", cxl=True)
+        b = open_node(wire, "b")
         k = key("k")
-        a_dram = a.loc(a.dram(), 1)
-        a_cxl = a.loc(a.cxl(region_id=region("a")), 1)
+        local = a.loc(a.cxl(region_id=region("a")) if local_cxl else a.dram(), 1)
         m_dram = m.loc(m.dram(), 1)
         b_dram = b.loc(b.dram(), 1)
-        b_cxl = b.loc(b.cxl(region_id=region("b")), 1)
-        # committed in reverse order of cost
-        assert results(b.commit((k, b_cxl))) == ["ADDED"]
+        # Another GPU node already has this key.
         assert results(b.commit((k, b_dram))) == ["ADDED"]
         assert results(m.commit((k, m_dram))) == ["ADDED"]
-        assert results(a.commit((k, a_cxl))) == ["ADDED"]
-        assert results(a.commit((k, a_dram))) == ["ADDED"]
+        assert results(a.commit((k, local))) == ["ADDED"]
         worker = FakeWorker(wire, a)
         assert worker.open().status == Status.OK
         probe = FakeWorker(wire, a, role=SessionRole.PROBE)
@@ -88,8 +85,7 @@ class TestLookupOrder:
 
         # b's copies are another GPU node's: never a HIT or a FETCH for a
         expected = [
-            ("HIT", a_dram, a),  # node DRAM
-            ("HIT", a_cxl, a),  # node CXL
+            ("HIT", local, a),
             ("HIT", m_dram, m),  # a memory node's DRAM
         ]
         for result, location, owner in expected:
@@ -111,7 +107,7 @@ class TestLookupOrder:
         miss = worker.lookup(k).items[0]
         assert miss.result == "MISS" and miss.reason == MissReason.OFFLINE
         assert probe.probe(k, with_locations=True).items[0].location is None
-        assert results(b.retire((k, b_dram), (k, b_cxl))) == ["RETIRED"] * 2
+        assert results(b.retire((k, b_dram))) == ["RETIRED"]
         miss = worker.lookup(k).items[0]
         assert miss.result == "MISS" and miss.reason == MissReason.ABSENT
 
@@ -202,7 +198,7 @@ class TestDirectSources:
         b = open_node(wire, "b", cxl=True)
         k = key("k")
         b_dram, b_cxl = b.loc(b.dram(), 1), b.loc(b.cxl(region_id=region("b")), 1)
-        b.commit((k, b_dram), (k, b_cxl))
+        assert results(b.commit((k, b_dram), (k, b_cxl))) == ["ADDED", "DUPLICATE"]
         worker = FakeWorker(wire, a)
         worker.open()
         probe = FakeWorker(wire, a, role=SessionRole.PROBE)
@@ -243,15 +239,11 @@ class TestCommit:
         k = key("k")
         first = a.loc(a.dram(), 1)
         assert results(a.commit((k, first))) == ["ADDED"]
-        # same key, same pool: DUPLICATE with the location already there
-        response = a.commit((k, a.loc(a.dram(), 2)))
-        assert results(response) == ["DUPLICATE"]
-        assert response.items[0].location == first
-        # same key, another pool: one more location
-        assert results(a.commit((k, a.loc(a.cxl(region_id=region("a")), 1)))) == [
-            "ADDED"
-        ]
-        assert len(service.catalog.locations(k)) == 2
+        for pool in (a.dram(), a.cxl(region_id=region("a"))):
+            response = a.commit((k, a.loc(pool, 2)))
+            assert results(response) == ["DUPLICATE"]
+            assert response.items[0].location == first
+        assert [e.location for e in service.catalog.locations(k)] == [first]
         # a pool of another node
         assert results(a.commit((key("x"), b.loc(b.dram(), 5)))) == ["REJECTED"]
         # a page that already holds another key's location

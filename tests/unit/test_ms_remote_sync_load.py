@@ -17,7 +17,7 @@ from maru_vllm.connector import (
     _chunk_keys,
     _node_transfer_defaults,
 )
-from tests.unit.ms_node_helpers import PAGE, wait_until
+from tests.unit.ms_node_helpers import PAGE
 from tests.unit.test_ms_region_extension import extension_env  # noqa: F401
 from tests.unit.test_ms_remote_hints import world  # noqa: F401
 from tests.unit.test_vllm_node import node_extra
@@ -62,7 +62,6 @@ def request(sync_load, chunks=2):
     keys = _chunk_keys(tokens, 8)
     values = []
     for i, key in enumerate(keys):
-        wait_until(lambda: writer.credits.unused_bytes >= PAGE)
         slab = torch.full((2, 1, 8, PAGE // 64), float(i + 1))
         handle = writer.alloc(PAGE)
         handle.buf[:] = slab.numpy().tobytes()

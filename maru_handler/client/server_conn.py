@@ -6,8 +6,8 @@ Reopening with the same incarnation keeps pins unless the server epoch
 changed. A lookup or probe never waits for a reopen and is never resent: on
 EPOCH it misses, and the heartbeat thread reopens the session. A lookup with
 an unknown result is resent with the same op in the background and its pins
-released. While MaruServer is down, or the session is to reopen or was
-refused, lookups and probes answer at once without an RPC.
+released. Foreground lookups and probes miss while a lookup is unresolved,
+the server is down, or the session is reopening or refused.
 """
 
 import dataclasses
@@ -16,7 +16,13 @@ import threading
 import time
 from collections.abc import Callable
 
-from maru_common.ms_rpc import PLACEHOLDER_OP, MsRpcClient, OpOrigin, RpcUnknownError
+from maru_common.ms_rpc import (
+    PLACEHOLDER_OP,
+    MsRpcClient,
+    OpOrigin,
+    RpcConnectionError,
+    RpcUnknownError,
+)
 from maru_common.protocol import (
     LookupAndPinRequest,
     LookupAndPinResponse,
@@ -40,9 +46,10 @@ from maru_common.storage_types import (
     StorageUnavailableError,
 )
 
+from .storage_conn import AttachRefusedError
+
 logger = logging.getLogger(__name__)
 
-MAX_UNRESOLVED_LOOKUPS = 32
 # How long a worker waits quietly for MaruServer to know its node run (until
 # a WORKER_OPEN told the session TTL)
 NODE_RUN_WARN_S = 30.0
@@ -111,8 +118,7 @@ class ServerConn:
         self._stop = threading.Event()
         self._beat = threading.Event()  # wakes the heartbeat loop
         self._reopen = False
-        # The last WORKER_OPEN was refused: lookups miss without an RPC until
-        # the heartbeat reopens the session
+        # A refused session cannot serve lookups.
         self._refused = False
         # Maru is off on this worker: the session is never opened again
         self._no_reopen = False
@@ -120,9 +126,9 @@ class ServerConn:
         self._thread: threading.Thread | None = None
         self._resolver: threading.Thread | None = None
         self._wake = threading.Event()
-        # MaruServer left an RPC unanswered: lookups and probes report it
-        # unavailable at once until a heartbeat is answered again
+        # Lookups miss while the MaruServer connection is down.
         self._down = False
+        self.on_refused: Callable[[AttachRefusedError], None] | None = None
         self.on_server_epoch: list = []
         # Called with the node epoch MaruServer no longer accepts
         self.on_stale_node: list = []
@@ -193,9 +199,17 @@ class ServerConn:
                     and response.server_epoch != self.server_epoch
                     and self.node_epoch == request.node_epoch
                 )
+            reason = f"WORKER_OPEN refused: {response.status} {response.error}"
+            # Explicit worker_open refusals carry the server epoch.
+            if response.status == Status.REJECTED and response.server_epoch:
+                self.stop_reopening()
+                refusal = AttachRefusedError(reason)
+                if self.on_refused is not None:
+                    self.on_refused(refusal)
+                raise refusal
             self._poll_soon()
             error = NodeRunUnknownError if unknown_run else StorageUnavailableError
-            raise error(f"WORKER_OPEN refused: {response.status} {response.error}")
+            raise error(reason)
         with self._lock:
             self._reopen = self._refused = False
             self._opens += 1
@@ -388,7 +402,7 @@ class ServerConn:
 
     @property
     def down(self) -> bool:
-        """Whether MaruServer left the last RPC unanswered."""
+        """Whether the connection or heartbeat found MaruServer unavailable."""
         return self._down
 
     def _poll_soon(self) -> None:
@@ -426,7 +440,7 @@ class ServerConn:
             if self._down:
                 continue  # the heartbeat finds out when to go on
             try:
-                self._resolve_lookups()
+                self._resolve_lookup()
                 self._flush_unpins()
             except Exception:
                 logger.exception("resolving lookups failed")
@@ -467,10 +481,7 @@ class ServerConn:
         if not 0 < len(keys) <= MAX_BATCH:
             raise ValueError(f"{len(keys)} keys; a lookup carries 1..{MAX_BATCH}")
         with self._lock:
-            if self._down or self._refused or self._reopen:
-                return None
-            if len(self._unresolved) >= MAX_UNRESOLVED_LOOKUPS:
-                # MaruServer is not answering: no new ops until these resolve
+            if self._down or self._refused or self._reopen or self._unresolved:
                 return None
             origin = self._origin
             if origin is None or self.session is None or self.server_epoch is None:
@@ -510,7 +521,10 @@ class ServerConn:
                 with self._lock:
                     if origin is self._origin:
                         self._unresolved[seq] = request
-                self._set_down(True, e)
+                if isinstance(e, RpcConnectionError):
+                    self._set_down(True, e)
+                elif not background:
+                    self._wake.set()
                 return None
             if response.status == Status.EPOCH and not background:
                 # Not run, so it holds no pins
@@ -545,11 +559,13 @@ class ServerConn:
                 with self._lock:
                     if origin is self._origin:
                         self._unresolved[seq] = request
+                        if not background:
+                            self._wake.set()
                 return None
             with self._lock:
-                if origin is self._origin:  # not a newer ledger's seq
+                origin.resolved(seq)
+                if origin is self._origin:
                     self._unresolved.pop(seq, None)
-            origin.resolved(seq)
             if response.status != Status.OK or len(response.items) != len(
                 request.items
             ):
@@ -573,35 +589,35 @@ class ServerConn:
                 self._unresolved[seq] = request
         return None
 
-    def _resolve_lookups(self) -> None:
-        """Resend unresolved lookups with the same op, one at a time while
-        answers come back, and unpin their HITs;
-        nobody reads them (not counted as hits)."""
-        while not self._stop.is_set():
-            with self._lock:
-                origin = self._origin
-                if not self._unresolved or origin is None:
-                    return
-                session, epoch = self._ids()
-                node_epoch = self.session_node_epoch
-                request = origin.refresh(
-                    dataclasses.replace(
-                        next(iter(self._unresolved.values())),
-                        session=session,
-                        server_epoch=epoch,
-                    )
+    def _resolve_lookup(self) -> None:
+        """Replay one lookup so queued UNPINs can go between replays."""
+        with self._lock:
+            origin = self._origin
+            if not self._unresolved or origin is None:
+                return
+            session, epoch = self._ids()
+            node_epoch = self.session_node_epoch
+            request = origin.refresh(
+                dataclasses.replace(
+                    next(iter(self._unresolved.values())),
+                    session=session,
+                    server_epoch=epoch,
                 )
-            answered = self._send_lookup(origin, request, node_epoch, background=True)
-            if answered is None:
-                return  # still no answer; try again next beat
-            pins = [
-                o.pin_id
-                for o in answered[0]
-                if o.result == ItemResult.HIT and o.pin_id is not None
-            ]
-            self.late_hits += len(pins)
-            if pins:
-                self.unpin(pins)
+            )
+        answered = self._send_lookup(origin, request, node_epoch, background=True)
+        if answered is None:
+            return  # still no answer; try again next beat
+        pins = [
+            o.pin_id
+            for o in answered[0]
+            if o.result == ItemResult.HIT and o.pin_id is not None
+        ]
+        self.late_hits += len(pins)
+        if pins:
+            self.unpin(pins)
+        with self._lock:
+            if self._unresolved:
+                self._wake.set()
 
     def unresolved_lookups(self) -> int:
         with self._lock:
@@ -618,6 +634,7 @@ class ServerConn:
             self._down
             or self._refused
             or self._reopen
+            or self._unresolved
             or not self._on_attached_run(self.session_node_epoch)
         ):
             return None
@@ -633,8 +650,10 @@ class ServerConn:
                 ),
                 timeout_s=self._lookup_timeout_s,
             )
-        except RpcUnknownError as e:
+        except RpcConnectionError as e:
             self._set_down(True, e)
+            return None
+        except RpcUnknownError:
             return None
         except StorageUnavailableError as e:
             logger.warning("PROBE: %s", e)

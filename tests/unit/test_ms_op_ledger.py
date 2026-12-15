@@ -9,7 +9,6 @@ import pytest
 
 from maru_common.protocol import CommitItem, CommitRequest, MessageType
 from maru_common.storage_types import OpRef, Status
-from maru_server.catalog import Catalog
 from maru_server.op_ledger import OpLedger, Verdict
 from tests.unit.ms_fakes import FakeClock, FakeNode, FakeWorker, Wire, key, make_service
 
@@ -272,33 +271,6 @@ class TestServiceOps:
         assert [i.result for i in wire.call(MessageType.COMMIT, request).items] == [
             "ADDED"
         ]
-
-    def test_partial_run_is_recorded_and_never_freed_by_a_resend(self, env):
-        service, wire, node = env
-        original = Catalog._add
-        calls = []
-
-        def failing_add(self, entry):
-            calls.append(entry)
-            if len(calls) == 2:
-                raise RuntimeError("boom")
-            original(self, entry)
-
-        service.catalog._add = failing_add.__get__(service.catalog)
-        locs = [node.loc(node.dram(), page) for page in (1, 2, 3)]
-        request = node.build(
-            CommitRequest,
-            **node.envelope(),
-            items=[commit_item(key(f"k{i}"), loc) for i, loc in enumerate(locs)],
-        )
-        first = wire.call(MessageType.COMMIT, request)
-        assert first.status == Status.OK
-        assert [i.result for i in first.items] == ["ADDED", "REJECTED", "REJECTED"]
-        del service.catalog._add
-        # the resend replays: the published page is not answered DUPLICATE
-        assert wire.call(MessageType.COMMIT, request) == first
-        assert [e.location for e in service.catalog.locations(key("k0"))] == [locs[0]]
-        assert not service.catalog.locations(key("k1"))
 
     def test_a_partial_pin_run_replays_its_first_result(self, env):
         from maru_common.protocol import LookupAndPinRequest

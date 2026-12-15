@@ -9,6 +9,7 @@ never opened again.
 
 import errno
 import fcntl
+import logging
 import mmap
 import os
 import re
@@ -16,9 +17,18 @@ from dataclasses import dataclass
 
 from maru_common.storage_types import PoolDescriptor, PoolInfo, PoolKind
 
-from ..config_fields import TierConfig, TierContext, TierSpec, _bool
+from ..config_fields import (
+    NodeConfigError,
+    TierConfig,
+    TierContext,
+    TierSpec,
+    _bool,
+    parse_size,
+)
 from ..tiers import L1Pool, L1Tier, Level, TierEnv
 from . import PoolAccess
+
+logger = logging.getLogger(__name__)
 
 _MEMINFO = "/proc/meminfo"
 # Linux UAPI (include/uapi/linux/fcntl.h). Some Python builds omit these
@@ -103,7 +113,13 @@ class DramPool:
 
 
 def create_dram_pool(
-    node_id: str, node_epoch: str, size: int, page_size: int, hugepage: bool
+    node_id: str,
+    node_epoch: str,
+    size: int,
+    page_size: int,
+    hugepage: bool,
+    *,
+    extent: int | None = None,
 ) -> DramPool:
     """Create the pool (whole pages). With ``hugepage`` it must get huge pages;
     there is no fallback to normal pages."""
@@ -114,6 +130,7 @@ def create_dram_pool(
         raise DramPoolError(
             f"the dram tier ({size} bytes) holds no page of {page_size} bytes"
         )
+    extent = capacity if extent is None else extent
     flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
     huge = None
     if hugepage:
@@ -123,7 +140,7 @@ def create_dram_pool(
                 "the dram tier asks for huge pages (hugepage: true), but this "
                 "kernel reports no huge page size; set hugepage to false"
             )
-        if capacity % huge:
+        if extent % huge:
             raise DramPoolError(
                 f"the dram pool ({capacity} bytes) is not a multiple of the huge "
                 f"page size ({huge} bytes); change size or page_size, or set "
@@ -135,9 +152,9 @@ def create_dram_pool(
     except OSError as e:
         raise DramPoolError(f"memfd_create failed for the dram pool: {e}") from e
     try:
-        os.ftruncate(fd, capacity)
+        os.ftruncate(fd, extent)
         try:
-            os.posix_fallocate(fd, 0, capacity)
+            os.posix_fallocate(fd, 0, extent)
         except OSError as e:
             if huge is not None and e.errno in (
                 errno.ENOSPC,
@@ -208,6 +225,24 @@ class DramTier(L1Tier):
         self.node_epoch = node_epoch
         self.page_size = page_size
         self.pools: list[DramPool] = []
+        self.owned_bytes = 0
+        self.owned_count = 0
+        self.extent = tier.region_size or min(1 << 30, tier.size)
+
+    def allocate(self, stride):
+        pool = create_dram_pool(
+            self.node_id,
+            self.node_epoch,
+            self.extent,
+            stride,
+            bool(self.tier.hugepage),
+            extent=self.extent,
+        )
+        self.owned_count += 1
+        self.owned_bytes += self.extent
+        pool.pool_id += f":{self.owned_count}"
+        self.pools.append(pool)
+        return pool
 
     @property
     def pool(self) -> DramPool | None:
@@ -250,7 +285,13 @@ def _make(tier: TierConfig, env: TierEnv) -> DramTier:
 
 
 def _parse(raw: dict, ctx: TierContext) -> dict:
-    return {"hugepage": _bool(raw, "hugepage", ctx.what, False)}
+    options = {"hugepage": _bool(raw, "hugepage", ctx.what, False)}
+    if raw.get("region_size") is not None:
+        size = parse_size(raw["region_size"], f"{ctx.what}.region_size")
+        if size <= 0 or ctx.size is None or size > ctx.size:
+            raise NodeConfigError("dram region_size exceeds size")
+        options["region_size"] = size
+    return options
 
 
 SPEC = TierSpec(
@@ -265,6 +306,7 @@ SPEC = TierSpec(
             "high_watermark",
             "low_watermark",
             "hugepage",
+            "region_size",
         }
     ),
     parse=_parse,

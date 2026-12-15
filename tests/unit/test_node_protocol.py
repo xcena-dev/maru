@@ -57,7 +57,7 @@ def pair():
 
 
 def test_codes_are_unique_and_below_the_response_bit():
-    assert len(set(CODES)) == len(CODES) == 13
+    assert len(set(CODES)) == len(CODES) == 15
     assert all(code & RESPONSE_BIT == 0 for code in CODES)
     assert not {0x18, 0x19, 0x1A, 0x28} & set(CODES)
     assert 0x28 not in CODES  # DRAIN_ACK, retired: never reused

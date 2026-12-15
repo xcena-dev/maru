@@ -371,9 +371,8 @@ class MaruShmClient:
         """Execute a single RPC: send request, receive response.
 
         Thread-safe: the entire send+recv cycle is serialized by _conn_lock.
-        On connection error, closes and retries once with a fresh connection.
-        Idempotency for alloc/free is guaranteed by request_id in the payload;
-        the server deduplicates by request_id and returns cached responses.
+        On connection error, closes and retries once with a fresh connection
+        except for NODE_ALLOC. The server deduplicates alloc/free by request_id.
 
         Returns:
             Response header, payload, and any received fds, owned by the caller.
@@ -427,7 +426,11 @@ class MaruShmClient:
                 except BaseException as error:
                     close_fds(fds)
                     self._close_conn()
-                    if attempt == 1 or not isinstance(error, OSError):
+                    if (
+                        attempt == 1
+                        or not isinstance(error, OSError)
+                        or msg_type == MsgType.NODE_ALLOC_REQ
+                    ):
                         raise
 
     def _check_error(self, hdr: MsgHeader, payload: bytes, context: str) -> None:
@@ -849,7 +852,7 @@ class MaruShmClient:
         resp = AllocResp.unpack(payload)
         self._check_node_status(resp.status, "Node alloc failed")
         if resp.handle is None:
-            raise RuntimeError("Node alloc failed: the RM sent no handle")
+            raise ConnectionError("Node alloc failed: the RM sent no handle")
         self._cache_path(resp.handle, resp.dax_path, resp.device_uuid, "node_alloc")
         return NodeRegion(
             handle=resp.handle,

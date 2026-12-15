@@ -145,7 +145,13 @@ def plan_stack(
     )
 
     if store == "cxl":
-        extra = {"maru_server_url": server_url, "maru_pool_size": "8G"}
+        extra = {
+            "maru_server_url": server_url,
+            "maru_pool_size": "8G",
+            # A case may load a local checkpoint directory, which cxl refuses
+            # without a namespace; each case has its own MaruServer anyway.
+            "maru_cache_namespace": f"{safe}-{run_id}",
+        }
     else:
         runtime = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
         sock = f"{runtime}/maru-e2e-{run_id}.sock"

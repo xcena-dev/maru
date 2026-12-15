@@ -85,31 +85,54 @@ def test_a_request_with_nothing_to_load_is_not_hinted():
     assert sched._handler.hints == [] and sched._handler.ends == []
 
 
-@pytest.mark.parametrize("node_mode", [False, True], ids=["cxl", "node"])
-def test_an_arrival_hint_is_sent_off_the_caller_and_never_after_the_end(node_mode):
+@pytest.mark.parametrize(
+    "node_mode,hits,expected_hints",
+    [
+        pytest.param(False, 5, ["r1", "r2"], id="cxl"),
+        pytest.param(True, None, ["r1", "r2"], id="node-before-lookup"),
+        pytest.param(True, 5, ["r1"], id="node-pending-lookup"),
+        pytest.param(True, 0, ["r1", "r2"], id="node-arrival-miss"),
+    ],
+)
+def test_arrival_hints_follow_the_lookup_and_end(node_mode, hits, expected_hints):
+    from tests.unit.test_vllm_scheduler_lookup import FULL_GROUP
+    from tests.unit.vllm_connector_helpers import fake_scheduler_output
+
     config = extra(maru_async_load=True) if node_mode else {"maru_async_load": True}
-    sched = make_scheduler(4, 8, config)
-    sched._handler = Handler(hits=5)
-    request = _request("r1")
+    sched = make_scheduler(
+        4, 8, config, kv_groups=[FULL_GROUP], enable_prefix_caching=True
+    )
+    sched._handler = Handler(hits=5 if hits is None else hits)
+    request = _request("r1", 41)
     sched.request_arrived(request)
-    deadline = time.monotonic() + 5
-    while not sched._handler.hints:
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
+    _drain(sched)
     keys = _chunk_keys(request.prompt_token_ids, 8)
     if not node_mode:
         keys = [f"{key}_c8" for key in keys]
     assert sched._handler.hints == [("r1", keys, None)]
-    sched.get_num_new_matched_tokens(request, 0)
-    _drain(sched)
-    assert len(sched._handler.hints) == 1  # the first hit finds it hinted
+    if hits is not None:
+        assert sched.get_num_new_matched_tokens(request, 0) == (8 * hits, bool(hits))
+    if hits == 0:
+        sched.update_state_after_alloc(request, None, 0)
+        sched.build_connector_meta(fake_scheduler_output())
+        _drain(sched)
+        assert sched._handler.ends == ["r1"]
+        sched._handler.hits = 5  # The prompt is now stored while r1 decodes.
 
-    late = _request("r2")
-    sched._arrived["r2"] = None
+    follower = _request("r2", 41)
+    sched.request_arrived(follower)
+    _drain(sched)
+    assert sched.get_num_new_matched_tokens(follower, 0) == (40, True)
+    _drain(sched)
+    assert [h[0] for h in sched._handler.hints] == expected_hints
+
+    late = _request("late")
+    sched._arrived[late.request_id] = None
     sched.request_finished(late, [])  # ended before its hint was ready
     sched._hint_on_arrival(late)
     _drain(sched)
-    assert [h[0] for h in sched._handler.hints] == ["r1"]
+    assert [h[0] for h in sched._handler.hints] == expected_hints
+    sched.shutdown()
 
 
 def test_only_the_scheduler_sends_read_hints(monkeypatch):

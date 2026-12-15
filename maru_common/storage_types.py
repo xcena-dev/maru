@@ -36,15 +36,18 @@ class StorageUnavailableError(ConnectionError):
 # =============================================================================
 
 MS_PROTOCOL = "ms1"
-NODE_OPEN_PROTOCOL = "ms2"
+NODE_OPEN_PROTOCOL = "ms3"
 HINT_CAPABILITY = "hint_v1"
 # NODE_OPEN capabilities: the node reads and writes memory nodes' pools over
 # RDMA; it is a memory node
 REMOTE_CAPABILITY = "remote_v1"
 MEMORY_CAPABILITY = "memory_v1"
 WORKER_RDMA_CAPABILITY = "worker_rdma_v1"
+POOL_GROWTH_CAPABILITY = "pool_growth_v1"
+STAGED_STORE_CAPABILITY = "staged_store_v1"
 # Items in one multi-storage request
 MAX_BATCH = MAX_STORAGE_BATCH
+MAX_POOLS_PER_NODE = 4096
 # generation = epoch_seq << 40 | counter: a new run always gives higher
 # generations. It travels as uint64, which bounds epoch_seq.
 GENERATION_EPOCH_SHIFT = 40
@@ -117,6 +120,7 @@ class Status(StrEnum):
     BUSY = "BUSY"
     REJECTED = "REJECTED"
     DISABLED = "DISABLED"
+    UNKNOWN = "UNKNOWN"  # COMMIT may have published locations.
 
 
 @unique
@@ -312,6 +316,7 @@ class RemotePool:
     base: int
     metadata: bytes
     pool_registration: int = 0
+    page_size: int = 0
 
 
 @dataclass
@@ -326,6 +331,7 @@ class ReadPeer:
     boot: str
     conn_gen: int
     generation_known: bool = False
+    incremental: bool = False
 
 
 @dataclass(frozen=True)
@@ -349,6 +355,7 @@ class WriteAgent:
     agent_name: str
     agent_metadata: bytes
     pools: list[RemotePool]
+    incremental: bool = False
 
 
 @dataclass(frozen=True)

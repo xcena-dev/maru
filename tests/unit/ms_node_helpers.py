@@ -19,6 +19,7 @@ from maru_common.node_protocol import (
     AttachRequest,
     CreditRequest,
     GroupLayout,
+    MapAckRequest,
     NodeMessageType,
     WriteDoneItem,
     WriteDoneRequest,
@@ -156,6 +157,12 @@ def start_node(config, **kwargs) -> StorageService:
         "kept_backoff_s": 0.2,
     }
     options.update(kwargs)
+    if isinstance(options.get("region_source"), FakeRm):
+        import mmap
+
+        options.setdefault(
+            "map_region", lambda pool: mmap.mmap(-1, pool.region.handle.length)
+        )
     service = StorageService(config, **options)
     service.start()
     return service
@@ -209,9 +216,22 @@ class RawWorker:
     def stamp(self, request):
         return self.origin.stamp(request)
 
-    def credit(self, want: int, session: str = "session", stamped=None):
+    def map_ack(self, notice, ok=True):
+        request = MapAckRequest(
+            self.incarnation,
+            notice.node_epoch,
+            notice.pool.pool.pool_id,
+            notice.registration,
+            notice.cursor,
+            ok,
+        )
+        return self.request(NodeMessageType.MAP_ACK, request)
+
+    def credit(
+        self, want: int, session: str = "session", stamped=None, *, demand=False
+    ):
         request = stamped or self.stamp(
-            CreditRequest(op=PLACEHOLDER_OP, worker_session=session, want_bytes=want)
+            CreditRequest(PLACEHOLDER_OP, session, want, store_demand=demand)
         )
         response = self.request(NodeMessageType.CREDIT, request)
         if response.status.value == "OK":
@@ -253,6 +273,11 @@ def publish(node, key, logical_bytes=8):
 
     from maru_common.protocol import CommitItem
 
+    if node.pool_set:
+        node.pool_set.request(node.config.page_size, 1)
+        wait_until(
+            lambda: node.pools.grade_room(node.config.top.store, node.config.page_size)
+        )
     credits = node.pools.credit("publisher", node.config.page_size)
     assert len(credits) == 1, node.pools.usage()
     ref, loc, why = node.pools.write_done(
@@ -299,6 +324,17 @@ class FakeRm:
     def _check(self, node_id: str, node_epoch: str) -> None:
         if self.epochs.get(node_id) != node_epoch:
             raise StaleNodeEpochError(f"node {node_id}: not the current run")
+
+    def stats(self):
+        from maru_shm.types import MaruPoolInfo
+
+        return [
+            MaruPoolInfo(
+                dax_path=self.dax_path,
+                align_bytes=1,
+                free_size=self.capacity if self.capacity is not None else 1 << 40,
+            )
+        ]
 
     def region(self, size: int) -> NodeRegion:
         rid = self.next_id
@@ -354,7 +390,12 @@ class FakeRm:
             if r.handle.region_id == handle.region_id
         )
         self.hold(region, holder, node_epoch)
-        return SimpleNamespace(dax_path=self.dax_path)
+        return SimpleNamespace(
+            dax_path=self.dax_path,
+            offset=handle.offset,
+            length=handle.length,
+            device_uuid=region.device_uuid,
+        )
 
     def node_holds(self, node_id, node_epoch):
         self.calls.append("holds")
@@ -428,8 +469,17 @@ def free_port() -> int:
 class MetadataServer:
     """A NodeRpcServer serving on a thread, and REQ wires to it."""
 
-    def __init__(self, server=None, **kwargs):
+    def __init__(self, server=None, *, fixed_pools=False, **kwargs):
         self.server = server or NodeServer()
+        if fixed_pools:
+            from dataclasses import replace
+
+            from maru_common.storage_types import NODE_OPEN_PROTOCOL
+
+            handshake = self.server.ms_service.node_handshake
+            self.server.ms_service.node_handshake = lambda node_id: replace(
+                handshake(node_id), capabilities=[NODE_OPEN_PROTOCOL]
+            )
         port = free_port()
         self.address = f"tcp://127.0.0.1:{port}"
         self.rpc = NodeRpcServer(self.server, host="127.0.0.1", port=port, **kwargs)

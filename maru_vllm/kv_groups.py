@@ -82,6 +82,7 @@ class KVGroup:
         replay_tokens: Tokens vLLM recomputes before a prefix hit to rebuild
             this group (DeepSeek-V4.1's bounded-replay sliding window); 0 for
             most groups.
+        node_format_suffix: Stored format of this node group object.
         member_specs: For a ``UniformTypeKVCacheSpecs`` group, its members'
             class names, so messages can name what it wraps. Empty otherwise.
     """
@@ -99,6 +100,7 @@ class KVGroup:
     kv_shape: tuple[int, int, int] | None = None
     replay_tokens: int = 0
     member_specs: tuple[str, ...] = ()
+    node_format_suffix: str = ""
 
     @property
     def windowed(self) -> bool:
@@ -140,7 +142,9 @@ class KVGroup:
             chunk_tokens: Tokens per Maru chunk.
         """
         key = group_object_key(chunk_key, self.group_id, chunk_tokens)
-        return f"{key}_b{self.block_size}" if self.kind == GROUP_MLA else key
+        if self.kind == GROUP_MLA:
+            key += f"_b{self.block_size}"
+        return key + self.node_format_suffix
 
     def object_bytes(self, chunk_tokens: int) -> int:
         """Bytes of this group's object for one chunk; 0 for a skipped group.

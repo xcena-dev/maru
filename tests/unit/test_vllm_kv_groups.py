@@ -77,6 +77,7 @@ from tests.unit.vllm_connector_helpers import (
     make_scheduler,
     make_vllm_scheduler,
     make_worker,
+    namespace_suffix,
     tp_model_config,
 )
 
@@ -2191,9 +2192,12 @@ class _Store:
         return [k in self.keys for k in keys]
 
 
-def _stored_by(tokens, chunk, attention_groups, state_groups, state_chunks):
-    """Keys a request stores: attention objects for every chunk, states for some."""
-    keys = _chunk_keys(tokens, chunk)
+def _stored_by(
+    tokens, chunk, attention_groups, state_groups, state_chunks, namespace=""
+):
+    """Keys a request stores: attention objects for every chunk, states for
+    some; ``namespace`` is the engine's namespace key suffix."""
+    keys = [key + namespace for key in _chunk_keys(tokens, chunk)]
     stored = {group_object_key(k, g, chunk) for k in keys for g in attention_groups}
     stored |= {
         group_object_key(keys[i], g, chunk) for i in state_chunks for g in state_groups
@@ -3759,7 +3763,9 @@ def test_vllm_scheduler_hands_every_group_to_the_connector(tmp_path):
     )
     tokens = list(range(100))
     connector = engine.connector
-    connector._scheduler._handler = _Store(_stored_by(tokens, 32, [0, 1], [], []))
+    connector._scheduler._handler = _Store(
+        _stored_by(tokens, 32, [0, 1], [], [], namespace_suffix(connector._scheduler))
+    )
     finished = MagicMock(wraps=connector.request_finished_all_groups)
     connector.request_finished_all_groups = finished
 
@@ -3952,7 +3958,10 @@ def _add_hit_request(engine, tokens):
     from vllm.v1.request import Request
 
     init_none_hash(sha256)
-    engine.connector._scheduler._handler = _Store(_stored_by(tokens, 16, [1], [0], [5]))
+    scheduler = engine.connector._scheduler
+    scheduler._handler = _Store(
+        _stored_by(tokens, 16, [1], [0], [5], namespace_suffix(scheduler))
+    )
     engine.add_request(
         Request(
             "b",
@@ -4394,12 +4403,15 @@ def test_tp_connector_wires_each_group_slice(monkeypatch):
     gpt = MaruKVConnector(
         _tp_connector_config(16, 2, 8), KVConnectorRole.SCHEDULER, gpt_oss_config()
     )
-    assert gpt._scheduler._shard_suffixes == ("_h0-4", "_h4-8")
+    ns = namespace_suffix(gpt._scheduler)
+    assert ns.startswith("_m")
+    assert gpt._scheduler._shard_suffixes == (ns + "_h0-4", ns + "_h4-8")
 
     qwen_config = _tp_connector_config(QWEN35_BLOCK, 2, 2)
     qwen = MaruKVConnector(qwen_config, KVConnectorRole.SCHEDULER, qwen35_config())
-    assert qwen._scheduler._shard_suffixes == ("_h0-1", "_h1-2")
-    assert qwen._scheduler._state_suffixes == ("_tp2_r0", "_tp2_r1")
+    ns = namespace_suffix(qwen._scheduler)
+    assert qwen._scheduler._shard_suffixes == (ns + "_h0-1", ns + "_h1-2")
+    assert qwen._scheduler._state_suffixes == (ns + "_tp2_r0", ns + "_tp2_r1")
 
     monkeypatch.setattr(connector_module, "_tp_rank", lambda: 1)
     worker = MaruKVConnector(
@@ -4416,8 +4428,10 @@ def test_tp1_several_groups_keep_bare_keys(monkeypatch):
     monkeypatch.setattr(connector_module, "_tp_rank", no_rank)
     config = _tp_connector_config(16, 1, 8)
     sched = MaruKVConnector(config, KVConnectorRole.SCHEDULER, gpt_oss_config())
-    assert sched._scheduler._shard_suffixes == ("",)
-    assert sched._scheduler._state_suffixes == ("",)
+    # No slice suffix: only the namespace's
+    ns = namespace_suffix(sched._scheduler)
+    assert sched._scheduler._shard_suffixes == (ns,)
+    assert sched._scheduler._state_suffixes == (ns,)
     worker = MaruKVConnector(config, KVConnectorRole.WORKER, gpt_oss_config())
     assert worker._worker._kv_shard == WHOLE_MODEL
     assert worker._worker._state_shard == WHOLE_MODEL
@@ -4480,7 +4494,8 @@ def test_tp_names_attention_by_rank_above_the_kv_heads(monkeypatch):
     own copy."""
     config = _tp_connector_config(16, 16, 8)
     gpt = MaruKVConnector(config, KVConnectorRole.SCHEDULER, gpt_oss_config())
-    assert gpt._scheduler._shard_suffixes == tuple(f"_tp16_r{r}" for r in range(16))
+    ns = namespace_suffix(gpt._scheduler)
+    assert gpt._scheduler._shard_suffixes == tuple(f"{ns}_tp16_r{r}" for r in range(16))
     monkeypatch.setattr(connector_module, "_tp_rank", lambda: 3)
     worker = MaruKVConnector(config, KVConnectorRole.WORKER, gpt_oss_config())
     assert worker._worker._kv_shard.suffix == "_tp16_r3"
@@ -4491,7 +4506,8 @@ def test_tp_names_attention_by_rank_above_the_kv_heads(monkeypatch):
         KVConnectorRole.SCHEDULER,
         qwen35_config(),
     )
-    assert qwen._scheduler._shard_suffixes == ("_h0-1", "_h1-2")
+    ns = namespace_suffix(qwen._scheduler)
+    assert qwen._scheduler._shard_suffixes == (ns + "_h0-1", ns + "_h1-2")
 
 
 def _one_attention_group(**spec):
@@ -4526,18 +4542,27 @@ def test_tp_names_attention_by_rank_in_one_group_with_a_sliding_window(monkeypat
     config = _tp_connector_config(16, 16, 8)
     merged = _one_attention_group(sliding_window=128)
     sched = MaruKVConnector(config, KVConnectorRole.SCHEDULER, merged)
-    assert sched._scheduler._shard_suffixes == tuple(f"_tp16_r{r}" for r in range(16))
+    ns = namespace_suffix(sched._scheduler)
+    assert sched._scheduler._shard_suffixes == tuple(
+        f"{ns}_tp16_r{r}" for r in range(16)
+    )
     monkeypatch.setattr(connector_module, "_tp_rank", lambda: 1)
     worker = MaruKVConnector(config, KVConnectorRole.WORKER, merged)._worker
     assert worker._kv_shard.suffix == "_tp16_r1"
     assert worker._kv_shard.is_writer
     # Full attention alone replicates the model's heads, which it names.
     full = MaruKVConnector(config, KVConnectorRole.SCHEDULER, _one_attention_group())
-    assert full._scheduler._shard_suffixes == tuple(f"_h{h}-{h + 1}" for h in range(8))
+    ns = namespace_suffix(full._scheduler)
+    assert full._scheduler._shard_suffixes == tuple(
+        f"{ns}_h{h}-{h + 1}" for h in range(8)
+    )
     # Up to TP = KV heads every rank holds its own heads in either case.
     tp8 = _tp_connector_config(16, 8, 8)
     sched = MaruKVConnector(tp8, KVConnectorRole.SCHEDULER, merged)
-    assert sched._scheduler._shard_suffixes == tuple(f"_h{h}-{h + 1}" for h in range(8))
+    ns = namespace_suffix(sched._scheduler)
+    assert sched._scheduler._shard_suffixes == tuple(
+        f"{ns}_h{h}-{h + 1}" for h in range(8)
+    )
 
 
 def _qwen35_tp4_worker(monkeypatch, rank):
@@ -4550,8 +4575,9 @@ def _qwen35_tp4_worker(monkeypatch, rank):
 def test_tp_connector_wires_replicated_heads_of_a_hybrid_model(monkeypatch):
     config = _tp_connector_config(QWEN35_BLOCK, 4, 2)
     sched = MaruKVConnector(config, KVConnectorRole.SCHEDULER, qwen35_config())
-    assert sched._scheduler._shard_suffixes == ("_h0-1", "_h1-2")
-    assert sched._scheduler._state_suffixes == (
+    ns = namespace_suffix(sched._scheduler)
+    assert sched._scheduler._shard_suffixes == (ns + "_h0-1", ns + "_h1-2")
+    assert tuple(s.removeprefix(ns) for s in sched._scheduler._state_suffixes) == (
         "_tp4_r0",
         "_tp4_r1",
         "_tp4_r2",

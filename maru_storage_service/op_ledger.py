@@ -74,7 +74,9 @@ class OpLedger:
             log.entries[op.seq] = entry
             return Verdict.NEW, entry
 
-    def finish(self, origin: str, entry: LedgerEntry, response) -> list[Callable]:
+    def finish(
+        self, origin: str, entry: LedgerEntry, response, *, retryable=False
+    ) -> list[Callable]:
         """Record the result; returns the waiters to answer."""
         with self._lock:
             entry.response = response
@@ -82,6 +84,8 @@ class OpLedger:
             waiters = [w for ws in entry.waiters.values() for w in ws]
             entry.waiters = {}
             log = self._origins.get(origin)
+            if retryable and log is not None:
+                log.entries.pop(entry.seq, None)
             if log is not None and log.dropped:
                 self._drop_if_idle(origin, log)
             return waiters

@@ -143,6 +143,27 @@ def op_digest(request: Any) -> bytes:
     return hashlib.blake2b(packed, digest_size=OP_DIGEST_SIZE).digest()
 
 
+POOL_FRAME_BYTES = 64 << 20
+
+
+def wire_size(obj: Any) -> int:
+    return HEADER_SIZE + len(msgpack.packb(_to_serializable(obj), use_bin_type=True))
+
+
+def bounded_page(make, rows):
+    """A prefix fitting a pool control frame, up to the row limit."""
+    from .storage_types import MAX_BATCH
+
+    n = min(len(rows), MAX_BATCH)
+    while True:
+        page = make(rows[:n])
+        if wire_size(page) <= POOL_FRAME_BYTES:
+            return page
+        if n <= 1:
+            raise ValueError("pool descriptor exceeds frame limit")
+        n //= 2
+
+
 class Serializer:
     """Binary message serializer: [16-byte header][MessagePack payload].
 

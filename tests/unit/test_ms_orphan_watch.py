@@ -111,7 +111,7 @@ def test_local_cxl_orphan_pin_is_kept_through_drain(
     attach_probe, monkeypatch, tmp_path
 ):
     directory = short_tmpdir()
-    catalog = MetadataServer()
+    catalog = MetadataServer(fixed_pools=True)
     rm = FakeRm()
     config = node_config(
         catalog.address, f"{directory}/node.sock", cxl_pages=16, region_pages=16
@@ -217,7 +217,7 @@ def test_reattached_local_worker_keeps_pins_through_copy_and_drain(
     with ExitStack() as stack:
         directory = short_tmpdir()
         stack.callback(remove_tree, directory)
-        catalog = MetadataServer()
+        catalog = MetadataServer(fixed_pools=True)
         stack.callback(catalog.close)
         rm = FakeRm()
         config = node_config(

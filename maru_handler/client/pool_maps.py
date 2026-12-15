@@ -321,6 +321,8 @@ class MappedPool:
     _reads: _ViewRefs = field(default_factory=_ViewRefs)
     _writes: _ViewRefs = field(default_factory=_ViewRefs)
 
+    registration: int = 0
+
     @property
     def read_views(self) -> int:
         return len(self._reads)
@@ -436,6 +438,7 @@ class PoolMaps:
         node_epoch: str | None = None,
         *,
         read: bool = False,
+        registration: int | None = None,
     ) -> memoryview:
         """Checked bytes of ``location`` (the first ``length``); with
         ``node_epoch``, only through that run's mapping of the pool."""
@@ -444,6 +447,8 @@ class PoolMaps:
             raise LocationError(f"length {n} is not within the location")
         with self._lock:
             mapped = self.check(location)
+            if registration is not None and mapped.registration != registration:
+                raise StaleRunError("pool registration changed")
             if node_epoch is not None and mapped.node_epoch != node_epoch:
                 raise StaleRunError(
                     f"pool {location.pool_id!r} is mapped for node run "

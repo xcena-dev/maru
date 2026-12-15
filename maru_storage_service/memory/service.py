@@ -13,7 +13,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from maru_common.remote_protocol import RemoteHintResponse
-from maru_common.storage_types import MEMORY_CAPABILITY, CloseMode, KeptCause
+from maru_common.storage_types import (
+    MEMORY_CAPABILITY,
+    POOL_GROWTH_CAPABILITY,
+    CloseMode,
+    KeptCause,
+)
 
 from .. import region_extension
 from ..config import TierTraits
@@ -200,42 +205,7 @@ class MemoryNode:
             for tier in run._tiers.values():
                 if isinstance(tier, L1Tier):
                     for pool in list(tier.pools):
-                        if not self.check_generation():
-                            raise ServerStopped(
-                                "memory generation changed before mapping"
-                            )
-                        handle = None
-                        if self.extension is not None and isinstance(tier, CxlTier):
-                            handle = pool.region.handle.to_dict()
-                            try:
-                                self.extension.validate_access(handle, pool.region)
-                            except Exception:
-                                logger.warning(
-                                    "region extension refused %s", pool.pool_id
-                                )
-                                tier.pools.remove(pool)
-                                continue
-                        if not self.check_generation():
-                            raise ServerStopped(
-                                "memory generation became unknown before mapping"
-                            )
-                        if handle is not None:
-                            self._regions[pool.pool_id] = pool
-                        mapping = tier.map_for_transfers(pool)
-                        if mapping is None:
-                            raise RuntimeError("pool mapping failed")
-                        self.parts.attach(pool.info(), mapping)
-                        if handle is not None:
-                            try:
-                                self.extension.mapped(
-                                    handle, pool.region, fresh=not pool.claimed
-                                )
-                            except Exception as exc:
-                                raise region_extension.RegionExtensionError(
-                                    f"region extension mapping failed: {exc}"
-                                ) from exc
-                        if not self.check_generation():
-                            raise ServerStopped("memory reset while region was mapped")
+                        self.prepare_pool(tier, pool)
         return NodeStore(
             node_epoch=run.node_epoch,
             pool_manager=run.pools,
@@ -246,6 +216,45 @@ class MemoryNode:
             traits=traits,
             on_end=lambda reason: run._end_run(reason, CloseMode.RESTART, new_run=True),
         )
+
+    def prepare_pool(self, tier, pool):
+        if self.parts is None:
+            return
+        if not self.check_generation():
+            raise ServerStopped("memory generation changed before mapping")
+        handle = None
+        if self.extension is not None and isinstance(tier, CxlTier):
+            handle = pool.region.handle.to_dict()
+            try:
+                self.extension.validate_access(handle, pool.region)
+            except Exception:
+                logger.warning("region extension refused %s", pool.pool_id)
+                if self.run.dynamic:
+                    raise RuntimeError(f"access refused for {pool.pool_id}") from None
+                tier.pools.remove(pool)
+                return
+        if not self.check_generation():
+            raise ServerStopped("memory generation became unknown before mapping")
+        if handle is not None:
+            self._regions[pool.pool_id] = pool
+        mapping = tier.map_for_transfers(pool)
+        if mapping is None:
+            raise RuntimeError("pool mapping failed")
+        self.parts.attach(pool.info(), mapping)
+        if handle is not None:
+            try:
+                self.extension.mapped(handle, pool.region, fresh=not pool.claimed)
+            except Exception as exc:
+                raise region_extension.RegionExtensionError(
+                    f"region extension mapping failed: {exc}"
+                ) from exc
+        if not self.check_generation():
+            raise ServerStopped("memory reset while region was mapped")
+
+    def publish_pool(self, pool, registration):
+        if self.parts:
+            remote = self.parts.publish(pool.info(), registration)
+            self.parts.server.add_pool(remote)
 
     def serve(self, run: NodeRun) -> None:
         if self.parts is None:
@@ -260,15 +269,27 @@ class MemoryNode:
             for info in (run.pools.pool_info(p) for p in run.pools.pool_ids())
         )
         self.parts.pool_registrations = run.pool_registrations
+        if run.dynamic:
+            self.parts.dynamic = True
+            self.parts.server.capabilities.append(POOL_GROWTH_CAPABILITY)
+            self.parts.server.agent_metadata = lambda: self.parts.identity
+            for pool_id in run.pools.pool_ids():
+                self.parts.publish(
+                    run.pools.pool_info(pool_id), run.pool_registrations[pool_id]
+                )
         self.ops = PeerOps(
             run.store,
             self.parts,
             reserve_ttl_s=rs.reserve_ttl_s,
             peer_quarantine_max=rs.peer_quarantine_max,
             quarantine_max=rs.quarantine_max
-            or max(run.config.page_size, capacity // 8),
+            or max(
+                run.config.page_size,
+                (run.config.top.size if run.dynamic else capacity) // 8,
+            ),
             check_memory=self.check_generation,
         )
+        self.parts.extension_finished = self.ops.extension_finished
         self.remote_ops.target = self.ops
         self.ops.start()
         self.parts.server.boot = run.server.host_boot_id
@@ -322,7 +343,8 @@ class MemoryNode:
                 "memory registration revocation failed"
             ) from self._fence_failed
         if self.parts is not None:
-            self.parts.revoke()
+            if not self.parts.revoke() and self.run._leases():
+                raise TimeoutError("private registration still holds leased memory")
         if self.extension is not None:
             deadline = time.monotonic() + EXTENSION_DRAIN_S
             try:

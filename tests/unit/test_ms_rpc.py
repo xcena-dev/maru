@@ -309,23 +309,32 @@ def test_meanings_of_another_release_are_refused(served):
     assert not server.ms_service.catalog.locations(k)
 
 
-def test_a_failing_handler_answers_rejected():
+@pytest.mark.parametrize(
+    ("code", "message", "status"),
+    [
+        (MessageType.PROBE, ProbeRequest("s", "e", []), Status.REJECTED),
+        (
+            MessageType.COMMIT,
+            CommitRequest("s", "e", PLACEHOLDER_OP, []),
+            Status.UNKNOWN,
+        ),
+    ],
+)
+def test_a_failing_handler_reports_its_status(code, message, status):
     server = NodeServer()
     rpc = NodeRpcServer(server, port=free_port())
 
     def boom(request, payload):
         raise RuntimeError("boom")
 
-    rpc._get_ms_handlers()[MessageType.PROBE] = boom
+    rpc._get_ms_handlers()[code] = boom
     serializer = Serializer()
-    frame = raw_frame(
-        MessageType.PROBE, {"session": "s", "server_epoch": "e", "items": []}, seq=9
-    )
+    frame = serializer.encode(code, message, seq=9)
     header, response = serializer.decode_response(
         rpc._process_ms_frame(serializer, frame)
     )
-    assert header.msg_type == MessageType.PROBE | 0x80 and header.sequence == 9
-    assert response.status == Status.REJECTED and "boom" in response.error
+    assert header.msg_type == code | 0x80 and header.sequence == 9
+    assert response.status == status and "boom" in response.error
     server.close()
 
 

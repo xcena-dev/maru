@@ -28,6 +28,7 @@ from maru_common.node_protocol import (
     AttachResponse,
     NodeMessageType,
     Notify,
+    Peers,
     recv_frame,
     send_frame,
     send_frame_nowait,
@@ -35,6 +36,7 @@ from maru_common.node_protocol import (
 from maru_common.protocol import HEADER_SIZE, MessageHeader
 from maru_common.serializer import RESPONSE_BIT, MessageDecodeError, Serializer
 from maru_common.storage_types import (
+    NotifyKind,
     Status,
     StorageUnavailableError,
 )
@@ -49,8 +51,11 @@ class NodeNotListeningError(StorageUnavailableError):
 
 
 class AttachRefusedError(StorageUnavailableError):
-    """The node refused the ATTACH (a config or version mismatch, not a
-    passing outage)."""
+    """The StorageService or MaruServer refused the client."""
+
+    def __init__(self, message: str, *, permanent: bool = True):
+        super().__init__(message)
+        self.permanent = permanent
 
 
 def close_fds(fds: list[int]) -> None:
@@ -75,6 +80,7 @@ class StorageConn:
         on_lost: Callable[["StorageConn"], None],
     ):
         self.path = path
+        self.peers_withdrawn = False
         self._on_notify = on_notify
         self._on_lost = on_lost
         self._serializer = Serializer(NODE_MESSAGE_CLASSES)
@@ -132,7 +138,9 @@ class StorageConn:
                 raise StorageUnavailableError("the ATTACH reply does not match")
             if response.status != Status.OK:
                 raise AttachRefusedError(
-                    f"ATTACH refused: {response.status} {response.error}"
+                    f"ATTACH refused: {response.status} {response.error}",
+                    permanent=response.status == Status.REJECTED
+                    and bool(response.node_id),
                 )
             wanted = sorted(d.memfd for d in response.pools if d.memfd is not None)
             if wanted != list(range(len(fds))):
@@ -263,14 +271,15 @@ class StorageConn:
     # -------------------------------------------------------------- receiving
 
     def _receive_loop(self) -> None:
+        fds = []
         reason = "the StorageService closed the connection"
         sock = self._sock
         try:
             while sock is not None and not self._closed.is_set():
-                got = recv_frame(sock, max_fds=0)
+                got = recv_frame(sock, max_fds=1)
                 if got is None:
                     break
-                frame, _ = got
+                frame, fds = got
                 header = MessageHeader.unpack(frame[:HEADER_SIZE])
                 if header.sequence == NOTIFY_SEQUENCE:
                     if header.msg_type not in (
@@ -280,10 +289,28 @@ class StorageConn:
                         reason = f"message 0x{header.msg_type:02X} with sequence 0"
                         break
                     _, notify = self._serializer.decode_request(frame)
+                    pool_add = (
+                        isinstance(notify, Notify)
+                        and notify.kind == NotifyKind.POOL_ADD
+                    )
+                    wants_fd = pool_add and notify.pool and notify.pool.memfd == 0
+                    if len(fds) != int(bool(wants_fd)):
+                        raise ValueError("unexpected notice descriptors")
+                    if (
+                        isinstance(notify, Peers)
+                        and notify.version is None
+                        and not notify.peers
+                    ):
+                        self.peers_withdrawn = True
                     with self._notices_cv:
-                        self._notices.append(notify)
+                        if self.closed:
+                            break
+                        self._notices.append((notify, fds))
+                        fds = []
                         self._notices_cv.notify()
                     continue
+                if fds:
+                    raise ValueError("unexpected response descriptor")
                 with self._lock:
                     entry = self._pending.pop(header.sequence, None)
                 if entry is None:
@@ -305,6 +332,7 @@ class StorageConn:
                 future.set_result(response)
         except (OSError, ValueError, MessageDecodeError) as e:
             reason = f"the connection broke: {e}"
+        close_fds(fds)
         self._fail(reason)
 
     def _notify_loop(self) -> None:
@@ -314,11 +342,16 @@ class StorageConn:
                     self._notices_cv.wait()
                 if not self._notices:
                     return
-                notify = self._notices.popleft()
+                notify, fds = self._notices.popleft()
             try:
-                self._on_notify(notify, self)
+                if fds:
+                    self._on_notify(notify, self, fds)
+                else:
+                    self._on_notify(notify, self)
             except Exception:
                 logger.exception("handling node notification failed")
+            finally:
+                close_fds(fds)
 
     def _fail(self, reason: str, notify: bool = True) -> None:
         pending = self._disconnect()
@@ -350,6 +383,9 @@ class StorageConn:
             if not future.done():
                 future.set_exception(StorageUnavailableError(reason))
         with self._notices_cv:
+            while self._notices:
+                _, fds = self._notices.popleft()
+                close_fds(fds)
             self._notices_cv.notify_all()
         logger.info("StorageService connection closed: %s", reason)
         if notify:

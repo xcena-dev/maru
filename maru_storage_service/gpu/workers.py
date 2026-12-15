@@ -26,6 +26,7 @@ from maru_common.protocol import CommitItem
 from maru_common.serializer import DecodedRequest, op_digest
 from maru_common.storage_types import (
     MAX_BATCH,
+    POOL_GROWTH_CAPABILITY,
     ExitCause,
     ItemOutcome,
     ItemResult,
@@ -229,10 +230,17 @@ class WorkerOps(NodeStore):
 
         def grant() -> tuple[list[Location], list[tuple[WorkerEndpoint, int]]]:
             rec.worker_session = req.worker_session
-            credits = self.pools.credit(
+            dynamic = POOL_GROWTH_CAPABILITY in rec.capabilities
+            credits, _ = self.pools.grant(
                 rec.incarnation,
                 req.want_bytes,
                 self.credit_tiers,
+                unmapped_pools=set(req.unmapped_pools),
+                page_size=rec.ident.page_size,
+                allowed=rec.conn.mapped if dynamic else None,
+                demand=dynamic
+                and req.store_demand
+                and rec.ident.page_size not in rec.conn.failed_mappings.values(),
             )
             asks = [
                 (conn, nbytes)

@@ -62,8 +62,10 @@ class NodeMessageType(IntEnum):
     LOCAL_UNPIN = 0x21
     # 0x28: retired (DRAIN_ACK); never reuse it
     UNMAP_ACK = 0x29
+    MAP_ACK = 0x2A
     NOTIFY = 0x30
     PEERS = 0x31
+    PEERS_PAGE = 0x32
 
 
 # =============================================================================
@@ -123,7 +125,7 @@ class AttachRequest:
     learns the node and MaruServer but gets no pool, credit or pin; its
     ``groups`` may be empty. ``step_objects``: how many objects the worker
     may store in one engine step, each taking one credit page (0: unknown);
-    the node sizes the worker's credit to hold them.
+    staging_load_slots adds the worker's concurrent load share.
     ``instance``: vLLM ``vllm_config.instance_id``, shared by its ranks;
     required for a worker requesting worker_rdma_v1.
     """
@@ -142,6 +144,7 @@ class AttachRequest:
     step_objects: int = 0
     instance: str = ""
     staging_id: str = ""
+    staging_load_slots: int = 0
 
     def __post_init__(self):
         if (
@@ -202,6 +205,22 @@ class Peers:
     """PEERS (0x31), sequence zero: replaces the current read peer list."""
 
     peers: list[ReadPeer]
+    version: int | None = None
+
+
+@dataclass
+class PeerPageRequest:
+    cursor: int
+    version: int
+
+
+@dataclass
+class PeerPageResponse:
+    status: Status
+    error: str | None = None
+    cursor: int = 0
+    version: int = 0
+    peers: list[ReadPeer] = field(default_factory=list)
 
 
 @dataclass
@@ -225,11 +244,15 @@ class DetachResponse:
 
 @dataclass
 class CreditRequest:
-    """CREDIT (0x10)."""
+    """CREDIT (0x10). Skip local pools this worker could not map."""
 
     op: OpRef
     worker_session: str
     want_bytes: int
+    unmapped_pools: list[str] = field(default_factory=list)
+    store_demand: bool = False
+    installed: int = 0
+    installed_domain: WriteDomain | None = None
 
 
 @dataclass
@@ -238,6 +261,7 @@ class CreditResponse:
     error: str | None = None
     credits: list[Location] = field(default_factory=list)
     write_agent: WriteAgent | None = None
+    space_limited: bool = False
 
 
 @dataclass
@@ -362,6 +386,19 @@ class Notify:
     pool: PoolDescriptor | None = None
     pool_id: str | None = None
     pool_generation: int | None = None
+    registration: int = 0
+    node_epoch: str = ""
+    cursor: int = 0
+
+
+@dataclass
+class MapAckRequest:
+    incarnation: str
+    node_epoch: str
+    pool_id: str
+    registration: int
+    cursor: int
+    installed: bool
 
 
 @dataclass
@@ -373,6 +410,7 @@ class NotifyAck:
 
 NODE_MESSAGE_CLASSES = {
     NodeMessageType.READ_JOIN: (ReadJoinRequest, ReadJoinResponse),
+    NodeMessageType.PEERS_PAGE: (PeerPageRequest, PeerPageResponse),
     NodeMessageType.PEERS: (Peers, PeersAck),
     NodeMessageType.ATTACH: (AttachRequest, AttachResponse),
     NodeMessageType.DETACH: (DetachRequest, DetachResponse),
@@ -383,6 +421,7 @@ NODE_MESSAGE_CLASSES = {
     NodeMessageType.HINT: (HintRequest, HintResponse),
     NodeMessageType.LOCAL_PIN: (LocalPinRequest, LocalPinResponse),
     NodeMessageType.LOCAL_UNPIN: (LocalUnpinRequest, LocalUnpinResponse),
+    NodeMessageType.MAP_ACK: (MapAckRequest, NotifyAck),
     NodeMessageType.UNMAP_ACK: (UnmapAckRequest, UnmapAckResponse),
     NodeMessageType.NOTIFY: (Notify, NotifyAck),
 }

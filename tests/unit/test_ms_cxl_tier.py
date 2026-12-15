@@ -6,6 +6,7 @@ go, and the StorageService registering them."""
 import dataclasses
 import threading
 import time
+from contextlib import ExitStack
 
 import pytest
 
@@ -91,8 +92,8 @@ def test_a_region_on_an_unserved_device_is_kept_but_not_used():
     ]
     t = tier(rm, epoch="e2")
     t.claim(threading.Event())
-    assert all(not p.claimed for p in t.pools)  # two new ones fill the size
-    assert len(rm.regions["n"]) == 3
+    assert all(not p.claimed for p in t.pools)
+    assert len(rm.regions["n"]) == 2
 
 
 def test_the_claim_waits_for_the_rm():
@@ -429,14 +430,14 @@ def _two_pool_manager(free_a: int, free_b: int, reserve: int = 0):
     return pm
 
 
-def test_each_page_comes_from_the_pool_with_the_most_room():
+def test_credit_fills_pools_in_order_and_reuses_space_in_earlier_pools():
     pm = _two_pool_manager(2, 6)
     a, b = cxl_pool_id(DOMAIN, ord("a")), cxl_pool_id(DOMAIN, ord("b"))
     got = pm.credit("w", 3 * PAGE, "local_cxl")
-    assert [c.pool_id for c in got] == [b, b, b]
-    # b has 3 left and a 2: b, then a on the tie, then the rest
-    got = pm.credit("w", 5 * PAGE, "local_cxl")
-    assert [c.pool_id for c in got] == [b, a, b, a, b]
+    assert [c.pool_id for c in got] == [a, a, b]
+    assert pm.credit_return("w", got[0])[0]
+    got = pm.credit("w", 2 * PAGE, "local_cxl")
+    assert [c.pool_id for c in got] == [a, b]
     pm.check()
 
 
@@ -515,26 +516,34 @@ def test_excess_claimed_regions_stop_startup_before_alloc(
     assert [code for code, _ in fake.log] == [MessageType.HANDSHAKE]
 
 
-def test_a_cxl_only_node_gives_credit_from_its_regions(fake, sockdir):
-    from tests.unit.ms_node_helpers import RawWorker
+def test_a_cxl_only_node_gives_credit_from_each_workers_mapped_regions(
+    fake, sockdir, tmp_path
+):
+    from maru_common.storage_types import Key
+    from tests.unit.ms_node_helpers import Agent
 
-    rm = FakeRm()
-    node = start_node(
-        cxl_only_config(fake, sockdir), region_source=rm, cxl_renew_s=0.02
-    )
-    try:
+    with ExitStack() as stack:
+        node = start_node(cxl_only_config(fake, sockdir), region_source=FakeRm())
+        stack.callback(node.stop)
         assert node.tier("dram") is None
-        worker = RawWorker(f"{sockdir}/node.sock")
-        response = worker.attach()
-        assert {d.pool.pool_id for d in response.pools} == {
-            p.pool_id for p in node.tier("local_cxl").pools
-        }
-        credits = worker.credit(2 * PAGE).credits
-        assert credits and all(c.kind == PoolKind.CXL for c in credits)
-        assert worker.write_done(credits[:1], ["k1"]).status.value == "OK"
-        worker.close()
-    finally:
-        node.stop()
+        a, b = node.tier("local_cxl").pools
+        paths = {}
+        # The first worker can map only B. The second can map both.
+        for pool in (b, a):
+            path = tmp_path / pool.pool_id
+            with path.open("wb") as f:
+                f.truncate(pool.capacity)
+            paths[pool.region.handle.region_id] = str(path)
+            worker = Agent(node.config.socket, cxl_paths=paths)
+            stack.callback(worker.stop)
+            worker.connect()
+            stack.callback(worker.call, "close")
+            assert worker.call("store", key=pool.pool_id, value="ab")
+            (location,) = fake.locations(Key("ns", pool.pool_id))
+            assert location.pool_id == pool.pool_id
+            with path.open("rb") as f:
+                f.seek(location.offset)
+                assert f.read(1) == b"\xab"
 
 
 def test_pressure_on_a_cxl_only_node_retires_its_pages(fake, sockdir):
@@ -566,7 +575,7 @@ def test_a_fuller_region_is_no_pressure_while_the_tier_has_room(fake, sockdir):
             node.pools.bytes_in(PageState.READY, p.pool_id) // PAGE
             for p in node.tier("local_cxl").pools
         ]
-        assert max(used) == 2 and sum(used) == 12
+        assert max(used) == 4 and sum(used) == 12
         node.manager._evict_once()
         assert not node.manager.retire_results
     finally:
@@ -1465,3 +1474,104 @@ class _Unpins:
 
     def unpin(self, pin_ids):
         self.pins.extend(pin_ids)
+
+
+def test_claimed_unregistered_regions_count_toward_growth_limit(sockdir, monkeypatch):
+    from types import SimpleNamespace
+
+    from maru_common.node_protocol import GroupLayout
+    from maru_common.storage_types import (
+        MAX_POOLS_PER_NODE,
+        POOL_GROWTH_CAPABILITY,
+        RmDomain,
+    )
+    from maru_storage_service.server_client import read_host_boot_id
+    from tests.unit.ms_fakes import FakeNode
+    from tests.unit.ms_node_helpers import MetadataServer, RawWorker
+
+    rm = FakeRm()
+    regions = rm.regions["gpu-test"] = [
+        rm.region(2 * PAGE if i < MAX_BATCH else PAGE)
+        for i in range(MAX_POOLS_PER_NODE - 1)
+    ]
+    for region in regions[MAX_BATCH:]:
+        rm.hold(region, "old-worker", "old-run")
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        old = FakeNode(catalog.wire(), "gpu-test", read_host_boot_id())
+        infos = [
+            dataclasses.replace(
+                old.cxl(DOMAIN, r.handle.region_id),
+                capacity=2 * PAGE,
+                page_size=2 * PAGE,
+                device_id=r.device_uuid,
+            )
+            for r in regions[:MAX_BATCH]
+        ]
+        assert old.open(infos, [RmDomain(DOMAIN, ("dev-uuid",))]).status == Status.OK
+        old.close(CloseMode.RESTART)
+        config = cxl_only_config(
+            SimpleNamespace(url=catalog.address),
+            sockdir,
+            pages=MAX_POOLS_PER_NODE + MAX_BATCH + 8,
+            region_pages=4,
+        )
+        node = start_node(config, region_source=rm)
+        stack.callback(node.stop)
+        assert len(node.adopted) == MAX_BATCH
+        first, other = RawWorker(config.socket), RawWorker(config.socket)
+        stack.callback(first.close)
+        stack.callback(other.close)
+        last, initial = threading.Event(), threading.Event()
+
+        def subscribe(worker, stride):
+            def notice(n, conn):
+                assert worker.map_ack(n).status == Status.OK
+                if worker is first and n.cursor > MAX_BATCH:
+                    last.set()
+                if worker is other and n.cursor == MAX_BATCH:
+                    initial.set()
+
+            worker.conn._on_notify = notice
+            assert (
+                worker.attach(
+                    engine_id=worker.incarnation,
+                    capabilities=[POOL_GROWTH_CAPABILITY],
+                    groups=[GroupLayout(object_bytes=stride, layout="opaque")],
+                ).status
+                == Status.OK
+            )
+
+        subscribe(first, PAGE)
+        subscribe(other, 2 * PAGE)
+        assert not first.credit(PAGE, demand=True).credits
+        assert initial.wait(15) and last.wait(15)
+        [large] = other.credit(2 * PAGE).credits
+        assert large.length == 2 * PAGE and large.pool_id in node.adopted
+        [credit] = first.credit(PAGE).credits
+        assert first.write_done([credit], ["last"]).items[0].result.value == "ADDED"
+        third = RawWorker(config.socket)
+        stack.callback(third.close)
+        subscribe(third, 3 * PAGE)
+
+        assert not third.credit(3 * PAGE, demand=True).credits
+        assert len(rm.regions["gpu-test"]) == MAX_POOLS_PER_NODE
+        released = regions[-2].handle
+        from maru_shm.types import RetryableNodeError
+
+        allocate = rm.node_alloc
+
+        def refused_once(*args, **kwargs):
+            monkeypatch.setattr(rm, "node_alloc", allocate)
+            raise RetryableNodeError("device busy")
+
+        monkeypatch.setattr(rm, "node_alloc", refused_once)
+        monkeypatch.setattr("maru_storage_service.pool_set.ALLOCATION_RETRY_S", 0)
+        rm.unhold(released, "old-worker", "old-worker")
+        wait_until(lambda: released.region_id in rm.freed, what="earlier hold cleared")
+        wait_until(
+            lambda: third.credit(3 * PAGE, demand=True).credits,
+            what="new stride granted",
+        )
+        assert len(rm.regions["gpu-test"]) == MAX_POOLS_PER_NODE

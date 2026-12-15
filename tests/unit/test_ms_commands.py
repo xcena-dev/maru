@@ -218,7 +218,8 @@ def test_command_restarts_and_stops_on_signal(role, setup, tmp_path, sig):
         )
         assert proc.poll() is None, log.read_text()
         assert Path(raw["state_dir"], "command-node.lock").is_file()
-        assert Path(raw.get("socket", "/nonexistent")).exists() is (role == "gpu")
+        socket_path = Path(raw.get("socket", tmp_path / "absent.sock"))
+        assert socket_path.exists() is (role == "gpu")
         first = server.requests(MessageType.NODE_OPEN)[0].node_epoch
         server.restart()
         wait_until(

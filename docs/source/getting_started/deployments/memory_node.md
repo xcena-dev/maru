@@ -91,13 +91,14 @@ maru-storage --role memory --config memory.json
 ```
 
 Look for `StorageService <epoch> serving memory node memory-1` in the memory
-StorageService log. It prints this line once the pool is registered and the node
-can accept a GPU service's HELLO. The TCP port starts listening earlier.
+StorageService log. The node can accept HELLO with zero pools. Store demand allocates
+DRAM or CXL regions at the configured extent size. Workers sharing an object-size
+class can use the same pool. Up to 4,096 pools share the tier byte budget. The TCP port starts listening earlier.
 If the memory node starts late or restarts, leave the GPU StorageServices running.
 The first retry waits 1 second. The delay doubles between runs up to 60 seconds
 and resets to 1 second when the preceding run lasted at least 5 minutes.
 
-A memory node can serve local CXL instead: start the Resource Manager there and use a `local_cxl` tier.
+New CXL regions use a fixed `region_size` (default 1 GiB). To serve local CXL, start the Resource Manager there and use a `local_cxl` tier.
 
 ### Start the GPU nodes
 
@@ -119,7 +120,7 @@ maru-storage --role gpu --config gpu.json --check
 maru-storage --role gpu --config gpu.json
 ```
 
-If a node has several RDMA NICs, set `rdma_device` in the `remote` tier and in `remote_server`. Each worker gets its own staging (`staging_size`, 2 GiB with this page size), and the default `staging_max_bytes` admits one worker per GPU node. For TP or DP, set `staging_max_bytes` to `staging_size` times the number of workers on the node. Workers and their GPU StorageService must share a PID namespace.
+If a node has several RDMA NICs, set `rdma_device` in the `remote` tier and in `remote_server`. Each worker gets registered staging sized for its store objects and load share at its negotiated object stride. Use `staging_size` for a fixed per-worker size. An optional `staging_max_bytes` caps the sum of admissions across TP and DP workers. A sender reserves destination pages after the GPU copy completes. Workers and their GPU StorageService must share a PID namespace.
 
 ## 2. Check without a GPU
 
