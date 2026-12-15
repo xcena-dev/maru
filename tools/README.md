@@ -27,18 +27,18 @@ The default screen is an `htop`-style curses TUI — the analog of `pxltop`'s DE
 **Overview** (default):
 
 - **DEVICES** — physical DAX pools from the Resource Manager (`:9850`).
-- **INSTANCES** — per-instance allocated/used/slack, with a per-DAX-device gauge under each instance (which device its regions landed on, and how much of that device it holds). With no `-p`/`--host`, local `cxl` MaruServer processes are **auto-discovered** (by scanning `/proc` for their `--port`) and all polled, each under a `── server :PORT (pid N) ──` block — so you can see each MaruServer instance without knowing its port. Pass `-p`/`--host` to select one MaruServer instance by address. This view reports the `cxl` registry. For node stores, inspect service errors and the worker's read and store outcome logs. MaruServer (`maru-server --backend node`) maintains the Catalog for node stores.
+- **INSTANCES** — per-instance allocated/used/slack, with a per-DAX-device gauge under each instance (which device its regions landed on, and how much of that device it holds). With no `-p`/`--host`, local `cxl` MaruServer processes started with an explicit `--port` are **auto-discovered** (by scanning `/proc` for that option) and all polled, each under a `── server :PORT (pid N) ──` block — so you can see each MaruServer instance without knowing its port. Pass `-p`/`--host` to select one MaruServer instance by address. A server started without `--port` is not discovered; select it with `-p 5555`. This view reports the `cxl` registry. For node stores, inspect service errors and the worker's read and store outcome logs. MaruServer (`maru-server --backend node`) maintains the Catalog for node stores.
 
 **STATS view** (select an instance + `enter`): a full per-instance dashboard — an op table (count / delta / avg / min / max latency + an activity sparkline), a detail box for the `↑↓`-selected op (hit-rate bar, throughput), and a min/avg/max latency graph over time. Populated only when clients run with `MARU_STAT=1` (else a hint). `esc`/`←` returns to the overview. `marutop stats` remains for a directly port-pinned dashboard.
 
 Backends are polled on a background thread, so the UI stays smooth and keys stay responsive even when a server is slow or unreachable (its block just shows `(unavailable: ...)`).
 
 ```bash
-marutop                    # auto-discover local MaruServer instances + RM; refresh every 1s
+marutop                    # auto-discover local cxl MaruServers started with --port, plus the RM; refresh every 1s
 marutop -w 2               # refresh every 2s
 marutop -p 11011           # select one MaruServer instance (e.g. a naru run) — disables discovery
 marutop --once             # single plain-text snapshot then exit (scriptable)
-marutop --host 10.0.0.1 -p 5556 --address 10.0.0.1:9850
+marutop --host 10.0.0.1 -p 5555 --address 10.0.0.1:9850
 ```
 
 Keys — overview: `↑↓` select instance · `enter` open STATS · `s` sort · `i` interval · `q` quit.  STATS view: `↑↓` select op · `esc`/`←` back · `i` interval · `q` quit.
@@ -86,7 +86,7 @@ marutop usage                  # one-shot snapshot
 marutop usage -w 1             # refresh every 1s
 marutop usage -w 1 -c 30       # 30 iterations then exit
 marutop usage --csv            # CSV for post-processing
-marutop usage --host 10.0.0.1 -p 5556
+marutop usage --host 10.0.0.1 -p 5555
 ```
 
 Options:
@@ -137,7 +137,7 @@ When enabled, each `MaruHandler` spawns a daemon thread that batches stats into 
 ```bash
 marutop stats                      # localhost:5555, 1s refresh
 marutop stats -p 11008             # custom port
-marutop stats --host 10.0.0.1 -p 5556
+marutop stats --host 10.0.0.1 -p 5555
 marutop stats -i 0.5               # 0.5s refresh
 ```
 
