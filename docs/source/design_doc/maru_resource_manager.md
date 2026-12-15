@@ -153,7 +153,7 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
   | `-EIO` | any other failure |
 
 - The RM keeps each chunk's fd for as long as the region lives and hands a copy to each `NODE_HOLD` on the Unix socket.
-- Once a region is freed and its last hold dropped, the RM closes its fd and the reaper calls `release()`.
+- Once a region is freed and its last hold dropped, the RM closes its fd and calls `release()` before the next plugin allocation or on the reaper's next pass, whichever comes first.
 - The RM relies on three guarantees from the plugin, specified in `allocator_plugin.h`:
   - A chunk's bytes stay valid, and go to no one else, while any fd or mapping of it exists, even after the plugin loses its connection to the backing allocator or the allocator restarts. A worker that has not unmapped yet keeps valid memory.
   - A chunk ID is never reused while the plugin's context is open, so a `release()` of a chunk granted over an ended connection never touches a chunk granted since.
