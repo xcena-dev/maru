@@ -166,7 +166,7 @@ New GPU-local and memory stores start empty. A memory node accepts HELLO before 
 
 The Catalog accepts OPEN inputs and returns registrations in pages of up to 1,024 rows. It adopts or removes previous pools once it has the complete manifest. A recovered region keeps its original capacity and stride. A live run registers an additional pool with `NODE_POOL_ADD`.
 
-For allocator plugin FD regions, leave `local_cxl.dax_path` unset. Workers use the RM Unix address from StorageService and map the fd from `NODE_HOLD` at offset 0. They use the default `cudaHostRegister` flags. If registration fails, GPU copies use the existing staging path for pageable buffers.
+For allocator plugin FD regions, leave `local_cxl.dax_path` unset. If the allocator rounds up the region size, the full region counts against `local_cxl.size`. Workers use the RM Unix address from StorageService and map the fd from `NODE_HOLD` at offset 0. They use the default `cudaHostRegister` flags. If registration fails, GPU copies use the existing staging path for pageable buffers.
 
 A memory node with `remote_server` maps its `local_cxl` FD regions and registers the mappings with NIXL before advertising the pools. The allocator must provide mappings the NIC can register. If a registration fails during startup, the node stops before publishing pools or answering HELLO as ready. It revokes earlier registrations and unmaps them before dropping their RM holds. If revocation fails, it keeps the mappings and holds.
 

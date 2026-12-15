@@ -328,7 +328,9 @@ class CxlTier(L1Tier, Leased):
             for region in claim.regions:
                 pool = self._pool(region, claimed=True)
                 previous = self.previous.get(pool.pool_id)
-                if previous is not None and region.dax_path:
+                if previous is not None and (
+                    region.dax_path or region.access_type == AccessType.FD
+                ):
                     pool.page_size = previous.page_size
                     pool.pool_generation = previous.pool_generation
                     if pool.info() == previous:
@@ -420,17 +422,24 @@ class CxlTier(L1Tier, Leased):
         return self.tier.region_size
 
     def allocate(self, stride: int):
-        """One aligned region from an eligible device; an unanswered alloc is retained."""
+        """Grow by one region, retaining its budget if the RM does not answer."""
         devices = {d.dax_path: d for d in self.source.stats()}
-        for path in self.tier.options.get("dax_path") or devices:
-            device = devices.get(path)
-            if device is None or device.align_bytes <= 0:
-                continue
-            size = _ceil_div(self.extent, device.align_bytes) * device.align_bytes
-            with self._lock:
-                if self.owned_bytes + size > self.tier.size or device.free_size < size:
+        for path in self.tier.options.get("dax_path") or devices or ("",):
+            size = self.extent
+            if path:
+                device = devices.get(path)
+                if device is None or device.align_bytes <= 0:
                     continue
-                self.owned_bytes += size
+                size = _ceil_div(size, device.align_bytes) * device.align_bytes
+                if device.free_size < size:
+                    continue
+            with self._lock:
+                available = self.tier.size - self.owned_bytes
+                if size > available:
+                    continue
+                # A plugin can round up the request without advertising its alignment.
+                reserved = size if path else available
+                self.owned_bytes += reserved
                 self.owned_count += 1
             try:
                 region = self.source.node_alloc(
@@ -442,15 +451,24 @@ class CxlTier(L1Tier, Leased):
                 raise
             except RuntimeError:
                 with self._lock:
-                    self.owned_bytes -= size
+                    self.owned_bytes -= reserved
                     self.owned_count -= 1
                 continue
+            length = region.handle.length
             with self._lock:
-                self.owned_bytes += region.handle.length - size
+                self.owned_bytes += length - reserved
             if (
-                region.handle.length != size
+                not size <= length <= reserved
                 or region.dax_path != path
                 or region.requested_size != self.extent
+                or (
+                    not path
+                    and (
+                        region.access_type != AccessType.FD
+                        or region.handle.offset != 0
+                        or region.device_uuid
+                    )
+                )
             ):
                 try:
                     self.source.node_free(self.node_id, self.node_epoch, region.handle)
@@ -460,7 +478,7 @@ class CxlTier(L1Tier, Leased):
                         self.quarantined[pool.pool_id] = pool
                     raise
                 with self._lock:
-                    self.owned_bytes -= region.handle.length
+                    self.owned_bytes -= length
                     self.owned_count -= 1
                 raise CxlTierError("allocated region differs from the requested extent")
             pool = self._pool(region, claimed=False)

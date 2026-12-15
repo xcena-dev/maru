@@ -1585,6 +1585,91 @@ class HoldingRm:
             raise error
 
 
+class _FdRm(FakeRm):
+    def __init__(self, extra_bytes=0):
+        super().__init__()
+        self.extra_bytes = extra_bytes
+
+    def stats(self):
+        return []
+
+    def region(self, size):
+        region = super().region(size)
+        region.handle.offset = 0
+        region.handle.length += self.extra_bytes
+        region.dax_path = region.device_uuid = ""
+        region.access_type = AccessType.FD
+        return region
+
+    def node_alloc(self, node_id, node_epoch, size, dax_path=""):
+        assert not dax_path
+        return super().node_alloc(node_id, node_epoch, size)
+
+
+@pytest.mark.parametrize("extra_pages", [0, 1])
+def test_local_cxl_grows_with_an_fd_region(sockdir, extra_pages):
+    from types import SimpleNamespace
+
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    rm = _FdRm(extra_bytes=extra_pages * PAGE)
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = cxl_only_config(SimpleNamespace(url=catalog.address), sockdir)
+        node = start_node(config, region_source=rm)
+        stack.callback(node.stop)
+        cxl = node.tier("local_cxl")
+        assert cxl.pools == []
+        assert node.pool_set.request(PAGE, 1)
+        wait_until(
+            lambda: node.pools.grade_room("local_cxl", PAGE) > 0,
+            timeout=3,
+            what="FD region registered for growth",
+        )
+        [pool] = cxl.pools
+        assert pool.region.access_type == AccessType.FD
+        assert pool.region.requested_size == cxl.extent
+        assert pool.capacity == cxl.owned_bytes == cxl.extent + extra_pages * PAGE
+        assert pool.pool_id in node.pool_registrations
+        assert cxl.owned_count == rm.calls.count("alloc") == 1
+
+
+def test_local_cxl_adopts_an_fd_region_after_restart(sockdir):
+    from types import SimpleNamespace
+
+    from maru_common.storage_types import RmDomain
+    from maru_storage_service.server_client import read_host_boot_id
+    from tests.unit.ms_fakes import FakeNode
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    rm = _FdRm()
+    region = rm.region(8 * PAGE)
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = cxl_only_config(SimpleNamespace(url=catalog.address), sockdir)
+        rm.regions[config.node_id] = [region]
+        old = FakeNode(catalog.wire(), config.node_id, read_host_boot_id())
+        info = dataclasses.replace(
+            old.cxl(DOMAIN, region.handle.region_id),
+            capacity=region.handle.length,
+            page_size=2 * PAGE,
+            pool_generation=3,
+            device_id=None,
+        )
+        assert old.open([info], [RmDomain(DOMAIN, ())]).status == Status.OK
+        old.close(CloseMode.RESTART)
+
+        node = start_node(config, region_source=rm)
+        stack.callback(node.stop)
+        assert node.adopted == [info.pool_id]
+        [pool] = node.tier("local_cxl").pools
+        assert pool.claimed and pool.region.access_type == AccessType.FD
+        assert pool.info() == info
+        assert "alloc" not in rm.calls
+
+
 class _Unpins:
     def __init__(self):
         self.pins: list[str] = []
