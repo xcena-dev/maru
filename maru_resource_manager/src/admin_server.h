@@ -5,6 +5,8 @@
 #include <string>
 #include <thread>
 
+#include "unique_fd.h"
+
 namespace maru {
 
 class PoolManager;
@@ -14,15 +16,14 @@ class PoolManager;
 /// authentication and may listen on every interface.
 class AdminServer {
 public:
-    AdminServer(PoolManager &pm, std::string socketPath);
+    explicit AdminServer(std::string socketPath);
     ~AdminServer();
 
     AdminServer(const AdminServer &) = delete;
     AdminServer &operator=(const AdminServer &) = delete;
 
-    /// Must run before other threads start: the socket is created under a
-    /// temporary process umask so it is never accessible to other users.
-    int start();
+    int bindSocket();
+    int start(PoolManager &pm);
     void stop();
 
     /// Run one request line and return the reply ("OK" or "ERR <errno> ...").
@@ -31,13 +32,11 @@ public:
                                   const std::function<bool()> &cancelled = {});
 
 private:
-    void loop();
-    void serve(int fd);
+    void loop(PoolManager &pm);
+    void serve(PoolManager &pm, int fd);
 
-    PoolManager &pm_;
     std::string path_;
-    int listenFd_{-1};
-    bool bound_{false}; // Only then is the path ours to unlink.
+    UniqueFd listenFd_;
     int stopPipe_[2]{-1, -1};
     std::thread thread_;
     std::atomic<bool> stopping_{false};

@@ -7,6 +7,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -34,6 +36,7 @@ public:
     bool unixSocketFailed() const { return unixFailed_; }
 
 private:
+    friend class TcpServerTestPeer;
     /// epoll-based event loop: monitors listen socket + idle client connections.
     /// Dispatches ready connections to the worker pool.
     void eventLoop();
@@ -90,6 +93,7 @@ private:
         uint16_t type;
         std::vector<uint8_t> payload;
         SteadyClock::time_point insertedAt;
+        bool hasFd{false};
     };
     // Cache key: the request type, request id and client_id, and for a node
     // request its node ID and epoch (see cacheKey).
@@ -102,12 +106,23 @@ private:
 
     static std::string cacheKey(MsgType type, const std::string &clientId, uint64_t requestId,
                                 const std::string &nodeId = "", const std::string &epoch = "");
+    bool cacheFind(const std::string &key, uint64_t requestId, CachedResponse &out);
     bool cacheLookup(const std::string &key, uint64_t requestId, int clientFd);
     // Whether a live successful NODE_CLAIM reply is cached for the key;
     // answers nothing.
     bool cachedClaimSucceeded(const std::string &key, uint64_t requestId);
     void cacheInsert(const std::string &key, uint64_t requestId,
-                     uint16_t type, const void *payload, size_t payloadSize);
+                     uint16_t type, const void *payload, size_t payloadSize, bool hasFd = false);
+
+    struct PendingNodeAlloc {
+        std::promise<std::vector<uint8_t>> result;
+        std::shared_future<std::vector<uint8_t>> reply = result.get_future().share();
+    };
+    std::mutex nodeAllocMutex_;
+    std::unordered_map<std::string, std::shared_ptr<PendingNodeAlloc>> pendingNodeAllocs_;
+    std::vector<uint8_t> nodeAllocResponse(const NodeAllocReq &req, const std::string &nodeId,
+                                           const std::string &epoch, const std::string &daxPath,
+                                           const std::string &key, uint64_t requestId);
 };
 
 }  // namespace maru
