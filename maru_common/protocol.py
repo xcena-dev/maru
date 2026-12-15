@@ -90,6 +90,9 @@ class MessageType(IntEnum):
     WORKER_OPEN = 0x48
     WORKER_HEARTBEAT = 0x49
     WORKER_CLOSE = 0x4A
+    NODE_OPEN_PART = 0x4B
+    NODE_POOL_LIST = 0x4C
+    NODE_POOL_ADD = 0x4D
     PROBE = 0x50
     LOOKUP_AND_PIN = 0x51
     UNPIN = 0x52
@@ -583,6 +586,7 @@ class HandshakeResponse:
     capabilities: list[str] = field(default_factory=list)
     server_epoch: str | None = None
     node_epoch: str | None = None
+    pool_version: int = 0
 
 
 @dataclass
@@ -636,6 +640,71 @@ class NodeOpenRequest:
     pools: list[PoolInfo] = field(default_factory=list)
     rm_domains: list[RmDomain] = field(default_factory=list)
     pid_ns: int = 0
+    # Split OPEN commits the complete input identified by its digest.
+    manifest: str = ""
+    prior_version: int = 0
+
+
+@dataclass
+class NodeOpenPartRequest:
+    header: NodeOpenRequest
+    offset: int
+    pool_count: int
+    domain_count: int
+    pools: list[PoolInfo] = field(default_factory=list)
+    domains: list[RmDomain] = field(default_factory=list)
+    quarantined: list[str] = field(default_factory=list)
+    quarantine_count: int = 0
+
+
+@dataclass
+class NodeOpenPartResponse:
+    status: Status
+    error: str | None = None
+
+
+@dataclass
+class PoolRegistration:
+    pool: PoolInfo
+    registration: int
+    adopted: bool
+
+
+@dataclass
+class NodePoolListRequest:
+    node_id: str
+    server_epoch: str
+    node_epoch: str
+    version: int
+    offset: int
+
+
+@dataclass
+class NodePoolListResponse:
+    status: Status
+    error: str | None = None
+    version: int = 0
+    total: int = 0
+    rows: list[PoolRegistration] = field(default_factory=list)
+    complete: bool = False
+
+
+@dataclass
+class NodePoolAddRequest:
+    session: str
+    server_epoch: str
+    node_epoch: str
+    pool: PoolInfo
+    op: OpRef
+    # Quarantined at OPEN and since returned to the RM.
+    released_pool: str = ""
+
+
+@dataclass
+class NodePoolAddResponse:
+    status: Status
+    error: str | None = None
+    registration: int = 0
 
 
 @dataclass
@@ -653,6 +722,7 @@ class NodeOpenResponse:
     orphans: list[OrphanWorker] = field(default_factory=list)
     next_cursor: str | None = None
     pool_registrations: dict[str, int] = field(default_factory=dict)
+    pool_version: int = 0
 
 
 @dataclass
@@ -942,6 +1012,9 @@ MESSAGE_CLASSES = {
 # their codes too
 MS_MESSAGE_CLASSES = {
     MessageType.NODE_OPEN: (NodeOpenRequest, NodeOpenResponse),
+    MessageType.NODE_OPEN_PART: (NodeOpenPartRequest, NodeOpenPartResponse),
+    MessageType.NODE_POOL_LIST: (NodePoolListRequest, NodePoolListResponse),
+    MessageType.NODE_POOL_ADD: (NodePoolAddRequest, NodePoolAddResponse),
     MessageType.NODE_ORPHANS: (NodeOrphansRequest, NodeOrphansResponse),
     MessageType.NODE_HEARTBEAT: (NodeHeartbeatRequest, NodeHeartbeatResponse),
     MessageType.NODE_CLOSE: (NodeCloseRequest, NodeCloseResponse),

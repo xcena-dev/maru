@@ -39,7 +39,7 @@ def env(request):
     memory = bytearray(b"a" * PAGE + b"b" * PAGE)
     memory.extend(bytes(settings.get("extra_pages", 0) * PAGE))
     remote = NixlTransport(f"read-{name}", agent=FakeNixlAgent(f"read-{name}"))
-    remote.register(buffer_address(memory), len(memory))
+    registration = remote.register(buffer_address(memory), len(memory))
     config = MaruConfig(
         maru_node="/unused",
         engine_id="engine",
@@ -77,6 +77,11 @@ def env(request):
         1,
         True,
     )
+    if settings.get("incremental"):
+        pool = dataclasses.replace(
+            pool, metadata=remote.partial_metadata(registration), page_size=PAGE
+        )
+        peer = dataclasses.replace(peer, pools=[pool], incremental=True)
     reader.notify_peers([peer])
     unpins = []
 
@@ -118,8 +123,41 @@ def take(env, request=None):
     return request.result()
 
 
-def test_slot_stays_until_the_gpu_copy_ends(env):
-    read = take(env)
+@pytest.fixture
+def with_slot_contention(env, monkeypatch):
+    lock = threading.Lock()
+    contended = threading.Event()
+
+    class ObservedLock:
+        def acquire(self, blocking=True):
+            if lock.acquire(False):
+                return True
+            contended.set()
+            return blocking and lock.acquire()
+
+        __enter__ = acquire
+        release = lock.release
+        locked = lock.locked
+
+        def __exit__(self, *args):
+            lock.release()
+
+    monkeypatch.setattr(
+        env.reader, "_slot_available", threading.Condition(ObservedLock())
+    )
+
+    def run(fn, *args):
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            with lock:
+                pending = executor.submit(fn, *args)
+                assert contended.wait(5)
+            return pending.result(5)
+
+    return run
+
+
+def test_slot_stays_until_the_gpu_copy_ends(env, with_slot_contention):
+    read = take(env, with_slot_contention(env.start))
     assert bytes(read.view) == b"a" * PAGE
     assert env.reader.capacity() == 3
     assert len(env.unpins) == 1
@@ -129,7 +167,12 @@ def test_slot_stays_until_the_gpu_copy_ends(env):
     assert env.reader.capacity() == 4
 
 
-def test_reannounced_read_peer_recovers_without_reusing_the_failed_slot(env):
+@pytest.mark.parametrize("env", [{}, {"incremental": True}], indirect=True)
+def test_reannounced_read_peer_recovers_without_reusing_the_failed_slot(
+    env, monkeypatch
+):
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     env.agent.stall = True
     failed = env.start()
     assert env.agent.fail_stalled(late=True) == 1
@@ -137,6 +180,8 @@ def test_reannounced_read_peer_recovers_without_reusing_the_failed_slot(env):
 
     env.agent.stall = False
     env.reader.notify_peers([env.peer])
+    now += 1
+    env.reader.refresh_peers()
     read = take(env, env.start(env.outcome(PAGE)))
     assert read is not None and read.flight.slot != failed.flight.slot
     assert env.agent.deliver_late() == 1
@@ -842,6 +887,8 @@ def test_post_holds_the_gate_lock_from_check_to_post(env, monkeypatch):
     posting.start()
     assert entered.wait(1)
     assert not env.reader.gate.acquire(False)
+    buffer = env.reader.alloc_write(None, PAGE)
+    assert buffer is not None
     busy = env.reader.start(env.outcome(), 0, env.unpins.extend)
     assert busy.done() and busy.result() is None
     advancing = threading.Thread(target=env.reader.advance)
@@ -852,6 +899,7 @@ def test_post_holds_the_gate_lock_from_check_to_post(env, monkeypatch):
     advancing.join(2)
     assert not posting.is_alive() and not advancing.is_alive()
     assert take(env, requests[0]) is None
+    env.reader.release_write(buffer)
 
 
 def test_cuda_error_during_post_must_not_disappear(env, monkeypatch):
@@ -1094,9 +1142,10 @@ def writer(env):
     transport.close()
 
 
-def test_a_write_is_published_after_done(env, writer):
+def test_a_write_is_published_after_done(env, writer, with_slot_contention):
     _, _, agent, credit = writer
-    buffer = env.reader.alloc_write(credit, PAGE)
+    buffer = with_slot_contention(env.reader.alloc_write, credit, PAGE)
+    assert buffer is not None
     buffer.view[:] = b"w" * PAGE
     assert env.reader.write(buffer) == TransferEnd.DONE
     assert env.memory[:PAGE] == b"w" * PAGE
@@ -1716,13 +1765,20 @@ def test_peers_notification_uses_the_uds_sequence_zero(env):
     from maru_handler.client.storage_conn import StorageConn
 
     local, remote = socket.socketpair()
-    notices, received = [], threading.Event()
+    received, pulling, resume, pulled, withdrawn = (threading.Event() for _ in range(5))
 
     def notify(message, conn):
-        notices.append(message)
-        received.set()
+        if message.version is not None:
+            pulling.set()
+            assert resume.wait(5)
+            env.reader.notify_peers([env.peer], conn, append=True)
+            pulled.set()
+        else:
+            env.reader.notify_peers(message.peers, conn)
+            (received if message.peers else withdrawn).set()
 
     conn = StorageConn("unused", on_notify=notify, on_lost=lambda _: None)
+    env.reader.attach_connection(conn, drop_credits=False)
     conn._sock = local
     conn._receiver = threading.Thread(target=conn._receive_loop)
     conn._notifier = threading.Thread(target=conn._notify_loop)
@@ -1736,9 +1792,24 @@ def test_peers_notification_uses_the_uds_sequence_zero(env):
             ),
         )
         assert received.wait(1)
-        assert notices[0].peers == [env.peer]
-        assert not conn.closed
+        pending = env.start()
+        env.reader.progress()
+        serializer = Serializer(NODE_MESSAGE_CLASSES)
+        send_frame(
+            remote,
+            serializer.encode(NodeMessageType.PEERS, Peers([], version=2), seq=0),
+        )
+        assert pulling.wait(3)
+        send_frame(remote, serializer.encode(NodeMessageType.PEERS, Peers([]), seq=0))
+        from tests.unit.ms_node_helpers import wait_until
+
+        wait_until(lambda: conn.peers_withdrawn, what="withdrawal received")
+        assert not conn.closed and pending.result() is None
+        resume.set()
+        assert pulled.wait(3) and take(env) is None
+        assert withdrawn.wait(3)
     finally:
+        resume.set()
         conn.close()
         remote.close()
         conn._receiver.join(1)

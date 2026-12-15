@@ -367,8 +367,10 @@ class TestNodeOpenCapabilities:
         header = self._header(ser)
         payload = dataclasses.asdict(sample(NodeOpenResponse))
         del payload["capabilities"]
+        del payload["pool_version"]
         _, back = ser.decode_response(ser.encode_response(header, payload))
         assert back.capabilities == []
+        assert back.pool_version == 0
         assert back.adopted == sample(NodeOpenResponse).adopted
 
     def test_an_older_node_ignores_them(self):
@@ -390,10 +392,8 @@ class TestNodeOpenCapabilities:
         header = self._header(new)
         response = sample(NodeOpenResponse)
         _, back = old.decode_response(new.encode_response(header, response))
-        fields = dataclasses.asdict(response)
-        for name in ("capabilities", "orphans", "next_cursor", "pool_registrations"):
-            del fields[name]
-        assert dataclasses.asdict(back) == fields
+        for field in dataclasses.fields(OldNodeOpenResponse):
+            assert getattr(back, field.name) == getattr(response, field.name)
 
 
 def test_hello_carries_the_run_and_its_registrations():

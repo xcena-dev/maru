@@ -6,18 +6,25 @@ from dataclasses import dataclass, field
 from maru_common.node_protocol import DetachResponse
 from maru_common.storage_types import SessionRole, Status, WriteDomain
 
-from .worker_registry import WorkerRecord, WorkerRegistry
+from .worker_registry import AttachRefusal, WorkerRecord, WorkerRegistry
 
 
 @dataclass(eq=False)
 class RemoteWorker(WorkerRecord):
     issued: set[WriteDomain] = field(default_factory=set)
+    preparing: WriteDomain | None = None
     staging_released: bool = False
 
     @property
     def staging_key(self):
         i = self.ident
         return i.pid, i.pid_start, i.staging_id or i.incarnation
+
+
+@dataclass
+class StagingAdmission:
+    size: int
+    owners: set[str] = field(default_factory=set)
 
 
 class RemoteWorkers(WorkerRegistry):
@@ -30,30 +37,38 @@ class RemoteWorkers(WorkerRegistry):
         self.domains = {}
         self.admissions = {}
 
-    def attach(self, conn, ident):
+    def attach(self, conn, ident, size):
         with self._lock:
             if ident.incarnation in self._probes or any(
                 ident.incarnation in watch.incarnations
                 for watch in self._processes.values()
             ):
-                return None, "remote incarnation already attached in this run"
+                return AttachRefusal(
+                    Status.BUSY, "remote incarnation already attached in this run"
+                )
             rec = RemoteWorker(ident, conn)
-            if (
-                rec.staging_key not in self.admissions
-                and len(self.admissions) >= self._staging_limit
-            ):
-                return None, "worker staging budget exhausted"
+            admission = self.admissions.get(rec.staging_key)
+            if admission is not None and admission.size != size:
+                return AttachRefusal(Status.REJECTED, "worker staging size changed")
+            if admission is None and self._staging_limit is not None:
+                if (
+                    size + sum(a.size for a in self.admissions.values())
+                    > self._staging_limit
+                ):
+                    return AttachRefusal(Status.BUSY, "worker staging budget exhausted")
             if not self.watch_process(ident.pid, ident.pid_start, rec):
-                return None, "the process has ended"
-            self.admissions.setdefault(rec.staging_key, set()).add(rec.incarnation)
-            return rec, ""
+                return AttachRefusal(Status.BUSY, "the process has ended")
+            self.admissions.setdefault(
+                rec.staging_key, StagingAdmission(size)
+            ).owners.add(rec.incarnation)
+            return rec
 
     def begin_op(self, rec, op, digest):
         return self.while_attached(
             rec, lambda: self._ledger.begin(rec.incarnation, op, digest)
         )
 
-    def reserve_domain(self, rec):
+    def reserve_domain(self, rec, *, preparing=False):
         with self._lock:
             if rec.detached or rec.exited:
                 return None
@@ -65,6 +80,8 @@ class RemoteWorkers(WorkerRegistry):
                     self._node_id, self.node_epoch, instance, self._number
                 )
                 self.domains[instance] = domain
+            if preparing:
+                rec.preparing = domain
             return domain
 
     def grant(self, rec, domain):
@@ -93,7 +110,10 @@ class RemoteWorkers(WorkerRegistry):
 
     def withdraw_unissued(self, domain):
         with self._lock:
-            if any(domain in worker.issued for worker in self._workers.values()):
+            if any(
+                domain in worker.issued or worker.preparing == domain
+                for worker in self._workers.values()
+            ):
                 return False
             return self.withdraw(domain)
 
@@ -103,13 +123,16 @@ class RemoteWorkers(WorkerRegistry):
         rec.detached = True
         domains = [domain for domain in rec.issued if self.withdraw(domain)]
         rec.issued.clear()
+        prepared, rec.preparing = rec.preparing, None
+        if prepared is not None and self.withdraw_unissued(prepared):
+            domains.append(prepared)
         self._on_terminal(rec, domains)
 
     def _release_staging(self, rec):
-        owners = self.admissions.get(rec.staging_key)
-        if owners is not None:
-            owners.discard(rec.incarnation)
-            if not owners:
+        admission = self.admissions.get(rec.staging_key)
+        if admission is not None:
+            admission.owners.discard(rec.incarnation)
+            if not admission.owners:
                 del self.admissions[rec.staging_key]
 
     def detach(self, rec, conn, staging_released):

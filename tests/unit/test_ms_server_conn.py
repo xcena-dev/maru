@@ -234,21 +234,27 @@ def test_an_epoch_to_a_foreground_op_never_waits_for_the_reopen(op):
     assert open_threads == ["maru-worker-heartbeat"]
 
 
-def test_only_foreground_calls_use_the_lookup_timeout():
-    calls = []
+def test_foreground_timeouts_recover_before_the_next_heartbeat():
+    slow = {MessageType.PROBE, MessageType.LOOKUP_AND_PIN}
+    replay = False
 
     def call(code, request, timeout_s=None):
-        calls.append((code, conn._rpc.timeout_s if timeout_s is None else timeout_s))
+        if code in slow:
+            assert timeout_s == 0.1
+            slow.remove(code)
+            raise RpcUnknownError("late reply")
+        if code == MessageType.PROBE:
+            assert timeout_s == 0.1
+            return ProbeResponse(status=Status.OK, items=[ItemOutcome(ItemResult.HIT)])
+        if code == MessageType.LOOKUP_AND_PIN:
+            assert timeout_s == (None if replay else 0.1)
+            return LookupAndPinResponse(
+                status=Status.OK,
+                items=[ItemOutcome(ItemResult.HIT, pin_id=str(request.op.seq))],
+            )
+        assert timeout_s is None
         if code == MessageType.WORKER_OPEN:
             return opened("s1", "old")
-        if code == MessageType.PROBE:
-            return ProbeResponse(status=Status.OK, items=[ItemOutcome(ItemResult.MISS)])
-        if code == MessageType.LOOKUP_AND_PIN:
-            if timeout_s is not None:
-                raise RpcUnknownError("slow lookup")
-            return LookupAndPinResponse(
-                status=Status.OK, items=[ItemOutcome(ItemResult.HIT, pin_id="pin")]
-            )
         if code == MessageType.WORKER_HEARTBEAT:
             return WorkerHeartbeatResponse(status=Status.OK)
         if code == MessageType.UNPIN:
@@ -259,25 +265,18 @@ def test_only_foreground_calls_use_the_lookup_timeout():
     conn = make_conn(call)
     try:
         conn.open()
-        assert conn.probe(KEYS) is not None
+        assert conn.probe(KEYS) is None
+        assert conn.probe(KEYS)[0].result == ItemResult.HIT
         assert conn.lookup_and_pin(KEYS) is None
-        assert conn.down and conn.unresolved_lookups() == 1
+        assert conn.probe(KEYS) is None and conn.lookup_and_pin(KEYS) is None
+        replay = True
+        conn._resolve_lookup()
+        replay = False
+        assert conn.lookup_and_pin(KEYS)[0][0].result == ItemResult.HIT
         assert conn.heartbeat_once()
-        conn._resolve_lookups()
-        assert conn.late_hits == 1 and conn.unresolved_lookups() == 0
-        assert conn._flush_unpins()
         assert conn.close()
     finally:
         conn._rpc.close()
-    assert calls == [
-        (MessageType.WORKER_OPEN, 2.0),
-        (MessageType.PROBE, 0.1),
-        (MessageType.LOOKUP_AND_PIN, 0.1),
-        (MessageType.WORKER_HEARTBEAT, 2.0),
-        (MessageType.LOOKUP_AND_PIN, 2.0),
-        (MessageType.UNPIN, 2.0),
-        (MessageType.WORKER_CLOSE, 2.0),
-    ]
 
 
 def test_a_late_or_malformed_lookup_unpins_without_reading():
@@ -305,7 +304,7 @@ def test_a_late_or_malformed_lookup_unpins_without_reading():
             )
         )
         assert conn.heartbeat_once()
-        conn._resolve_lookups()
+        conn._resolve_lookup()
         assert conn.late_hits == 2 and conn._unpins == ["a", "b"]
         conn._unpins.clear()
         answers.append(

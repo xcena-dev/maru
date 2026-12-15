@@ -5,6 +5,7 @@ import dataclasses
 import os
 import socket
 import tempfile
+import threading
 import time
 from contextlib import ExitStack, closing
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from maru_common.serializer import op_digest
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     Key,
     OpRef,
@@ -60,8 +62,6 @@ DOMAIN = WriteDomain("gpu-a", "run-a", "instance", 1)
 
 
 def call(fn, origin, req):
-    import threading
-
     result, event = [], threading.Event()
 
     def done(answer):
@@ -171,6 +171,21 @@ class MemoryEnv:
 
 
 @pytest.fixture
+def refill_done(memory, monkeypatch):
+    done = threading.Event()
+    refill = memory.parts._refill_spare
+
+    def run():
+        try:
+            refill()
+        finally:
+            done.set()
+
+    monkeypatch.setattr(memory.parts, "_refill_spare", run)
+    return done
+
+
+@pytest.fixture
 def memory():
     reset_fake_agents()
     env = MemoryEnv()
@@ -180,7 +195,9 @@ def memory():
 
 
 @pytest.mark.parametrize("fail_revoke", [False, True])
-def test_failed_fd_region_registration_aborts_start(tmp_path, fail_revoke):
+def test_failed_fd_region_registration_aborts_start(tmp_path, fail_revoke, monkeypatch):
+    from maru_storage_service.drivers import cxl
+
     fake = FakeMaruServer()
     rm = FakeRm()
     key_path = str(tmp_path / "remote.key")
@@ -195,24 +212,31 @@ def test_failed_fd_region_registration_aborts_start(tmp_path, fail_revoke):
     config = dataclasses.replace(
         config, remote_server=RemoteServerConfig("127.0.0.1:0", key_path, 2 * PAGE)
     )
-    regions = [
-        dataclasses.replace(
-            rm.region(8 * PAGE), dax_path="", device_uuid="", access_type=AccessType.FD
-        )
-        for _ in range(2)
-    ]
+    regions = [rm.region(8 * PAGE) for _ in range(2)]
+    for region in regions:
+        region.handle.offset = 0
+        region.dax_path = region.device_uuid = ""
+        region.access_type = AccessType.FD
     rm.regions[config.node_id] = regions
     rm.capacity = 0
     mappings = []
     events = []
     replies = []
     hold, unhold = rm.node_hold, rm.unhold
+    map_region = cxl.map_region
+
+    def track_mapping(*args):
+        mapping = map_region(*args)
+        mappings.append(mapping)
+        return mapping
+
+    monkeypatch.setattr(cxl, "map_region", track_mapping)
 
     def node_hold(*args, **kwargs):
         hold(*args, **kwargs)
         with tempfile.TemporaryFile(dir=tmp_path) as backing:
             backing.truncate(8 * PAGE)
-            access = GetAccessResp(map_fd=os.dup(backing.fileno()))
+            access = GetAccessResp(length=8 * PAGE, map_fd=os.dup(backing.fileno()))
         replies.append(access)
         return access
 
@@ -226,7 +250,6 @@ def test_failed_fd_region_registration_aborts_start(tmp_path, fail_revoke):
     class Transport(FakeTransport):
         def register(self, address, size, tag=""):
             if events:
-                mappings.extend(node.role.parts._maps.values())
                 raise RuntimeError("NIC registration failed")
             events.append(("register", tag))
             return super().register(address, size, tag)
@@ -274,7 +297,10 @@ def test_memory_run_exports_before_serving_and_uses_no_data_mover(memory):
     node, parts = memory.node, memory.parts
     assert node.local is None
     conn, hello = memory.connect()
-    assert hello.status == Status.OK and hello.capabilities == [MEMORY_CAPABILITY]
+    assert hello.status == Status.OK and set(hello.capabilities) == {
+        MEMORY_CAPABILITY,
+        STAGED_STORE_CAPABILITY,
+    }
     assert hello.boot == node.server.host_boot_id
     assert hello.hint_actions == []
     assert hello.agent_name == parts.name
@@ -460,7 +486,8 @@ def test_private_writer_tracks_agent_changes_until_its_setup_deadline(
             assert (
                 reply.domain_fenced and not reply.credits and reply.write_agent is None
             )
-            assert not parts._writers and not parts._pending
+            other = memory.reserve(domain=dataclasses.replace(DOMAIN, number=2))
+            assert other.credits
         else:
             assert reply.status == Status.OK and len(reply.credits) == 1
             assert loaded == ["keep", "one", "two", "three"]

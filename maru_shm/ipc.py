@@ -784,6 +784,8 @@ def _unpack_regions(data: bytes, off: int, count: int, what: str) -> list[NodeRe
                 access_type=access_type,
             )
         )
+    if off != len(data):
+        raise ValueError(f"{what} has trailing region data")
     return regions
 
 

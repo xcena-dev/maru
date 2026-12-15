@@ -57,7 +57,7 @@ The CXL pool can span hosts attached through a CXL switch. Host-cache visibility
 
 ![GPU node A's two workers transfer KV over RDMA to the memory node's registered CXL pool. On GPU node B, both engines attach to one GPU StorageService over Unix sockets and share its DRAM pool. MaruServer handles lookup, pins, COMMIT and sessions.](../image/node_deploy.png)
 
-In this example the two workers of GPU node A each own registered staging, so its `staging_max_bytes` must be at least twice `staging_size`. The two engines on GPU node B share one DRAM pool. The vLLM scheduler only looks up metadata; workers move KV bytes. The per-request sequences are in {doc}`node_storage_service`.
+In this example the two workers of GPU node A each own registered staging, so an explicit `staging_max_bytes` must be at least twice `staging_size`. The two engines on GPU node B share one DRAM pool. The vLLM scheduler only looks up metadata; workers move KV bytes. The per-request sequences are in {doc}`node_storage_service`.
 
 `maru-storage --role memory` owns DRAM or local CXL pages and their read and write registrations. Write registration is per vLLM instance within a GPU-node run. The service revokes only that domain's registration before reclaiming its unconfirmed writes; source pins protect pages being read. Memory-node extension hooks provide advisory hints and memory-generation checks.
 
@@ -71,7 +71,7 @@ The native {doc}`vLLM connector <../integration/vllm>` selects the node or `cxl`
 
 ## Identity and trust
 
-Keys name immutable payloads. The node namespace must identify the exact weights revision and compatible KV geometry. The MaruServer epoch, pool registration, pool generation and service run identify a location; a byte offset alone is insufficient.
+Keys name immutable payloads. The vLLM node namespace binds the target weights revision to the model settings, KV geometry and stored format. It distinguishes dummy weights and includes the draft model when speculative decoding loads one. The MaruServer epoch, pool registration, pool generation and service run identify a location; a byte offset alone is insufficient.
 
 Remote services mutually authenticate with a deployment key, and workers receive RDMA metadata from their GPU service. This is a trusted deployment: possession of memory registration metadata is not general tenant isolation. CXL access also depends on DAX permissions and Resource Manager authorization. Metadata heartbeat success does not establish payload availability or GPU-copy completion.
 

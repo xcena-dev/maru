@@ -10,6 +10,7 @@ import uuid
 from collections.abc import Callable
 
 from maru_common.storage_types import (
+    POOL_GROWTH_CAPABILITY,
     POOL_KINDS,
     CloseMode,
     PoolInfo,
@@ -37,7 +38,8 @@ from .op_ledger import OP_WINDOW
 from .ownership import NodeOwnership
 from .placement import DEFAULT_KEPT_BACKOFF_S, PlacementPolicy
 from .pool_manager import PageState, PoolManager
-from .ports import EpochChanged, NodeRole, ServerStopped
+from .pool_set import PoolSet
+from .ports import EpochChanged, NodeOpenError, NodeRole, ServerStopped
 from .server_client import ServerClient
 from .tiers import L1Tier, Leased, Tier, TierEnv
 
@@ -126,6 +128,8 @@ class NodeRun:
         # One stop at a time, and never while a start is half done
         self._stop_lock = threading.Lock()
         self._lifecycle = threading.Lock()
+        self.dynamic = False
+        self.pool_set = None
         self.pools: PoolManager | None = None
         self.server: ServerClient | None = None
         self.store: NodeStore | None = None
@@ -146,7 +150,9 @@ class NodeRun:
 
     def capabilities(self) -> list[str]:
         """The capability required for this node's role."""
-        return self.role.capabilities()
+        return self.role.capabilities() + (
+            [POOL_GROWTH_CAPABILITY] if self.dynamic else []
+        )
 
     def _leases(self) -> list[Leased]:
         """The run's leased tiers; a tier's thread may ask during the start."""
@@ -251,20 +257,41 @@ class NodeRun:
         if self._interrupted.is_set():  # before interrupt() could stop it
             raise ServerStopped()
         observed = self.server.observe_run()
+        self.dynamic = POOL_GROWTH_CAPABILITY in observed.capabilities
+        if not self.dynamic and top.store == "dram" and top.region_size is not None:
+            if top.region_size != top.size or top.region_size % config.page_size:
+                raise NodeOpenError("fixed DRAM requires one page-aligned extent")
+        previous = {}
+        if self.dynamic and observed.node_epoch:
+            previous = {
+                r.pool.pool_id: r.pool
+                for r in self.server.pool_list(
+                    observed.server_epoch, observed.node_epoch, observed.pool_version
+                )
+            }
         for tier in self._tiers.values():
             if isinstance(tier, Leased):
+                if self.dynamic:
+                    tier.previous = previous
                 tier.open()
                 tier.claim()
                 if self._interrupted.is_set():
                     raise ServerStopped()
                 tier.start_renewing()
                 self._check_stopped()
-            else:
+            elif not self.dynamic or top.store == "remote":
                 self._open(tier)
         # In the order they started: the order pools are announced and logged
         tiers = self._tiers
         traits = config.traits()
         self.pools = PoolManager(config.budgets, config.page_size)
+        if self.dynamic and top.store != "remote":
+            tier = tiers[top.store]
+            self.pool_set = PoolSet(self, tier)
+            self.pools.growth = self.pool_set
+            if config.role == "gpu" or self.role.parts is None:
+                for pool in tier.pools:
+                    self.pool_set.prepare(pool)
         self._credit_tiers = {name for name, t in traits.items() if t.credit}
         # A pool that ends with its run (DRAM) is never adopted
         for t in config.tiers:
@@ -285,6 +312,7 @@ class NodeRun:
             rm_domains=rm_domains,
             capabilities=self.capabilities(),
             observed=observed,
+            quarantined=[p for t in leases for p in getattr(t, "quarantined", ())],
         )
         self._check_stopped()
         refused = set(self.capabilities()) - set(opened.capabilities)
@@ -353,6 +381,8 @@ class NodeRun:
             lease.watch_holds(self._end_quarantine)
         self.store.start_heartbeat()
         self.role.serve(self)
+        if self.pool_set is not None:
+            self.pool_set.start()
         logger.info(
             "StorageService %s serving %s node %s, pages of %d KiB",
             self.node_epoch,
@@ -460,6 +490,10 @@ class NodeRun:
     def _teardown(self, mode: CloseMode) -> None:
         if self.config.top.store == "remote" and self.server is not None:
             self.server.clear_memory_peer()
+        if self.config.role == "memory":
+            self.role.stop_workers()
+        if self.pool_set is not None:
+            self.pool_set.stop()
         tiers = self._closing_order()
         leases = self._leases()
         for tier in tiers:
@@ -483,7 +517,8 @@ class NodeRun:
                         tier.name,
                         sorted(still),
                     )
-        self.role.stop_workers()
+        if self.config.role != "memory":
+            self.role.stop_workers()
         if self.server is not None:
             self.server.stop()
         if self.store is not None:
@@ -495,7 +530,9 @@ class NodeRun:
                 stats["credit_short_bytes"],
             )
         self.role.close_exports()
-        if self.config.role == "memory":
+        if self.pool_set is not None:
+            self.pool_set.close()
+        if self.config.role == "memory" or self.pool_set is not None:
             for lease in leases:
                 lease.after_transfers_closed()
         if self.server is not None:
