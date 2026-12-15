@@ -457,6 +457,7 @@ private:
     const std::unique_ptr<ChunkSource> chunkSource_;
     std::map<uint64_t, Chunk> chunks_;
     std::vector<Chunk> retiredChunks_;
+    std::mutex retiredChunkReleaseMutex_;
     uint64_t nextRegionId_{1};
 
     // client_id → {pid, start_time} for reaper PID-reuse detection (in-memory only)

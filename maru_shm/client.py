@@ -371,9 +371,8 @@ class MaruShmClient:
         """Execute a single RPC: send request, receive response.
 
         Thread-safe: the entire send+recv cycle is serialized by _conn_lock.
-        On connection error, closes and retries once with a fresh connection.
-        Idempotency for alloc/free is guaranteed by request_id in the payload;
-        the server deduplicates by request_id and returns cached responses.
+        On connection error, closes and retries once with a fresh connection
+        except for NODE_ALLOC. The server deduplicates alloc/free by request_id.
 
         Returns:
             Response header, payload, and any received fds, owned by the caller.

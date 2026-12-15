@@ -31,6 +31,7 @@ int PoolManager::nodeAllocChunk(const std::string &nodeId, const std::string &ep
         }
         node->seen = SteadyClock::now();
     }
+    releaseRetiredChunks();
     Chunk chunk;
     int rc = chunkSource_->allocate(size, chunk);
     if (rc != 0)
@@ -133,6 +134,7 @@ void PoolManager::retireChunkLocked(uint64_t regionId)
 
 void PoolManager::releaseRetiredChunks()
 {
+    std::lock_guard<std::mutex> releaseLock(retiredChunkReleaseMutex_);
     std::vector<Chunk> retired;
     {
         std::lock_guard<std::mutex> lock(mu_);

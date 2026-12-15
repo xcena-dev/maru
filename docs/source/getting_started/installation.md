@@ -191,6 +191,8 @@ which maru-resource-manager
 
 Once the Resource Manager runs, `sudo maru-rm-ctl status` shows the devices it serves and why any other device is not served. See [`maru-rm-ctl`](../api_reference/maru_rm_ctl.md).
 
+Before starting or restarting the Resource Manager on a DAX host, check for installer warnings about ownership on the allocator plugin path. The default systemd service runs as root, and automatic discovery rejects directories owned by another user. Fix the reported directory's ownership or add `--allocator-plugin=none` to the service's command line to use DAX without plugin discovery.
+
 After installation, follow the {doc}`quick_start` to share KV cache on one GPU node. See {doc}`deployments/index` for other setups.
 
 <br/>

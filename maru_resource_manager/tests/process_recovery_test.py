@@ -917,6 +917,40 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.node_alloc(node, epoch, 10, path=b"")
         self.stop()
 
+    def test_allocator_plugin_refuses_dax_allocation_and_draining_hold(self):
+        node, epoch, holder = b"node-a", b"e1", b"w1"
+        self.start()
+        self.assertEqual(self.node_claim(node, epoch, 1)[0], 0)
+        handle = self.node_alloc(node, epoch, 2)
+        self.stop()
+
+        self.install_test_plugin()
+        self.start(expected_failure=True)
+        log = self.log.read_text()
+        region = f"DAX region={handle[0]} pool=0 owner=@node:node-a"
+        self.assertIn(region, log)
+        self.assertIn("--allocator-plugin=none", log)
+        self.assertIn("maru-rm-ctl release-node NODE --confirm", log)
+
+        self.start(allocator_plugin="none")
+        me = (os.getpid(), self.pid_start(os.getpid()))
+        self.assertEqual(self.node_hold(node, epoch, handle, holder, 3, *me)[0], 0)
+        self.assertEqual(self.node_status(21, node, epoch, 4, HANDLE.pack(*handle)), 0)
+        self.stop()
+
+        self.start(expected_failure=True)
+        log = self.log.read_text()
+        self.assertIn(f"{region} held_by=w1", log)
+        self.assertIn("draining", log)
+        self.assertIn("maru-rm-ctl drop-holds HOLDER --confirm", log)
+
+        self.start(allocator_plugin="none")
+        self.assertEqual(self.unhold(handle, holder, holder), 0)
+        self.stop()
+        self.start()
+        self.assertIn("allocator_plugin=", self.ctl("status")[1])
+        self.stop()
+
     def test_allocator_plugin_recovery_persists_lost_regions(self):
         self.install_test_plugin()
         node = b"node-a"
@@ -1005,6 +1039,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         parent = self.plugins.parent
         parent.chmod(0o775)
         self.assert_plugin_refused("unsafe allocator plugin directory")
+        log = self.log.read_text()
+        self.assertIn("Fix the directory ownership or permissions", log)
+        self.assertIn("--allocator-plugin=none", log)
 
     def test_allocator_plugin_rejects_missing_directory_under_sticky_ancestor(self):
         self.plugins.parent.chmod(0o1777)

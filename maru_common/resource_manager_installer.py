@@ -99,6 +99,24 @@ def _do_uninstall(prefix: str) -> int:
     return 0
 
 
+def _warn_unsafe_plugin_owner(build_dir: Path) -> None:
+    """Check the built-in plugin path for the root-run systemd service."""
+    try:
+        plugin_dir = Path((build_dir / "allocator-plugin-directory").read_text())
+        for directory in (*reversed(plugin_dir.parents), plugin_dir):
+            if directory.lstat().st_uid != 0:
+                fprintf(
+                    sys.stderr,
+                    "Warning: allocator plugin directory %s is not owned by root. "
+                    "Fix its ownership, or on a DAX host start maru-resource-manager "
+                    "with --allocator-plugin=none.\n",
+                    directory,
+                )
+                return
+    except OSError:
+        return
+
+
 def _do_install(args: argparse.Namespace) -> int:
     """Build and install the resource manager via cmake."""
     if shutil.which("cmake") is None:
@@ -163,6 +181,7 @@ def _do_install(args: argparse.Namespace) -> int:
 
     # -- cmake install --------------------------------------------------------
     _run(["cmake", "--install", str(build_dir), "--prefix", args.prefix])
+    _warn_unsafe_plugin_owner(build_dir)
 
     # -- install systemd service -----------------------------------------------
     service_src = rm_src / "maru-resource-manager.service"

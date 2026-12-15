@@ -6,8 +6,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 include(GNUInstallDirs)
 
+set(allocator_plugin_directory "${CMAKE_INSTALL_FULL_LIBDIR}/maru/allocator-plugins")
 set_source_files_properties(src/main.cpp PROPERTIES COMPILE_DEFINITIONS
-    "MARU_ALLOCATOR_PLUGIN_DIRECTORY=\"${CMAKE_INSTALL_FULL_LIBDIR}/maru/allocator-plugins\"")
+    "MARU_ALLOCATOR_PLUGIN_DIRECTORY=\"${allocator_plugin_directory}\"")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/allocator-plugin-directory" "${allocator_plugin_directory}")
 
 find_package(OpenSSL REQUIRED)
 

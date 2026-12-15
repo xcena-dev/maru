@@ -102,6 +102,7 @@ AllocResp allocHeader(const std::vector<uint8_t> &reply) {
 
 struct FakeChunks {
     uint64_t nextId{1};
+    size_t capacity{SIZE_MAX};
     int failWith{0};
     std::function<void()> duringAllocate;
     std::vector<uint64_t> granted;
@@ -113,9 +114,10 @@ class FakeChunkSource : public ChunkSource {
 public:
     explicit FakeChunkSource(std::shared_ptr<FakeChunks> chunks) : chunks_(std::move(chunks)) {}
     int allocate(uint64_t size, Chunk &out) override {
-        std::lock_guard<std::mutex> lock(allocateMutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         if (const auto during = std::exchange(chunks_->duringAllocate, {})) during();
         if (chunks_->failWith) return chunks_->failWith;
+        if (chunks_->granted.size() - chunks_->released.size() >= chunks_->capacity) return -ENOMEM;
         if (size > kGranule) return -EINVAL;
         UniqueFd fd(::memfd_create("fake-chunk", MFD_CLOEXEC));
         if (!fd.valid() || ::ftruncate(fd.get(), kGranule) != 0) return -errno;
@@ -128,7 +130,10 @@ public:
         chunks_->inodes[out.id] = st.st_ino;
         return 0;
     }
-    void release(uint64_t id) override { chunks_->released.push_back(id); }
+    void release(uint64_t id) override {
+        std::lock_guard<std::mutex> lock(mutex_);
+        chunks_->released.push_back(id);
+    }
     std::string status() override { return "fake=1\n"; }
     uint64_t maxChunks() override { return 0; }
     const std::string &path() const override { return path_; }
@@ -136,7 +141,7 @@ public:
 private:
     const std::string path_{"fake"};
     std::shared_ptr<FakeChunks> chunks_;
-    std::mutex allocateMutex_;
+    std::mutex mutex_;
 };
 
 class ChunkRegionTest : public HeaderRecoveryTest {
@@ -344,6 +349,18 @@ TEST_F(ChunkRegionTest, AFreedChunkGoesBackOnceItsLastHoldIsDropped) {
     EXPECT_EQ(chunks->released, std::vector<uint64_t>{1});
     pm->releaseRetiredChunks();
     EXPECT_EQ(chunks->released.size(), 1u);
+}
+
+TEST_F(ChunkRegionTest, CanAllocateImmediatelyAfterFreeAtCapacity) {
+    chunks->capacity = 1;
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto first = alloc(*pm, "e1");
+    PoolManager::NodeRegion next{};
+    ASSERT_EQ(pm->nodeAlloc("n1", "e1", kGranule, "", next), -ENOMEM);
+    ASSERT_EQ(pm->nodeFree(first.handle, "n1", "e1"), 0);
+    ASSERT_EQ(pm->nodeAlloc("n1", "e1", kGranule, "", next), 0);
+    EXPECT_GT(next.handle.regionId, first.handle.regionId);
 }
 
 TEST_F(ChunkRegionTest, NodeReleaseGivesItsChunksBack) {
