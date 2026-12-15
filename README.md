@@ -28,12 +28,12 @@ Maru supports two kinds of pool. A **CXL memory pool** is CXL memory that CXL-at
 
 ## Architecture
 
-The connector configuration of a vLLM worker selects one backend.
+The connector configuration of a vLLM worker selects one backend. The two backends differ in who owns the pool memory.
 
 - **Node backend** (`maru_node`) — Each GPU node runs one GPU StorageService (`maru-storage --role gpu`) that owns one store. With `dram` or `local_cxl`, the store is on the GPU node and workers map it and copy to it. With `remote`, the store is a memory node's DRAM or CXL pool, owned by the memory StorageService (`maru-storage --role memory`), and workers reach it over RDMA. MaruServer (`maru-server --backend node`) keeps the Catalog of published keys.
-- **`cxl`** — Workers map a shared CXL region directly. MaruServer (`maru-server --backend cxl`) keeps the key registry. LMCache and SGLang use this backend.
+- **`cxl`** — Every host maps the shared CXL pool directly. MaruServer (`maru-server --backend cxl`) keeps the key registry. LMCache and SGLang use this backend.
 
-The Resource Manager runs only where CXL memory is used (`local_cxl` or `cxl`). See the [Architecture Overview](docs/source/design_doc/architecture_overview.md) and [Node StorageService](docs/source/design_doc/node_storage_service.md) for components, capacity and recovery.
+The Resource Manager is the central allocator of a CXL pool: Maru processes get their regions of CXL memory from it. Run it wherever the pool is CXL: shared CXL (`cxl`), a GPU node's `local_cxl` store, or a memory node with a CXL pool. See the [Architecture Overview](docs/source/design_doc/architecture_overview.md) and [Node StorageService](docs/source/design_doc/node_storage_service.md) for components, capacity and recovery.
 
 ## Quick Start
 
@@ -69,7 +69,7 @@ source .venv/bin/activate
 ### Choose a setup
 
 <p align="center">
-  <img src="docs/source/image/quick_start_setups.png" alt="Three setups, each with one MaruServer as the Catalog. Shared CXL: two nodes map one shared CXL memory through a CXL switch, with one Resource Manager. Node store on one GPU node: two vLLM engines map and copy to one DRAM or local CXL pool that maru-storage owns. Node store with a memory node: the vLLM engine on each GPU node reads and writes the memory node's DRAM or CXL pool over RDMA, and maru-storage on each GPU node exchanges control messages with maru-storage --role memory." width="860">
+  <img src="docs/source/image/quick_start_setups.png" alt="Three setups, named by where the pool is, with the processes each one runs. One GPU node: vLLM 1 and vLLM 2 map and copy KV to the DRAM or local CXL pool on that node; maru-storage --role gpu runs on the node and owns the pool, and for a local CXL pool, the Resource Manager on the node allocates its memory. Memory node: the vLLM engine on GPU node A and on GPU node B moves KV over RDMA to the DRAM or CXL pool on the memory node; each GPU node runs maru-storage --role gpu, and the memory node runs maru-storage --role memory, which owns the pool, and, for a CXL pool, the Resource Manager allocates its memory. Shared CXL: the vLLM engine on host A and on host B maps one shared CXL pool behind a CXL switch, and the Resource Manager allocates the pool's memory to every host. Every setup runs one MaruServer, maru-server --backend node or --backend cxl, which holds keys and locations only." width="860">
 </p>
 
 | Your setup | Start here |

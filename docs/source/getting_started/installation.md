@@ -59,7 +59,7 @@ Run `./install.sh` to install the Python package and the Resource Manager. Use `
 
 (node-store-requirements)=
 
-#### Node Store requirements
+#### Requirements for the One GPU node and Memory node setups
 
 | Node | Store | Install command |
 | --- | --- | --- |

@@ -1,6 +1,6 @@
 # Architecture Overview
 
-**Maru** stores reusable KV cache in shared memory for LLM inference. The native vLLM connector supports the node backend (selected by `maru_node`). Each GPU node serves one store in DRAM, local CXL or remote memory. The directly mapped `cxl` backend also supports LMCache and SGLang.
+**Maru** stores reusable KV cache in shared memory for LLM inference. Its two backends differ in who owns the pool memory. With the directly mapped `cxl` backend, every host maps a shared CXL pool directly. With the node backend, each node that holds KV, a GPU node or a memory node, runs one storage service (`maru-storage`) that owns that node's storage; a GPU node uses one store: its DRAM, its local CXL, or a memory node reached over RDMA as its `remote` store. The native vLLM connector supports both backends and uses the node backend when `maru_node` names the socket of the GPU node's storage service. LMCache and SGLang use `cxl`.
 
 | Backend | Storage and GPU access | Services |
 |---|---|---|
@@ -53,13 +53,13 @@ The CXL pool can span hosts attached through a CXL switch. Host-cache visibility
 
 ## Node-owned stores
 
-`maru-storage` owns one GPU-node store. Workers attach over its local socket and receive pool descriptors, page size, credit and transfer settings. The Catalog tracks published objects and source pins. A worker with `dram` or `local_cxl` maps the node pool; a worker with `remote` directly accesses memory-node pages through RDMA staging.
+On a GPU node, `maru-storage --role gpu` owns the node's store. Workers attach over its local socket and receive pool descriptors, page size, credit and transfer settings. The Catalog tracks published objects and source pins. A worker with `dram` or `local_cxl` maps the node pool; a worker with `remote` directly accesses memory-node pages through RDMA staging.
 
 ![GPU node A's two workers transfer KV over RDMA to the memory node's registered CXL pool. On GPU node B, both engines attach to one GPU StorageService over Unix sockets and share its DRAM pool. MaruServer handles lookup, pins, COMMIT and sessions.](../image/node_deploy.png)
 
 In this example the two workers of GPU node A each own registered staging, so an explicit `staging_max_bytes` must be at least twice `staging_size`. The two engines on GPU node B share one DRAM pool. The vLLM scheduler only looks up metadata; workers move KV bytes. The per-request sequences are in {doc}`node_storage_service`.
 
-`maru-storage --role memory` owns DRAM or local CXL pages and their read and write registrations. Write registration is per vLLM instance within a GPU-node run. The service revokes only that domain's registration before reclaiming its unconfirmed writes; source pins protect pages being read. Memory-node extension hooks provide advisory hints and memory-generation checks.
+On a memory node, `maru-storage --role memory` owns DRAM or local CXL pages and their read and write registrations. A GPU node sees the whole memory node as its one `remote` store; the memory node manages its own pool. Write registration is per vLLM instance within a GPU-node run. The service revokes only that domain's registration before reclaiming its unconfirmed writes; source pins protect pages being read. Memory-node extension hooks provide advisory hints and memory-generation checks.
 
 Node-local sharing is limited to workers that can map that node's pools. Remote sharing uses a common memory node, MaruServer and compatible namespace. A GPU service accepts one memory endpoint; memory nodes own separate regions.
 
