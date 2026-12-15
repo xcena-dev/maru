@@ -1586,7 +1586,7 @@ def test_chunks_waiting_for_credit_stay_with_an_unconfirmed_batch():
     wait_on(worker, "r2", "d")
     slab = torch.zeros(4)
     worker._finish_write_behind_store(
-        FailedWait(), ["k"], [page()], [], [("d", slab, None)]
+        FailedWait(), ["k"], [page()], [], [("d", slab, False)]
     )
     assert "r" in worker._request_pending_store_keys
     assert "r2" in worker._request_pending_store_keys
@@ -1602,7 +1602,7 @@ def test_a_batch_without_a_handler_still_waits_for_its_copies(ended):
     worker = write_behind_worker()
     wait_on(worker, "r", "k", "d")
     handler, worker._handler = worker._handler, None
-    credit_waiting = [("d", torch.zeros(4), None)]
+    credit_waiting = [("d", torch.zeros(4), False)]
     worker._finish_write_behind_store(
         Done() if ended else FailedWait(), ["k"], [page()], [], credit_waiting
     )
@@ -4688,15 +4688,26 @@ def test_uncertain_write_releases_the_connector_key(monkeypatch, remote_pair, en
         worker.shutdown()
 
 
-@pytest.mark.parametrize("write_behind", [False, True])
+@pytest.mark.parametrize(
+    ("write_behind", "load_share", "buffer_chunks", "stored"),
+    [
+        (False, 0, 0, 8),
+        (True, 0, 0, 8),
+        (True, 0.5, 4, 8),
+        (True, 0.5, 2, 6),
+    ],
+)
 def test_final_prefill_keeps_staged_sources_until_granted(
     monkeypatch,
     write_behind,
+    load_share,
+    buffer_chunks,
+    stored,
     remote_pair,  # noqa: F811
 ):
     from maru_handler import MaruHandler
 
-    client = remote_pair.client()
+    client = remote_pair.client(rdma_load_reserve=load_share)
     worker, kernel, _, _ = wait_worker(monkeypatch, blocks=16)
     worker._extra_config.update(
         _maru_step_tokens=8, _maru_step_seqs=1, _maru_max_model_len=64
@@ -4710,6 +4721,19 @@ def test_final_prefill_keeps_staged_sources_until_granted(
     assert len(held) == 6
     kv = next(iter(worker._kv_caches.values()))
     kv.fill_(7)
+    slab_bytes = kv.nbytes // 8  # eight chunks in this prompt
+    monkeypatch.setattr(
+        connector_module, "_CREDIT_WAIT_MAX_BYTES", buffer_chunks * slab_bytes
+    )
+    promoting = threading.Event()
+    alloc = client.alloc
+
+    def observe_alloc(*args, **kwargs):
+        if kwargs.get("wait_s", 0) is None:
+            promoting.set()
+        return alloc(*args, **kwargs)
+
+    monkeypatch.setattr(client, "alloc", observe_alloc)
     kernel[0].multi_layer_kv_transfer = lambda dst, *_args, **_kw: dst.fill_(
         kv.flatten()[0]
     )
@@ -4727,18 +4751,26 @@ def test_final_prefill_keeps_staged_sources_until_granted(
             assert entered.wait(5)
             if write_behind:
                 assert worker.get_finished_saving({"r1"}) == {"r1"}
+            if buffer_chunks:
+                assert promoting.wait(5)
+                assert client.retrieve_capacity() == 4
             kv.fill_(19)
+        drain_behind(worker)
         worker._wait_node_stores(5)
         keys = _chunk_keys(list(range(64)), 8)
         reader = remote_pair.client("reader", load_only=True)
         reads = reader.batch_retrieve(keys)
         try:
-            assert len(reads) == 8
-            assert all(
-                r is not None
-                and torch.all(torch.frombuffer(r.view, dtype=torch.float32) == 7)
-                for r in reads
+            assert [r is not None for r in reads] == [True] * stored + [False] * (
+                8 - stored
             )
+            assert all(
+                torch.all(torch.frombuffer(r.view, dtype=torch.float32) == 7)
+                for r in reads[:stored]
+            )
+            assert client.stats["store_skipped_no_staging"] == 8 - stored
+            assert client.stats["store_skipped_approved_range"] == 8 - stored
+            assert client.stats["store_skipped_device_buffer_full"] == 8 - stored
         finally:
             reader.release_retrieved(reads)
     finally:
@@ -4889,14 +4921,14 @@ def test_a_failed_credit_copy_keeps_its_page_slab_and_room_once_queued(
     else:
         handle = SimpleNamespace(buf=memoryview(bytearray(8)))  # too short
     worker._handler.alloc.return_value = handle
-    waiting = [("k", slab, None), ("k2", behind, None)]
+    waiting = [("k", slab, False), ("k2", behind, False)]
     worker._store_after_credit(worker._handler, waiting)
     if queued:
         worker._handler.free.assert_not_called()
         worker._handler.store_async.assert_not_called()
         assert worker._credit_wait_bytes == 32
         assert holds(worker, handle) and holds(worker, slab)
-        assert waiting == [("k2", behind, None)] and holds(worker, behind)
+        assert waiting == [("k2", behind, False)] and holds(worker, behind)
         assert stopped(worker, UNCONFIRMED)
     else:
         assert worker._handler.free.call_args_list == [mock.call(handle)] * 2

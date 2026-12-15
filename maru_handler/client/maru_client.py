@@ -1187,17 +1187,8 @@ class MaruClient:
             and GRANT_PROGRESS_CAPABILITY in self.attach_info.capabilities
         )
 
-    def release_device_sources(self, count):
-        self._rdma.release_device_sources(count)
-
-    def reserve_device_source(self):
-        reason = self._rdma.reserve_device_source()
-        if reason is None:
-            return True
-        if reason == "approved_range":
-            self._count("store_skipped_approved_range")
-        self._count("store_skipped_no_staging")
-        return False
+    def record_device_buffer_full(self):
+        self._count("store_skipped_device_buffer_full")
 
     def alloc(
         self,

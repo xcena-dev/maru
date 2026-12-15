@@ -145,7 +145,6 @@ class WorkerRdma:
         # Protect slots and credit bindings independently of native posts.
         self._slot_available = threading.Condition()
         self._slot_mode = "wait"
-        self._device_sources = 0
         self._submitted_writes = set()
         self.generation = 0
         self.stopped = threading.Event()
@@ -1004,27 +1003,11 @@ class WorkerRdma:
 
     def at_write_limit(self):
         with self._slot_available:
-            return len(self._writing) + self._device_sources >= self.write_slots
+            return len(self._writing) >= self.write_slots
 
     def submitting_write(self, buffer):
         with self._slot_available:
             self._submitted_writes.add(buffer)
-
-    def reserve_device_source(self):
-        with self._slot_available:
-            if self._slot_mode != "wait" or self._connection is None:
-                return "no_staging"
-            if len(self._writing) + self._device_sources >= self.write_slots:
-                return "approved_range"
-            if not (self._free or self._submitted_writes or self._releases):
-                return "no_staging"
-            self._device_sources += 1
-            return None
-
-    def release_device_sources(self, count):
-        with self._slot_available:
-            self._device_sources -= count
-            self._slot_available.notify_all()
 
     def stop_slot_waits(self):
         with self._slot_available:
@@ -1038,21 +1021,23 @@ class WorkerRdma:
         with self._slot_available:
             connection = self._connection
             promoting = wait_s is None
+            if promoting and connection is None:
+                raise StorageUnavailableError("remote worker unavailable")
 
             def room():
-                sources = len(self._writing) + self._device_sources
-                if promoting and self._device_sources:
-                    sources -= 1
-                return self._free and sources < self.write_slots
+                return self._free and len(self._writing) < self.write_slots
+
+            def release_pending():
+                return self._submitted_writes or (
+                    self._releases and len(self._writing) < self.write_slots
+                )
 
             if promoting or wait_s > 0:
                 self._slot_available.wait_for(
                     lambda: (
                         room()
                         or self._connection is not connection
-                        or (
-                            promoting and not (self._submitted_writes or self._releases)
-                        )
+                        or (promoting and not release_pending())
                         or self._slot_mode != "wait"
                         or self.stopped.is_set()
                     ),

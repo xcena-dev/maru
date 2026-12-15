@@ -122,8 +122,6 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import KVConnectorOutput
     from vllm.v1.request import Request
 
-    from maru_handler.client.maru_client import MaruClient
-
 logger = init_logger(__name__)
 
 # Default number of tokens per chunk for KV cache storage
@@ -1803,9 +1801,7 @@ def _create_node_handler(
 _NODE_SESSION_WAIT_S = 5.0
 # How long a worker's shutdown waits for MaruServer to answer its stores
 _NODE_STORE_DRAIN_S = 5.0
-# Write-behind on maru_node: how long a batch's chunks the engine thread found
-# no credit for wait for some, and how many bytes of such chunks the worker
-# keeps on the device in all meanwhile
+# Peers without grant progress share one credit deadline per batch.
 _STORE_CREDIT_WAIT_S = 1.0
 _CREDIT_WAIT_MAX_BYTES = 256 << 20
 
@@ -10824,7 +10820,7 @@ class MaruWorkerConnector:
         slot_refs: list[torch.Tensor] = []
         # maru_node: chunks without credit wait on the device for the
         # write-behind thread to find some (_store_after_credit)
-        credit_waiting: list[tuple[str, torch.Tensor, MaruClient | None]] = []
+        credit_waiting: list[tuple[str, torch.Tensor, bool]] = []
         # The batch's staging, taken once: what its copies use is the batch's
         staging = self._store_staging
         with torch.cuda.stream(store_stream):
@@ -10844,12 +10840,14 @@ class MaruWorkerConnector:
                             slab_bytes,
                             **({"retry_later": True} if reserved else {}),
                         )
-                    except CreditUnavailableError:
+                    except CreditUnavailableError as exc:
+                        grant_progress = self._grant_progress
                         if not reserved:
-                            raise
-                        owner = handler._cpu if self._grant_progress else None
-                        if owner is not None and not owner.reserve_device_source():
-                            self._release_credit_wait(slab_bytes)
+                            if grant_progress and not self._stores_closing:
+                                handler._cpu.record_device_buffer_full()
+                                raise CreditUnavailableError(
+                                    f"{exc} (GPU wait buffer full)"
+                                ) from exc
                             raise
                         try:
                             slab_dev = torch.empty(
@@ -10868,9 +10866,9 @@ class MaruWorkerConnector:
                                 head_size=head_size,
                             )
                         except BaseException:
-                            self._release_credit_wait(slab_bytes, owner=owner)
+                            self._release_credit_wait(slab_bytes)
                             raise
-                        credit_waiting.append((base_key, slab_dev, owner))
+                        credit_waiting.append((base_key, slab_dev, grant_progress))
                         continue
                     except BaseException:
                         if reserved:
@@ -10995,7 +10993,7 @@ class MaruWorkerConnector:
         keys: list[str],
         handles: list[Any],
         refs: list[Any],
-        credit_waiting: list[tuple[str, torch.Tensor, MaruClient | None]] | None = None,
+        credit_waiting: list[tuple[str, torch.Tensor, bool]] | None = None,
     ) -> None:
         """Wait for D2H and register a write-behind batch off-thread.
 
@@ -11069,7 +11067,7 @@ class MaruWorkerConnector:
     def _store_after_credit(
         self,
         handler: Any,
-        credit_waiting: list[tuple[str, torch.Tensor, MaruClient | None]],
+        credit_waiting: list[tuple[str, torch.Tensor, bool]],
     ) -> None:
         """Publish device sources as staging becomes available. A CUDA error
         keeps the page, slab and remaining sources with the stopped worker."""
@@ -11079,7 +11077,7 @@ class MaruWorkerConnector:
         while credit_waiting:
             if self._kept_if_stopped(credit_waiting):
                 break
-            base_key, slab, owner = credit_waiting.pop(0)
+            base_key, slab, grant_progress = credit_waiting.pop(0)
             nbytes = slab.numel() * slab.element_size()
             with self._credit_wait_lock:
                 hurry = self._credit_drought or self._stores_closing
@@ -11088,7 +11086,7 @@ class MaruWorkerConnector:
                 handle = handler.alloc(
                     nbytes,
                     wait_s=None
-                    if owner is not None and self._grant_progress
+                    if grant_progress and self._grant_progress
                     else 0.0
                     if hurry
                     else max(0.0, deadline - time.monotonic()),
@@ -11118,7 +11116,7 @@ class MaruWorkerConnector:
                     handles.append(handle)
             finally:
                 del slab  # its device memory goes now, unless kept
-                self._release_credit_wait(nbytes, owner=owner if nbytes else None)
+                self._release_credit_wait(nbytes)
         if credit_waiting:
             # Stopped: these stay on the device, unstored
             later = [key for key, *_ in credit_waiting]
@@ -11137,13 +11135,12 @@ class MaruWorkerConnector:
         return info is not None and LOCAL_CREDIT_CAPABILITY in info.capabilities
 
     def _reserve_credit_wait(self, nbytes: int) -> bool:
-        """Room on the device for a chunk to wait for credit; none while
-        credit is scarce, past the cap, or once shutdown started."""
+        """Reserve device bytes for a chunk waiting for credit or staging."""
         if self._uses_local_credit():
             return False
         with self._credit_wait_lock:
             if (
-                self._credit_drought
+                (self._credit_drought and not self._grant_progress)
                 or self._stores_closing
                 or self._credit_wait_bytes + nbytes > _CREDIT_WAIT_MAX_BYTES
             ):
@@ -11151,22 +11148,20 @@ class MaruWorkerConnector:
             self._credit_wait_bytes += nbytes
             return True
 
-    def _release_credit_wait(self, nbytes: int, *, owner=None) -> None:
-        if owner is not None:
-            owner.release_device_sources(1)
+    def _release_credit_wait(self, nbytes: int) -> None:
         with self._credit_wait_lock:
             self._credit_wait_bytes -= nbytes
 
     def _drop_credit_waiting(
-        self, credit_waiting: list[tuple[str, torch.Tensor, MaruClient | None]]
+        self, credit_waiting: list[tuple[str, torch.Tensor, bool]]
     ) -> list[str]:
         """Give up chunks waiting for credit, kept once stopped; their keys."""
         keys = [key for key, *_ in credit_waiting]
         if not credit_waiting or self._kept_if_stopped(credit_waiting):
             return keys
-        for _, slab, owner in credit_waiting:
-            self._release_credit_wait(slab.numel() * slab.element_size(), owner=owner)
+        nbytes = sum(slab.nbytes for _, slab, _ in credit_waiting)
         credit_waiting.clear()
+        self._release_credit_wait(nbytes)
         return keys
 
     def _set_credit_drought(self, drought: bool) -> None:
