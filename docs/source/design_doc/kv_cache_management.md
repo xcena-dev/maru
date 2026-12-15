@@ -1,6 +1,6 @@
 # Maru KV Cache Management
 
-Maru stores KV cache data as fixed-size units called **KV cache chunks**. Each chunk occupies exactly one page in shared memory and corresponds to a single key. The chunk size is determined by Maru's `chunk_size_bytes` configuration, which must match the caller's KV chunk size.
+Maru stores KV cache data as objects in fixed-size pages of shared memory. Each stored object occupies one page and is registered under one key. Maru's `chunk_size_bytes` configuration sets the page size, so it must hold the largest object the caller stores. How a caller's KV chunk maps to objects is up to the caller: the vLLM connector's default chunkwise layout stores one object per chunk holding every layer, while layerwise storage, models with several KV cache groups and tensor parallelism store several objects, and so several keys and pages, per chunk.
 
 ## Backend, identity and sharing
 
