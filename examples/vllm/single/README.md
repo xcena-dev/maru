@@ -53,9 +53,12 @@ connector's store/load paths would never run.
 ```
 
 This starts `maru-server` + one vLLM instance and sends the same prompt twice.
-`Cache Hit: Yes` with a TTFT speedup confirms both the store and load paths. The
-script exits non-zero on a cache miss — check `single.log` for connector errors
-(a missing `Maru: loaded N layers` message means the worker load path failed).
+`Cache Hit: Yes` means the second request's TTFT was more than 1.5 times
+faster; the script exits non-zero otherwise. To confirm the restore, find the
+worker's load line for the second request in `single.log`, for example
+`Maru: loaded N objects (M chunks) for req …` or
+`Maru: batch-loaded L layers x M chunks (T tokens) for req …` (the wording
+depends on the storage format), and compare the output with recompute.
 
 ## Step-by-Step (Manual)
 

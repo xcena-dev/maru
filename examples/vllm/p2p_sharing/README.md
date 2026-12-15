@@ -91,13 +91,17 @@ All settings are in `env.sh`. Override via environment variables:
 
 ## Expected Output
 
-Instance 2 should show lower TTFT (and `Cache Hit: Yes`) because it loads the KV
-cache from CXL instead of recomputing prefill.
+Instance 2 should show lower TTFT because it loads the KV cache from CXL instead
+of recomputing prefill. `Cache Hit: Yes` means only that its TTFT was more than
+1.5 times faster; confirm the load in the Instance 2 log (see below).
 
 ## Troubleshooting
 
 **Instance 2 TTFT is slower, not faster:**
-- Check Instance 2 logs for `Maru: loaded N layers` messages
+- Check Instance 2 logs for the worker's load line, for example
+  `Maru: loaded N objects (M chunks) for req …` or
+  `Maru: batch-loaded L layers x M chunks (T tokens) for req …` (the wording
+  depends on the storage format)
 - If missing, verify `maru-server` is running and both instances connect to it
 - For very small models (0.5B) with short prompts, CXL retrieve overhead may
   exceed prefill savings
