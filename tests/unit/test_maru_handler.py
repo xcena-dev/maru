@@ -11,6 +11,7 @@ import pytest
 from conftest import _make_handle
 
 from maru import MaruConfig, MaruHandler
+from maru_shm.client import is_unix_rm_address
 
 
 class TestMaruHandlerConfig:
@@ -1705,6 +1706,42 @@ class TestPremapSharedRegions:
         assert handler._mapper.get_region(200) is None
         assert handler._mapper.get_region(300) is not None
 
+        handler.close()
+
+
+@pytest.mark.parametrize(
+    ("local", "advertised", "chosen"),
+    [
+        ("localhost:9850", "unix:/run/remote/rm.sock", "localhost:9850"),
+        (
+            "unix:/run/local/rm.sock",
+            "unix:/run/remote/rm.sock",
+            "unix:/run/local/rm.sock",
+        ),
+        ("unix:/run/local/rm.sock", "remote:9850", "unix:/run/local/rm.sock"),
+        ("localhost:9850", "unix:9850", "localhost:9850"),
+        ("localhost:9850", "UNIX:/run/remote/rm.sock", "localhost:9850"),
+    ],
+)
+def test_connect_keeps_unix_rm_selection_local(monkeypatch, local, advertised, chosen):
+    handler = MaruHandler(MaruConfig(auto_connect=False, rm_address=local))
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.return_value = {"rm_address": advertised}
+    handler._rpc.request_alloc.return_value.success = False
+    monkeypatch.setattr("maru_shm.device_scanner.scan_dax_devices", lambda: {})
+    mapper = MagicMock()
+    monkeypatch.setattr("maru_handler.handler.DaxMapper", mapper)
+    logger = MagicMock()
+    monkeypatch.setattr("maru_handler.handler.logger", logger)
+    try:
+        assert not handler.connect()
+        mapper.assert_called_once_with(rm_address=chosen, device_table={})
+        warned = [c.args for c in logger.warning.call_args_list if advertised in c.args]
+        if is_unix_rm_address(advertised) and not is_unix_rm_address(local):
+            assert len(warned) == 1 and local in warned[0]
+        else:
+            assert warned == []
+    finally:
         handler.close()
 
 

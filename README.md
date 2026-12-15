@@ -100,6 +100,8 @@ sudo maru-resource-manager --log-level debug
 sudo maru-resource-manager --host <ip> --port <port> --log-level debug
 ```
 
+The RM listens on TCP by default. Use `--socket PATH` with an absolute path to open a client Unix socket, then configure local clients with its `unix:/path` address.
+
 > If you change the RM port, pass the same address to MaruServer: `maru-server --rm-address 127.0.0.1:9851`
 
 <a id="2-start-the-metadata-server"></a>
