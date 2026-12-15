@@ -11,13 +11,18 @@
  * plugin. Each chunk becomes an FD node region. Processes map it through
  * the fd that NODE_HOLD returns on the RM's Unix socket.
  *
+ * The RM loads the checked plugin file through /proc/self/fd/N. In the
+ * plugin's RUNPATH, $ORIGIN resolves to /proc/self/fd. Install shared
+ * dependencies on the system library search path or link them into the
+ * plugin.
+ *
  * The RM makes one call at a time per context, so a plugin need not be
  * thread-safe. It calls without holding its own locks, but release(),
  * status() and max_chunks() wait while allocate() runs, and the client that
- * StorageService uses (MaruShmClient) waits 10 seconds for a reply before it
- * sends the request once more. So each call that may reach the backing
- * allocator returns within MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS, also when
- * the allocator does not answer.
+ * StorageService uses (MaruShmClient) waits 10 seconds for a reply.
+ * So each call that may reach the backing allocator returns within
+ * MARU_ALLOCATOR_PLUGIN_MAX_CALL_SECONDS, also when the allocator does not
+ * answer.
  */
 #ifndef MARU_ALLOCATOR_PLUGIN_H
 #define MARU_ALLOCATOR_PLUGIN_H
