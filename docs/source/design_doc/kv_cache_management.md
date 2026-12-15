@@ -21,7 +21,7 @@ Maru treats keys as **opaque identifiers** — it does not interpret or validate
 | Key type | `str` |
 | Uniqueness | Caller-guaranteed |
 | Duplicate handling | Idempotent — first writer wins, subsequent registrations are no-ops |
-| Deletion | Explicit `delete` by the owning client |
+| Deletion | Explicit `delete` from any client. MaruServer checks only that the key exists and is not pinned, not which client registered it |
 
 **Write-once semantics**: When a key is registered for the first time, its location is recorded. If the same key is registered again, the second registration is silently ignored. The caller must explicitly delete a key before re-registering it at a new location.
 
