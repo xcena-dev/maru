@@ -22,13 +22,14 @@ from .constants import (  # noqa: E402
     PROT_READ,
     PROT_WRITE,
 )
-from .types import DaxType, MaruHandle, MaruPoolInfo  # noqa: E402
+from .types import AccessType, DaxType, MaruHandle, MaruPoolInfo  # noqa: E402
 
 __all__ = [
     # Types
     "MaruHandle",
     "MaruPoolInfo",
     "DaxType",
+    "AccessType",
     # Protection flags
     "PROT_NONE",
     "PROT_READ",
