@@ -6,6 +6,7 @@ import argparse
 import io
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +17,7 @@ from maru_common.resource_manager_installer import (
     _do_uninstall,
     _find_resource_manager_source,
     _run,
+    _warn_unsafe_plugin_owner,
     fprintf,
     main,
 )
@@ -162,6 +164,24 @@ class TestDoUninstall:
 # =============================================================================
 
 
+def test_warns_about_untrusted_plugin_directory_owner(tmp_path, monkeypatch, capsys):
+    libdir = Path("/opt/maru/custom-lib")
+    (tmp_path / "allocator-plugin-directory").write_text(
+        str(libdir / "maru/allocator-plugins")
+    )
+    owners = {Path("/"): 0, Path("/opt"): 0, libdir.parent: 0, libdir: 1234}
+    with monkeypatch.context() as m:
+        m.setattr(
+            Path,
+            "lstat",
+            lambda path: SimpleNamespace(st_uid=owners[path]),
+        )
+        _warn_unsafe_plugin_owner(tmp_path)
+    warning = capsys.readouterr().err
+    assert str(libdir) in warning
+    assert "--allocator-plugin=none" in warning
+
+
 class TestDoInstall:
     """Tests for _do_install."""
 
@@ -211,9 +231,10 @@ class TestDoInstall:
             patch(
                 "maru_common.resource_manager_installer._run",
                 side_effect=mock_run_side_effect,
-            ),
+            ) as run,
         ):
             assert _do_install(args) == 0
+        assert f"-DCMAKE_INSTALL_PREFIX={args.prefix}" in run.call_args_list[0].args[0]
 
     def test_build_output_missing(self, tmp_path):
         src_dir = tmp_path / "src"

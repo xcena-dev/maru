@@ -30,6 +30,7 @@ void Reaper::run() {
       logf(LogLevel::Debug, "[REAPER] reaped %llu dead allocations",
            (unsigned long long)reaped);
     }
+    pm_.releaseRetiredChunks();
     std::this_thread::sleep_for(std::chrono::seconds(1));
   }
 }

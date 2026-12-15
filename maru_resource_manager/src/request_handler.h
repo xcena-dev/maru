@@ -30,6 +30,7 @@ struct GetAccessResult {
     std::string deviceUuid;
     uint64_t offset = 0;
     uint64_t length = 0;
+    UniqueFd fd;
 };
 
 /// Result of handleStats — serialized payload bytes.
@@ -87,7 +88,8 @@ public:
     std::vector<uint8_t> handleNodeHolds(const std::string &nodeId, const std::string &epoch);
     GetAccessResult handleNodeHold(const NodeHoldReq &req, const std::string &nodeId,
                                    const std::string &epoch, const std::string &holder,
-                                   const std::string &bootId, const std::string &clientId);
+                                   const std::string &bootId, const std::string &clientId,
+                                   bool fdTransport, bool replayFd = false);
 
 private:
     PoolManager &pm_;

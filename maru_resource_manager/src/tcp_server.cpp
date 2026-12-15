@@ -24,9 +24,10 @@
 namespace maru {
 
 TcpServer::TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
-                     int numWorkers, int maxClients)
-    : pm_(pm), handler_(pm), host_(host), port_(port),
-      numWorkers_(numWorkers), maxClients_(maxClients) {}
+                     int numWorkers, int maxClients, std::string unixPath,
+                     std::optional<gid_t> unixGroup)
+    : pm_(pm), handler_(pm), host_(host), port_(port), numWorkers_(numWorkers),
+      unixPath_(std::move(unixPath)), unixGroup_(unixGroup), maxClients_(maxClients) {}
 
 TcpServer::~TcpServer() { stop(); }
 
@@ -105,6 +106,30 @@ int TcpServer::start() {
         return err;
     }
 
+    if (!unixPath_.empty()) {
+        int err = unixListener_.start(unixPath_, 64, SOCK_NONBLOCK, unixGroup_);
+        if (err == 0) {
+            struct epoll_event uev{};
+            uev.events = EPOLLIN;
+            uev.data.fd = unixListener_.fd();
+            if (epoll_ctl(epollFd_, EPOLL_CTL_ADD, unixListener_.fd(), &uev) != 0) {
+                err = -errno;
+                unixListener_.stop();
+            }
+        }
+        if (err != 0) {
+            logf(LogLevel::Error, "cannot create socket %s: %s", unixPath_.c_str(),
+                 std::strerror(-err));
+            unixFailed_ = true;
+            ::close(fd);
+            ::close(epollFd_);
+            epollFd_ = -1;
+            return err;
+        }
+        logf(LogLevel::Info, "socket: %s (mode %s)", unixPath_.c_str(),
+             unixGroup_ ? "0660" : "0600");
+    }
+
     listenFd_ = fd;
     stop_ = false;
 
@@ -129,9 +154,11 @@ void TcpServer::stop() {
         ::shutdown(fd, SHUT_RDWR);
         ::close(fd);
     }
+    if (unixListener_.fd() >= 0) ::shutdown(unixListener_.fd(), SHUT_RDWR);
     if (eventTh_.joinable()) {
         eventTh_.join();
     }
+    unixListener_.stop();
 
     // Wake up all workers and join
     queueCv_.notify_all();
@@ -243,9 +270,9 @@ void TcpServer::eventLoop() {
         for (int i = 0; i < n; ++i) {
             int fd = events[i].data.fd;
 
-            if (fd == listenFd_.load()) {
-                // Accept all pending connections (non-blocking listen socket)
-                while (true) {
+            const bool unixSocket = fd == unixListener_.fd();
+            if (fd == listenFd_.load() || unixSocket) {
+                while (!stop_) {
                     int cfd = ::accept4(fd, nullptr, nullptr, SOCK_CLOEXEC);
                     if (cfd < 0) {
                         if (errno == EAGAIN || errno == EWOULDBLOCK) break;
@@ -253,18 +280,19 @@ void TcpServer::eventLoop() {
                         break;
                     }
 
-                    int flag = 1;
-                    setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &flag,
-                               sizeof(flag));
+                    if (!unixSocket) {
+                        int flag = 1;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &flag,
+                                   sizeof(flag));
 
-                    // Enable TCP keepalive to detect dead remote clients
-                    setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
-                    int idle = 10;  // seconds before first probe
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
-                    int intvl = 5;  // seconds between probes
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
-                    int cnt = 3;    // failed probes before disconnect
-                    setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+                        setsockopt(cfd, SOL_SOCKET, SO_KEEPALIVE, &flag, sizeof(flag));
+                        int idle = 10;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+                        int interval = 5;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval));
+                        int probeCount = 3;
+                        setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &probeCount, sizeof(probeCount));
+                    }
 
                     // Safety timeout for partial reads in workers
                     struct timeval tv{};
@@ -412,22 +440,33 @@ std::string TcpServer::cacheKey(MsgType type, const std::string &clientId,
     return key;
 }
 
-bool TcpServer::cacheLookup(const std::string &key, uint64_t requestId, int clientFd) {
+bool TcpServer::cacheFind(const std::string &key, uint64_t requestId, CachedResponse &out) {
     if (requestId == 0) return false;
     std::lock_guard<std::mutex> lk(cacheMutex_);
     auto it = idempotencyCache_.find(key);
     if (it == idempotencyCache_.end()) return false;
-    // Check TTL — expired entries are treated as cache misses
     auto age = std::chrono::duration_cast<std::chrono::seconds>(
         SteadyClock::now() - it->second.insertedAt).count();
     if (age >= kCacheTtlSec) {
         idempotencyCache_.erase(it);
         return false;
     }
-    // Send cached response
-    sendResp(clientFd, static_cast<MsgType>(it->second.type),
-             it->second.payload.data(), it->second.payload.size());
+    out = it->second;
     return true;
+}
+
+bool TcpServer::cacheLookup(const std::string &key, uint64_t requestId, int clientFd) {
+    CachedResponse cached;
+    if (!cacheFind(key, requestId, cached)) return false;
+    sendResp(clientFd, static_cast<MsgType>(cached.type), cached.payload.data(),
+             cached.payload.size());
+    return true;
+}
+
+static bool passesFds(int fd) {
+    int domain = AF_UNSPEC;
+    socklen_t size = sizeof(domain);
+    return ::getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &domain, &size) == 0 && domain == AF_UNIX;
 }
 
 bool TcpServer::cachedClaimSucceeded(const std::string &key, uint64_t requestId) {
@@ -466,10 +505,9 @@ void TcpServer::cacheEvictExpired() {
 }
 
 void TcpServer::cacheInsert(const std::string &key, uint64_t requestId, uint16_t type,
-                            const void *payload, size_t payloadSize) {
+                            const void *payload, size_t payloadSize, bool hasFd) {
     if (requestId == 0) return;
     std::lock_guard<std::mutex> lk(cacheMutex_);
-    // Evict expired entries first, then enforce size limit
     cacheEvictExpired();
     while (cacheOrder_.size() >= kMaxCacheEntries) {
         idempotencyCache_.erase(cacheOrder_.front());
@@ -480,9 +518,59 @@ void TcpServer::cacheInsert(const std::string &key, uint64_t requestId, uint16_t
     it->second.payload.assign(static_cast<const uint8_t *>(payload),
                                static_cast<const uint8_t *>(payload) + payloadSize);
     it->second.insertedAt = SteadyClock::now();
+    it->second.hasFd = hasFd;
     if (inserted) {
         cacheOrder_.push_back(key);
     }
+}
+
+std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
+                                                const std::string &nodeId,
+                                                const std::string &epoch,
+                                                const std::string &daxPath,
+                                                const std::string &key, uint64_t requestId) {
+    auto allocate = [&] {
+        const auto result = handler_.handleNodeAlloc(req, nodeId, epoch, daxPath);
+        auto response = serializeAllocResp(result.resp, result.devicePath, result.deviceUuid);
+        if (result.resp.status != -EAGAIN) {
+            cacheInsert(key, requestId, static_cast<uint16_t>(MsgType::NODE_ALLOC_RESP),
+                        response.data(), response.size());
+        }
+        return response;
+    };
+    if (requestId == 0) return allocate();
+
+    std::shared_ptr<PendingNodeAlloc> pending;
+    bool first;
+    {
+        std::lock_guard<std::mutex> lock(nodeAllocMutex_);
+        auto [entry, inserted] = pendingNodeAllocs_.try_emplace(key);
+        if (inserted) entry->second = std::make_shared<PendingNodeAlloc>();
+        pending = entry->second;
+        first = inserted;
+    }
+    if (!first) {
+        int retryStatus = handler_.nodeRunStatus(nodeId, epoch);
+        if (retryStatus == 0) {
+            const auto &response = pending->reply.get();
+            retryStatus = handler_.nodeRunStatus(nodeId, epoch);
+            if (retryStatus == 0) return response;
+        }
+        AllocResp refusal{};
+        refusal.status = retryStatus == -EINVAL ? -EINVAL : -ESTALE;
+        return serializeAllocResp(refusal, "", "");
+    }
+
+    CachedResponse cached;
+    const bool replay = cacheFind(key, requestId, cached) &&
+                        handler_.nodeRunStatus(nodeId, epoch) == 0;
+    auto response = replay ? std::move(cached.payload) : allocate();
+    {
+        std::lock_guard<std::mutex> lock(nodeAllocMutex_);
+        pending->result.set_value(response);
+        pendingNodeAllocs_.erase(key);
+    }
+    return response;
 }
 
 // =============================================================================
@@ -769,10 +857,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
                type == MsgType::NODE_FREE_REQ || type == MsgType::NODE_RENEW_REQ ||
                type == MsgType::NODE_RELEASE_REQ || type == MsgType::NODE_HOLD_REQ ||
                type == MsgType::NODE_HOLDS_REQ) {
-        // Node ID and epoch follow the fixed part (NODE_ALLOC: then the DAX
-        // path; NODE_HOLD: the holder and boot ID), then client_id and
-        // request id. Every response but NODE_HOLDS's (read only) is cached
-        // so that a retransmit is never applied twice.
         size_t fixedSize = sizeof(NodeReq);
         if (type == MsgType::NODE_ALLOC_REQ) {
             fixedSize = sizeof(NodeAllocReq);
@@ -848,16 +932,23 @@ bool TcpServer::handleOneRequest(int clientFd) {
         }
         uint64_t requestId = parseRequestId(payload, cidEnd);
         const std::string key = cacheKey(type, cid, requestId, nodeId, epoch);
-        // A reply is replayed only while its run is the node's current run;
-        // a resend of another run gets what a new request of it gets, except
-        // that a claim that took the node is refused rather than run again
-        // (the node table may no longer list the run as ended). NODE_RELEASE
-        // ends the run itself.
+        if (type == MsgType::NODE_ALLOC_REQ) {
+            const auto response = nodeAllocResponse(allocReq, nodeId, epoch, daxPath,
+                                                    key, requestId);
+            return sendResp(clientFd, MsgType::NODE_ALLOC_RESP, response.data(),
+                            response.size()) == 0;
+        }
         const bool current = type == MsgType::NODE_RELEASE_REQ ||
                              handler_.nodeRunStatus(nodeId, epoch) == 0;
+        CachedResponse cached;
+        bool replayFd = false;
         if (current) {
-            if (cacheLookup(key, requestId, clientFd)) {
-                return true;
+            if (cacheFind(key, requestId, cached)) {
+                if (!cached.hasFd) {
+                    return sendResp(clientFd, static_cast<MsgType>(cached.type),
+                                    cached.payload.data(), cached.payload.size()) == 0;
+                }
+                replayFd = true;
             }
         } else if (type == MsgType::NODE_CLAIM_REQ && cachedClaimSucceeded(key, requestId)) {
             auto resp = handler_.refuseNodeClaim();
@@ -866,18 +957,20 @@ bool TcpServer::handleOneRequest(int clientFd) {
 
         MsgType respType = static_cast<MsgType>(hdr.type + 1);
         std::vector<uint8_t> resp;
+        UniqueFd attached;
+        bool cacheResponse = !replayFd;
         if (type == MsgType::NODE_CLAIM_REQ) {
             resp = handler_.handleNodeClaim(nodeId, epoch, cid);
-        } else if (type == MsgType::NODE_ALLOC_REQ) {
-            auto result = handler_.handleNodeAlloc(allocReq, nodeId, epoch, daxPath);
-            resp = serializeAllocResp(result.resp, result.devicePath, result.deviceUuid);
         } else if (type == MsgType::NODE_FREE_REQ) {
             auto r = handler_.handleNodeFree(freeReq, nodeId, epoch);
             resp.assign(reinterpret_cast<uint8_t *>(&r), reinterpret_cast<uint8_t *>(&r + 1));
         } else if (type == MsgType::NODE_HOLD_REQ) {
-            auto r = handler_.handleNodeHold(holdReq, nodeId, epoch, holder, bootId, cid);
+            auto r = handler_.handleNodeHold(holdReq, nodeId, epoch, holder, bootId, cid,
+                                             passesFds(clientFd), replayFd);
             resp = serializeGetAccessResp(r.status, r.devicePath, r.offset, r.length,
                                           r.deviceUuid);
+            attached = std::move(r.fd);
+            cacheResponse = !replayFd && r.status == 0;
         } else if (type == MsgType::NODE_RENEW_REQ) {
             auto r = handler_.handleNodeRenew(nodeId, epoch);
             resp.assign(reinterpret_cast<uint8_t *>(&r), reinterpret_cast<uint8_t *>(&r + 1));
@@ -885,10 +978,15 @@ bool TcpServer::handleOneRequest(int clientFd) {
             auto r = handler_.handleNodeRelease(nodeId, epoch);
             resp.assign(reinterpret_cast<uint8_t *>(&r), reinterpret_cast<uint8_t *>(&r + 1));
         }
-        cacheInsert(key, requestId, static_cast<uint16_t>(respType), resp.data(), resp.size());
-        if (sendResp(clientFd, respType, resp.data(), resp.size()) != 0) {
-            return false;
+        if (cacheResponse) {
+            cacheInsert(key, requestId, static_cast<uint16_t>(respType), resp.data(), resp.size(),
+                        attached.valid());
         }
+        if (attached.valid()) {
+            return sendRespWithFd(clientFd, respType, resp.data(), resp.size(),
+                                  attached.get()) == 0;
+        }
+        return sendResp(clientFd, respType, resp.data(), resp.size()) == 0;
     } else {
         sendError(clientFd, -ENOSYS, "unknown request");
         return false;

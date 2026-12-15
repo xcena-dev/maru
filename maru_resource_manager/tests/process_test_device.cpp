@@ -4,7 +4,9 @@
 // without its fixture.
 #include <arpa/inet.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdio>
@@ -17,9 +19,10 @@
 
 #include "checkpoint_fault.h"
 #include "fake_dax_fs.h"
+#include "resource_manager_main.h"
 
-extern "C" int __real_main(int, char **);
 extern "C" int __real_bind(int, const struct sockaddr *, socklen_t);
+extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
 
 extern "C" int __wrap_main(int, char **) {
     const char *root = std::getenv("MARU_TEST_DAX_ROOT");
@@ -57,8 +60,13 @@ extern "C" int __wrap_main(int, char **) {
         }
     }
     // Do not accept caller-supplied state directories or listening addresses.
+    std::string stateDir = fakeRoot + "/state";
+    if (std::getenv("MARU_TEST_RELATIVE_STATE_DIR")) {
+        if (::chdir(fakeRoot.c_str()) != 0) return 2;
+        stateDir = "state";
+    }
     std::vector<std::string> args{
-        "maru_rm_process_test_daemon", "--state-dir", fakeRoot + "/state",
+        "maru_rm_process_test_daemon", "--state-dir", stateDir,
         "--host", "127.0.0.1", "--port", "1", "--num-workers", "2",
         "--grace-period", grace};
     if (const char *lease = std::getenv("MARU_TEST_NODE_LEASE")) {
@@ -69,18 +77,62 @@ extern "C" int __wrap_main(int, char **) {
         args.push_back("--hold-grace");
         args.push_back(holdGrace);
     }
+    if (const char *group = std::getenv("MARU_TEST_SOCKET_GROUP")) {
+        args.push_back("--socket-group");
+        args.push_back(group);
+    }
+    if (const char *name = std::getenv("MARU_TEST_SOCKET_NAME")) {
+        const std::filesystem::path path(name);
+        if (path.filename().empty() || (path.has_parent_path() && path.parent_path() != "state"))
+            return 2;
+        args.push_back("--socket");
+        args.push_back(fakeRoot + "/" + name);
+    }
+    if (const char *name = std::getenv("MARU_TEST_ALLOCATOR_PLUGIN")) {
+        args.push_back("--allocator-plugin");
+        args.push_back(name);
+    }
+    if (const char *config = std::getenv("MARU_TEST_ALLOCATOR_PLUGIN_CONFIG")) {
+        args.push_back("--allocator-plugin-config");
+        args.push_back(config);
+    }
+    if (const char *argument = std::getenv("MARU_TEST_SOCKET_ARGUMENT")) {
+        args.push_back("--socket");
+        args.push_back(argument);
+    }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
-    return __real_main(static_cast<int>(args.size()), argv.data());
+    const char *pluginDirectory = std::getenv("MARU_TEST_ALLOCATOR_PLUGIN_DIRECTORY");
+    return maru::runResourceManager(
+        static_cast<int>(args.size()), argv.data(), fakeRoot,
+        pluginDirectory ? pluginDirectory : "lib/maru/allocator-plugins");
 }
 
 extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t size) {
-    // The admin socket lives in the fixture's state directory.
-    if (!fakeRoot.empty() && address->sa_family == AF_UNIX &&
-        std::string(reinterpret_cast<const sockaddr_un *>(address)->sun_path)
-                .rfind(fakeRoot + "/", 0) == 0)
-        return __real_bind(fd, address, size);
+    if (!fakeRoot.empty() && address->sa_family == AF_UNIX) {
+        const auto *path = reinterpret_cast<const sockaddr_un *>(address)->sun_path;
+        std::error_code error;
+        const auto resolved = std::filesystem::weakly_canonical(path, error);
+        if (error || resolved.string().rfind(fakeRoot + "/", 0) != 0) {
+            errno = EINVAL;
+            return -1;
+        }
+        struct stat parent{};
+        if (::stat(resolved.parent_path().c_str(), &parent) != 0 ||
+            (parent.st_mode & S_IRWXU) != S_IRWXU) {
+            std::fprintf(stderr, "Socket directory lacks owner permissions at bind: %s\n", path);
+            errno = EACCES;
+            return -1;
+        }
+        if (__real_bind(fd, address, size) != 0) return -1;
+        struct stat st{};
+        if (::lstat(path, &st) == 0 && !(st.st_mode & (S_IRWXG | S_IRWXO))) return 0;
+        std::fprintf(stderr, "Socket was accessible beyond its owner at bind: %s\n", path);
+        ::unlink(path);
+        errno = EACCES;
+        return -1;
+    }
     if (fakeRoot.empty() || size != sizeof(sockaddr_in) ||
         address->sa_family != AF_INET) {
         errno = EINVAL;
@@ -99,4 +151,12 @@ extern "C" int __wrap_bind(int fd, const struct sockaddr *address, socklen_t siz
     portFile.close();
     if (!portFile) { errno = EIO; return -1; }
     return 0;
+}
+
+extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t size) {
+    if (address->sa_family == AF_UNIX && std::getenv("MARU_TEST_DENY_SOCKET_PROBE")) {
+        errno = EACCES;
+        return -1;
+    }
+    return __real_connect(fd, address, size);
 }

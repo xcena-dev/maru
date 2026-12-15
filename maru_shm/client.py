@@ -2,7 +2,7 @@
 # Copyright 2026 XCENA Inc.
 """MaruShmClient — shared memory client for the Maru Resource Manager.
 
-Communicates with the resource manager over a persistent TCP connection
+Communicates with the resource manager over a persistent TCP or Unix connection
 using the binary IPC protocol defined in maru_shm.ipc.
 """
 
@@ -12,6 +12,7 @@ import mmap as mmap_module
 import os
 import re
 import socket
+import struct
 import threading
 import time
 
@@ -55,7 +56,7 @@ from .types import (
     RetryableNodeError,
     StaleNodeEpochError,
 )
-from .uds_helpers import read_full, write_full
+from .uds_helpers import close_fds, read_full, read_full_with_fds, write_full
 
 logger = logging.getLogger(__name__)
 
@@ -83,7 +84,62 @@ _NOT_RETRYABLE = (
     -errno.EACCES,
     -errno.EPERM,
     -errno.ENOENT,
+    -errno.EOPNOTSUPP,
 )
+
+_UNIX_PREFIX = "unix:"
+_UNIX_CONNECT_TIMEOUT = 5
+# struct timeval for SO_SNDTIMEO.
+_UNIX_CONNECT_WAIT = struct.pack("ll", _UNIX_CONNECT_TIMEOUT, 0)
+
+
+def is_unix_rm_address(address: str | None) -> bool:
+    """Whether the address selects a local Unix socket (``unix:``, any case)."""
+    return address is not None and address[: len(_UNIX_PREFIX)].lower() == _UNIX_PREFIX
+
+
+def _unix_path(address: str) -> str | None:
+    """The socket path of a ``unix:/path`` address, else None (TCP).
+
+    Raises:
+        ValueError: a ``unix:`` address whose path is not absolute.
+    """
+    if not is_unix_rm_address(address):
+        return None
+    path = address[len(_UNIX_PREFIX) :]
+    if not path.startswith("/"):
+        raise ValueError(
+            f"Resource manager Unix socket path must be absolute: {address!r}"
+        )
+    return path
+
+
+def _connect_unix(path: str) -> socket.socket:
+    # Linux sockaddr_un.sun_path holds 108 bytes including the terminator.
+    if "\0" in path or len(os.fsencode(path)) >= 108:
+        raise ValueError(f"Invalid resource manager Unix socket path: {path!r}")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        # A blocking connect waits for room in a full accept queue, up to
+        # SO_SNDTIMEO; a non-blocking one fails at once with EAGAIN.
+        sock.settimeout(None)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDTIMEO, _UNIX_CONNECT_WAIT)
+        sock.connect(path)
+    except OSError as e:
+        sock.close()
+        if isinstance(e, (FileNotFoundError, ConnectionRefusedError)):
+            raise
+        if isinstance(e, PermissionError):
+            raise ConnectionError(
+                f"No permission to connect to the resource manager socket {path}: run "
+                f"as the RM's user, or in the group its --socket-group names."
+            ) from e
+        if isinstance(e, (BlockingIOError, TimeoutError)):
+            raise ConnectionError(f"Resource manager socket is busy: {path}") from e
+        raise ConnectionError(
+            f"Cannot connect to the resource manager socket {path}: {e}"
+        ) from e
+    return sock
 
 
 def _make_client_id() -> str:
@@ -141,7 +197,8 @@ def _next_request_id() -> int:
 class MaruShmClient:
     """Client for the Maru Resource Manager.
 
-    Maintains a persistent TCP connection to the resource manager.
+    Maintains a persistent connection to the resource manager: TCP for an
+    address ``host:port``, or its Unix socket for ``unix:/path``.
     Multiple RPC calls reuse the same connection. If the connection
     drops, it is transparently re-established on the next call.
 
@@ -214,16 +271,30 @@ class MaruShmClient:
         return host, int(port_str)
 
     def is_running(self) -> bool:
-        """Check if the resource manager is reachable."""
-        host, port = self._parse_address(self._address)
+        """Check if the resource manager is reachable.
+
+        Raises:
+            ConnectionError: the Unix socket could not be checked, for example
+                because access was denied or the socket was busy.
+            ValueError: the Unix socket path is invalid.
+        """
+        path = _unix_path(self._address)
+        if path is not None:
+            try:
+                with _connect_unix(path):
+                    return True
+            except (FileNotFoundError, ConnectionRefusedError):
+                return False
+
+        target = self._parse_address(self._address)
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            sock.connect((host, port))
-            sock.close()
+            sock.connect(target)
             return True
         except OSError:
-            sock.close()
             return False
+        finally:
+            sock.close()
 
     def _ensure_conn(self) -> socket.socket:
         """Return the persistent connection, creating it if needed.
@@ -231,6 +302,22 @@ class MaruShmClient:
         Must be called with _conn_lock held.
         """
         if self._sock is not None:
+            return self._sock
+
+        path = _unix_path(self._address)
+        if path is not None:
+            try:
+                sock = _connect_unix(path)
+            except (FileNotFoundError, ConnectionRefusedError) as e:
+                raise ConnectionError(
+                    f"Resource manager is not running (socket: {path})."
+                ) from e
+            try:
+                sock.settimeout(10.0)
+            except OSError:
+                sock.close()
+                raise
+            self._sock = sock
             return self._sock
 
         host, port = self._parse_address(self._address)
@@ -274,31 +361,44 @@ class MaruShmClient:
             self._sock = None
 
     def _rpc(self, msg_type: MsgType, payload: bytes) -> tuple[MsgHeader, bytes]:
+        hdr, resp, fds = self._rpc_with_fds(msg_type, payload)
+        close_fds(fds)
+        return hdr, resp
+
+    def _rpc_with_fds(
+        self, msg_type: MsgType, payload: bytes
+    ) -> tuple[MsgHeader, bytes, list[int]]:
         """Execute a single RPC: send request, receive response.
 
         Thread-safe: the entire send+recv cycle is serialized by _conn_lock.
-        On connection error, closes and retries once with a fresh connection.
-        Idempotency for alloc/free is guaranteed by request_id in the payload;
-        the server deduplicates by request_id and returns cached responses.
+        On connection error, closes and retries once with a fresh connection
+        except for NODE_ALLOC. The server deduplicates alloc/free by request_id.
 
         Returns:
-            (response_header, response_payload)
+            Response header, payload, and any received fds, owned by the caller.
         """
         result = self._rpc_once(msg_type, payload)
-        if self._unhold_pending:
-            # The RM answers: drop the holds it could not be told to drop.
-            # Not while another thread maps or unmaps: that one flushes.
-            if self._hold_lock.acquire(blocking=False):
-                try:
-                    self._flush_unholds(force=self._unhold_forceable)
-                finally:
-                    self._hold_lock.release()
+        try:
+            if self._unhold_pending:
+                # The RM answers: drop the holds it could not be told to drop.
+                # Not while another thread maps or unmaps: that one flushes.
+                if self._hold_lock.acquire(blocking=False):
+                    try:
+                        self._flush_unholds(force=self._unhold_forceable)
+                    finally:
+                        self._hold_lock.release()
+        except BaseException:
+            close_fds(result[2])
+            raise
         return result
 
-    def _rpc_once(self, msg_type: MsgType, payload: bytes) -> tuple[MsgHeader, bytes]:
+    def _rpc_once(
+        self, msg_type: MsgType, payload: bytes
+    ) -> tuple[MsgHeader, bytes, list[int]]:
         for attempt in range(2):
             with self._conn_lock:
                 sock = self._ensure_conn()
+                fds: list[int] = []
                 try:
                     # Send
                     hdr = MsgHeader(msg_type=msg_type, payload_len=len(payload))
@@ -307,7 +407,10 @@ class MaruShmClient:
                         write_full(sock, payload)
 
                     # Receive
-                    resp_data = read_full(sock, HEADER_SIZE)
+                    if sock.family == socket.AF_UNIX:
+                        resp_data, fds = read_full_with_fds(sock, HEADER_SIZE)
+                    else:
+                        resp_data = read_full(sock, HEADER_SIZE)
                     resp_hdr = MsgHeader.unpack(resp_data)
                     if not resp_hdr.validate():
                         raise ConnectionError(
@@ -318,11 +421,16 @@ class MaruShmClient:
                     if resp_hdr.payload_len > 0:
                         resp_payload = read_full(sock, resp_hdr.payload_len)
 
-                    return resp_hdr, resp_payload
+                    return resp_hdr, resp_payload, fds
 
-                except (ConnectionError, OSError):
+                except BaseException as error:
+                    close_fds(fds)
                     self._close_conn()
-                    if attempt == 1 or msg_type == MsgType.NODE_ALLOC_REQ:
+                    if (
+                        attempt == 1
+                        or not isinstance(error, OSError)
+                        or msg_type == MsgType.NODE_ALLOC_REQ
+                    ):
                         raise
 
     def _check_error(self, hdr: MsgHeader, payload: bytes, context: str) -> None:
@@ -751,6 +859,7 @@ class MaruShmClient:
             requested_size=resp.requested_size,
             dax_path=resp.dax_path,
             device_uuid=resp.device_uuid,
+            access_type=resp.access_type,
         )
 
     def node_free(self, node_id: str, node_epoch: str, handle: MaruHandle) -> None:
@@ -860,6 +969,8 @@ class MaruShmClient:
 
         Returns:
             The device path, device UUID, offset and length of the region.
+            On the Unix socket an FD region has an empty path and returns
+            ``map_fd`` at offset 0. The caller owns the fd and must close it.
 
         Raises:
             StaleNodeEpochError: if ``node_epoch`` is not the node's current run.
@@ -879,10 +990,34 @@ class MaruShmClient:
             client_id=self._client_id,
             request_id=_next_request_id(),
         )
-        hdr, payload = self._rpc(MsgType.NODE_HOLD_REQ, req.pack())
-        self._check_node_error(hdr, payload, "Node hold failed")
-        resp = GetAccessResp.unpack(payload)
-        self._check_node_status(resp.status, "Node hold failed", retryable=True)
+        fds: list[int] = []
+        if is_unix_rm_address(self._address):
+            hdr, payload, fds = self._rpc_with_fds(MsgType.NODE_HOLD_REQ, req.pack())
+        else:
+            hdr, payload = self._rpc(MsgType.NODE_HOLD_REQ, req.pack())
+        try:
+            self._check_node_error(hdr, payload, "Node hold failed")
+            resp = GetAccessResp.unpack(payload)
+            self._check_node_status(resp.status, "Node hold failed", retryable=True)
+            if hdr.msg_type != MsgType.NODE_HOLD_RESP:
+                raise RuntimeError("Node hold failed: unexpected response type")
+            if fds:
+                if (
+                    len(fds) != 1
+                    or resp.dax_path
+                    or resp.device_uuid
+                    or resp.offset != 0
+                    or resp.length != handle.length
+                ):
+                    raise RuntimeError(
+                        "Node hold failed: invalid FD region in the reply"
+                    )
+                resp.map_fd = fds[0]
+            elif not resp.dax_path:
+                raise RuntimeError("Node hold failed: missing region fd")
+        except BaseException:
+            close_fds(fds)
+            raise
         return resp
 
     def _check_node_error(self, hdr: MsgHeader, payload: bytes, context: str) -> None:
