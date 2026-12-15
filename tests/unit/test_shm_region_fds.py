@@ -139,6 +139,18 @@ class TestReadFullWithFds:
                 read_full_with_fds(b, 4)
             assert _chunks_open() == 0
 
+    def test_truncated_fd_data_points_to_the_open_file_limit(self):
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        with a, b:
+            chunk = _chunk(b"x")
+            try:
+                socket.send_fds(a, [b"head"], [chunk, chunk, chunk, chunk])
+            finally:
+                os.close(chunk)
+            with pytest.raises(ConnectionError, match="open-file limit"):
+                read_full_with_fds(b, 4)
+            assert _chunks_open() == 0
+
     def test_an_early_close_leaves_no_fd(self):
         a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         with b:

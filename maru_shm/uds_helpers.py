@@ -49,8 +49,8 @@ def read_full_with_fds(
     """Read exactly n bytes, and the fds (SCM_RIGHTS) that come with them.
 
     The caller owns the returned fds. Raises ConnectionError, with every
-    received fd closed, if the connection closes early or the peer sent more
-    than ``max_fds`` fds.
+    received fd closed, if the connection closes early, the control data is
+    truncated, or the peer sent more than ``max_fds`` fds.
     """
     item = array.array("i").itemsize
     space = socket.CMSG_SPACE(max_fds * item)
@@ -69,7 +69,13 @@ def read_full_with_fds(
                     if not flags:
                         for fd in got:
                             os.set_inheritable(fd, False)
-            if msg_flags & socket.MSG_CTRUNC or len(fds) > max_fds:
+            if msg_flags & socket.MSG_CTRUNC:
+                raise ConnectionError(
+                    "file descriptor data was truncated: the peer may have sent "
+                    "too many file descriptors or this process may have reached "
+                    "its open-file limit"
+                )
+            if len(fds) > max_fds:
                 raise ConnectionError(
                     "the peer sent more file descriptors than expected"
                 )
