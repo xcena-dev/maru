@@ -135,7 +135,7 @@ def test_gpu_hit_checks_residency_for_stores(config, hits, expected):
         assert stores[0].store_start_token == expected
         assert stores[0].store_cached_prefix
     assert sched._handler.batch_exists.call_count == 1
-    assert not sched._store_lookups and not sched._probe_results
+    assert not sched._store_lookups
 
 
 @pytest.mark.parametrize("config", CONFIGS)
@@ -156,19 +156,26 @@ def test_gpu_hit_after_preemption_keeps_original_store_start(config, resumed):
     assert not sched._requests_need_store
 
 
-def test_same_pass_probes_are_shared_but_namespace_and_key_order_are_distinct():
-    sched = scheduler(CONFIGS[-1].values[0])
-    assert sched._stored_keys(["a", "b"]) == {"a", "b"}
-    assert sched._stored_keys(["a", "b"]) == {"a", "b"}
-    assert sched._handler.batch_exists.call_count == 1
-    sched._stored_keys(["b", "a"])
-    sched._extra_config["maru_cache_namespace"] = "other"
-    sched._stored_keys(["a", "b"])
-    assert sched._handler.batch_exists.call_count == 3
-    sched.build_connector_meta(fake_scheduler_output([], None, {}))
-    sched._handler.batch_exists.side_effect = lambda keys, **_: [False] * len(keys)
-    assert sched._stored_keys(["a", "b"]) == set()
-    assert sched._handler.batch_exists.call_count == 4
+@pytest.mark.parametrize("groups", [(), GROUPS], ids=["single", "multi"])
+def test_same_pass_probes_only_new_prefix_keys(groups):
+    sched = scheduler(CONFIGS[-1].values[0], kv_groups=groups)
+    queried = []
+
+    def probe(keys):
+        queried.extend(keys)
+        return [True] * len(keys)
+
+    sched._handler.batch_exists.side_effect = probe
+    for i in range(3):
+        req = request(25, f"r{i}")
+        req.prompt_token_ids[23] += i
+        assert sched.get_num_new_matched_tokens(req, 0)[0] == 24
+        chunks = connector._chunk_keys(req.prompt_token_ids[:24], 8)
+        expected = chunks if i == 0 else chunks[-1:]
+        if groups:
+            expected = [g.object_key(k, 8) for k in expected for g in groups]
+        assert queried == expected
+        queried.clear()
 
 
 @pytest.mark.parametrize("same_pass", [False, True])
@@ -203,7 +210,7 @@ def test_eight_requests_share_hashes_and_probe_without_inventing_store_hits(
     assert sched.build_connector_meta(output).requests == []
     assert hashes.call_count == (1 if same_pass else 2)
     assert sched._handler.batch_exists.call_count == (1 if same_pass else 2)
-    assert not sched._pass_hashes and not sched._probe_results
+    assert not sched._pass_hashes
 
 
 @pytest.mark.parametrize(
@@ -393,7 +400,6 @@ def test_failed_load_clears_probe_hints_and_recomputes_for_store(config):
     sched.update_connector_output(
         SimpleNamespace(finished_recving=set(), invalid_block_ids={0})
     )
-    assert not sched._probe_results
     assert sched.get_num_new_matched_tokens(req, 36) == (0, False)
     assert not sched._store_lookups
     (store,) = step(sched, req, 0, 40).requests

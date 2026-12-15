@@ -1014,14 +1014,18 @@ def test_the_scheduler_probes_again_after_each_pass():
     tokens = list(range(2 * CHUNK))
     scheduler = make_scheduler(BLOCK, CHUNK, node_extra())
     scheduler._handler = MagicMock()
-    scheduler._handler.batch_exists.side_effect = lambda keys, **_: [True] * len(keys)
-    assert scheduler._count_matched_chunks(tokens) == 2
-    assert scheduler._count_matched_chunks(tokens) == 2
-    assert scheduler._handler.batch_exists.call_count == 1
+    present = True
+    scheduler._handler.batch_exists.side_effect = lambda keys: [present] * len(keys)
+
+    def match(req_id):
+        req = SimpleNamespace(request_id=req_id, prompt_token_ids=tokens)
+        return scheduler.get_num_new_matched_tokens(req, 0)[0]
+
+    assert match("first") == len(tokens) - BLOCK
+    present = False
+    assert match("same-pass") == len(tokens) - BLOCK
     scheduler.build_connector_meta(fake_scheduler_output([], None, {}))
-    assert scheduler._count_matched_chunks(tokens) == 2
-    assert scheduler._handler.batch_exists.call_count == 2
-    assert scheduler._known_keys == set()
+    assert match("next-pass") == 0
 
 
 # =============================================================================
@@ -1064,11 +1068,9 @@ def test_a_gone_key_recomputes_only_the_external_range(fake, node, workers, capl
     scheduler = make_scheduler(BLOCK, CHUNK, node_extra(node.config.socket))
     scheduler._handler = reader._handler
     tokens = list(range(PROMPT))
-    probes = len(fake.requests(MessageType.PROBE))
-    assert scheduler._count_matched_chunks(tokens) == 2
-    assert scheduler._count_matched_chunks(tokens) == 2
-    assert len(fake.requests(MessageType.PROBE)) == probes + 1
-    first, second = _chunk_keys(list(range(PROMPT)), CHUNK)
+    req = SimpleNamespace(request_id="warm", prompt_token_ids=tokens)
+    assert scheduler.get_num_new_matched_tokens(req, 0)[0] == PROMPT - BLOCK
+    second = _chunk_keys(tokens, CHUNK)[1]
     with fake._lock:
         for entry in fake.catalog.pop(Key("ns", second)):
             fake.by_loc.pop(
@@ -1079,8 +1081,10 @@ def test_a_gone_key_recomputes_only_the_external_range(fake, node, workers, capl
                 ),
                 None,
             )
-    assert scheduler._count_matched_chunks(tokens) == 2
-    assert len(fake.requests(MessageType.PROBE)) == probes + 1
+    follower = SimpleNamespace(request_id="r1", prompt_token_ids=tokens)
+    assert (
+        scheduler.get_num_new_matched_tokens(follower, BLOCK)[0] == PROMPT - 2 * BLOCK
+    )
     dst = [torch.zeros_like(layer) for layer in kv]
     forward = SimpleNamespace(
         no_compile_layers={
@@ -1101,7 +1105,13 @@ def test_a_gone_key_recomputes_only_the_external_range(fake, node, workers, capl
     )
     with caplog.at_level("INFO", logger="maru_vllm.connector"):
         reader.start_load_kv(forward, MaruConnectorMetadata(requests=[meta]))
-    assert reader.take_failed_load_blocks() == {1, 2, 3}
+    invalid = reader.take_failed_load_blocks()
+    assert invalid == {1, 2, 3}
+    scheduler.update_connector_output(
+        SimpleNamespace(finished_recving=set(), invalid_block_ids=invalid)
+    )
+    later = SimpleNamespace(request_id="later", prompt_token_ids=tokens)
+    assert scheduler.get_num_new_matched_tokens(later, 0)[0] == CHUNK
     assert reads_held(reader) == 0
     counters = reader._handler.get_stats()["maru_node"]["counters"]
     assert counters["retrieve_not_found"] == 1

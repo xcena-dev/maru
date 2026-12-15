@@ -3071,7 +3071,7 @@ class MaruSchedulerConnector:
         self._pass_hashes: dict[tuple[int, ...], list[str]] = {}
         # GPU prefix matches defer residency checks to store bookkeeping.
         self._store_lookups: dict[str, int] = {}
-        self._probe_results: dict[tuple, set[str]] = {}
+        self._incomplete_probes: set[tuple[str, ...]] = set()
         self._load_starts: dict[str, int] = {}
         self._load_ranges: dict[str, tuple[int, int]] = {}
 
@@ -3087,9 +3087,7 @@ class MaruSchedulerConnector:
             str, tuple[list[int], tuple[list[int], ...] | None, int]
         ] = {}
 
-        # Local cache of keys known to exist (avoid repeated RPC).
-        # TODO: add max size / eviction when long-running deployments
-        # accumulate enough keys to matter.
+        # Positive scheduler hints. Node hints last one scheduling pass.
         self._known_keys: set[str] = set()
 
         # Requests given a load that vLLM has not asked about since, with
@@ -3589,17 +3587,10 @@ class MaruSchedulerConnector:
 
     def _stored_keys(self, keys: list[str]) -> set[str]:
         """Check residency; node hints last one scheduling pass."""
-        cache_key = (
-            (
-                self._extra_config.get("maru_cache_namespace"),
-                tuple(keys),
-            )
-            if self._node_mode
-            else None
-        )
-        if cache_key is not None and cache_key in self._probe_results:
-            return self._probe_results[cache_key]
-        known: set[str] = set() if self._node_mode else self._known_keys
+        known = self._known_keys
+        batch = tuple(keys) if self._node_mode else ()
+        if batch in self._incomplete_probes:
+            return known.intersection(keys)
         unknown = [k for k in keys if k not in known]
         if unknown:
             self._ensure_handler()
@@ -3619,10 +3610,9 @@ class MaruSchedulerConnector:
                 known.update(
                     k for k, exists in zip(unknown, results, strict=False) if exists
                 )
-        stored = {k for k in keys if k in known}
-        if cache_key is not None:
-            self._probe_results[cache_key] = stored
-        return stored
+        if batch and not known.issuperset(batch):
+            self._incomplete_probes.add(batch)
+        return known.intersection(keys)
 
     def _count_matched_group_chunks(
         self, req_id: str, token_ids: list[int], chunk_keys: list[str] | None = None
@@ -3635,9 +3625,8 @@ class MaruSchedulerConnector:
         holds the window that ends at its chunk's end, while earlier tokens
         of the chunk may have left the GPU before the store. Keys already
         known to exist are tried first; when they fall short of every chunk,
-        all groups' remaining keys go in one RPC. CPU mode knows no keys and
-        always asks. See ``kv_groups.hit_chunks``. Under TP a (chunk, group)
-        counts only when every rank's slice of it is stored.
+        all groups' remaining keys go in one RPC. Under TP every rank's slice
+        must be stored. See ``kv_groups.hit_chunks``.
         """
         chunk_tokens = self._kv_chunk_tokens
         num_chunks = (len(token_ids) - 1) // chunk_tokens
@@ -3671,7 +3660,7 @@ class MaruSchedulerConnector:
                 lambda i, g: all(key in stored for key in object_keys(i, g)),
             )
 
-        hit, prefix = hit_among(set() if self._node_mode else self._known_keys)
+        hit, prefix = hit_among(self._known_keys)
         if hit < len(chunk_keys):
             hit, prefix = hit_among(
                 self._stored_keys(
@@ -3960,7 +3949,9 @@ class MaruSchedulerConnector:
 
     def _clear_pass_lookups(self) -> None:
         self._pass_hashes.clear()
-        self._probe_results.clear()
+        if self._node_mode:
+            self._known_keys.clear()
+            self._incomplete_probes.clear()
 
     def _count_request_chunks(
         self, req_id: str, token_ids: list[int], keys: list[str]
