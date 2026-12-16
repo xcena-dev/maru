@@ -41,10 +41,6 @@
 .mh .meter b{display:block;font:800 clamp(30px,3.4vw,42px)/1 "Inter Tight",sans-serif;color:#fff;font-variant-numeric:tabular-nums}
 .mh .meter b i{font-style:normal;color:#ffd666}
 .mh .meter span{display:block;font-size:14px;color:#aab6e8;margin-top:8px;line-height:1.5}
-.mh .comic{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,3fr);gap:32px;align-items:start}
-.mh .comic img{display:block;width:100%;height:auto;border-radius:12px;border:1px solid var(--line);background:#fbf3e2}
-.mh .comic table{font-size:14.5px}
-.mh .comic td:first-child{font-weight:600;white-space:nowrap}
 .mh .legend{display:flex;gap:22px;flex-wrap:wrap;font-size:14px;color:var(--soft);margin:12px 0 0}
 .mh .legend svg{vertical-align:middle;margin-right:8px}
 .mh .calc{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:32px;align-items:start}
@@ -103,7 +99,7 @@
 .mh .map a:hover{text-decoration:underline}
 .mh .name{display:flex;gap:16px;align-items:center;border-top:1px solid var(--line);padding-top:20px;margin-top:36px;color:var(--soft);font-size:15px}
 .mh .name b{font:800 28px/1 "Inter Tight",sans-serif;color:var(--ink)}
-@media(max-width:1000px){.mh .comic,.mh .calc{grid-template-columns:minmax(0,1fr)}
+@media(max-width:1000px){.mh .calc{grid-template-columns:minmax(0,1fr)}
 .mh .meter{grid-template-columns:minmax(0,1fr)}
 .mh .hero .wrap,.mh .res,.mh .setup{grid-template-columns:minmax(0,1fr)}
 .mh .feat{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -137,9 +133,6 @@ html.dark .mh{color-scheme:dark}html.light .mh{color-scheme:light}
 .sy-content:has(.mh){max-width:1300px}
 .yue .mh .hero h1{color:#fff;font-size:clamp(34px,4vw,50px);line-height:1.06;margin:0 0 16px}
 .mh .hero .wrap.meter{grid-template-columns:repeat(3,minmax(0,1fr));align-items:start;gap:0 32px}
-.mh .comic{grid-template-columns:minmax(0,1fr)}
-.mh .comic img{max-width:1100px}
-.mh .comic table{max-width:1100px}
 @media(max-width:1000px){.mh .hero .wrap.meter{grid-template-columns:minmax(0,1fr)}}
 
 .mh .feat.feat5{grid-template-columns:repeat(5,minmax(0,1fr));gap:24px 26px}

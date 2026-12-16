@@ -52,30 +52,6 @@ layout: landing
   </div>
 </section>
 
-<section id="picture" class="band">
-  <div class="wrap">
-    <h2>Maru in four pictures</h2>
-    <p class="lede" style="margin-bottom:22px">Think of the KV cache as notebooks an engine writes while reading a long prompt. Maru gives every engine one shared shelf and a catalog of what is on it.</p>
-    <div class="comic">
-      <img src="_static/home/maru_comic.png" alt="Four-panel explainer comic, How engines share KV with Maru. 1, Without Maru: engines A, B and C each copy the same long document into the same notebooks 1 to 4 by hand. 2, Engine A computes once: engine A puts notebooks 1 to 4 on the Memory pool shelf and hands an index card to the Catalog clerk. 3, Engine B asks, then reads: the clerk, holding only a card, points at the shelf and engine B takes notebooks 1 to 4 from the shelf. 4, Only the new part: engine B writes only a small new notebook 5 for its own question. Bottom line: Compute a context once. Every engine reuses its KV.">
-      <div>
-        <table>
-          <thead><tr><th>In the picture</th><th>In Maru</th></tr></thead>
-          <tbody>
-            <tr><td>Worker at a desk</td><td>A serving engine (vLLM, SGLang) and its GPU</td></tr>
-            <tr><td>Long document</td><td>A prompt that starts with the same text as earlier ones</td></tr>
-            <tr><td>Numbered notebooks</td><td>KV of the prompt, one chunk per notebook</td></tr>
-            <tr><td>Memory pool shelf</td><td>The shared KV pool: CXL, node DRAM or a memory node</td></tr>
-            <tr><td>Catalog clerk and cards</td><td>MaruServer, which records which chunk key sits where</td></tr>
-            <tr><td>Notebook 5</td><td>The chunk after the first difference, which the engine computes</td></tr>
-          </tbody>
-        </table>
-        <p class="cap">The clerk never carries a notebook: KV moves between GPU memory and the pool, and MaruServer handles only keys and locations.</p>
-      </div>
-    </div>
-  </div>
-</section>
-
 <section id="why" class="band">
   <div class="wrap">
     <h2>What Maru gives a serving cluster</h2>
