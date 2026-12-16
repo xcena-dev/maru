@@ -96,6 +96,7 @@ public:
     /// The RM's own ID (rm_domain), set by loadPools.
     std::string rmId() const;
     uint32_t allocationCount() const;
+    bool usesChunks() const { return chunkSource_ != nullptr; }
 
     void releaseRetiredChunks();
 

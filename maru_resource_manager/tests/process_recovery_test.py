@@ -794,6 +794,23 @@ class ProcessRecoveryTest(unittest.TestCase):
                 self.assertTrue(device.read_bytes() == contents)
         self.stop()
 
+    def test_stats_access_type_is_opt_in_and_independent_of_backing(self):
+        option = struct.pack("<I", 1)
+        self.start()
+        old = self.request(5)
+        self.assertEqual(self.request(5, option), old + struct.pack("<I", 0))
+        for bad in (b"\x01", option + b"\0", struct.pack("<I", 3)):
+            reply = self.request(5, bad, expected_kind=255)
+            self.assertEqual(struct.unpack_from("<i", reply)[0], -errno.EINVAL)
+        self.stop()
+
+        self.install_test_plugin()
+        self.start(allocator_plugin_config=f"backing={self.root / 'absent'}")
+        self.assertEqual(self.request(5), struct.pack("<I", 0))
+        self.assertEqual(self.request(5, option), struct.pack("<II", 0, 2))
+        self.assertIn("live_chunks=0\n", self.ctl("status")[1])
+        self.stop()
+
     def test_allocator_plugin_backing_can_start_late(self):
         self.install_test_plugin("memfd_allocator_plugin_absent.so", "a-absent.so")
         plugin = self.install_test_plugin(name="b-present.so")

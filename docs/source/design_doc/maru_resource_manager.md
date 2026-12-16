@@ -70,7 +70,7 @@ For a same-host `MaruHandler` using the `cxl` backend, set `MaruConfig.rm_addres
 | `MAP_HOLD_REQ` / `MAP_HOLD_RESP` | client ↔ server | Get access and record the mapping client's process identity (§5) |
 | `UNHOLD_REQ` / `UNHOLD_RESP` | client ↔ server | Drop the holder's hold after deregistration or unmapping (requires the handle) |
 | `RESET_HOLDS_REQ` / `RESET_HOLDS_RESP` | client ↔ server | A restarted holder drops the holds of its earlier process |
-| `STATS_REQ` / `STATS_RESP` | client ↔ server | Query per-pool statistics |
+| `STATS_REQ` / `STATS_RESP` | client ↔ server | Query per-pool statistics and optionally the allocation mode |
 | `ERROR_RESP` | server → client | Error with status code and message |
 
 Every allocation returns a **Handle** containing a region ID unique within this Resource Manager, mmap offset, allocation length and an auth token. Independent RMs can issue the same numeric ID; keep the RM/pool identity with it. Clients present the handle for free and access operations.
@@ -96,11 +96,17 @@ When StorageService restarts while the RM stays up, it can claim those FD region
 
 Requests that require owner tracking (`ALLOC_REQ`, `FREE_REQ`) include a `client_id` field in the payload (`hostname:pid` format). The server extracts the PID for allocation ownership and Reaper tracking.
 
-The `STATS_RESP` returns per-pool statistics. Each pool entry contains:
+### Pool statistics and allocation mode
+
+An empty `STATS_REQ` keeps the original response layout. To discover the allocation mode without allocating, send the little-endian uint32 value `1` (`kStatsIncludeAccessType`) as the request body. The RM appends one uint32 after all pool entries, `LOCAL` (0) for DAX or `FD` (2) for a selected allocator plugin, even if its backing allocator is down. Other nonempty request bodies return `-EINVAL`.
+
+Older RMs ignore the option and omit the field. Clients should keep using the path protocol in that case. An empty pool list alone does not distinguish plugin mode from a DAX host with no available pools.
+
+The response starts with a uint32 pool count. Each pool entry contains these fields, followed by the device path bytes.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `pool_id` | uint32 | Pool identifier |
+| `devPathLen` | uint32 | Byte length of the device path |
 | `dax_type` | enum | `DEV_DAX` (character device) or `FS_DAX` (filesystem DAX) |
 | `total_size` | uint64 | Total pool capacity in bytes |
 | `free_size` | uint64 | Currently available space in bytes |

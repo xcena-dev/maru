@@ -249,6 +249,11 @@ struct NodeReleaseResp {
   uint32_t released;
 };
 
+/// STATS_REQ is empty or a uint32_t equal to kStatsIncludeAccessType.
+/// Only the latter appends one uint32_t AccessType after all pool entries.
+/// Older RMs ignore the request payload and omit the trailing field.
+static constexpr uint32_t kStatsIncludeAccessType = 1;
+
 struct StatsRespHeader {
   uint32_t numPools;
 };

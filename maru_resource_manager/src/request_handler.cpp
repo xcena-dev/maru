@@ -345,7 +345,7 @@ NodeReleaseResp RequestHandler::handleNodeRelease(const std::string &nodeId,
     return resp;
 }
 
-StatsResult RequestHandler::handleStats() {
+StatsResult RequestHandler::handleStats(bool includeAccessType) {
     StatsResult result;
 
     std::vector<PoolState> pools;
@@ -368,10 +368,13 @@ StatsResult RequestHandler::handleStats() {
         size_t old = result.payload.size();
         result.payload.resize(old + sizeof(pi));
         std::memcpy(result.payload.data() + old, &pi, sizeof(pi));
-        // Append device path bytes immediately after the fixed struct
         result.payload.insert(result.payload.end(), p.devPath.begin(), p.devPath.end());
     }
 
+    if (includeAccessType) {
+        const auto access = pm_.usesChunks() ? AccessType::FD : AccessType::LOCAL;
+        appendBytes(result.payload, &access, sizeof(access));
+    }
     return result;
 }
 

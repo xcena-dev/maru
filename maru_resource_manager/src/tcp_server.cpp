@@ -703,7 +703,14 @@ bool TcpServer::handleOneRequest(int clientFd) {
             return false;
         }
     } else if (type == MsgType::STATS_REQ) {
-        auto result = handler_.handleStats();
+        if (!payload.empty()) {
+            uint32_t options = 0;
+            if (payload.size() == sizeof(options))
+                std::memcpy(&options, payload.data(), sizeof(options));
+            if (options != kStatsIncludeAccessType)
+                return sendError(clientFd, -EINVAL, "invalid stats options") == 0;
+        }
+        auto result = handler_.handleStats(!payload.empty());
         if (sendResp(clientFd, MsgType::STATS_RESP,
                      result.payload.data(), result.payload.size()) != 0) {
             return false;
