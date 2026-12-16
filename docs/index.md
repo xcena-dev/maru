@@ -9,7 +9,7 @@ Engine A stores the KV it computes in a shared KV cache, and engines B and C loa
 On a single GPU node, engines can also share a node-owned DRAM or local CXL store. Choose a setup in {doc}`Deployments <source/getting_started/deployments/index>`.
 
 :::{image} source/image/maru_shared_kv_cache.png
-:alt: Engine A stores the KV of request 1 in a shared KV cache, and engines B and C load it for requests 2 and 3. The shared KV cache is one of three setups: shared CXL memory that CXL-attached nodes map directly (cxl), a DRAM or local CXL store that one GPU node owns (node), or a memory node's DRAM or CXL pool that GPU nodes reach over RDMA (node with a remote store)
+:alt: Engine A stores the KV of request 1 in a shared KV cache, and engines B and C load it for requests 2 and 3. The shared KV cache is one of three pools: a CXL memory pool that CXL-attached nodes map directly (cxl), a local memory pool of DRAM or CXL that the engines on one GPU node share (node), or an RDMA memory pool of memory nodes' DRAM or CXL that GPU nodes reach over one-sided RDMA (node with a remote store)
 :align: center
 :::
 

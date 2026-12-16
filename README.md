@@ -14,7 +14,7 @@
 Maru supports two kinds of pool. A **CXL memory pool** is CXL memory that CXL-attached nodes reach through a CXL switch and map directly. An **RDMA memory pool** is the DRAM or CXL memory of a memory node, which GPU nodes without CXL reach over one-sided RDMA. Engines on one GPU node can also share a DRAM or CXL store that the node owns.
 
 <p align="center">
-  <img src="docs/source/image/maru_shared_kv_cache.png" alt="Engine A stores the KV of request 1 in a shared KV cache, and engines B and C load it for requests 2 and 3. The shared KV cache is one of three setups: shared CXL memory that CXL-attached nodes map directly (cxl), a DRAM or local CXL store that one GPU node owns (node), or a memory node's DRAM or CXL pool that GPU nodes reach over RDMA (node with a remote store)">
+  <img src="docs/source/image/maru_shared_kv_cache.png" alt="Engine A stores the KV of request 1 in a shared KV cache, and engines B and C load it for requests 2 and 3. The shared KV cache is one of three pools: a CXL memory pool that CXL-attached nodes map directly (cxl), a local memory pool of DRAM or CXL that the engines on one GPU node share (node), or an RDMA memory pool of memory nodes' DRAM or CXL that GPU nodes reach over one-sided RDMA (node with a remote store)">
 </p>
 
 | [**Documentation**](https://xcena-dev.github.io/maru/) | [**Quick Start**](docs/source/getting_started/quick_start.md) | [**Deployments**](docs/source/getting_started/deployments/index.md) |
