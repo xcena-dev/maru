@@ -9,7 +9,10 @@ on:
 jobs:
   comment:
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
-    runs-on: [self-hosted, sw-devops-gha-general]
+    # maru is public, and the org runner groups do not take public repositories, so an
+    # org label such as sw-devops-gha-general never picks this job up. The repository's
+    # own runners are not under that restriction.
+    runs-on: [self-hosted, maru_action]
     steps:
       - name: Download coverage artifacts
         uses: actions/download-artifact@v4
