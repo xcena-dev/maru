@@ -69,14 +69,14 @@ source .venv/bin/activate
 ### Choose a setup
 
 <p align="center">
-  <img src="docs/source/image/quick_start_setups.png" alt="Three setups, named by where the pool is, with the processes each one runs. One GPU node: vLLM 1 and vLLM 2 map and copy KV to the DRAM or local CXL pool on that node; maru-storage --role gpu runs on the node and owns the pool, and for a local CXL pool, the Resource Manager on the node allocates its memory. Memory node: the vLLM engine on GPU node A and on GPU node B moves KV over RDMA to the DRAM or CXL pool on the memory node; each GPU node runs maru-storage --role gpu, and the memory node runs maru-storage --role memory, which owns the pool, and, for a CXL pool, the Resource Manager allocates its memory. Shared CXL: the vLLM engine on host A and on host B maps one shared CXL pool behind a CXL switch, and the Resource Manager allocates the pool's memory to every host. Every setup runs one MaruServer, maru-server --backend node or --backend cxl, which holds keys and locations only." width="860">
+  <img src="docs/source/image/quick_start_setups.png" alt="Three memory pools, with the processes each one runs. CXL memory pool: the vLLM engine on host A and on host B maps one shared CXL pool behind a CXL switch, and the Resource Manager allocates the pool's memory to every host. Local memory pool: vLLM 1 and vLLM 2 map and copy KV to the DRAM or local CXL pool on one GPU node; maru-storage --role gpu runs on the node and owns the pool, and for a local CXL pool, the Resource Manager on the node allocates its memory. RDMA memory pool: the vLLM engine on GPU node A and on GPU node B moves KV over RDMA to the DRAM or CXL pool on a memory node; each GPU node runs maru-storage --role gpu, and the memory node runs maru-storage --role memory, which owns the pool, and, for a CXL pool, the Resource Manager allocates its memory. Every setup runs one MaruServer, maru-server --backend cxl or --backend node, which holds keys and locations only." width="860">
 </p>
 
-| Your setup | Start here |
-|---|---|
-| vLLM engines on one GPU node sharing its DRAM or local CXL | [Quick Start](docs/source/getting_started/quick_start.md) (node backend) |
-| vLLM engines on several GPU nodes sharing a memory node's DRAM or CXL pool over RDMA | [Memory Node over RDMA](docs/source/getting_started/deployments/memory_node.md) (node backend, `remote` store) |
-| Nodes attached to the same CXL memory, or CXL-backed LMCache or SGLang | [Shared CXL](docs/source/getting_started/deployments/shared_cxl.md) (`cxl`), or the example below |
+| Pool | Who shares it | Start here |
+|---|---|---|
+| CXL memory pool | Nodes attached to the same CXL memory, or CXL-backed LMCache or SGLang | [Shared CXL](docs/source/getting_started/deployments/shared_cxl.md) (`cxl`), or the example below |
+| Local memory pool | vLLM engines on one GPU node sharing its DRAM or local CXL | [Quick Start](docs/source/getting_started/quick_start.md) (node backend) |
+| RDMA memory pool | vLLM engines on several GPU nodes sharing a memory node's DRAM or CXL pool over RDMA | [Memory Node over RDMA](docs/source/getting_started/deployments/memory_node.md) (node backend, `remote` store) |
 
 ### Shared CXL example
 

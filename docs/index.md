@@ -109,9 +109,9 @@ layout: landing
     <h2>Choose a setup by where your memory is</h2>
     <p class="lede">Each deployment runs one MaruServer and one backend. Engines share KV with every other engine on the same pool.</p>
     <div class="pick" role="group" aria-label="Setups">
-      <button id="su0">One GPU node<small>Engines on one server share its DRAM or local CXL · <code>node</code></small></button>
-      <button id="su1">Memory node<small>GPU nodes without CXL share a memory node over RDMA · <code>node</code>, <code>remote</code></small></button>
-      <button id="su2">Shared CXL<small>Hosts behind a CXL switch map one pool · <code>cxl</code></small></button>
+      <button id="su0">CXL memory pool<small>Hosts behind a CXL switch map one pool · <code>cxl</code></small></button>
+      <button id="su1">Local memory pool<small>Engines on one server share its DRAM or local CXL · <code>node</code></small></button>
+      <button id="su2">RDMA memory pool<small>GPU nodes without CXL share a memory node over RDMA · <code>node</code>, <code>remote</code></small></button>
     </div>
     <div class="setup">
       <svg class="mini" id="mini" viewBox="0 0 440 290" role="img" aria-label="Diagram of the selected setup"></svg>
