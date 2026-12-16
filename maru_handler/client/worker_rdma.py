@@ -580,7 +580,6 @@ class WorkerRdma:
                 logger.error("RDMA kept slot limit reached")
         if batch is None:
             self.post_reads([flight])
-        self._wake.set()
         return request
 
     def post_reads(self, batch):
@@ -588,17 +587,19 @@ class WorkerRdma:
         by_peer = {}
         for flight in batch:
             by_peer.setdefault(flight.peer.agent_name, []).append(flight)
-        for flights in by_peer.values():
-            deadline = min(r.deadline for f in flights for r in f.waiters)
-            with self._post_gate(deadline) as busy:
-                if busy:
-                    for flight in flights:
-                        for request in flight.waiters:
-                            request.reason = busy
-                            request.ready.set()
-                else:
-                    self._post_reads(flights)
-        self._wake.set()
+        try:
+            for flights in by_peer.values():
+                deadline = min(r.deadline for f in flights for r in f.waiters)
+                with self._post_gate(deadline) as busy:
+                    if busy:
+                        for flight in flights:
+                            for request in flight.waiters:
+                                request.reason = busy
+                                request.ready.set()
+                    else:
+                        self._post_reads(flights)
+        finally:
+            self._wake.set()
 
     def _post_reads(self, flights):
         valid = []
