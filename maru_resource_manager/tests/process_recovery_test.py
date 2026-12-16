@@ -8,6 +8,7 @@ import errno
 import fcntl
 import grp
 import mmap
+import multiprocessing
 import os
 import re
 import resource
@@ -43,6 +44,31 @@ REQUEST_S = 30
 STOP_S = 30
 
 
+def local_client_id():
+    client_id = f"{socket.gethostname()}:{os.getpid()}".encode()
+    return struct.pack("<H", len(client_id)) + client_id
+
+
+def map_as_another_process(path, handle, pipe):
+    mapper = ProcessRecoveryTest()
+    mapper.connection = None
+    mapper.client_id = local_client_id()
+    mapper.connect_unix(path)
+    holder = b"mapper"
+    with pipe, mapper.connection:
+        try:
+            view = mapper.fd_hold(handle, holder)
+        except AssertionError as error:
+            pipe.send(f"MAP_HOLD failed ({error})")
+            return
+        with view:
+            pipe.send(view[:4])
+            mapper.assertTrue(pipe.poll(REQUEST_S))
+            mapper.assertEqual(pipe.recv(), "freed")
+            mapper.assertEqual(view[:4], b"data")
+        mapper.assertEqual(mapper.unhold(handle, holder, holder), 0)
+
+
 class ProcessRecoveryTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="maru-rm-process-")
@@ -63,8 +89,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.connection = None
         self.starts = 0
         self.addCleanup(self.cleanup_process)
-        client_id = f"{socket.gethostname()}:{os.getpid()}".encode()
-        self.client_id = struct.pack("<H", len(client_id)) + client_id
+        self.client_id = local_client_id()
         self.add_device(0)
 
     def add_device(self, pool):
@@ -811,6 +836,15 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertIn("live_chunks=0\n", self.ctl("status")[1])
         self.stop()
 
+    def test_stats_access_type_is_local_without_dax_pools(self):
+        (self.sysfs / "dax0.0").rename(self.root / "hidden-device")
+        self.start()
+        self.assertEqual(self.request(5), struct.pack("<I", 0))
+        self.assertEqual(
+            self.request(5, struct.pack("<I", 1)), struct.pack("<II", 0, 0)
+        )
+        self.stop()
+
     def fd_alloc(self, request_id, status=0, flags=1, path=b""):
         payload = struct.pack("<QII", ALIGN, len(path), flags) + path + self.client_id
         fds = []
@@ -911,6 +945,43 @@ class ProcessRecoveryTest(unittest.TestCase):
         h = self.fd_alloc(2)
         self.assertEqual(self.fd_alloc(2), h)
         self.free(h)
+        self.stop()
+
+    def test_fd_region_drains_while_another_process_maps_it(self):
+        self.install_test_plugin()
+        self.start(allocator_plugin_config="capacity=1,busy=1")
+        path = self.state / "rm.sock"
+        self.connect_unix(path).close()
+        h = self.fd_alloc(1)
+        with self.fd_hold(h, b"writer") as writer:
+            writer[:4] = b"data"
+        self.assertEqual(self.unhold(h, b"writer", b"writer"), 0)
+
+        ctx = multiprocessing.get_context("spawn")
+        parent, child = ctx.Pipe()
+        mapper = ctx.Process(target=map_as_another_process, args=(path, h, child))
+        mapper.start()
+        child.close()
+        try:
+            self.assertTrue(parent.poll(REQUEST_S))
+            self.assertEqual(parent.recv(), b"data")
+            self.assertIn(
+                f"pid={mapper.pid},start={self.pid_start(mapper.pid)},",
+                self.ctl("allocations")[1],
+            )
+            self.free(h)
+            self.assertIn("holds=1 draining=1", self.ctl("status")[1])
+            self.fd_alloc(2, -errno.ENOMEM)
+            parent.send("freed")
+            mapper.join(REQUEST_S)
+            self.assertEqual(mapper.exitcode, 0)
+        finally:
+            parent.close()
+            if mapper.is_alive():
+                mapper.kill()
+            mapper.join(STOP_S)
+        self.assertIn("holds=0 draining=0", self.ctl("status")[1])
+        self.free(self.fd_alloc(3))
         self.stop()
 
     def test_fd_region_drains_until_last_mapping(self):
