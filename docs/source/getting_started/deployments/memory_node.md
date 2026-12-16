@@ -99,6 +99,7 @@ The first retry waits 1 second. The delay doubles between runs up to 60 seconds
 and resets to 1 second when the preceding run lasted at least 5 minutes.
 
 New CXL regions use a fixed `region_size` (default 1 GiB). To serve local CXL, start the Resource Manager there and use a `local_cxl` tier.
+For an allocator-backed pool, follow {ref}`allocator-plugin-deployment` to set the tier's `rm` to the Unix socket address. The backing memory must support NIC registration.
 
 ### Start the GPU nodes
 
