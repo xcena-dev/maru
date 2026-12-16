@@ -972,6 +972,7 @@ class ProcessRecoveryTest(unittest.TestCase):
             self.free(h)
             self.assertIn("holds=1 draining=1", self.ctl("status")[1])
             self.fd_alloc(2, -errno.ENOMEM)
+            self.assertIn("busy_releases=0", self.ctl("status")[1].splitlines())
             parent.send("freed")
             mapper.join(REQUEST_S)
             self.assertEqual(mapper.exitcode, 0)
