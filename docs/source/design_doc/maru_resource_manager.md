@@ -172,11 +172,12 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 
 **Regions.**
 - A flagged `ALLOC` on the Unix socket or a `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it an FD region.
-- Both requests return the plugin’s errors unchanged.
+- Overlapping retries of the same FD `ALLOC` with the same client ID and nonzero request ID share one result. A timeout leaves the outcome unknown. Retry with the same ID and unchanged payload. A completed response can be replayed only while it remains in the RM's cache (up to 1,024 entries and 60 seconds). After eviction or an RM restart, a retry can allocate another region.
+- Both requests return the plugin’s errors unchanged. After an explicit `-EAGAIN`, retry the same request with the same nonzero request ID once the allocator is ready. The RM does not cache that error.
 
   | Error | Meaning |
   |---|---|
-  | `-EAGAIN` | nothing ready, or the allocator cannot be reached; try again later |
+  | `-EAGAIN` | nothing ready, or the allocator cannot be reached |
   | `-ENOMEM` | no capacity left |
   | `-EINVAL` | the size or another condition of the request cannot be met |
   | `-ENODEV` | no pool to allocate from |

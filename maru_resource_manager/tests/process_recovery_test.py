@@ -908,7 +908,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.connect_unix(self.state / "rm.sock").close()
         self.fd_alloc(2, -errno.EAGAIN)
         backing.touch()
-        self.free(self.fd_alloc(3))
+        h = self.fd_alloc(2)
+        self.assertEqual(self.fd_alloc(2), h)
+        self.free(h)
         self.stop()
 
     def test_fd_region_drains_until_last_mapping(self):

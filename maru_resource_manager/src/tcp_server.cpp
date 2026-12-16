@@ -529,31 +529,40 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
                                                 const std::string &epoch,
                                                 const std::string &daxPath,
                                                 const std::string &key, uint64_t requestId) {
+    return sharedAllocResponse(key, requestId, MsgType::NODE_ALLOC_RESP,
+        [&] { return handler_.handleNodeAlloc(req, nodeId, epoch, daxPath); },
+        [&] { return handler_.nodeRunStatus(nodeId, epoch); });
+}
+
+std::vector<uint8_t> TcpServer::sharedAllocResponse(const std::string &key, uint64_t requestId,
+                                                   MsgType replyType,
+                                                   const std::function<AllocResult()> &run,
+                                                   const std::function<int()> &runStatus) {
     auto allocate = [&] {
-        const auto result = handler_.handleNodeAlloc(req, nodeId, epoch, daxPath);
+        const auto result = run();
         auto response = serializeAllocResp(result.resp, result.devicePath, result.deviceUuid);
         if (result.resp.status != -EAGAIN) {
-            cacheInsert(key, requestId, static_cast<uint16_t>(MsgType::NODE_ALLOC_RESP),
+            cacheInsert(key, requestId, static_cast<uint16_t>(replyType),
                         response.data(), response.size());
         }
         return response;
     };
     if (requestId == 0) return allocate();
 
-    std::shared_ptr<PendingNodeAlloc> pending;
+    std::shared_ptr<PendingAlloc> pending;
     bool first;
     {
-        std::lock_guard<std::mutex> lock(nodeAllocMutex_);
-        auto [entry, inserted] = pendingNodeAllocs_.try_emplace(key);
-        if (inserted) entry->second = std::make_shared<PendingNodeAlloc>();
+        std::lock_guard<std::mutex> lock(allocMutex_);
+        auto [entry, inserted] = pendingAllocs_.try_emplace(key);
+        if (inserted) entry->second = std::make_shared<PendingAlloc>();
         pending = entry->second;
         first = inserted;
     }
     if (!first) {
-        int retryStatus = handler_.nodeRunStatus(nodeId, epoch);
+        int retryStatus = runStatus();
         if (retryStatus == 0) {
             const auto &response = pending->reply.get();
-            retryStatus = handler_.nodeRunStatus(nodeId, epoch);
+            retryStatus = runStatus();
             if (retryStatus == 0) return response;
         }
         AllocResp refusal{};
@@ -562,13 +571,12 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
     }
 
     CachedResponse cached;
-    const bool replay = cacheFind(key, requestId, cached) &&
-                        handler_.nodeRunStatus(nodeId, epoch) == 0;
+    const bool replay = cacheFind(key, requestId, cached) && runStatus() == 0;
     auto response = replay ? std::move(cached.payload) : allocate();
     {
-        std::lock_guard<std::mutex> lock(nodeAllocMutex_);
+        std::lock_guard<std::mutex> lock(allocMutex_);
         pending->result.set_value(response);
-        pendingNodeAllocs_.erase(key);
+        pendingAllocs_.erase(key);
     }
     return response;
 }
@@ -613,7 +621,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
         AllocReq req{};
         std::memcpy(&req, payload.data(), sizeof(req));
 
-        // Extract pool path (variable-length, before client_id)
         std::string daxPath;
         size_t daxPathEnd = sizeof(AllocReq);
         if (req.daxPathLen > 0) {
@@ -635,7 +642,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
         }
         daxPathEnd += req.daxPathLen;
 
-        // client_id parsing now starts at daxPathEnd (was sizeof(AllocReq))
         size_t cidEnd = 0;
         std::string cid = parseClientId(payload, daxPathEnd, cidEnd);
         if (cid.empty()) {
@@ -663,6 +669,12 @@ bool TcpServer::handleOneRequest(int clientFd) {
             return sendResp(clientFd, MsgType::ALLOC_RESP, reply.data(), reply.size()) == 0;
         }
         const std::string key = cacheKey(type, cid, requestId);
+        if (fdRequired) {
+            const auto response = sharedAllocResponse(key, requestId, MsgType::ALLOC_RESP,
+                [&] { return handler_.handleAlloc(req, {cid, daxPath}); },
+                [] { return 0; });
+            return sendResp(clientFd, MsgType::ALLOC_RESP, response.data(), response.size()) == 0;
+        }
         if (cacheLookup(key, requestId, clientFd)) {
             return true;
         }
