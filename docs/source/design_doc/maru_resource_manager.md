@@ -116,7 +116,9 @@ Requests that require owner tracking (`ALLOC_REQ`, `FREE_REQ`) include a `client
 
 An empty `STATS_REQ` keeps the original response layout. To discover the allocation mode without allocating, send the little-endian uint32 value `1` (`kStatsIncludeAccessType`) as the request body. The RM appends one uint32 after all pool entries, `LOCAL` (0) for DAX or `FD` (2) for a selected allocator plugin, even if its backing allocator is down. Other nonempty request bodies return `-EINVAL`.
 
-Older RMs ignore the option and omit the field. Only clients that support path-based access can continue in that case. An empty pool list alone does not distinguish plugin mode from a DAX host with no available pools.
+Only ordinary FD `ALLOC` requires `FD` in the extended `STATS` response. Older RMs ignore the option and omit the field. If the field is missing, clients that require an fd must stop before sending ordinary `ALLOC`. Path-based clients can still use a DAX RM. An empty pool list alone does not distinguish plugin mode from a DAX host with no available pools.
+
+Node clients use the access type in `NODE_ALLOC_RESP`, `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP` directly. Older RMs that support plugin-backed node regions already serve `NODE_ALLOC` and pass fds with `NODE_HOLD` over Unix sockets even when `STATS` omits the mode.
 
 The response starts with a uint32 pool count. Each pool entry contains these fields, followed by the device path bytes.
 
