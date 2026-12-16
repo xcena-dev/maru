@@ -86,7 +86,13 @@ For a path-backed region, the server returns a **device path string** in `ALLOC_
 
 ### Region fds
 
-**Ordinary owners.** In plugin mode, use the RM's Unix socket, set bit 0 (`kFdRequired`) of `AllocReq.reserved` and leave the device path empty. The RM checks the transport and flag before looking up a cached response. TCP and unflagged `ALLOC` requests used to fail with `-ENODEV` and now return `-EOPNOTSUPP`. A DAX RM rejects an FD request with `-EOPNOTSUPP`. Unknown flag bits or an FD request with a path return `-EINVAL`. Leave both reserved fields zero for DAX.
+**Ordinary owners.** Before sending `kFdRequired`, a client that requires an fd must confirm `FD` through the [extended `STATS` request](#pool-statistics-and-allocation-mode). Older RMs omit the mode. An older DAX RM ignores the flag and can allocate a path-backed region, while an older plugin RM returns `-ENODEV` for ordinary allocations. Check `ALLOC_RESP.accessType` on every successful allocation before mapping. If it is `LOCAL`, immediately `FREE` the returned handle and report the mismatch. Never open the returned path as a fallback.
+
+For FD allocations, use the RM's Unix socket, set bit 0 (`kFdRequired`) of `AllocReq.reserved` and leave the device path empty. Leave both reserved fields zero for DAX. An RM that supports the flag checks well-formed `ALLOC` requests in this order before consulting the response cache.
+
+1. Unknown bits return `-EINVAL`.
+2. A DAX RM rejects the FD flag with `-EOPNOTSUPP`. In plugin mode, TCP or a missing FD flag now returns `-EOPNOTSUPP` instead of `-ENODEV`.
+3. An FD request that passes those checks but includes a device path returns `-EINVAL`.
 
 `ALLOC_RESP` carries `FD` (2), the handle, the requested byte count and empty path and UUID fields. The handle's offset is zero and its length is the full grant, which may exceed the request. The RM keeps the original fd. The allocating process owns the region and can pass the handle to other processes on the same host.
 
@@ -110,7 +116,7 @@ Requests that require owner tracking (`ALLOC_REQ`, `FREE_REQ`) include a `client
 
 An empty `STATS_REQ` keeps the original response layout. To discover the allocation mode without allocating, send the little-endian uint32 value `1` (`kStatsIncludeAccessType`) as the request body. The RM appends one uint32 after all pool entries, `LOCAL` (0) for DAX or `FD` (2) for a selected allocator plugin, even if its backing allocator is down. Other nonempty request bodies return `-EINVAL`.
 
-Older RMs ignore the option and omit the field. Clients should keep using the path protocol in that case. An empty pool list alone does not distinguish plugin mode from a DAX host with no available pools.
+Older RMs ignore the option and omit the field. Only clients that support path-based access can continue in that case. An empty pool list alone does not distinguish plugin mode from a DAX host with no available pools.
 
 The response starts with a uint32 pool count. Each pool entry contains these fields, followed by the device path bytes.
 

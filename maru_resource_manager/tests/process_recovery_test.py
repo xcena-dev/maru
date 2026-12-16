@@ -885,6 +885,8 @@ class ProcessRecoveryTest(unittest.TestCase):
         unix, self.connection = self.connection, tcp
         self.addCleanup(unix.close)
         self.fd_alloc(1, -errno.EOPNOTSUPP)
+        self.fd_alloc(1, -errno.EINVAL, flags=3, path=b"/dev/dax0.0")
+        self.fd_alloc(1, -errno.EOPNOTSUPP, path=b"/dev/dax0.0")
         self.fd_alloc(2, -errno.EOPNOTSUPP, flags=0)
         self.fd_hold(h, b"tcp", -errno.EOPNOTSUPP)
         self.assertIn("holds=0 draining=0", self.ctl("status")[1])
@@ -896,6 +898,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.start(socket_name="state/rm.sock")
         self.connect_unix(self.state / "rm.sock").close()
         self.fd_alloc(1, -errno.EOPNOTSUPP)
+        self.fd_alloc(1, -errno.EOPNOTSUPP, path=b"/dev/dax0.0")
         self.check_stats()
         self.stop()
 
