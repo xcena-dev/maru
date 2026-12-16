@@ -116,7 +116,12 @@ jobs:
 
       - name: Run unit tests with coverage
         run: |
-          pytest -x --durations=20 -m "not integration" \
+          # Most unit tests spend their time waiting on timeouts and retry
+          # intervals, not on the CPU, so eight worker processes cut the run
+          # several-fold. The three matrix jobs share one host; nproc shows
+          # how many CPUs it has, for tuning -n.
+          echo "CPUs: $(nproc)"
+          pytest -x -n 8 --durations=20 -m "not integration" \
             --cov=maru_handler \
             --cov=maru_server \
             --cov=maru_common \
