@@ -304,7 +304,7 @@ def test_lookup_timeout_and_credit_wait_config(monkeypatch, metadata_only, custo
         extra.update(maru_lookup_timeout_ms=250, maru_credit_wait_ms=20)
     handler = connector_module._create_node_handler(extra, metadata_only, False)
     config = handler_class.call_args.args[0]
-    assert config.lookup_timeout_ms == (250 if custom else 100)
+    assert config.lookup_timeout_ms == (250 if custom else 2000)
     assert config.credit_wait_s == (0.02 if custom else 0)
     assert config.timeout_ms == 2000
     handler.connect.assert_called_once_with(wait=False)

@@ -1772,7 +1772,9 @@ def _create_node_handler(
         if metadata_only
         else int(extra_config.get("_maru_step_objects", 0)),
         credit_wait_s=float(extra_config.get("maru_credit_wait_ms", 0)) / 1000,
-        lookup_timeout_ms=int(extra_config.get("maru_lookup_timeout_ms", 100)),
+        lookup_timeout_ms=int(
+            extra_config.get("maru_lookup_timeout_ms", MaruConfig.lookup_timeout_ms)
+        ),
         instance_id=extra_config.get("_maru_vllm_instance") or None,
         rdma_load_reserve=_NODE_ASYNC_LOAD_RESERVE
         if not metadata_only
