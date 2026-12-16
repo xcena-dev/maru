@@ -59,7 +59,7 @@ Run `./install.sh` to install the Python package and the Resource Manager. Use `
 
 (node-store-requirements)=
 
-#### Node Store requirements
+#### Requirements for local and RDMA memory pools
 
 | Node | Store | Install command |
 | --- | --- | --- |

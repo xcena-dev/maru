@@ -32,7 +32,7 @@ Dashed lines show control connections. Thick lines carry KV bytes. Engines and s
 
 ## Prerequisites
 
-Each GPU node needs an NVIDIA GPU and an RDMA NIC. The memory node also needs an RDMA NIC. Follow the {ref}`Node Store requirements <node-store-requirements>` in Installation for vLLM, NIXL and the memlock limits. Use the same Maru release on all nodes and activate its environment in each terminal.
+Each GPU node needs an NVIDIA GPU and an RDMA NIC. The memory node also needs an RDMA NIC. Follow the {ref}`requirements for an RDMA memory pool <node-store-requirements>` in Installation for vLLM, NIXL and the memlock limits. Use the same Maru release on all nodes and activate its environment in each terminal.
 
 Create `/run/maru` on all three nodes for the StorageService node locks. Each GPU StorageService also creates its worker socket there.
 
