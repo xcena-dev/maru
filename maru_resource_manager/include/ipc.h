@@ -9,16 +9,19 @@ namespace maru {
 static constexpr uint32_t kMagic = 0x4D415255; // 'MARU'
 static constexpr uint16_t kVersion = 2;
 
-/// Memory access type — LOCAL for device path mmap, REMOTE for future multi-node.
+/// How a client maps a region.
 enum class AccessType : uint32_t {
   LOCAL  = 0,   // client opens device path directly + mmap (current)
   REMOTE = 1,   // reserved: RDMA or software-based remote memory access
-  /// A node region backed by a plugin chunk. It has no path: a process
-  /// maps it through the fd that NODE_HOLD_RESP carries (SCM_RIGHTS) on the
-  /// RM's Unix socket, from offset 0. GET_ACCESS, HOLD, MAP_HOLD and a
-  /// NODE_HOLD over TCP answer -EOPNOTSUPP for it.
+  /// A plugin chunk with no path. Map at offset zero using the fd from
+  /// MAP_HOLD_RESP (ordinary owner) or NODE_HOLD_RESP (node owner).
+  /// GET_ACCESS, HOLD and mapping over TCP return -EOPNOTSUPP.
   FD     = 2,
 };
+
+/// Set this bit in AllocReq.reserved and MapHoldReq.reserved for FD regions.
+/// Requires the RM's Unix socket. Leave the field zero for DAX.
+static constexpr uint32_t kFdRequired = 1;
 
 enum class MsgType : uint16_t {
   ALLOC_REQ = 1,
@@ -65,6 +68,7 @@ struct MsgHeader {
   uint32_t payloadLen;
 };
 
+/// FD requests must have an empty path. ALLOC_RESP gives the handle only.
 struct AllocReq {
   uint64_t size;
   uint32_t daxPathLen;
@@ -73,7 +77,7 @@ struct AllocReq {
 
 struct AllocResp {
   int32_t status;
-  uint32_t accessType{0}; // AccessType: 0=LOCAL (device path), 1=REMOTE
+  uint32_t accessType{0};
   Handle handle;
   uint64_t requestedSize;
 };
@@ -182,7 +186,8 @@ struct NodeHoldReq {
 /// and boot ID bytes, then client_id (required: its host part is the
 /// process's host) and request id. pid, pidStart and pidNs as in NodeHoldReq.
 /// Answered with a GetAccessResp payload (MAP_HOLD_RESP), as HOLD; UNHOLD
-/// with instance = holder drops the hold.
+/// with instance = holder drops the hold. For kFdRequired, a successful
+/// reply carries one caller-owned fd (SCM_RIGHTS), as in NODE_HOLD_RESP.
 struct MapHoldReq {
   Handle handle;
   uint32_t holderLen;

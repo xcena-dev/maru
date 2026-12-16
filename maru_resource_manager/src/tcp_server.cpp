@@ -648,7 +648,20 @@ bool TcpServer::handleOneRequest(int clientFd) {
         }
         uint64_t requestId = parseRequestId(payload, cidEnd);
 
-        // Check idempotency cache
+        const bool fdRequired = req.reserved == kFdRequired;
+        int status = 0;
+        if (req.reserved != 0 && !fdRequired)
+            status = -EINVAL;
+        else if (fdRequired != pm_.usesChunks() || (fdRequired && !passesFds(clientFd)))
+            status = -EOPNOTSUPP;
+        else if (fdRequired && !daxPath.empty())
+            status = -EINVAL;
+        if (status != 0) {
+            AllocResp refused{};
+            refused.status = status;
+            const auto reply = serializeAllocResp(refused, "");
+            return sendResp(clientFd, MsgType::ALLOC_RESP, reply.data(), reply.size()) == 0;
+        }
         const std::string key = cacheKey(type, cid, requestId);
         if (cacheLookup(key, requestId, clientFd)) {
             return true;
@@ -823,8 +836,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
             }
         }
     } else if (type == MsgType::MAP_HOLD_REQ) {
-        // Holder and boot ID follow the fixed part, then client_id (required:
-        // it names the process's host) and request id. Idempotent, as HOLD.
         MapHoldReq req{};
         if (payload.size() < sizeof(req)) {
             sendError(clientFd, -EPROTO, "bad map hold req");
@@ -848,18 +859,20 @@ bool TcpServer::handleOneRequest(int clientFd) {
             sendError(clientFd, -EPERM, "client_id mismatch on connection");
             return false;
         }
-        auto result = handler_.handleMapHold(req, holder, bootId, cid);
+        auto result = handler_.handleMapHold(req, holder, bootId, cid,
+                                             req.reserved == kFdRequired && passesFds(clientFd));
         if (result.status == -EACCES) {
             sendError(clientFd, -EACCES, "invalid auth token");
-            return true;  // protocol error, but keep connection open
+            return true;
         }
         auto respPayload = serializeGetAccessResp(
             result.status, result.devicePath, result.offset, result.length,
             result.deviceUuid);
-        if (sendResp(clientFd, MsgType::MAP_HOLD_RESP,
-                     respPayload.data(), respPayload.size()) != 0) {
-            return false;
-        }
+        if (result.fd.valid())
+            return sendRespWithFd(clientFd, MsgType::MAP_HOLD_RESP, respPayload.data(),
+                                  respPayload.size(), result.fd.get()) == 0;
+        return sendResp(clientFd, MsgType::MAP_HOLD_RESP,
+                        respPayload.data(), respPayload.size()) == 0;
     } else if (type == MsgType::NODE_CLAIM_REQ || type == MsgType::NODE_ALLOC_REQ ||
                type == MsgType::NODE_FREE_REQ || type == MsgType::NODE_RENEW_REQ ||
                type == MsgType::NODE_RELEASE_REQ || type == MsgType::NODE_HOLD_REQ ||

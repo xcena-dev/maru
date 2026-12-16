@@ -86,6 +86,16 @@ For a path-backed region, the server returns a **device path string** in `ALLOC_
 
 ### Region fds
 
+**Ordinary owners.** In plugin mode, use the RM's Unix socket, set bit 0 (`kFdRequired`) of `AllocReq.reserved` and leave the device path empty. The RM checks the transport and flag before looking up a cached response. TCP and unflagged `ALLOC` requests used to fail with `-ENODEV` and now return `-EOPNOTSUPP`. A DAX RM rejects an FD request with `-EOPNOTSUPP`. Unknown flag bits or an FD request with a path return `-EINVAL`. Leave both reserved fields zero for DAX.
+
+`ALLOC_RESP` carries `FD` (2), the handle, the requested byte count and empty path and UUID fields. The handle's offset is zero and its length is the full grant, which may exceed the request. The RM keeps the original fd. The allocating process owns the region and can pass the handle to other processes on the same host.
+
+Each mapper sets bit 0 of `MapHoldReq.reserved` and sends `MAP_HOLD` to the same Unix socket. The RM checks the handle and owner type, duplicates the fd and records a durable process hold before sending one fd with `SCM_RIGHTS`. The `MAP_HOLD_RESP` payload has an empty path and UUID, offset zero and the full grant length. Repeating the request with the same holder returns another fd under one hold. Map with `MAP_SHARED` and close each received fd after the mapping attempt. Unregister and unmap before `UNHOLD`. If the response is lost, the hold may already exist.
+
+TCP or unflagged `MAP_HOLD`, `GET_ACCESS` and `HOLD` cannot obtain a plugin region and return `-EOPNOTSUPP`. A missing or draining region returns `-ENOENT` and a bad token returns `-EACCES`. A path on another host refers to that host's socket. An independent RM has no matching allocation or token. Multi-host direct mappings over a CXL switch still require DAX mode.
+
+**Node owners.**
+
 A node region from an allocator plugin has no device path. `NODE_ALLOC_RESP`, and each region of `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP`, mark it with access type `FD` (2; `NodeRegionInfo.accessType`, formerly a reserved zero) and an empty path. A process maps it through the fd that a successful `NODE_HOLD_RESP` carries (`SCM_RIGHTS`) on the Unix socket. Over TCP, `NODE_HOLD` of such a region answers `-EOPNOTSUPP` and records no hold, and `GET_ACCESS`, `HOLD` and `MAP_HOLD` answer `-EOPNOTSUPP` on either socket.
 
 StorageService and workers map `local_cxl` FD regions read-write at offset 0 and close each received fd after the mapping attempt. Workers use the RM address from the pool descriptor. For a second mapping under the same hold, the worker sends `NODE_HOLD` again with the same holder to receive a fresh fd. It drops the hold after the last mapping has been unregistered and unmapped.
@@ -127,7 +137,7 @@ All allocation sizes are rounded up to the pool's alignment boundary. For DEV_DA
 (allocator-plugin-deployment)=
 ### Allocator plugins
 
-On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects an allocator plugin, it skips DAX discovery and gets its node regions from the plugin. It opens `<state-dir>/rm.sock` by default for FD mapping, or the path set by `--socket`.
+On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects an allocator plugin, it skips DAX discovery and gets both ordinary and node regions from the plugin. It opens `<state-dir>/rm.sock` by default for FD mapping, or the path set by `--socket`.
 
 The *backing allocator* is the allocator outside Maru that owns the memory. An *allocator plugin* is the `.so` the RM loads to get chunks from it. The RM stays the broker for Maru processes: node runs, holds and the cleanup after dead processes stay in the RM, and the plugin only grants chunks and takes them back.
 
@@ -138,7 +148,7 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 - Each plugin exports `maru_allocator_plugin_v1()`; see `maru_resource_manager/include/maru/allocator_plugin.h`. After checking the ABI and required callbacks, the RM calls `probe()` for each candidate. It reports whether the backing allocator is installed on this host (`1` or `0`) or returns `-errno` if the check fails. It checks installation independently of whether the allocator is running.
 - If exactly one plugin reports an installed allocator, the RM selects it. With no match or a missing plugin directory, the RM uses DAX. Multiple matches, an unsafe or unreadable directory, a candidate that fails to load, or a failed probe stop startup. The RM fails closed here because falling back to DAX could let two allocators hand out the same memory. Handler plugins supply optional hooks and can soft-fail.
 - `--allocator-plugin=NAME` checks only `NAME.so` and requires its `probe()` to report an installed allocator. `--allocator-plugin=none` skips discovery and forces DAX mode.
-- Only the selected plugin gets an `open()` call. With no `--allocator-plugin-config` override, the plugin uses its own settings. `probe()` and `open()` leave connecting to `allocate()`, so the RM can start while its allocator is still starting or restarting. Until the plugin reaches it, `NODE_ALLOC` answers `-EAGAIN`.
+- Only the selected plugin gets an `open()` call. With no `--allocator-plugin-config` override, the plugin uses its own settings. `probe()` and `open()` leave connecting to `allocate()`, so the RM can start while its allocator is still starting or restarting. Until the plugin reaches it, eligible `ALLOC` and `NODE_ALLOC` requests return `-EAGAIN`.
 
 **Deployment.**
 - Deploy the RM's Unix socket and plugin support first. Upgrade StorageService and workers to a release with FD mapping support before installing the allocator plugin package.
@@ -155,8 +165,8 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 **Device commands.** In plugin mode, the plugin manages the devices. The RM refuses `exclude`, `include`, `discard`, and `wipe` with `EOPNOTSUPP` before touching the devices or the excluded device list, and `maru-rm-ctl` prints the refusal and exits with status 1. `status` and `allocations` remain available.
 
 **Regions.**
-- `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it a region of the chunk's size, of access type `FD` (no path; see "Region fds" in §2).
-- The plugin's errors reach the StorageService unchanged:
+- A flagged `ALLOC` on the Unix socket or a `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it an FD region.
+- Both requests return the plugin’s errors unchanged.
 
   | Error | Meaning |
   |---|---|
@@ -166,7 +176,8 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
   | `-ENODEV` | no pool to allocate from |
   | `-EIO` | any other failure |
 
-- The RM keeps each chunk's fd for as long as the region lives and hands a copy to each `NODE_HOLD` on the Unix socket.
+- The RM keeps each chunk's fd for as long as the region lives and hands a copy to each successful `MAP_HOLD` or `NODE_HOLD` on the Unix socket.
+- Ordinary owners use `FREE` and the usual reaper rules. Owner exit, PID reuse or grace expiry after the last connection closes can reclaim a live chunk. A held region drains until the last `UNHOLD` or the reaper removes the last dead mapper's hold. Node leases apply only to node owners.
 - Once a region is freed and its last hold dropped, the RM closes its fd and calls `release()` before the next plugin allocation or on the reaper's next pass, whichever comes first.
 - The RM relies on three guarantees from the plugin, specified in `allocator_plugin.h`:
   - A chunk's bytes stay valid, and go to no one else, while any fd or mapping of it exists, even after the plugin loses its connection to the backing allocator or the allocator restarts. A worker that has not unmapped yet keeps valid memory.
@@ -176,7 +187,7 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 **Open files.** Each live chunk region, and each chunk waiting for release, keeps one open fd in the RM. At start the RM raises its soft open file limit to the hard one. It warns if that is below `max_chunks()` plus `--max-clients`; under systemd, raise `LimitNOFILE` then.
 
 **Restarts (ABI version 1).**
-- A plugin's chunks live as long as the RM process: when the RM exits, the allocator takes them back once nothing maps them.
+- ABI v1 cannot reattach chunks. On restart the RM drops ordinary and node chunk records and their holds. The allocator keeps the bytes reserved until all previous fds and mappings are gone. Ordinary clients must allocate again.
 - The ledger still records chunk regions in the WAL, so their region IDs are never issued again. At the next start the RM drops their records and ends the current run of each node that still owned a chunk region. If all of a node's lost chunk regions were already freed and waiting for their last holds to drop, its current run continues.
 - The StorageService of an ended run gets `-EKEYEXPIRED` at its next `NODE_RENEW` and claims the node again with a new run. The node's `local_cxl` KV is then a miss.
 - A StorageService restart keeps the regions, as for DAX regions.

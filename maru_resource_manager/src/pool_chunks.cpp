@@ -15,13 +15,15 @@ namespace maru
 
 static constexpr uint64_t kMaxChunkRegionBytes = 1ULL << 48;
 
-int PoolManager::nodeAllocChunk(const std::string &nodeId, const std::string &epoch,
-                                uint64_t size, NodeRegion &out)
+int PoolManager::allocChunk(const std::string &owner, const std::string &epoch,
+                            uint64_t size, Handle &out)
 {
     if (size == 0 || size > kMaxChunkRegionBytes)
     {
         return -EINVAL;
     }
+    const std::string nodeId = nodeIdOfOwner(owner.c_str());
+    if (!nodeId.empty())
     {
         std::lock_guard<std::mutex> lock(mu_);
         NodeState *node = currentNode(nodeId, epoch);
@@ -48,7 +50,9 @@ int PoolManager::nodeAllocChunk(const std::string &nodeId, const std::string &ep
     else
     {
         std::lock_guard<std::mutex> lock(mu_);
-        rc = addChunkRegionLocked(nodeId, epoch, size, chunk, out);
+        NodeState *node = nodeId.empty() ? nullptr : currentNode(nodeId, epoch);
+        rc = !nodeId.empty() && !node ? -ESTALE
+                                      : addChunkRegionLocked(owner, node, size, chunk, out);
     }
     if (rc != 0)
     {
@@ -58,14 +62,9 @@ int PoolManager::nodeAllocChunk(const std::string &nodeId, const std::string &ep
     return rc;
 }
 
-int PoolManager::addChunkRegionLocked(const std::string &nodeId, const std::string &epoch,
-                                      uint64_t size, Chunk &chunk, NodeRegion &out)
+int PoolManager::addChunkRegionLocked(const std::string &owner, NodeState *node,
+                                      uint64_t size, Chunk &chunk, Handle &out)
 {
-    NodeState *node = currentNode(nodeId, epoch);
-    if (!node)
-    {
-        return -ESTALE;
-    }
     if (nextRegionId_ == UINT64_MAX)
     {
         return -ENOMEM;
@@ -74,7 +73,6 @@ int PoolManager::addChunkRegionLocked(const std::string &nodeId, const std::stri
     {
         checkpointLocked();
     }
-    const std::string owner = nodeOwnerId(nodeId);
     Allocation a{};
     a.handle.regionId = nextRegionId_++;
     a.handle.offset = 0;
@@ -91,13 +89,15 @@ int PoolManager::addChunkRegionLocked(const std::string &nodeId, const std::stri
         logWalAppendFailure("allocation", rc);
         return rc;
     }
-    logf(LogLevel::Info, "node %s: region %llu is plugin chunk %llu (%llu bytes)",
-         nodeId.c_str(), static_cast<unsigned long long>(a.handle.regionId),
+    const std::string label = node ? "node " + nodeIdOfOwner(a.clientId) : "client " + owner;
+    logf(LogLevel::Info, "%s: region %llu is plugin chunk %llu (%llu bytes)",
+         label.c_str(), static_cast<unsigned long long>(a.handle.regionId),
          static_cast<unsigned long long>(chunk.id), static_cast<unsigned long long>(chunk.size));
     allocations_[a.handle.regionId] = a;
     chunks_.emplace(a.handle.regionId, std::move(chunk));
-    node->seen = SteadyClock::now();
-    out = NodeRegion{a.handle, size, "", "", {}, true};
+    if (node) node->seen = SteadyClock::now();
+    else addClientRefLocked(owner);
+    out = a.handle;
     if (++opCount_ % checkpointInterval_ == 0)
     {
         checkpointLocked();
@@ -157,6 +157,7 @@ int PoolManager::dropChunkRegionsLocked(bool &dropped)
         lost.push_back(id);
         if (isDraining(id)) continue;
         const std::string nodeId = nodeIdOfOwner(allocation.clientId);
+        if (nodeId.empty()) continue;
         auto it = nodes_.find(nodeId);
         if (it == nodes_.end() || it->second.epoch.empty() || it->second.releasing) continue;
         endRunLocked(nodeId, it->second.epoch);

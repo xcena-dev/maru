@@ -104,7 +104,7 @@ public:
     int rescanDevices();
     int alloc(uint64_t size, const std::string &clientId, Handle &out,
               std::string &devPath, std::string &deviceUuid,
-              const std::string &daxPath, uint64_t &requestedSizeOut);
+              const std::string &daxPath, uint64_t &requestedSizeOut, bool fdRequired = false);
 
     /// Atomically verify auth token and free. Returns -EACCES on bad token.
     int verifyAndFree(const Handle &handle, const std::string &clientId);
@@ -127,14 +127,8 @@ public:
     /// Drop every hold of the holder made by another instance (that process
     /// and its registrations are gone).
     int resetHolds(const std::string &holder, const std::string &instance, uint32_t &dropped);
-    /// A process (holder: a name of its own, unique to it) maps the region:
-    /// verify the token and hold as `hold` does, recording the process's
-    /// identity in `who` (host, boot, pid, start time, pid namespace; no node
-    /// epoch), so that the reaper drops the hold once it sees that process
-    /// gone. UNHOLD with instance = holder drops it. The path is returned
-    /// only once the hold is durable.
     int mapHold(const Handle &handle, const std::string &holder, const HoldRecord &who,
-                std::string &outPath);
+                std::string &outPath, UniqueFd *outFd = nullptr);
 
     /// Node ownership (pool_nodes.cpp): a StorageService owns regions as its
     /// node, never reaped by the PID check or the grace period. Each request
@@ -308,9 +302,10 @@ private:
     int doFreeAllocation(uint64_t regionId);
     /// Log the free and return the range. Caller MUST hold mu_.
     int releaseAllocation(uint64_t regionId);
+    void addClientRefLocked(const std::string &clientId);
     void dropClientRef(const char *clientId);
 
-    int verifyAndGetPathLocked(const Handle &handle, std::string &outPath);
+    int verifyMappingLocked(const Handle &handle, std::string &outPath, UniqueFd *outFd);
 
     // Region holds (pool_holds.cpp). Caller MUST hold mu_.
     bool isHeld(uint64_t regionId) const { return holds_.count(regionId) != 0; }
@@ -384,10 +379,10 @@ private:
     std::vector<std::string> endedRunsOf(const std::string &nodeId) const;
     void restoreEndedLocked(const std::string &nodeId, std::vector<std::string> runs);
 
-    int nodeAllocChunk(const std::string &nodeId, const std::string &epoch, uint64_t size,
-                       NodeRegion &out);
-    int addChunkRegionLocked(const std::string &nodeId, const std::string &epoch,
-                             uint64_t size, Chunk &chunk, NodeRegion &out);
+    int allocChunk(const std::string &owner, const std::string &epoch, uint64_t size,
+                   Handle &out);
+    int addChunkRegionLocked(const std::string &owner, NodeState *node,
+                             uint64_t size, Chunk &chunk, Handle &out);
     int dupChunkFdLocked(uint64_t regionId, UniqueFd &out);
     void retireChunkLocked(uint64_t regionId);
     int dropChunkRegionsLocked(bool &dropped);

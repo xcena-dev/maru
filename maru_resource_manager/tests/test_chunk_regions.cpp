@@ -104,6 +104,8 @@ struct FakeChunks {
     uint64_t nextId{1};
     size_t capacity{SIZE_MAX};
     int failWith{0};
+    uint64_t grantSize{kGranule};
+    bool omitFd{false};
     std::function<void()> duringAllocate;
     std::vector<uint64_t> granted;
     std::vector<uint64_t> released;
@@ -124,8 +126,8 @@ public:
         struct stat st{};
         ::fstat(fd.get(), &st);
         out.id = chunks_->nextId++;
-        out.size = kGranule;
-        out.fd = std::move(fd);
+        out.size = chunks_->grantSize;
+        if (!chunks_->omitFd) out.fd = std::move(fd);
         chunks_->granted.push_back(out.id);
         chunks_->inodes[out.id] = st.st_ino;
         return 0;
@@ -178,6 +180,22 @@ protected:
         w.pidNs = st.st_ino;
         return w;
     }
+    static std::string owner() {
+        return thisHost() + ":" + std::to_string(::getpid());
+    }
+    int allocFd(PoolManager &pm, Handle &h, uint64_t size = 1) {
+        std::string path, uuid;
+        uint64_t requested = 0;
+        const int rc = pm.alloc(size, owner(), h, path, uuid, "", requested, true);
+        if (rc == 0) {
+            EXPECT_EQ(requested, size);
+            EXPECT_EQ(h.offset, 0u);
+            EXPECT_EQ(h.length, kGranule);
+            EXPECT_TRUE(path.empty());
+            EXPECT_TRUE(uuid.empty());
+        }
+        return rc;
+    }
     std::vector<PoolManager::NodeRegion> claim(PoolManager &pm, const std::string &epoch) {
         std::vector<PoolManager::NodeRegion> regions;
         EXPECT_EQ(pm.nodeClaim("n1", epoch, thisHost(), regions), 0);
@@ -210,6 +228,108 @@ protected:
     void expectStaleAllocRetry(bool joinsBeforeTakeover);
 };
 }  // namespace
+
+TEST_F(ChunkRegionTest, OrdinaryGrantsAreCheckedAndReturnedOnFailure) {
+    auto pm = start();
+    Handle h{};
+    EXPECT_EQ(allocFd(*pm, h, 0), -EINVAL);
+    EXPECT_EQ(allocFd(*pm, h, (1ULL << 48) + 1), -EINVAL);
+    EXPECT_TRUE(chunks->granted.empty());
+    chunks->failWith = -EAGAIN;
+    EXPECT_EQ(allocFd(*pm, h, 1ULL << 48), -EAGAIN);
+    chunks->failWith = 0;
+    chunks->omitFd = true;
+    EXPECT_EQ(allocFd(*pm, h), -EIO);
+    chunks->omitFd = false;
+    chunks->grantSize = 1;
+    EXPECT_EQ(allocFd(*pm, h, 2), -EIO);
+    chunks->grantSize = (1ULL << 48) + 1;
+    EXPECT_EQ(allocFd(*pm, h), -EIO);
+    chunks->grantSize = kGranule;
+    checkpoint_fault::arm(state + "/maru-resource-manager.wal",
+                          checkpoint_fault::Operation::Write, ENOSPC);
+    EXPECT_EQ(allocFd(*pm, h), -ENOSPC);
+    checkpoint_fault::clear();
+    EXPECT_EQ(pm->allocationCount(), 0u);
+    EXPECT_EQ(chunks->released, (std::vector<uint64_t>{1, 2, 3, 4}));
+    ASSERT_EQ(allocFd(*pm, h), 0);
+    EXPECT_EQ(pm->verifyAndFree(h, "other:123"), -EPERM);
+    EXPECT_EQ(pm->verifyAndFree(h, owner()), 0);
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released, chunks->granted);
+}
+
+TEST_F(ChunkRegionTest, OrdinaryMapRequiresADurableHoldAndADuplicate) {
+    auto pm = start();
+    Handle h{};
+    ASSERT_EQ(allocFd(*pm, h), 0);
+    std::string path;
+    UniqueFd fd;
+    auto mapFd = [&] { return pm->mapHold(h, "p", worker(""), path, &fd); };
+    checkpoint_fault::arm(state + "/holds.tmp", checkpoint_fault::Operation::Fsync, EIO);
+    EXPECT_EQ(mapFd(), -EIO);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, h.regionId).empty());
+    checkpoint_fault::arm(state, checkpoint_fault::Operation::Fsync, EIO);
+    EXPECT_EQ(mapFd(), -EIO);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_EQ(mapFd(), -EIO);
+    EXPECT_FALSE(fd.valid());
+    checkpoint_fault::clear();
+    ASSERT_EQ(mapFd(), 0);
+    EXPECT_EQ(inodeOf(fd), chunks->inodes.at(1));
+    EXPECT_EQ(PoolManagerTestPeer::holders(*pm, h.regionId), std::vector<std::string>{"p"});
+    fd.reset();
+    ASSERT_EQ(pm->unhold(h, "p", "p"), 0);
+    PoolManagerTestPeer::closeChunkFd(*pm, h.regionId);
+    EXPECT_EQ(mapFd(), -ENOENT);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, h.regionId).empty());
+}
+
+TEST_F(ChunkRegionTest, OrdinaryAndNodeMappingsCannotExchangeOwners) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto node = alloc(*pm, "e1");
+    Handle h{};
+    ASSERT_EQ(allocFd(*pm, h), 0);
+    UniqueFd fd;
+    std::string path;
+    EXPECT_EQ(pm->mapHold(node.handle, "p", worker(""), path, &fd), -EOPNOTSUPP);
+    EXPECT_EQ(hold(*pm, h, "w", true, fd), -EPERM);
+    EXPECT_EQ(pm->nodeFree(h, "n1", "e1"), -EPERM);
+    EXPECT_EQ(pm->verifyAndFree(node.handle, "@node:n1"), -EPERM);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, h.regionId).empty());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, node.handle.regionId).empty());
+}
+
+TEST_F(ChunkRegionTest, ReusedOwnerPidDrainsOnlyOrdinaryChunks) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto node = alloc(*pm, "e1");
+    Handle h{};
+    ASSERT_EQ(allocFd(*pm, h), 0);
+    std::string path;
+    UniqueFd fd;
+    ASSERT_EQ(pm->mapHold(h, "p", worker(""), path, &fd), 0);
+    const auto startTime = getPidStartTime(::getpid());
+    ASSERT_NE(startTime, 0u);
+    ASSERT_EQ(PoolManagerTestPeer::pidStartTime(*pm, ::getpid()), startTime);
+    PoolManagerTestPeer::setPidStartTime(*pm, ::getpid(), startTime + 1);
+    uint64_t reaped = 0;
+    pm->reapExpired(reaped);
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(PoolManagerTestPeer::pidStartTime(*pm, ::getpid()), 0u);
+    EXPECT_EQ(pm->allocationCount(), 2u);
+    UniqueFd other;
+    EXPECT_EQ(pm->mapHold(h, "late", worker(""), path, &other), -ENOENT);
+    fd.reset();
+    ASSERT_EQ(pm->unhold(h, "p", "p"), 0);
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released, std::vector<uint64_t>{2});
+    EXPECT_EQ(hold(*pm, node.handle, "w", true, other), 0);
+}
 
 TEST_F(ChunkRegionTest, NodeAllocGivesAChunkRegionWithoutAPath) {
     auto pm = start();

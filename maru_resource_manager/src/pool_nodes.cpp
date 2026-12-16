@@ -328,7 +328,10 @@ int PoolManager::nodeAlloc(const std::string &nodeId, const std::string &epoch, 
     }
     if (chunkSource_ && daxPath.empty())
     {
-        return nodeAllocChunk(nodeId, epoch, size, out);
+        Handle handle{};
+        const int rc = allocChunk(nodeOwnerId(nodeId), epoch, size, handle);
+        if (rc == 0) out = NodeRegion{handle, size, "", "", {}, true};
+        return rc;
     }
     std::lock_guard<std::mutex> lock(mu_);
     NodeState *node = currentNode(nodeId, epoch);
