@@ -350,6 +350,7 @@ class MaruClient:
         # The run whose pools an ATTACH is installing, not current yet
         self._attaching_epoch: str | None = None
         self._handles: set[CreditHandle] = set()
+        self._write_handoff = threading.Lock()
         self._staged = collections.deque()
         self._reads: set[PinnedRead] = set()
         self._staging_id = uuid.uuid4().hex
@@ -395,7 +396,8 @@ class MaruClient:
 
     def stop(self):
         """Freeze ownership after a CUDA error."""
-        self._stopped.set()
+        with self._write_handoff:
+            self._stopped.set()
         self._closing.set()
         self._refill_wake.set()
         self._lost.set()
@@ -1113,12 +1115,14 @@ class MaruClient:
                 raise CreditUnavailableError("no remote staging slot")
             handle = CreditHandle(remote.view, None, epoch, size, remote=remote)
             with self._lock:
+                if self._stopped.is_set():
+                    raise StorageUnavailableError("worker stopped")
                 if (
                     self.off is None
                     and not self._closing.is_set()
                     and epoch == self.node_epoch
                 ):
-                    self._handles.add(handle)
+                    self._register_handle(handle)
                     return handle
             self._rdma.release_write(remote)
             raise StorageUnavailableError("remote worker unavailable")
@@ -1179,7 +1183,7 @@ class MaruClient:
             # session once no handle is writing
             off = self.off is not None
             if not off:
-                self._handles.add(handle)
+                self._register_handle(handle)
             info = self.attach_info
         if off:
             if remote is not None:
@@ -1193,7 +1197,16 @@ class MaruClient:
             and self.credits.unused_bytes < info.budgets.credit_refill_low
         ):
             self._refill_wake.set()
+        if self._stopped.is_set():
+            raise StorageUnavailableError("worker stopped")
         return handle
+
+    def _register_handle(self, handle: CreditHandle) -> None:
+        """Caller holds the client lock. Order registration with CUDA stop."""
+        with self._write_handoff:
+            if self._stopped.is_set():
+                raise StorageUnavailableError("worker stopped")
+            self._handles.add(handle)
 
     def _own(self, handle) -> CreditHandle:
         with self._lock:
@@ -1400,19 +1413,21 @@ class MaruClient:
         if not live:
             future.set_result(results)
             return
+        remote = {i: handles[i].remote for i in live if handles[i].remote is not None}
         ends = {}
-        for i in list(live):
+        if remote:
+            written = self._rdma.write_batch(list(remote.values()))
             if self._stopped.is_set():
                 future.set_result(results)
                 return
-            handle = handles[i]
-            if handle.remote is not None:
-                ends[i] = self._rdma.write(handle.remote)
-                if ends[i] == TransferEnd.NOT_POSTED:
-                    live.remove(i)
-                    self._abort([handle.location])
-                    with self._lock:
-                        self._finish_handle(handle, "freed")
+            ends = {i: written[buffer] for i, buffer in remote.items()}
+            unposted = [i for i, end in ends.items() if end == TransferEnd.NOT_POSTED]
+            if unposted:
+                self._abort([handles[i].location for i in unposted])
+                with self._lock:
+                    for i in unposted:
+                        self._finish_handle(handles[i], "freed")
+                live = [i for i in live if ends.get(i) != TransferEnd.NOT_POSTED]
         if self._stopped.is_set() or not live:
             future.set_result(results)
             return

@@ -584,8 +584,14 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
     buffer = reader.alloc_write(writer[3], PAGE)
     buffer.view[:] = b"w" * PAGE
     contended = threading.Event()
-    lock = threading.Lock()
+    lock = threading.RLock()
     now = 100.0
+    expired_write = (
+        which == "gate"
+        and operation == "write"
+        and hold >= reader.config.rdma_timeout_s
+    )
+    expire, cleanup = threading.Event(), threading.Event()
 
     class ContendedLock:
         def acquire(self, blocking=True, timeout=-1):
@@ -595,6 +601,11 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
                 return False
             start = now
             contended.set()
+            if expired_write:
+                if timeout >= 0:
+                    assert expire.wait(5)
+                    return False
+                cleanup.set()
             assert lock.acquire(timeout=5)
             if timeout >= 0 and now - start >= timeout:
                 lock.release()
@@ -622,6 +633,12 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
             result = threads.submit(transfer)
             assert contended.wait(5)
             now += hold
+            if expired_write:
+                result.add_done_callback(lambda _: cleanup.set())
+                expire.set()
+                assert cleanup.wait(5)
+                assert reader.owns_credit(buffer.location)
+                assert not buffer.released
         answer = result.result(5)
         if operation == "read":
             read = take(env, answer)
@@ -635,6 +652,7 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
             assert answer == TransferEnd.DONE and env.memory[:PAGE] == b"w" * PAGE
         else:
             assert answer == TransferEnd.NOT_POSTED and env.memory[:PAGE] == b"a" * PAGE
+            assert not reader.owns_credit(buffer.location) and buffer.released
     reader.release_write(buffer)
     assert reader.capacity() == reader.slot_count
 
@@ -1229,9 +1247,11 @@ def test_busy_finish_and_late_done_keep_existing_consumer(env):
 
 
 def test_two_domains_cannot_share_a_write_agent(env, writer):
-    _, _, agent, credit = writer
+    _, _, agent, _ = writer
     new = dataclasses.replace(agent, domain=dataclasses.replace(agent.domain, number=2))
-    assert not env.reader.bind_credits([credit], new, "gpu", "gpu-run")
+    assert not env.reader.bind_credits(
+        [env.outcome(PAGE).location], new, "gpu", "gpu-run"
+    )
 
 
 def test_old_credit_keeps_its_own_write_registration(env, writer):
@@ -1583,67 +1603,131 @@ def run_sender(client):
     task()
 
 
-def test_client_write_done_waits_for_memory_node_commit(env, client, writer):
+@pytest.mark.parametrize(
+    ("end", "mixed_domains"),
+    [
+        (TransferEnd.DONE, False),
+        (TransferEnd.NOT_POSTED, False),
+        (TransferEnd.UNKNOWN, False),
+        pytest.param(TransferEnd.UNKNOWN, True, id="unknown-mixed-domains"),
+    ],
+)
+def test_client_reports_every_range_of_a_batched_write(
+    env, client, writer, monkeypatch, end, mixed_domains
+):
+    from maru_common.node_protocol import NodeMessageType
     from maru_common.storage_types import Key
 
+    control = client._storage
+    credits = [writer[3], env.outcome(PAGE).location]
+    control.credit_response.credits = credits
     assert client._refill_once()
-    handle = client.alloc(PAGE)
-    handle.buf[:] = b"w" * PAGE
-    stored = client.store_async(["written"], [handle])
-    run_sender(client)
-    assert not stored.done()
-    assert env.memory[:PAGE] == b"w" * PAGE
-    assert not client._storage.published
-    report = client._storage.writes[0][0].items[0]
-    assert report.end == TransferEnd.DONE and report.domain == writer[2].domain
-    client._storage.commit()
-    assert stored.result() == [True]
-    assert client._storage.published == {Key("ns", "written")}
-    assert not env.reader._credit_agents
-    assert env.reader.capacity() == 4
-
-
-def test_client_unknown_write_reports_without_returning_the_credit(env, client):
-    from maru_common.node_protocol import NodeMessageType
-
-    assert client._refill_once()
-    handle = client.alloc(PAGE)
-    handle.buf[:] = b"w" * PAGE
-    env.agent.stall = True
-    stored = client.store_async(["unknown"], [handle])
-    run_sender(client)
-    report = client._storage.writes[0][0].items[0]
-    assert report.end == TransferEnd.UNKNOWN
-    client._storage.commit()
-    assert stored.result() == [False]
-    assert not client._storage.published
-    assert client.credits.unused_bytes == 0
-    assert not client._sends
-    assert [code for code, _ in client._storage.requests] == [
-        NodeMessageType.CREDIT,
-        NodeMessageType.WRITE_DONE,
+    domains = [writer[2].domain, writer[2].domain]
+    if mixed_domains:
+        # Model a peer name shared by two domains at the WRITE boundary.
+        binding = env.reader.bind_credits(
+            credits[1:], writer[2], "gpu", "gpu-run", control
+        )
+        domains[1] = dataclasses.replace(domains[0], number=2)
+        binding.domain = domains[1]
+    handles = [client.alloc(PAGE), client.alloc(PAGE // 2)]
+    keys = ["first", "second"]
+    for handle, value in zip(handles, (b"x", b"y"), strict=True):
+        handle.buf[:] = value * handle.size
+    old_bytes = bytes(env.memory)
+    expected = [
+        (
+            env.reader.staging.addr(h.remote.slot),
+            buffer_address(env.memory) + h.location.offset,
+            h.size,
+        )
+        for h in handles
     ]
-    env.agent.finish_stalled()
-    env.reader.progress()
+    post = env.reader.transport.post_locked
+    submitted = []
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    def post_write(op, peer, pairs):
+        nonlocal now
+        submitted.append((op, peer, pairs))
+        if end == TransferEnd.NOT_POSTED:
+            raise RuntimeError("cannot prepare WRITE")
+        pending = post(op, peer, pairs)
+        if end == TransferEnd.UNKNOWN:
+            now += env.reader.config.rdma_timeout_s
+        return pending
+
+    env.reader.transport.stall(end == TransferEnd.UNKNOWN)
+    monkeypatch.setattr(env.reader.transport, "post_locked", post_write)
+    stored = client.store_async(keys, handles)
+    run_sender(client)
+    assert submitted == [("WRITE", writer[2].agent_name, expected)]
+    assert not control.published
+    if end == TransferEnd.NOT_POSTED:
+        assert stored.result(1) == [False, False]
+        run_sender(client)
+        assert control.requests[-1][0] == NodeMessageType.ABORT
+        assert control.requests[-1][1].credits == [h.location for h in handles]
+        assert not control.writes
+    else:
+        assert not stored.done()
+        items = control.writes[0][0].items
+        assert [(i.key, i.credit, i.domain, i.end) for i in items] == [
+            (Key("ns", k), h.location, domain, end)
+            for k, h, domain in zip(keys, handles, domains, strict=True)
+        ]
+        control.commit()
+        assert stored.result(1) == [end == TransferEnd.DONE] * 2
+    if end == TransferEnd.DONE:
+        assert env.memory == b"x" * PAGE + b"y" * (PAGE // 2) + b"b" * (PAGE // 2)
+        assert control.published == {Key("ns", k) for k in keys}
+    else:
+        assert bytes(env.memory) == old_bytes
+        assert not control.published
+    for domain in domains:
+        assert env.reader.domain_retired(domain) == (end == TransferEnd.UNKNOWN)
+    if end == TransferEnd.UNKNOWN:
+        assert env.reader.capacity() == env.reader.slot_count - 2
+        env.reader.transport.finish_stalled()
+        env.reader.progress()
+    assert env.reader.capacity() == env.reader.slot_count
+    assert client.credits.unused_bytes == 0
 
 
-def test_client_keeps_credit_when_staging_is_temporarily_full(env, client):
+def test_client_keeps_credit_when_staging_is_temporarily_full(env, client, monkeypatch):
     from maru_handler.client.maru_client import CreditUnavailableError
 
     assert client._refill_once()
-    with env.reader.gate:
-        slots = list(env.reader._free)
-        env.reader._free.clear()
-    try:
-        with pytest.raises(CreditUnavailableError, match="no remote staging slot"):
-            client.alloc(PAGE)
-        assert client.credits.unused_bytes == PAGE
-    finally:
-        with env.reader.gate:
-            env.reader._free.extend(slots)
-    handle = client.alloc(PAGE)
+    entered, resume = threading.Event(), threading.Event()
+    transfer = env.agent.transfer
+
+    def post(handle):
+        entered.set()
+        resume.wait()
+        return transfer(handle)
+
+    monkeypatch.setattr(env.agent, "transfer", post)
+    staging = [
+        env.reader.alloc_write(None, PAGE) for _ in range(env.reader.slot_count - 1)
+    ]
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        read = threads.submit(env.start)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(CreditUnavailableError, match="no remote staging slot"):
+                threads.submit(client.alloc, PAGE).result(5)
+            env.reader.release_write(staging.pop())
+            handle = threads.submit(client.alloc, PAGE).result(5)
+        finally:
+            resume.set()
+        take(env, read.result(5)).release()
+    for buffer in staging:
+        env.reader.release_write(buffer)
     client.free(handle)
-    assert env.reader.owns_credit(handle.location)
+    again = client.alloc(PAGE)
+    assert again.location == handle.location
+    client.free(again)
     assert env.reader.capacity() == env.reader.slot_count
 
 
@@ -1665,21 +1749,56 @@ def test_client_discards_remaining_credit_of_a_retired_domain(env, client, write
     assert len(client._storage.requests) == 1
 
 
-def test_client_stop_returns_no_reads_slots_or_credit(env, client):
-    assert client._refill_once()
-    handle = client.alloc(PAGE)
+@pytest.mark.parametrize("boundary", ["allocated", "credit_view", "staged_register"])
+def test_client_stop_returns_no_reads_slots_or_credit(
+    env, client, monkeypatch, boundary
+):
+    from maru_common.storage_types import (
+        STAGED_STORE_CAPABILITY,
+        StorageUnavailableError,
+    )
+
+    if boundary == "staged_register":
+        client.attach_info.capabilities.append(STAGED_STORE_CAPABILITY)
+    else:
+        assert client._refill_once()
     reads = client.start_retrieve(["key"])
     env.reader.progress()
     read = reads.result()[0]
     before = list(client._storage.requests)
-    client.stop()
+    if boundary == "credit_view":
+        view = env.reader.staging.view
+
+        def stop_at_view(slot):
+            client.stop()
+            return view(slot)
+
+        monkeypatch.setattr(env.reader.staging, "view", stop_at_view)
+    elif boundary == "staged_register":
+
+        class StopAtEpochCheck(str):
+            def __eq__(self, other):
+                matches = super().__eq__(other)
+                client.stop()
+                return matches
+
+        client.node_epoch = StopAtEpochCheck(client.node_epoch)
+
+    if boundary == "allocated":
+        handle = client.alloc(PAGE)
+        client.stop()
+        client.free(handle)
+        assert handle.state == "writing"
+    else:
+        with pytest.raises(StorageUnavailableError):
+            client.alloc(PAGE)
+        assert client.local_stats()["allocations"] == 0
     client.release_retrieved([read])
-    client.free(handle)
     client.close()
-    assert not read._released and handle.state == "writing"
+    assert not read._released
     assert list(client._storage.requests) == before
-    assert env.reader.stopped.is_set()
-    assert env.reader._writing and env.reader._flights
+    assert client.credits.unused_bytes == 0
+    assert env.reader.snapshot()["free_slots"] == env.reader.slot_count - 2
 
 
 def test_peers_notification_uses_the_uds_sequence_zero(env):
