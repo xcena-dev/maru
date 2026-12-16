@@ -174,8 +174,9 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 
 **Regions.**
 - A flagged `ALLOC` on the Unix socket or a `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it an FD region.
-- Overlapping retries of the same FD `ALLOC` with the same client ID and nonzero request ID share one result. A timeout leaves the outcome unknown. Retry with the same ID and unchanged payload. A completed response can be replayed only while it remains in the RM's cache (up to 1,024 entries and 60 seconds). After eviction or an RM restart, a retry can allocate another region.
-- Both requests return the plugin’s errors unchanged. After an explicit `-EAGAIN`, retry the same request with the same nonzero request ID once the allocator is ready. The RM does not cache that error.
+- Overlapping retries of the same FD `ALLOC` with the same client ID and nonzero request ID share one result. A timeout leaves the outcome unknown. Retry with the same ID and unchanged payload. The RM caches up to 1,024 replies for up to 60 seconds. After eviction or an RM restart, a retry can allocate another region.
+- The reply cache and the allocation have separate lifetimes for both ordinary FD and DAX `ALLOC`. After the owner's last connection closes, the reaper can reclaim the region once the disconnect grace period expires (30 seconds by default). A retry can still replay a successful reply with the old handle. If `MAP_HOLD` on that handle returns `-ENOENT`, treat the allocation as lost. Discard the handle and send `ALLOC` with a new request ID.
+- Both `ALLOC` and `NODE_ALLOC` return the plugin's errors unchanged. After an explicit `-EAGAIN`, retry the same request with the same nonzero request ID once the allocator is ready. The RM does not cache that error.
 
   | Error | Meaning |
   |---|---|
@@ -249,7 +250,7 @@ To defend against **PID reuse**, the server caches each client's process start t
 
 Allocations of a pool that is not served (absent, refused or excluded device) are reclaimed only when a local owner is gone; the grace period below does not apply to them, because a remote owner cut off by the network may still be running.
 
-The server also monitors TCP connection state, for local and remote clients alike; for a **remote client** (different hostname) it is the only liveness signal. A process shares one `client_id` across its connections, so a client counts as disconnected only once the last connection that named its `client_id` has closed. A grace period then begins (configurable via `--grace-period`, default 30 seconds). If the client reconnects within the grace period, the timer is cancelled and allocations are preserved. If not, its allocations are reclaimed, even those of a local client whose process is still running.
+The server tracks both TCP and Unix socket connections. For a **remote client** (different hostname), connection state is the only liveness signal. The grace period starts when the last connection that named a process's `client_id` closes (`--grace-period`, default 30 seconds). A new connection that sends the same `client_id` during that period cancels the timer. Otherwise the reaper can reclaim the allocations even if the local owner is still running.
 
 Local vs. remote is determined by comparing the client's hostname (from `client_id`) against the server's hostname. TCP keepalive (idle 10s, interval 5s, count 3) detects dead connections in ~25 seconds, after which the grace period starts — so a crashed remote client's allocations are reclaimed after ~55 seconds total.
 
@@ -271,7 +272,7 @@ The secret is generated on first start and persisted to the state directory. On 
 
 **Owner verification** ensures that clients can only free their own allocations — the `client_id` (`hostname:pid`) is recorded at allocation time and must match the freeing client's identity. Note that `client_id` is self-reported by the client; it provides ownership tracking rather than authentication. The auth token is cryptographically bound to the `client_id`, so forging a valid token requires knowing both the Handle fields and the server-side secret.
 
-**PID reuse tracking:** The Reaper compares local process start times and uses a disconnect grace period for remote clients. This controls allocation ownership; valid handles may also be held by metadata services or readers. NIC registrations and mappings have the separate RM hold/draining lifetime described in §5.
+**PID reuse tracking.** The reaper checks local process start times. The disconnect grace period applies to both local and remote owners. Metadata services or readers may still hold handles. NIC registrations and mappings have the separate RM hold/draining lifetime described in §5.
 
 **Device permissions:** For path-backed DAX regions, clients open device paths directly and need read/write access to the CXL device files. Configure via `chmod` or group-based permissions.
 
@@ -293,7 +294,7 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--state-dir`, `-d` | `/var/lib/maru-resourced` | State directory for WAL and checkpoints |
 | `--log-level`, `-l` | `info` | Log level: `debug`, `info`, `warn`, `error` |
 | `--num-workers`, `-w` | `32` | Worker thread pool size |
-| `--grace-period`, `-g` | `30` | Seconds to wait before reaping a disconnected remote client's allocations |
+| `--grace-period`, `-g` | `30` | Seconds to wait after a local or remote owner's last connection closes before reaping its allocations |
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
 | `--socket` | Off in DAX mode. `<state-dir>/rm.sock` in plugin mode. | Enable the client Unix socket at this absolute path. Mode 0600 by default. |
 | `--socket-group` | (none) | Set the enabled client socket's group (name or gid) and mode 0660. With the socket off, the RM logs a warning. |
