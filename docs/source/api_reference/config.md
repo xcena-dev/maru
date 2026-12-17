@@ -114,7 +114,7 @@ config = MaruConfig(
 | `auto_expand` | `True` | Expand `cxl` allocation when full |
 | `timeout_ms` | `2000` | Metadata socket timeout |
 | `lookup_timeout_ms` | `100` | Node foreground lookup timeout |
-| `use_async_rpc` | `True` | Async DEALER client; `False` uses a blocking REQ client. MaruServer answers on a REP socket |
+| `use_async_rpc` | `True` | Async DEALER client to the `cxl` MaruServer, which answers on a REP socket; `False` uses a blocking REQ client |
 | `max_inflight` | `64` | Maximum in-flight async RPCs |
 | `eager_map` | `True` | Premap shared `cxl` regions |
 | `rm_address` | `127.0.0.1:9850` | Resource Manager address, either `host:port` or an explicitly configured `unix:/path` |
