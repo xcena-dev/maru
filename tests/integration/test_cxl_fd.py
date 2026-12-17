@@ -235,6 +235,7 @@ def test_concurrent_grants_retry_only_the_timed_out_request(
         assert sorted(h.region_id for h in grants.allocations) == sorted(
             worker.get_owned_region_ids()[0] for worker in workers
         )
+        assert all(connected)
         assert sorted(map(len, attempts.values())) == [1, 1, 2]
         assert all(
             req[0]["request_id"] and req[0] == req[-1] for req in attempts.values()
@@ -404,4 +405,32 @@ def test_replay_after_lost_reply_and_grace(start_rm, monkeypatch):
         assert replay == first and fresh.request_id != first.request_id
         assert owner.mmap(handle, RW) is not None
         owner.free(handle)
+    rm.wait_for_status("live_chunks=0")
+
+
+def test_lost_expansion_reply_replays_the_granted_region(
+    start_rm, server_port, monkeypatch
+):
+    rm, address = start_rm("capacity=3")
+    with (
+        _server(address, server_port) as url,
+        _handler(url, "reader", address, False) as handler,
+    ):
+        handler.alloc(4).buf.release()
+        send = handler._rpc._send_request
+        grants = []
+
+        def lose_reply(kind, data):
+            reply = send(kind, data)
+            if kind == MessageType.REQUEST_ALLOC:
+                grants.append(reply["handle"]["region_id"])
+                if len(grants) == 1:
+                    return {"success": False, "error": "timeout"}
+            return reply
+
+        monkeypatch.setattr(handler._rpc, "_send_request", lose_reply)
+        page = handler.alloc(4)
+        page.buf.release()
+        assert grants == [page.region_id, page.region_id]
+        assert len(handler._rpc.list_allocations().allocations) == 2
     rm.wait_for_status("live_chunks=0")

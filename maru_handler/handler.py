@@ -24,8 +24,14 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from typing import cast
+from uuid import uuid4
 
-from maru_common import BatchLookupKVResponse, LookupResult, MaruConfig
+from maru_common import (
+    BatchLookupKVResponse,
+    LookupResult,
+    MaruConfig,
+    RequestAllocResponse,
+)
 from maru_shm import MaruHandle
 from maru_shm.client import is_unix_rm_address, validate_fd_address
 
@@ -122,6 +128,8 @@ class MaruHandler:
         # Expansion policy
         self._auto_expand = self._config.auto_expand
         self._expand_size = self._config.expand_size or self._config.pool_size
+        self._pending_alloc_id: str | None = None
+        self._retry_alloc = False
 
         # Out-of-tree extension plugins (see maru_handler/plugin.py). Empty
         # unless a package registers a `maru.handler_plugins` entry point;
@@ -316,6 +324,7 @@ class MaruHandler:
             logger.warning("Retrying MaruServer handshake: %s", exc)
             handshake = self._handshake()
         advertised = handshake.get("rm_address")
+        self._retry_alloc = "alloc_replay" in handshake.get("capabilities", [])
         if uses_cxl_fd(handshake):
             validate_fd_address(advertised)
             return DaxMapper(rm_address=advertised, fd_required=True)
@@ -385,10 +394,7 @@ class MaruHandler:
 
             # 3. Request initial owned region via RPC
             try:
-                response = self._rpc.request_alloc(
-                    instance_id=self._config.instance_id,
-                    size=self._config.pool_size,
-                )
+                response = self._request_region(self._config.pool_size)
             except Exception:
                 logger.error(
                     "RPC request_alloc failed during connect",
@@ -579,6 +585,7 @@ class MaruHandler:
         finally:
             self._connected = False
             self._owned = None
+            self._pending_alloc_id = None
             self._key_to_location.clear()
 
     # =========================================================================
@@ -1719,6 +1726,27 @@ class MaruHandler:
     # Helpers
     # =========================================================================
 
+    def _request_region(self, size: int) -> RequestAllocResponse:
+        if self._pending_alloc_id is None:
+            self._pending_alloc_id = uuid4().hex
+        for attempt in range(2 if self._retry_alloc else 1):
+            if attempt:
+                logger.warning("Retrying timed out REQUEST_ALLOC with the same ID")
+            response = self._rpc.request_alloc(
+                instance_id=self._config.instance_id,
+                size=size,
+                request_id=self._pending_alloc_id,
+            )
+            if response.success or response.error not in (
+                "timeout",
+                "Allocation queue full",
+            ):
+                self._pending_alloc_id = None
+                break
+            if response.error != "timeout":
+                break
+        return response
+
     def _expand_region(self) -> bool:
         """Request a new store region from the server and add it.
 
@@ -1735,10 +1763,7 @@ class MaruHandler:
             return False
 
         try:
-            response = self._rpc.request_alloc(
-                instance_id=self._config.instance_id,
-                size=self._expand_size,
-            )
+            response = self._request_region(self._expand_size)
         except Exception:
             logger.error("RPC request_alloc failed during expand", exc_info=True)
             return False

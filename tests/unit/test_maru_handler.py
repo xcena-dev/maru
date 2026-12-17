@@ -2480,3 +2480,80 @@ def test_store_rechecking_the_same_handle_keeps_its_page():
             handler.alloc(4)
     finally:
         handler.close()
+
+
+@pytest.mark.parametrize("use_async_rpc", [False, True])
+def test_allocation_retries_keep_one_id_until_the_result_is_known(use_async_rpc):
+    from maru_common import MessageType
+
+    handler = MaruHandler(
+        MaruConfig(
+            use_async_rpc=use_async_rpc,
+            pool_size=4096,
+            chunk_size_bytes=4096,
+            eager_map=False,
+        )
+    )
+    rpc = handler._rpc
+    rpc.connect = MagicMock()
+    rpc.close = MagicMock()
+    timeout = {"success": False, "error": "timeout"}
+    refused = {"success": False, "error": "ALLOC -EAGAIN"}
+    success = {
+        "success": True,
+        "capabilities": ["cxl_fd", "alloc_replay"],
+        "rm_address": "unix:/unused",
+    }
+    replies = iter(
+        [
+            timeout,
+            timeout,
+            {"success": True, "handle": _make_handle(1).to_dict()},
+            timeout,
+            timeout,
+            refused,
+            timeout,
+            {"success": True, "handle": _make_handle(2).to_dict()},
+        ]
+    )
+    attempts = []
+
+    def send(kind, data):
+        if kind == MessageType.HANDSHAKE:
+            return success
+        if kind == MessageType.REQUEST_ALLOC:
+            attempts.append(data.copy())
+            return next(replies)
+        return {"success": True}
+
+    rpc._send_request = send
+    try:
+        assert not handler.connect()
+        assert handler.connect()
+        handler.alloc(4).buf.release()
+        with pytest.raises(ValueError, match="expansion attempt"):
+            handler.alloc(4)
+        with pytest.raises(ValueError, match="expansion attempt"):
+            handler.alloc(4)
+        handler.alloc(4).buf.release()
+        ids = [data["request_id"] for data in attempts]
+        assert ids == [ids[0]] * 3 + [ids[3]] * 3 + [ids[6]] * 2
+        assert len(set(ids)) == 3
+        assert handler.get_owned_region_ids() == [1, 2]
+    finally:
+        handler.close()
+
+
+def test_legacy_server_never_gets_an_automatic_alloc_retry():
+    handler = MaruHandler()
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.return_value = {
+        "success": True,
+        "capabilities": ["cxl_fd"],
+        "rm_address": "unix:/unused",
+    }
+    handler._rpc.request_alloc.return_value.success = False
+    handler._rpc.request_alloc.return_value.error = "timeout"
+    assert not handler.connect()
+    handler._rpc.request_alloc.assert_called_once()
+    assert handler._rpc.request_alloc.call_args.kwargs["request_id"]

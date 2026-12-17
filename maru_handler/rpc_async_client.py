@@ -295,13 +295,15 @@ class RpcAsyncClient(RpcClientBase):
     # Non-blocking Async API (*_async methods)
     # =========================================================================
 
-    def request_alloc_async(self, instance_id: str, size: int) -> Future:
+    def request_alloc_async(
+        self, instance_id: str, size: int, *, request_id: str | None = None
+    ) -> Future:
         """Non-blocking request_alloc. Returns Future[RequestAllocResponse]."""
 
         async def _coro():
             response = await self._send_async(
                 MessageType.REQUEST_ALLOC,
-                {"instance_id": instance_id, "size": size},
+                self._alloc_payload(instance_id, size, request_id),
             )
             return self._parse_request_alloc(response)
 

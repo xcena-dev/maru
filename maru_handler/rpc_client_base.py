@@ -116,19 +116,29 @@ class RpcClientBase(abc.ABC):
     # Allocation Management
     # =========================================================================
 
-    def request_alloc(self, instance_id: str, size: int) -> RequestAllocResponse:
+    @staticmethod
+    def _alloc_payload(instance_id: str, size: int, request_id: str | None) -> dict:
+        data = {"instance_id": instance_id, "size": size}
+        if request_id is not None:
+            data["request_id"] = request_id
+        return data
+
+    def request_alloc(
+        self, instance_id: str, size: int, *, request_id: str | None = None
+    ) -> RequestAllocResponse:
         """Request a new memory allocation.
 
         Args:
             instance_id: Client instance identifier
             size: Requested size in bytes
+            request_id: Reuse this ID only to retry the same allocation.
 
         Returns:
             RequestAllocResponse with handle on success
         """
         response = self._send_request(
             MessageType.REQUEST_ALLOC,
-            {"instance_id": instance_id, "size": size},
+            self._alloc_payload(instance_id, size, request_id),
         )
         return self._parse_request_alloc(response)
 

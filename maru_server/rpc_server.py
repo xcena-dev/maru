@@ -4,8 +4,8 @@
 
 import logging
 import threading
-from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from queue import SimpleQueue
 from typing import TYPE_CHECKING
 
 import zmq
@@ -62,30 +62,38 @@ class RpcServer(RpcHandlerMixin):
             self._stopped_event.set()
 
     def _serve(self, socket: zmq.Socket) -> None:
-        pending = deque()
+        pending = 0
+        completed = SimpleQueue()
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="maru-alloc")
         try:
             while self._running:
                 header = None
                 route = []
                 try:
-                    if pending and pending[0][0].done():
-                        job, route, header = pending.popleft()
-                        response = job.result()
+                    if not completed.empty():
+                        job, route, header = completed.get()
+                        pending -= 1
+                        response = self._alloc_reply(job)
                     else:
                         if not socket.poll(5 if pending else 100):
                             continue
                         *route, raw = socket.recv_multipart()
                         header, request = self._serializer.decode_request(raw)
                         if header.msg_type == MessageType.REQUEST_ALLOC:
-                            if len(pending) < _MAX_PENDING_ALLOCS:
-                                job = worker.submit(self._handle_request_alloc, request)
-                                pending.append((job, route, header))
+                            try:
+                                if pending >= _MAX_PENDING_ALLOCS:
+                                    raise ValueError("Allocation queue full")
+                                job = self._submit_alloc(request, worker)
+                            except ValueError as exc:
+                                response = {"success": False, "error": str(exc)}
+                            else:
+                                pending += 1
+                                job.add_done_callback(
+                                    lambda done, r=route, h=header: completed.put(
+                                        (done, r, h)
+                                    )
+                                )
                                 continue
-                            response = {
-                                "success": False,
-                                "error": "Allocation queue full",
-                            }
                         else:
                             response = self._handle_message(header.msg_type, request)
                     data = self._serializer.encode_response(header, response)

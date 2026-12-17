@@ -217,7 +217,9 @@ class TestRpcHandlerMixin:
 
 
 @pytest.mark.parametrize("mode", [None, AccessType.LOCAL, AccessType.FD])
-def test_handshake_advertises_only_fd_and_preserves_errno(tmp_path, monkeypatch, mode):
+def test_handshake_advertises_fd_replay_and_preserves_errno(
+    tmp_path, monkeypatch, mode
+):
     from maru_server import allocation_manager
 
     client = allocation_manager.MaruShmClient
@@ -228,7 +230,9 @@ def test_handshake_advertises_only_fd_and_preserves_errno(tmp_path, monkeypatch,
     try:
         reply = handler._handle_handshake(MockRequest())
         assert reply["rm_address"] == address
-        assert reply["capabilities"] == (["cxl_fd"] if mode == AccessType.FD else [])
+        assert reply["capabilities"] == (
+            ["cxl_fd", "alloc_replay"] if mode == AccessType.FD else []
+        )
         if mode == AccessType.FD:
 
             def refuse(*args, **kwargs):
@@ -239,5 +243,112 @@ def test_handshake_advertises_only_fd_and_preserves_errno(tmp_path, monkeypatch,
                 MockRequest(instance_id="id", size=4096)
             )
             assert reply == {"success": False, "error": "ALLOC -EAGAIN"}
+    finally:
+        server.close()
+
+
+def test_alloc_replay_follows_live_ownership_and_rejects_different_sizes():
+    server = MaruServer()
+    rpc = ConcreteHandler(server)
+
+    def allocate(owner, request_id, size=4096):
+        return rpc._handle_request_alloc(
+            MockRequest(instance_id=owner, size=size, request_id=request_id)
+        )
+
+    try:
+        first = allocate("owner", "one")
+        assert first["success"]
+        assert allocate("owner", "one") == first
+        assert not allocate("owner", "one", 8192)["success"]
+        assert not allocate("owner", "")["success"]
+        assert not allocate("owner", "a" * 65)["success"]
+        assert not allocate("owner", 12)["success"]
+        assert len(server.list_allocations()) == 1
+        other = allocate("other", "one")
+        assert other["success"] and other != first
+        assert allocate("owner", None) != allocate("owner", None)
+        rid = first["handle"]["region_id"]
+        assert server.register_kv("key", rid, 0, 4)
+        assert not server.return_alloc("other", rid)
+        assert allocate("owner", "one") == first
+        assert server.return_alloc("owner", rid)
+        assert allocate("owner", "one") != first
+        assert server.lookup_kv("key")["handle"].region_id == rid
+        server.client_disconnected("other")
+        assert allocate("other", "one") != other
+    finally:
+        server.close()
+
+
+def test_inflight_allocations_share_success_or_disconnect(monkeypatch):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    server = MaruServer()
+    rpc = ConcreteHandler(server)
+    client = server._allocation_manager._client
+    allocate = client.alloc
+    entered = threading.Event()
+    proceed = threading.Event()
+    calls = []
+
+    def slow(*args, **kwargs):
+        calls.append(args)
+        entered.set()
+        assert proceed.wait(5)
+        return allocate(*args, **kwargs)
+
+    monkeypatch.setattr(client, "alloc", slow)
+    req = MockRequest(instance_id="owner", size=4096, request_id="pending")
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                first = rpc._submit_alloc(req, pool)
+                assert entered.wait(5)
+                retry = rpc._submit_alloc(req, pool)
+                assert not retry.done()
+                server.client_disconnected("owner")
+            finally:
+                proceed.set()
+            assert not rpc._alloc_reply(first)["success"]
+            assert not rpc._alloc_reply(retry)["success"]
+        assert len(calls) == 1
+        assert not server.list_allocations()
+        assert rpc._handle_request_alloc(req)["success"]
+        assert len(calls) == 2
+    finally:
+        server.close()
+
+
+def test_bounded_refusal_replay_does_not_evict_live_grants(monkeypatch):
+    from maru_server import allocation_manager
+
+    monkeypatch.setattr(allocation_manager, "_MAX_REQUESTS", 2)
+    server = MaruServer()
+    rpc = ConcreteHandler(server)
+    req = MockRequest(instance_id="owner", size=4096, request_id="live")
+    try:
+        live = rpc._handle_request_alloc(req)
+        client = server._allocation_manager._client
+        allocate = client.alloc
+
+        def refuse(*args, **kwargs):
+            raise RegionError("ALLOC", -errno.EAGAIN)
+
+        monkeypatch.setattr(client, "alloc", refuse)
+        for request_id in ("first", "second", "third"):
+            req.request_id = request_id
+            assert rpc._handle_request_alloc(req)["error"] == "ALLOC -EAGAIN"
+        monkeypatch.setattr(client, "alloc", allocate)
+        req.request_id = "live"
+        assert rpc._handle_request_alloc(req) == live
+        req.request_id = "second"
+        assert rpc._handle_request_alloc(req)["error"] == "ALLOC -EAGAIN"
+        req.request_id = "first"
+        assert rpc._handle_request_alloc(req)["success"]
+        server.client_disconnected("owner")
+        req.request_id = "second"
+        assert rpc._handle_request_alloc(req)["success"]
     finally:
         server.close()

@@ -112,7 +112,7 @@ config = MaruConfig(
 | `chunk_size_bytes` | `1MiB` | Required object/page size on the Python interface |
 | `auto_connect` | `True` | Connect on context-manager entry |
 | `auto_expand` | `True` | Expand `cxl` allocation when full |
-| `timeout_ms` | `2000` | Metadata socket timeout in ms. Only FD initial and expansion `REQUEST_ALLOC` replies wait `max(timeout_ms, 25000)`. This allows 10 seconds each for the RM request and its retry, plus 5 seconds for overhead. Queueing or reconnection can still delay the reply beyond this timeout. |
+| `timeout_ms` | `2000` | Metadata socket timeout in ms. Only FD initial and expansion `REQUEST_ALLOC` replies wait `max(timeout_ms, 25000)`. This allows 10 seconds each for the RM request and its retry, plus 5 seconds for overhead. This limit applies per attempt. An FD server advertising `alloc_replay` allows one automatic retry after timeout, so the default total reply wait can reach 50 seconds. |
 | `lookup_timeout_ms` | `100` | Node foreground lookup timeout |
 | `use_async_rpc` | `True` | Async DEALER/ROUTER RPC |
 | `max_inflight` | `64` | Maximum in-flight async RPCs |

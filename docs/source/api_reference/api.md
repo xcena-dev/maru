@@ -53,6 +53,10 @@ On initial failure, `connect()` logs the cause and returns `False`. If expansion
 
 If the RM socket is missing or inaccessible before the server sends an allocation, the error is `ALLOC -ENOENT` or `ALLOC -EACCES`. If a complete request was sent and the server cannot determine its result after retrying, the error includes `(outcome unknown)`. The allocation may have succeeded even if the Handler timed out.
 
+For initial and expansion allocations the Handler generates a request ID. An FD server advertising `alloc_replay` lets the Handler retry a timeout once automatically with that ID. After another timeout, retrying `connect()` or the next expansion on the same Handler reuses the outstanding ID. A fresh Handler cannot resume it. An explicit allocator refusal ends the request.
+
+Direct RPC callers can pass the same keyword-only `request_id` to `request_alloc()` or `request_alloc_async()` when retrying with the same instance and size. Use a fresh nonempty string of at most 64 characters for each new allocation. Omitting the ID makes each call independent. The nonblocking call leaves the wait and retries to its caller. Older servers may ignore the ID. Check for `alloc_replay` before retrying automatically.
+
 At the RM client level, `MaruShmClient.allocation_mode()` returns `AccessType.FD`, `AccessType.LOCAL` or `None` for an older RM. `stats()` still returns pool statistics. `MaruShmClient(address, *, fd_required=True)` requires a local Unix socket and checks the mode before ordinary allocation. The keyword defaults to `False`. With it enabled, `mmap()` maps only an fd from `MAP_HOLD` and closes the received descriptor even if mapping fails.
 
 For both FD and DAX, a cached mapping belongs to the full handle. If a different token, offset or length arrives for the same region ID, `mmap()` and `munmap()` raise a `RuntimeError` with `-EACCES` and leave the original mapping intact. Handler retrieval treats the conflicting entry as a miss.

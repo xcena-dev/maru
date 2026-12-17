@@ -47,6 +47,8 @@ In FD mode the allocation worker has its own RM connection. Statistics and relea
 
 ## 2. Allocation Management
 
+An optional `REQUEST_ALLOC.request_id` identifies one logical allocation within an `instance_id`. Reusing it with another size fails. Matching calls share the pending result, then the live allocation record supplies the original handle until return or explicit disconnect. The separate table of pending requests and failed results holds at most 1,024 entries. At capacity the oldest completed failure is evicted first. If every entry is pending, a new request fails. Requests without an ID remain independent. This state lives in one MaruServer process. Its IDs are separate from the RM's `ALLOC` retry IDs.
+
 Each allocation is tracked with an `AllocationInfo` that records the owning client, the number of KV entries referencing the region, and whether the owner is still connected.
 
 The allocation lifecycle uses **deferred freeing**: a region is only physically freed when both the owner has disconnected and no KV entries reference it. This prevents premature deallocation while readers still depend on the data.
