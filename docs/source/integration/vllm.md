@@ -60,7 +60,7 @@ MaruKVConnector implements vLLM's `KVConnectorBase_V1` interface with a dual-rol
 | Role | Component | Responsibility |
 |------|-----------|----------------|
 | **SCHEDULER** | `MaruSchedulerConnector` | Checks chunk-by-chunk which prefix is cached; builds metadata for worker |
-| **WORKER** | `MaruWorkerConnector` | Performs actual GPU ↔ CXL data transfers per chunk per layer |
+| **WORKER** | `MaruWorkerConnector` | Performs the GPU ↔ CXL data transfers of each chunk's stored objects |
 
 The scheduler uses a metadata-only Handler; the worker's Handler owns the payload path for the selected backend.
 
@@ -80,17 +80,18 @@ sequenceDiagram
     participant MS as MaruServer
     participant CXL as CXL Memory
 
-    vLLM->>MKV: save_kv_layer(layer, kv_tensor, attn_metadata)
-    loop For each chunk (256 tokens)
+    vLLM->>MKV: save_kv_layer(layer, kv_tensor, attn_metadata), once per layer
+    Note over MKV: Once the step has run every layer
+    loop For each chunk the step completed (256 tokens)
         MKV->>MH: alloc(nbytes)
         MH-->>MKV: handle (CXL page)
-        MKV->>CXL: GPU to mapped CXL copy
-        MKV->>MH: store(key, handle=handle) — register only, no memcpy
-        MH->>MS: register_kv(key, region_id, offset, length)
+        MKV->>CXL: every layer of the chunk, GPU to mapped CXL
     end
+    MKV->>MH: batch_store(keys, handles) — register only, no memcpy
+    MH->>MS: batch_exists_kv(keys), batch_register_kv(entries)
 ```
 
-The save path uses `handler.alloc()` to get a pre-mapped CXL buffer, then copies GPU tensor data directly into it via `torch.Tensor.copy_()`. The subsequent `store(handle=)` call only registers the key with MaruServer — no additional data copy occurs.
+The save path uses `handler.alloc()` to get a pre-mapped CXL page for each chunk. A `maru_kv_ops` kernel copies every layer of the chunk from vLLM's paged cache into that page in one transfer; where the kernel cannot be used, each layer's KV is copied into the page with `torch.Tensor.copy_()`. The `batch_store()` call that follows only registers the keys with MaruServer, so no additional data copy occurs.
 
 ### Load Path (CXL → GPU)
 
@@ -106,19 +107,18 @@ sequenceDiagram
     participant GPU as GPU Memory
 
     Sched->>MKV: get_num_new_matched_tokens()
-    MKV->>MH: exists(chunk_key) per chunk
-    MH->>MS: lookup_kv(key)
+    MKV->>MH: batch_exists(chunk keys)
+    MH->>MS: batch_exists_kv(keys)
     MH-->>MKV: hit count (e.g., 3 of 4 chunks)
 
     Note over MKV: Worker phase
-    MKV->>MH: retrieve(key) per chunk per layer
-    MH-->>MKV: MemoryInfo (CXL mmap memoryview)
-    MKV->>MKV: torch.frombuffer(info.view, dtype)
-    MKV->>GPU: .to(device) — CXL→GPU DMA (pinned via cudaHostRegister)
-    MKV->>MKV: Inject into KV cache layer via slot mapping
+    MKV->>MH: batch_retrieve(keys), one key per chunk
+    MH->>MS: batch_lookup_kv(keys)
+    MH-->>MKV: MemoryInfo per key (CXL mmap memoryview)
+    MKV->>GPU: maru_kv_ops kernel reads each chunk from CXL and writes every layer into the paged KV cache
 ```
 
-The CXL mmap region is pinned via `cudaHostRegister` by MaruHandler's DaxMapper, so `.to(device)` triggers a direct DMA transfer from CXL to GPU memory without any intermediate CPU copy.
+MaruHandler's DaxMapper registers each mapped CXL region with `cudaHostRegister`, so the kernel reads a chunk's page from CXL directly, without an intermediate CPU or GPU copy. With `maru_use_layerwise`, `batch_retrieve` takes one key per (chunk, layer) and each layer's object is copied separately.
 
 If CUDA registration fails for a region, the packed connector checks each slab's actual pin status before passing a host pointer to the placement kernel. Sync loads copy an unpinned slab to the GPU and run the placement kernel on that copy, as async loads already do for every slab. Stores gather into one reusable GPU slab and copy it to CXL before publishing the keys. Pinned slabs keep the direct kernel path, including in batches that also contain unpinned slabs. This preserves caching when pinning fails, at reduced transfer performance.
 
