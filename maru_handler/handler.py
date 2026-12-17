@@ -312,6 +312,8 @@ class MaruHandler:
             isinstance(name, str) for name in capabilities
         ):
             raise ConnectionError("Invalid MaruServer handshake capabilities")
+        if uses_cxl_fd(reply):
+            validate_fd_address(reply.get("rm_address"))
         return reply
 
     def _connect_mapper(self) -> DaxMapper:
@@ -326,7 +328,6 @@ class MaruHandler:
         advertised = handshake.get("rm_address")
         self._retry_alloc = "alloc_replay" in handshake.get("capabilities", [])
         if uses_cxl_fd(handshake):
-            validate_fd_address(advertised)
             return DaxMapper(rm_address=advertised, fd_required=True)
 
         if (

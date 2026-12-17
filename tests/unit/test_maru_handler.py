@@ -2345,8 +2345,30 @@ def test_cxl_fd_invalid_address_stops_before_allocation(address):
     }
     handler._rpc.request_alloc.return_value.success = False
     assert not handler.connect()
+    assert handler._rpc.handshake.call_count == 2
     handler._rpc.request_alloc.assert_not_called()
     handler._rpc.close.assert_called_once()
+
+
+def test_retry_handshake_recovers_a_missing_fd_address(tmp_path):
+    handler = MaruHandler(
+        MaruConfig(pool_size=4096, chunk_size_bytes=4096, eager_map=False)
+    )
+    handler._rpc = MagicMock()
+    incomplete = {"success": True, "capabilities": ["cxl_fd"]}
+    handler._rpc.handshake.side_effect = [
+        incomplete,
+        {**incomplete, "rm_address": f"unix:{tmp_path}/rm.sock"},
+    ]
+    handler._rpc.request_alloc.return_value.handle = _make_handle(1)
+    try:
+        with patch("maru_shm.device_scanner.scan_dax_devices") as scan:
+            assert handler.connect()
+            scan.assert_not_called()
+        assert handler._rpc.handshake.call_count == 2
+        handler._rpc.request_alloc.assert_called_once()
+    finally:
+        handler.close()
 
 
 @pytest.mark.parametrize("expand", [False, True])
