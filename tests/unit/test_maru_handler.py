@@ -2,6 +2,7 @@
 # Copyright 2026 XCENA Inc.
 """Unit tests for MaruHandler with mocked RPC or a local ZMQ server."""
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -221,12 +222,17 @@ def test_connect_after_stats_thread_start_failure_has_a_live_rpc(
             use_async_rpc=False,
         )
     )
+    start = threading.Thread.start
+
+    def fail_stats(thread):
+        if thread.name == "stats-flusher":
+            raise RuntimeError("no thread")
+        return start(thread)
+
     try:
-        with patch(
-            "threading.Thread.start", side_effect=RuntimeError("no thread")
-        ) as start:
+        with patch("threading.Thread.start", fail_stats):
             assert not handler.connect()
-            start.assert_called_once()
+            assert handler._stats_flusher is not None
         assert handler.connect()
         assert handler.healthcheck()
     finally:

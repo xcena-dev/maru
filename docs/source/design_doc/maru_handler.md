@@ -171,8 +171,11 @@ sequenceDiagram
     H-->>C: writable allocation handle
     C->>CXL: Complete payload write and required flush
     C->>H: store(key, handle)
-    H->>H: Check local / server key existence
-    alt Key already exists
+    H->>CP: Check key existence
+    alt No valid reply
+        H->>ORM: Free only the unused new page
+        H-->>C: failure
+    else Key already exists
         H->>ORM: Free unused allocation
         H-->>C: success (skip, no overwrite)
     else New key

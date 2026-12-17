@@ -33,6 +33,11 @@ class AllocationManager:
             self._client.close()
             validate_fd_address(rm_address)
             self._client = MaruShmClient(address=rm_address, fd_required=True)
+        self._control = (
+            MaruShmClient(address=rm_address, fd_required=True)
+            if self.cxl_fd
+            else self._client
+        )
         self._allocations: dict[int, AllocationInfo] = {}  # region_id -> info
         self._lock = RLock()
 
@@ -112,7 +117,7 @@ class AllocationManager:
                     region_id,
                     info.owner_instance_id,
                 )
-                self._client.free(info.handle)
+                self._control.free(info.handle)
                 del self._allocations[region_id]
 
             return True
@@ -137,7 +142,7 @@ class AllocationManager:
                     instance_id,
                     info.kv_ref_count,
                 )
-                self._client.free(info.handle)
+                self._control.free(info.handle)
                 del self._allocations[region_id]
             else:
                 logger.info(
@@ -169,7 +174,7 @@ class AllocationManager:
                     instance_id,
                     info.kv_ref_count,
                 )
-                self._client.free(info.handle)
+                self._control.free(info.handle)
                 del self._allocations[region_id]
 
     def list_allocations(
@@ -276,11 +281,12 @@ class AllocationManager:
 
     def pool_stats(self) -> list:
         """Get pool stats from resource manager."""
-        return self._client.stats()
+        return self._control.stats()
 
     def close(self) -> None:
         """Close the resource manager client."""
-        try:
-            self._client.close()
-        except Exception:
-            logger.warning("Failed to close resource manager client", exc_info=True)
+        for client in (self._client, self._control) if self.cxl_fd else (self._client,):
+            try:
+                client.close()
+            except Exception:
+                logger.warning("Failed to close resource manager client", exc_info=True)

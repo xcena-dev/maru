@@ -158,11 +158,12 @@ def test_slow_grant_does_not_corrupt_a_duplicate_store(start_rm, server_port):
         assert _store(writer, "one", b"data")
         with _slow_grant(url) as grant:
             duplicate = _store(writer, "one", b"dupe")
+            stats = reader._rpc.get_stats().allocation_manager
             completed_first = not grant.done()
         assert _store(writer, "two", b"more")
         values = [_read(reader.retrieve(key)) for key in ("one", "two")]
         assert values == [b"data", b"more"]
-        assert duplicate and completed_first
+        assert duplicate and completed_first and stats.num_allocations == 2
 
 
 def test_slow_grant_does_not_send_a_new_worker_to_dax(start_rm, server_port):

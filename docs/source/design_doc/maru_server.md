@@ -33,7 +33,9 @@ flowchart TB
     style AllocMgr fill:#fce4ec,stroke:#c62828
 ```
 
-`RpcServer` accepts incoming ZeroMQ messages, dispatches to the appropriate `MaruServer` method, and returns the serialized response.
+`RpcServer` owns a ZeroMQ ROUTER socket. It handles metadata on the socket thread and sends initial and expansion `REQUEST_ALLOC` calls to one worker. The loop sends each reply with the original routing frames and sequence. At most 128 allocation replies can be pending. If the queue fills, new allocations fail with `Allocation queue full`. Shutdown cancels queued work and waits for the active allocation before closing the RM client.
+
+In FD mode the allocation worker has its own RM connection. Statistics and releases use a separate connection so they can run during a slow allocation. The manager takes its lock to publish ownership after the RM grants the region.
 
 `MaruServer` is the central coordinator. It holds references to both `KVManager` and `AllocationManager`, and guarantees atomicity of cross-manager operations such as registering a KV entry and incrementing its region's reference count.
 
