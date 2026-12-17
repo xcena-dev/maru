@@ -106,7 +106,7 @@ class TestRpcServerStartLoop:
             calls[0] += 1
             if calls[0] == 1:
                 raise zmq.ZMQError(zmq.ETERM)  # non-EAGAIN
-            rpc._running = False
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
         mock_sock.recv_multipart.side_effect = recv_side_effect
@@ -138,7 +138,7 @@ class TestRpcServerStartLoop:
             calls[0] += 1
             if calls[0] == 1:
                 return [b"client", b"", b"garbage"]  # decode_request will fail
-            rpc._running = False
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
         mock_sock.recv_multipart.side_effect = recv_side_effect
@@ -172,7 +172,7 @@ class TestRpcServerStartLoop:
             calls[0] += 1
             if calls[0] == 1:
                 return [b"client", b"", b"dummy"]
-            rpc._running = False
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
         mock_sock.recv_multipart.side_effect = recv_side_effect
@@ -214,7 +214,7 @@ class TestRpcServerStartLoop:
             calls[0] += 1
             if calls[0] == 1:
                 return [b"client", b"", b"garbage"]
-            rpc._running = False
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
         mock_sock.recv_multipart.side_effect = recv_side_effect
@@ -566,7 +566,7 @@ class TestRpcServerAdditionalCoverage:
             calls[0] += 1
             if calls[0] == 1:
                 return [b"client", b"", request_data]  # Valid request
-            rpc._running = False
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
         mock_sock.recv_multipart.side_effect = recv_side_effect
@@ -600,7 +600,12 @@ class TestRpcServerAdditionalCoverage:
         socket = (
             context.__enter__.return_value.socket.return_value.__enter__.return_value
         )
-        socket.bind.side_effect = lambda address: rpc.stop()
+
+        def stop_during_bind(address):
+            assert not rpc._running
+            rpc.stop()
+
+        socket.bind.side_effect = stop_during_bind
         socket.poll.side_effect = lambda timeout: rpc.stop()
         with patch.object(zmq, "Context", return_value=context):
             rpc.start()
