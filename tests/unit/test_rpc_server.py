@@ -581,9 +581,17 @@ class TestRpcServerAdditionalCoverage:
         rpc = RpcServer(MaruServer())
         context = MagicMock()
         socket = context.__enter__.return_value.socket.return_value
-        socket.__enter__.return_value.poll.side_effect = lambda timeout: rpc.stop()
+        ready = []
+
+        def stop_on_poll(timeout):
+            ready.append(rpc._running)
+            rpc.stop()
+            ready.append(rpc._running)
+
+        socket.__enter__.return_value.poll.side_effect = stop_on_poll
         with patch.object(zmq, "Context", return_value=context):
             rpc.start()
+        assert ready == [True, False]
         socket.__exit__.assert_called_once()
         context.__exit__.assert_called_once()
         assert not rpc._running

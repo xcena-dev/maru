@@ -35,8 +35,8 @@ class RpcServer(RpcHandlerMixin):
         self._host = host
         self._port = port
         self._loop_thread: threading.Thread | None = None
-        self._running = False
-        self._stop_requested = threading.Event()
+        self._bound = False
+        self._stop_requested = False
         self._stopped_event = threading.Event()
         self._serializer = Serializer()
 
@@ -45,23 +45,27 @@ class RpcServer(RpcHandlerMixin):
         """Return the server address."""
         return f"tcp://{self._host}:{self._port}"
 
+    @property
+    def _running(self) -> bool:
+        return self._bound and not self._stop_requested
+
     def start(self) -> None:
         """Start the RPC server."""
+        self._stop_requested = False
         self._stopped_event.clear()
-        self._stop_requested.clear()
         self._loop_thread = threading.current_thread()
         try:
             with zmq.Context() as context, context.socket(zmq.ROUTER) as socket:
                 socket.setsockopt(zmq.LINGER, 0)
                 socket.bind(self.address)
                 self._get_handlers()
-                if self._stop_requested.is_set():
+                self._bound = True
+                if not self._running:
                     return
-                self._running = True
                 logger.info("RPC Server started on %s", self.address)
                 self._serve(socket)
         finally:
-            self._running = False
+            self._bound = False
             self._loop_thread = None
             self._stopped_event.set()
 
@@ -70,7 +74,7 @@ class RpcServer(RpcHandlerMixin):
         completed = SimpleQueue()
         worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="maru-alloc")
         try:
-            while not self._stop_requested.is_set():
+            while self._running:
                 header = None
                 route = []
                 try:
@@ -103,7 +107,7 @@ class RpcServer(RpcHandlerMixin):
                     data = self._serializer.encode_response(header, response)
                     socket.send_multipart([*route, data])
                 except zmq.ZMQError as exc:
-                    if exc.errno != zmq.EAGAIN and not self._stop_requested.is_set():
+                    if exc.errno != zmq.EAGAIN and self._running:
                         logger.error("ZMQ error: %s", exc)
                 except Exception:
                     logger.error("Error handling message", exc_info=True)
@@ -121,6 +125,6 @@ class RpcServer(RpcHandlerMixin):
 
     def stop(self) -> None:
         """Stop accepting requests and wait for the active allocation to finish."""
-        self._stop_requested.set()
+        self._stop_requested = True
         if self._loop_thread not in (None, threading.current_thread()):
             self._stopped_event.wait()
