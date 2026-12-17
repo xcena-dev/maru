@@ -66,7 +66,7 @@ The scheduler uses a metadata-only Handler; the worker's Handler owns the payloa
 
 ## Data Path
 
-The following store/load sequences illustrate the default `cxl` backend with MaruServer (`maru-server --backend cxl`). See the node setup below and {doc}`../design_doc/node_storage_service` for local node stores and remote worker staging.
+The following store/load sequences illustrate the default `cxl` backend with MaruServer (`maru-server --backend cxl`), for a model with one KV cache group at TP=1, full chunks, CXL regions registered with CUDA and the `maru_kv_ops` kernel; the text below says what changes otherwise. See the node setup below and {doc}`../design_doc/node_storage_service` for local node stores and remote worker staging.
 
 ### Store Path (GPU → CXL)
 
@@ -91,7 +91,7 @@ sequenceDiagram
     MH->>MS: batch_exists_kv(keys), batch_register_kv(entries)
 ```
 
-The save path uses `handler.alloc()` to get a pre-mapped CXL page for each chunk. A `maru_kv_ops` kernel copies every layer of the chunk from vLLM's paged cache into that page in one transfer; where the kernel cannot be used, each layer's KV is copied into the page with `torch.Tensor.copy_()`. The `batch_store()` call that follows only registers the keys with MaruServer, so no additional data copy occurs.
+The save path uses `handler.alloc()` to get a pre-mapped CXL page for each chunk. A `maru_kv_ops` kernel copies every layer of the chunk from vLLM's paged cache into that page in one transfer. Without the kernel, each layer's hook copies that layer's KV into the page with `torch.Tensor.copy_()`. The `batch_store()` call that follows only registers the keys with MaruServer, so no additional data copy occurs.
 
 ### Load Path (CXL → GPU)
 
@@ -109,16 +109,17 @@ sequenceDiagram
     Sched->>MKV: get_num_new_matched_tokens()
     MKV->>MH: batch_exists(chunk keys)
     MH->>MS: batch_exists_kv(keys)
-    MH-->>MKV: hit count (e.g., 3 of 4 chunks)
+    MH-->>MKV: one bool per key
+    Note over MKV: Counts the leading stored chunks (e.g., 3 of 4)
 
     Note over MKV: Worker phase
     MKV->>MH: batch_retrieve(keys), one key per chunk
     MH->>MS: batch_lookup_kv(keys)
-    MH-->>MKV: MemoryInfo per key (CXL mmap memoryview)
+    MH-->>MKV: MemoryInfo (CXL mmap memoryview) or None, per key
     MKV->>GPU: maru_kv_ops kernel reads each chunk from CXL and writes every layer into the paged KV cache
 ```
 
-MaruHandler's DaxMapper registers each mapped CXL region with `cudaHostRegister`, so the kernel reads a chunk's page from CXL directly, without an intermediate CPU or GPU copy. With `maru_use_layerwise`, `batch_retrieve` takes one key per (chunk, layer) and each layer's object is copied separately.
+MaruHandler's DaxMapper tries to register each mapped CXL region with `cudaHostRegister`, so the kernel reads a chunk's page in a registered region directly, without an intermediate CPU or GPU copy. A partial chunk, or a setup without the kernel, is copied layer by layer. With `maru_use_layerwise`, `batch_retrieve` takes one key per (chunk, layer) and each layer's object is copied separately.
 
 If CUDA registration fails for a region, the packed connector checks each slab's actual pin status before passing a host pointer to the placement kernel. Sync loads copy an unpinned slab to the GPU and run the placement kernel on that copy, as async loads already do for every slab. Stores gather into one reusable GPU slab and copy it to CXL before publishing the keys. Pinned slabs keep the direct kernel path, including in batches that also contain unpinned slabs. This preserves caching when pinning fails, at reduced transfer performance.
 
