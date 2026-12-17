@@ -703,6 +703,31 @@ class RemoteWorkerOps(WorkerOps):
             answer.waiting = False
         return answer
 
+    def _pools_published(self, credits):
+        """Whether the peer list workers read covers every credited pool.
+
+        A pool assigned during the run reaches workers only through that list,
+        so its credit is granted after the list is synced; otherwise the first
+        read of a key committed there finds no read peer.
+        """
+        if not self.remote.run.dynamic:
+            return True
+
+        def known():
+            with self.remote.lock:
+                peers = self.remote.peers
+                return bool(peers) and {c.pool_id for c in credits} <= {
+                    p.pool_id for p in peers[0].pools
+                }
+
+        if known():
+            return True
+        try:
+            self.remote._sync_pools()
+        except (ConnectionError, TimeoutError):
+            return False
+        return known()
+
     def _reserve_reply(self, rec, request, got, key, locations):
         domain = request.domain
         if got.status == Status.OK and got.credits:
@@ -714,6 +739,7 @@ class RemoteWorkerOps(WorkerOps):
             ):
                 self.remote.connection.close()
                 raise ConnectionError("invalid write grant")
+            published = self._pools_published(got.credits)
             with self.remote.lock:
                 if self.workers.domains.get(domain.instance) != domain:
                     return CreditResponse(Status.REJECTED, error=WRITE_DOMAIN_CLOSED)
@@ -722,7 +748,7 @@ class RemoteWorkerOps(WorkerOps):
                 self._credits.update(
                     (c, (rec.incarnation, domain)) for c in got.credits
                 )
-                eligible = not any(
+                eligible = published and not any(
                     c.pool_id in request.unmapped_pools for c in got.credits
                 )
                 if eligible and self.workers.grant(rec, domain):

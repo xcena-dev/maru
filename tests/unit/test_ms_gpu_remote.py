@@ -643,11 +643,22 @@ def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
         monkeypatch.setattr(agent, "register_memory", unexpected)
     stride = PAGE - 1
     writer = pair.client(chunk_size_bytes=stride)
+    ops = pair.gpu.store
+    listed = []
+    grant = ops.workers.grant
+
+    def granted(rec, domain):
+        listed.append({p.pool_id for p in ops.remote.peers[0].pools})
+        return grant(rec, domain)
+
+    monkeypatch.setattr(ops.workers, "grant", granted)
     handle = writer.alloc(stride)
     handle.buf[:] = b"a" * stride
     assert writer.batch_store(["kv"], [handle]) == [True]
     wait_until(lambda: read_value(writer, "kv") == b"a" * stride)
     [stored] = pair.catalog.server.ms_service.catalog.locations(Key("ns", "kv"))
+    # Workers learn the newly assigned pool before credit in it is granted.
+    assert stored.location.pool_id in listed[0]
     pool = next(p for p in parts.remote_pools() if p.pool_id == stored.location.pool_id)
     assert (pool.base, top.region_size) in read_ranges
     assert (
