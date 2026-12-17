@@ -16,10 +16,11 @@ The `cxl` backend uses MaruServer (`maru-server --backend cxl`), the Resource Ma
 - cmake: 3.28.3+
 - git
 - [uv](https://docs.astral.sh/uv/) — recommended Python package installer
-- For CXL stores: a CXL DAX device (`/dev/dax*`) or emulation environment on hosts that map the memory
+- For a **path-backed CXL pool**, clients open a DAX file using the path the Resource Manager provides, such as `/dev/dax0.0`. Each host that maps the pool needs a DAX device or an emulation environment.
+- For allocator-backed `local_cxl`, you need an allocator plugin to provide the memory. StorageService and workers map each region using a file descriptor (FD) received over the Resource Manager's Unix socket. Follow {ref}`allocator-plugin-deployment` for the plugin installation order and socket setup.
 - For remote stores: an RDMA NIC on each GPU and memory node
 
-See {doc}`bios_setup` for platform BIOS settings and DEV_DAX verification, and {doc}`../design_doc/consistency_and_safety` for the cache-visibility requirements of cross-host sharing.
+For path-backed pools, see {doc}`bios_setup` for platform BIOS settings and DEV_DAX verification. For cross-host sharing, see {doc}`../design_doc/consistency_and_safety` for cache-visibility requirements.
 
 ```bash
 sudo apt-get update

@@ -428,8 +428,8 @@ class MaruShmClient:
                     self._close_conn()
                     if (
                         attempt == 1
-                        or not isinstance(error, OSError)
                         or msg_type == MsgType.NODE_ALLOC_REQ
+                        or not isinstance(error, OSError)
                     ):
                         raise
 

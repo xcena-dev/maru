@@ -60,7 +60,9 @@ from maru_storage_service.ports import ServerStopped
 from maru_storage_service.service import Node, StorageService
 from tests.unit.ms_node_helpers import (
     DOMAIN,
+    LOOKUP_TIMEOUT_MS,
     PAGE,
+    REMOTE_TIMEOUT_S,
     FakeRm,
     MetadataServer,
     RawWorker,
@@ -218,9 +220,11 @@ def pair(monkeypatch, request):
                     ),
                     **({} if profile == "default_staging_budget" else staging_budget),
                     "quarantine_max": 2 * PAGE,
-                    "timeout_s": 0.5,
+                    "timeout_s": REMOTE_TIMEOUT_S,
+                    # the slow writer's tests tell writer setup from the
+                    # ordinary timeout, so the latter stays the shorter one
                     **(
-                        {"writer_setup_timeout_s": 4}
+                        {"writer_setup_timeout_s": 4, "timeout_s": 0.5}
                         if profile == "slow_writer"
                         else {}
                     ),
@@ -267,7 +271,7 @@ def pair(monkeypatch, request):
             chunk_size_bytes=kwargs.pop("chunk_size_bytes", PAGE),
             pin_pools=False,
             auto_connect=False,
-            **kwargs,
+            **{"lookup_timeout_ms": LOOKUP_TIMEOUT_MS, **kwargs},
         )
         worker = MaruClient(config, rpc_timeout_s=1, reconnect_s=reconnect_s)
         if legacy:

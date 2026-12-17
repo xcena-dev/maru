@@ -43,7 +43,7 @@ The Resource Manager runs only where CXL memory is used (`local_cxl` or `cxl`). 
 - Python: 3.12+
 - gcc: 13.3.0+, cmake: 3.28.3+
 - [uv](https://docs.astral.sh/uv/) (recommended; `install.sh` falls back to pip)
-- CXL DAX device (`/dev/dax*`) or emulation environment, on the nodes that hold the pool and the nodes that read it over CXL
+- For a [path-backed CXL pool](docs/source/getting_started/installation.md#prerequisites), clients open a DAX file by path (for example, `/dev/dax0.0`). Nodes that hold or read the pool over CXL need a DAX device or an emulation environment.
 - For node remote storage: an RDMA NIC and compatible NIXL/UCX runtime on GPU workers and memory nodes; see the [NIXL stack instructions](docs/source/getting_started/installation.md#nixl-stack)
 
 ```bash
@@ -77,6 +77,8 @@ source .venv/bin/activate
 | vLLM engines on one GPU node sharing its DRAM or local CXL | [Quick Start](docs/source/getting_started/quick_start.md) (node backend) |
 | vLLM engines on several GPU nodes sharing a memory node's DRAM or CXL pool over RDMA | [Memory Node over RDMA](docs/source/getting_started/deployments/memory_node.md) (node backend, `remote` store) |
 | Nodes attached to the same CXL memory, or CXL-backed LMCache or SGLang | [Shared CXL](docs/source/getting_started/deployments/shared_cxl.md) (`cxl`), or the example below |
+
+For allocator-backed `local_cxl`, StorageService and workers map FD regions through the Resource Manager's Unix socket. Upgrade both before installing an allocator plugin, set the tier's `rm` to `unix:/absolute/path/to/rm.sock`, and omit `dax_path`. See [Allocator plugin deployment](docs/source/design_doc/maru_resource_manager.md#allocator-plugins).
 
 ### Shared CXL example
 

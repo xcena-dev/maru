@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from maru_common.ms_rpc import PLACEHOLDER_OP, OpOrigin
@@ -29,6 +30,7 @@ from maru_common.storage_types import MS_PROTOCOL, Key, Location
 from maru_handler.client.storage_conn import StorageConn, close_fds
 from maru_server.node_rpc import NodeRpcServer
 from maru_server.node_server import NodeServer
+from maru_shm.ipc import GetAccessResp
 from maru_shm.types import (
     MaruHandle,
     NodeClaim,
@@ -41,6 +43,15 @@ from maru_storage_service.service import StorageService
 
 KIB = 1 << 10
 PAGE = 64 * KIB
+
+# Past these deadlines the code treats a late answer as none: a lookup misses,
+# a memory node counts as lost and its run ends. pytest-xdist runs several test
+# processes at once, so on a busy host a healthy answer can come later than the
+# production lookup deadline (100 ms) or the 0.5 s tests used to give a memory
+# node. Shared fixtures therefore use these; a test of what happens when such a
+# deadline passes sets its own short value.
+LOOKUP_TIMEOUT_MS = 2000  # MaruConfig.lookup_timeout_ms
+REMOTE_TIMEOUT_S = 5.0  # the remote tier's timeout_s (30 s by default)
 
 
 def wait_until(pred, timeout: float = 10.0, interval: float = 0.01, what: str = ""):
@@ -355,11 +366,8 @@ class FakeRm:
             raise ConnectionRefusedError("RM down")
         self.epochs[node_id] = node_epoch
         regions = [
-            NodeRegion(
-                r.handle,
-                r.requested_size,
-                r.dax_path,
-                r.device_uuid,
+            replace(
+                r,
                 holders=list(self.holds.get(r.handle.region_id, {}).values()),
             )
             for r in self.regions.get(node_id, [])
@@ -380,8 +388,6 @@ class FakeRm:
         self.holds.setdefault(region.handle.region_id, {})[holder] = record
 
     def node_hold(self, node_id, node_epoch, handle, holder, **who):
-        from types import SimpleNamespace
-
         self.calls.append("hold")
         self._check(node_id, node_epoch)
         region = next(
@@ -390,7 +396,7 @@ class FakeRm:
             if r.handle.region_id == handle.region_id
         )
         self.hold(region, holder, node_epoch)
-        return SimpleNamespace(
+        return GetAccessResp(
             dax_path=self.dax_path,
             offset=handle.offset,
             length=handle.length,
@@ -403,11 +409,8 @@ class FakeRm:
             raise self.holds_error
         self._check(node_id, node_epoch)
         return [
-            NodeRegion(
-                r.handle,
-                r.requested_size,
-                r.dax_path,
-                r.device_uuid,
+            replace(
+                r,
                 holders=list(self.holds.get(r.handle.region_id, {}).values()),
             )
             for r in self.regions.get(node_id, [])
@@ -461,9 +464,28 @@ def anon_region(pool):
 
 
 def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A loopback TCP port for a server the test starts.
+
+    Binding to port 0 and closing the socket would hand the port back to the
+    kernel, which can give it to the next bind to port 0. pytest-xdist runs
+    the tests in several processes at once, so another worker could take the
+    port before this test's server binds it. Instead, the port is left with a
+    connection in TIME_WAIT: until it expires (60 s on Linux) the kernel picks
+    other ports for every bind to port 0 and every outgoing connection, while
+    a server that sets SO_REUSEADDR, as ZMQ and socket.create_server do, can
+    bind it at once. A plain bind without that option fails on it.
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port)) as client:
+            accepted, _ = listener.accept()
+            # The side that closes first keeps the TIME_WAIT: the port's side
+            accepted.close()
+            client.recv(1)
+    return port
 
 
 class MetadataServer:

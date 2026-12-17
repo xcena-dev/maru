@@ -31,6 +31,8 @@ from maru_common.storage_types import (
 )
 from maru_handler.storage.cpu import CpuPool
 from maru_shm.client import MaruShmClient
+from maru_shm.ipc import GetAccessResp
+from maru_shm.region_map import map_node_region
 from maru_shm.unholds import Unholds
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,12 @@ class RegionHolder:
         return cls(holder, *process_identity())
 
 
+@dataclass
+class _HeldRegion:
+    count: int
+    uses_fd: bool
+
+
 class RegionHolds:
     """One RM hold per region and node run for the process while any mapping
     of it lives: a region is mapped only after its hold is durable, and the
@@ -132,23 +140,23 @@ class RegionHolds:
         # (RM id, region, holder name) as the RM keys holds: an RM written as
         # another address is the same RM, and two clients of one process hold
         # apart
-        self._count: dict[tuple[str, int, str], int] = {}
+        self._held: dict[tuple[str, int, str], _HeldRegion] = {}
         self.unholds = unholds or Unholds()
 
-    def acquire(self, dax: DaxMapping, who: RegionHolder):
-        """The region's device access, holding it; RuntimeError (stale run,
-        bad token) if the RM refuses."""
+    def acquire(self, dax: DaxMapping, who: RegionHolder) -> GetAccessResp:
+        """Hold the region and return access. The caller owns any returned fd."""
         name = run_holder(who.holder, dax.node_epoch)
         key = (dax.rm_domain, dax.handle.region_id, name)
         client = _rm_client(dax.rm_address)
         with self._lock:
-            if self._count.get(key):
+            held = self._held.get(key)
+            if held is not None and not held.uses_fd:
                 access = client.get_access(dax.handle)
-                self._count[key] += 1
+                held.count += 1
                 return access
             # A drop still queued is not needed any more (NODE_HOLD of the
             # same holder again is harmless); queued again if the hold fails
-            taken = self.unholds.take_back(key)
+            taken = self.unholds.take_back(key) if held is None else None
             try:
                 access = client.node_hold(
                     dax.node_id,
@@ -164,7 +172,14 @@ class RegionHolds:
                 if taken is not None:
                     self.unholds.put(key, *taken)
                 raise
-            self._count[key] = 1
+            if held is None:
+                self._held[key] = _HeldRegion(1, access.map_fd is not None)
+            else:
+                if access.map_fd is None:
+                    raise LocationError(
+                        f"region {dax.handle.region_id}: missing region fd"
+                    )
+                held.count += 1
             return access
 
     def release(self, dax: DaxMapping, who: RegionHolder) -> None:
@@ -172,11 +187,11 @@ class RegionHolds:
         name = run_holder(who.holder, dax.node_epoch)
         key = (dax.rm_domain, dax.handle.region_id, name)
         with self._lock:
-            count = self._count.get(key, 0) - 1
-            if count > 0:
-                self._count[key] = count
+            held = self._held.get(key)
+            if held is not None and held.count > 1:
+                held.count -= 1
                 return
-            self._count.pop(key, None)
+            self._held.pop(key, None)
             handle, address = dax.handle, dax.rm_address
             self.unholds.put(
                 key,
@@ -211,17 +226,7 @@ class CxlRegionMapping:
         self._dax, self._who, self._holds = dax, who, holds
         access = holds.acquire(dax, who)
         try:
-            fd = os.open(access.dax_path, os.O_RDWR)
-            try:
-                mapping = mmap.mmap(
-                    fd,
-                    handle.length,
-                    flags=mmap.MAP_SHARED,
-                    prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                    offset=handle.offset,
-                )
-            finally:
-                os.close(fd)
+            mapping = map_node_region(access, handle)
             try:
                 self._pool = CpuPool(
                     info.pool_id,
