@@ -761,12 +761,25 @@ class MaruHandler:
 
             # Duplicate skip. The server decides whether the key exists: the
             # local map does not learn of a delete by another client.
-            if self._rpc.exists_kv(key):
-                self._owned.free(handle._region_id, handle._page_index)
+            location = (handle._region_id, handle._page_index)
+            same_page = self._key_to_location.get(key) == location
+            try:
+                exists = self._rpc.exists_kv(key, require_reply=True)
+            except Exception:
+                if not same_page:
+                    self._owned.free(*location)
+                logger.error("store: cannot check key=%s", key, exc_info=True)
+                return False
+            if exists:
+                if not same_page:
+                    self._owned.free(*location)
                 logger.debug("store: key=%s already exists on server, skipping", key)
                 store_ok = True
             else:
-                self._drop_deleted_key_locked(key)
+                if same_page:
+                    del self._key_to_location[key]
+                else:
+                    self._drop_deleted_key_locked(key)
                 region_id = handle._region_id
                 page_index = handle._page_index
                 offset = page_index * self._owned.get_chunk_size()

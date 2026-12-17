@@ -2426,3 +2426,51 @@ def test_retry_handshake_accepts_a_legacy_success():
         assert not handler.connect()
         mapper.assert_called_once_with(rm_address="legacy:1234", device_table={})
     handler._rpc.request_alloc.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": "timeout", "success": False},
+        {"error": "server failed", "exists": False},
+        {"success": False, "exists": False},
+        {},
+        {"exists": 0},
+    ],
+)
+def test_store_keeps_the_original_page_on_inconclusive_exists(reply):
+    from maru_handler.rpc_client import RpcClient
+
+    handler = _make_mock_handler(pool_size=2048)
+    try:
+        original = handler.alloc(4)
+        assert handler.store("old", original)
+        duplicate = handler.alloc(4)
+        client = RpcClient()
+        client._send_request = MagicMock(return_value=reply)
+        handler._rpc.exists_kv = client.exists_kv
+        assert not handler.store("old", duplicate)
+        handler._rpc.register_kv.assert_called_once()
+        assert handler._key_to_location["old"] == (
+            original.region_id,
+            original.page_index,
+        )
+        next_page = handler.alloc(4)
+        assert next_page.page_index == duplicate.page_index
+    finally:
+        handler.close()
+
+
+def test_store_rechecking_the_same_handle_keeps_its_page():
+    handler = _make_mock_handler(pool_size=1024, auto_expand=False)
+    try:
+        original = handler.alloc(4)
+        assert handler.store("old", original)
+        handler._rpc.exists_kv.side_effect = [TimeoutError(), True, False]
+        assert not handler.store("old", original)
+        assert handler.store("old", original)
+        assert handler.store("old", original)
+        with pytest.raises(ValueError, match="pool exhausted"):
+            handler.alloc(4)
+    finally:
+        handler.close()

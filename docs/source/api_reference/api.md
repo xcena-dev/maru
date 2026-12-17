@@ -39,7 +39,7 @@ The following behaviors describe the default `cxl` backend:
 
 - **Context-manager connection**: Entering `with MaruHandler(config)` connects when `auto_connect=True` (default). Construction alone does not connect; outside a context manager call `connect()` explicitly.
 - **Auto-expand**: Automatically allocates new memory regions when current ones are full
-- **Deduplication**: Skips store if the key already exists
+- **Deduplication**: A single `store()` skips registration if the key exists. If the existence check times out, fails or returns an invalid reply, `store()` returns `False` and keeps the original page. It frees the unused new page. Only a confirmed miss lets it replace the original page.
 - **Zero-copy retrieve**: Returns memoryview pointing directly into mmap region
 - **Concurrency**: The `cxl` write lock serializes store/delete. Reads can still perform RPC, mapping and synchronization; this is not a promise of lock-free execution.
 

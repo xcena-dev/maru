@@ -208,16 +208,25 @@ class RpcClientBase(abc.ABC):
         response = self._send_request(MessageType.LOOKUP_KV, {"key": key})
         return self._parse_lookup_kv(response)
 
-    def exists_kv(self, key: str) -> bool:
+    def exists_kv(self, key: str, *, require_reply: bool = False) -> bool:
         """Check if a KV entry exists.
 
         Args:
             key: Chunk key string
+            require_reply: Raise ConnectionError on an inconclusive result.
 
         Returns:
             True if exists
         """
         response = self._send_request(MessageType.EXISTS_KV, {"key": key})
+        if require_reply and (
+            "error" in response
+            or response.get("success", True) is not True
+            or not isinstance(response.get("exists"), bool)
+        ):
+            raise ConnectionError(
+                f"EXISTS_KV failed: {response.get('error', 'invalid reply')}"
+            )
         return response.get("exists", False)
 
     def pin_kv(self, key: str) -> bool:
