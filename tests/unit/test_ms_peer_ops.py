@@ -521,6 +521,35 @@ def test_quarantine_cap_is_by_gpu_node_across_runs(memory, monkeypatch):
     fence(memory)
 
 
+@pytest.mark.parametrize("can_grow", [True, False])
+def test_a_capped_reserve_retires_only_strides_that_cannot_grow(
+    memory, monkeypatch, can_grow
+):
+    ops = memory.ops
+    retired = []
+    growth = type(
+        "Growth",
+        (),
+        {
+            "can_grow": lambda self, stride: can_grow,
+            "request": lambda self, stride, n: True,
+        },
+    )()
+    monkeypatch.setattr(ops.pools, "growth", growth)
+    monkeypatch.setattr(ops.pools, "available_pool", lambda *args: None)
+    monkeypatch.setattr(ops.pools, "grade_room", lambda *args: 0)
+    monkeypatch.setattr(
+        ops.manager, "request_remote_retire", lambda *args: retired.append(args) or True
+    )
+    request = ReserveRequest(memory.op(), 2, domain=DOMAIN)
+    answer = dataclasses.replace(
+        memory.reserve(1), status=Status.OK, credits=[], short_reason="node_cap"
+    )
+    key = ops._wait_key(A, request, answer, 0)
+    assert key == (("growth", PAGE) if can_grow else ("space", PAGE))
+    assert bool(retired) is not can_grow
+
+
 def test_unknown_fences_the_entire_domain_but_preserves_accepted_done(memory):
     credits = memory.reserve(2).credits
     request = RemoteWriteDoneRequest(

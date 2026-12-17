@@ -344,8 +344,13 @@ class PeerOps:
         if reason in ("space", "ineligible") or not self.pools.available_pool(
             self.manager.credit_tiers, stride, excluded
         ):
+            # Evict only strides that cannot grow, as the background evictor does.
+            growth = self.pools.growth
             if (
-                self.manager.request_remote_retire(stride, excluded)
+                (
+                    not (growth and growth.can_grow(stride))
+                    and self.manager.request_remote_retire(stride, excluded)
+                )
                 or self.pools.settling_for(stride, excluded)
                 or any(
                     c.length == stride
