@@ -8,6 +8,7 @@ import os
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from unittest.mock import patch
 import pytest
 
 from maru import MaruConfig, MaruHandler
+from maru_common import MessageType
 from maru_handler.rpc_client import RpcClient
 from maru_resource_manager.tests import process_recovery_test as recovery
 from maru_server import MaruServer, RpcServer
@@ -71,11 +73,11 @@ def _server(address, port):
 
 
 @contextmanager
-def _handler(url, instance, local, eager):
+def _handler(url, instance, local, eager, pages=1):
     config = MaruConfig(
         server_url=url,
         instance_id=instance,
-        pool_size=PAGE,
+        pool_size=pages * PAGE,
         chunk_size_bytes=PAGE,
         eager_map=eager,
         rm_address=local,
@@ -113,6 +115,130 @@ def _read(info):
     assert info is not None
     with info.view as view:
         return bytes(view)
+
+
+@contextmanager
+def _slow_grant(url):
+    started = threading.Event()
+    exchange = MaruShmClient._exchange
+
+    def observe(client, sock, kind, payload):
+        if kind == MsgType.ALLOC_REQ:
+            started.set()
+        return exchange(client, sock, kind, payload)
+
+    with (
+        patch.object(MaruShmClient, "_exchange", observe),
+        RpcClient(url) as rpc,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        assert "cxl_fd" in rpc.handshake()["capabilities"]
+        job = pool.submit(rpc.request_alloc, "slow", PAGE)
+        assert started.wait(recovery.START_S)
+        yield job
+        grant = job.result()
+        assert grant.success
+        assert rpc.return_alloc("slow", grant.handle.region_id)
+
+
+def _store(writer, key, data):
+    page = writer.alloc(len(data))
+    with page.buf as buf:
+        buf[:] = data
+        return writer.store(key, page)
+
+
+def test_slow_grant_does_not_corrupt_a_duplicate_store(start_rm, server_port):
+    _, address = start_rm("capacity=3,delay_ms=2600")
+    with (
+        _server(address, server_port) as url,
+        _handler(url, "writer", address, False, pages=2) as writer,
+        _handler(url, "reader", address, False) as reader,
+    ):
+        assert _store(writer, "one", b"data")
+        with _slow_grant(url) as grant:
+            duplicate = _store(writer, "one", b"dupe")
+            completed_first = not grant.done()
+        assert _store(writer, "two", b"more")
+        values = [_read(reader.retrieve(key)) for key in ("one", "two")]
+        assert values == [b"data", b"more"]
+        assert duplicate and completed_first
+
+
+def test_slow_grant_does_not_send_a_new_worker_to_dax(start_rm, server_port):
+    _, address = start_rm("capacity=2,delay_ms=2600")
+    with (
+        _server(address, server_port) as url,
+        RpcClient(url, timeout_ms=10000) as observer,
+        patch.dict(sys.modules, torch=None),
+        patch("maru_shm.device_scanner.scan_dax_devices", return_value=[]) as scan,
+    ):
+        config = MaruConfig(
+            server_url=url,
+            rm_address=address,
+            pool_size=PAGE,
+            chunk_size_bytes=PAGE,
+            eager_map=False,
+        )
+        with _slow_grant(url), closing(MaruHandler(config)) as worker:
+            connected = worker.connect()
+        remaining = observer.list_allocations()
+        assert remaining.success
+        assert (scan.call_count, connected, remaining.allocations) == (0, True, [])
+
+
+def test_concurrent_grants_retry_only_the_timed_out_request(
+    start_rm, server_port, monkeypatch
+):
+    rm, address = start_rm("capacity=4,delay_ms=9000")
+    ready = threading.Barrier(3, timeout=recovery.START_S)
+    send = RpcClient._send_request
+    attempts = {}
+
+    def synchronize(client, kind, data):
+        if kind == MessageType.REQUEST_ALLOC:
+            requests = attempts.setdefault(data["instance_id"], [])
+            requests.append(data.copy())
+            if len(requests) == 1:
+                ready.wait()
+        return send(client, kind, data)
+
+    monkeypatch.setattr(RpcClient, "_send_request", synchronize)
+    with (
+        _server(address, server_port) as url,
+        RpcClient(url, timeout_ms=30000) as observer,
+        patch.dict(sys.modules, torch=None),
+        patch("maru_shm.device_scanner.scan_dax_devices", return_value=[]),
+        ExitStack() as stack,
+        ThreadPoolExecutor(max_workers=3) as pool,
+    ):
+        workers = []
+        for i in range(3):
+            config = MaruConfig(
+                server_url=url,
+                instance_id=f"owner-{i}",
+                rm_address=address,
+                pool_size=PAGE,
+                chunk_size_bytes=PAGE,
+                eager_map=False,
+                use_async_rpc=False,
+            )
+            workers.append(stack.enter_context(closing(MaruHandler(config))))
+        connected = list(pool.map(lambda worker: worker.connect(), workers))
+        assert observer.list_allocations().success
+        for worker, ok in zip(workers, connected, strict=True):
+            if not ok:
+                assert worker.connect()
+        grants = observer.list_allocations()
+        assert grants.success
+        assert sorted(h.region_id for h in grants.allocations) == sorted(
+            worker.get_owned_region_ids()[0] for worker in workers
+        )
+        assert sorted(map(len, attempts.values())) == [1, 1, 2]
+        assert all(
+            req[0]["request_id"] and req[0] == req[-1] for req in attempts.values()
+        )
+    rm.wait_for_status("live_chunks=0")
 
 
 @pytest.mark.parametrize("eager", [True, False])
