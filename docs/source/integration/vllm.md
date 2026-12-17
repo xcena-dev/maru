@@ -696,12 +696,10 @@ A model whose extra groups are sliding-window or chunked-local attention can run
 |--------|-------------|------------------------|
 | Dependencies | vLLM + LMCache + maru | vLLM + maru |
 | Middleware | LMCache Engine, StorageManager, MaruBackend | None |
-| Data copies | LMCache's allocator hands out mapped CXL pages as `MemoryObj`s; a store or load copies KV between GPU memory and the mapping, with no extra host copy | GPU ↔ mapped CXL copies; CUDA registration, cache layout and the available placement kernels determine the copy path |
+| Data copies | With the [LMCache configuration](lmcache.md) (`max_local_cpu_size: 0`), MaruBackend is LMCache's allocator: its `MemoryObj`s are mapped CXL pages, and a store or load copies KV between GPU memory and the mapping with no extra host copy. A local CPU cache makes LMCache allocate from CPU memory and adds a CPU → CXL copy on store | GPU ↔ mapped memory on `cxl` and node `dram`/`local_cxl`, staging and RDMA on node `remote`; CUDA registration, cache layout and the available placement kernels determine the copy path |
 | Prefix matching | LMCache CacheEngineKey hashing | vLLM token prefix hashing |
 | Configuration | LMCACHE_CONFIG_FILE YAML | kv_connector_extra_config JSON |
 | Storage backends | `cxl` | `cxl`, `maru_node` (`dram`, `local_cxl`, `remote`) |
-| Save path (`cxl` backend) | GPU → CPU → bytes → alloc + memcpy → CXL | GPU → CXL (single DMA via alloc) |
-| Load path (`cxl` backend) | CXL → clone → CPU → GPU | CXL → GPU (single DMA, pinned) |
 
 ## Troubleshooting
 
