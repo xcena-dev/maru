@@ -719,7 +719,7 @@ Cannot allocate page: pool exhausted after expansion attempt
 Cannot allocate page: pool exhausted and auto_expand is disabled
 ```
 
-The instance has used its regions and could not add another. With `maru_auto_expand` off (the second message), it stays within `maru_pool_size`: raise that or turn expansion back on. Otherwise the warning logged just before, `Region expansion refused: ...`, gives the reason the request for a new region failed. `sudo maru-rm-ctl status` shows the pools the Resource Manager serves and `sudo maru-rm-ctl allocations` the live allocations; see [`maru-rm-ctl`](../api_reference/maru_rm_ctl.md).
+The instance has used its regions and could not add another. With `maru_auto_expand` off (the second message), it stays within `maru_pool_size`: raise that or turn expansion back on. Otherwise the line logged just before says why no region was added: `Region expansion refused: ...` when MaruServer refused the request, with its reason; `RPC request_alloc failed during expand` when the request itself failed; or `Failed to init expanded region` when the new region could not be set up. `sudo maru-rm-ctl status` shows the pools the Resource Manager serves and `sudo maru-rm-ctl allocations` the live allocations; see [`maru-rm-ctl`](../api_reference/maru_rm_ctl.md).
 
 ### chunk_tokens Alignment Warning
 
