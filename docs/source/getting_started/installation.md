@@ -200,7 +200,7 @@ After installation, follow the {doc}`quick_start` to share KV cache on one GPU n
 
 ## 3. Multi-Node Configuration
 
-On the `cxl` backend, every host that maps the shared CXL pool reaches the Resource Manager and MaruServer over the network, as below. On the node backend, GPU nodes reach a memory node over RDMA instead, and only a node that owns local CXL regions needs CXL and a Resource Manager; see {doc}`deployments/memory_node`.
+On the `cxl` backend, every host that maps the shared CXL pool reaches the Resource Manager and MaruServer over the network, as below. On the node backend, a GPU node keeps KV in its own DRAM or CXL, or reaches a memory node over RDMA with a `remote` tier, and only a node that owns local CXL regions needs CXL and a Resource Manager; see {doc}`deployments/memory_node`.
 
 ```
    Node A (Orchestrator)             Node B
@@ -231,7 +231,8 @@ On the `cxl` backend:
 
 On the node backend:
 
-- **Node services**: set `server` to the node MaruServer URL, GPU `remote.url` to the memory endpoint and memory `remote_server.listen` to its reachable bind address. Set `local_cxl.rm` to the Resource Manager of that store. Workers and their GPU service must share a PID namespace.
+- **Node MaruServer**: change `--host` (`maru-server --backend node --host <address>`) so that node services and engines on other hosts can reach it
+- **Node services**: set `server` to the node MaruServer URL and `local_cxl.rm` to the Resource Manager of that store. With a `remote` tier, also set GPU `remote.url` to the memory endpoint and memory `remote_server.listen` to its reachable bind address; workers and their GPU service must then share a PID namespace.
 
 To run the Resource Manager as the systemd service on a network address, override its command line:
 

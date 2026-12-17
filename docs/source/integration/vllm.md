@@ -60,7 +60,7 @@ MaruKVConnector implements vLLM's `KVConnectorBase_V1` interface with a dual-rol
 | Role | Component | Responsibility |
 |------|-----------|----------------|
 | **SCHEDULER** | `MaruSchedulerConnector` | Checks chunk-by-chunk which prefix is cached; builds metadata for worker |
-| **WORKER** | `MaruWorkerConnector` | Performs the GPU ↔ CXL data transfers of each chunk's stored objects |
+| **WORKER** | `MaruWorkerConnector` | Moves each chunk's stored objects between GPU memory and the selected backend |
 
 The scheduler uses a metadata-only Handler; the worker's Handler owns the payload path for the selected backend.
 
