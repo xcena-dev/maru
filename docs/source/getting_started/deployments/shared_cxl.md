@@ -31,7 +31,10 @@ Replace the path if the RM uses a different state directory or `--socket`. Omit 
 |---|---|
 | Startup rejects the address or device option | Use an absolute `unix:` address and remove all `--dax-path` options. TCP cannot carry an fd. |
 | Socket connection fails with `ENOENT` or `EACCES` | Check the socket path in each process and the RM user's permissions or `--socket-group`. |
-| `ALLOC -EAGAIN` or `ALLOC -ENOMEM` | Retry after the allocator becomes available for `EAGAIN`. Check free capacity for `ENOMEM`. A timeout leaves the allocation outcome unknown. |
+| `ALLOC -EAGAIN` or `ALLOC -ENOMEM` | Retry after the allocator becomes available for `EAGAIN`. Check free capacity for `ENOMEM`. |
+| `ALLOC -ETIMEDOUT` before MaruServer sends a complete `ALLOC` | The RM received no complete allocation request. Retry the allocation. |
+| `ALLOC -ETIMEDOUT (outcome unknown)` or another `ALLOC` error ending in `(outcome unknown)` | The RM may have allocated the region. If the first reply is lost, MaruServer resends `ALLOC` once with the same request ID and payload. If `MAP_HOLD` on the replayed handle returns `-ENOENT`, MaruServer discards that handle and tries once with a new request ID. Check `maru-rm-ctl allocations` before requesting more memory. |
+| Handler logs `Initial allocation failed: timeout` or `Region expansion refused: timeout` | The Handler timed out waiting for MaruServer's `REQUEST_ALLOC` reply. MaruServer may already have allocated a region. The Handler has no handle to return it. Check server allocations before retrying to avoid a second allocation. |
 | `MAP_HOLD -ENOENT` or `MAP_HOLD -EACCES` | Check that the server and worker use the same local RM. A region may have gone away, or the token may belong to another RM. |
 
 After an RM restart, restart MaruServer and the workers and refill the cache. The RM cannot recover the plugin's previous fds. Keep **CXL switch deployments in DAX mode**. An fd cannot cross hosts even when both hosts can access the same memory.
