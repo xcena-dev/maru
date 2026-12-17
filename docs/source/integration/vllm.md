@@ -319,7 +319,7 @@ Settings in `kv_connector_extra_config`:
 |-----------|------|---------|-------------|
 | `maru_server_url` | str | `tcp://localhost:5555` | `cxl` MaruServer address; node stores set `server` in service JSON |
 | `maru_pool_size` | str/int | `1G` | `cxl` allocation size; node stores set `size` in service JSON |
-| `maru_chunk_size` | str/int | `4M` unless sized from the model | `cxl` page size (allocation unit). Unset, it is the size of the model's KV object when the connector knows it, and `4M` otherwise; node stores set `page_size` in service JSON |
+| `maru_chunk_size` | str/int | `4M` unless sized from the model | `cxl` page size (allocation unit). Unset, it is the size of the largest KV object the connector stores when it knows that size, and `4M` otherwise. Node stores ignore it: a node pool's pages take the service JSON `page_size`, or, for a pool that grows on demand, the worker's largest object |
 | `maru_instance_id` | str | auto | Unique instance ID (default: auto-generated UUID) |
 | `maru_cache_namespace` | str | model name | `cxl`: names the weights in the namespace that keys carry; required for weights loaded from a local path outside the Hugging Face cache (see {ref}`vllm-chunk-keys`); required on node stores |
 | `maru_eager_map` | bool | `true` | Pre-map other instances' CXL regions on connect |
