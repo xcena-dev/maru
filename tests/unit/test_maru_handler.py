@@ -1,16 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 XCENA Inc.
-"""Unit tests for MaruHandler client interface.
+"""Unit tests for MaruHandler with mocked RPC or a local ZMQ server."""
 
-Uses mocked RPC — no real ZMQ server needed.
-"""
-
-from unittest.mock import MagicMock
+import threading
+from unittest.mock import MagicMock, patch
 
 import pytest
 from conftest import _make_handle
 
 from maru import MaruConfig, MaruHandler
+from maru_shm.client import MaruShmClient as RealShmClient
 from maru_shm.client import is_unix_rm_address
 
 
@@ -172,6 +171,7 @@ def _make_mock_handler(
 
     mock_rpc = MagicMock()
     mock_rpc.connect = MagicMock()
+    mock_rpc.handshake.return_value = {"success": True}
 
     # request_alloc returns a handle
     alloc_response = MagicMock()
@@ -208,6 +208,40 @@ def _make_mock_handler(
     return handler
 
 
+def test_connect_after_stats_thread_start_failure_has_a_live_rpc(
+    server_thread, monkeypatch
+):
+    monkeypatch.delenv("MARU_STAT", raising=False)
+    handler = MaruHandler(
+        MaruConfig(
+            server_url=server_thread.address,
+            pool_size=4096,
+            chunk_size_bytes=4096,
+            enable_stats=True,
+            eager_map=False,
+            use_async_rpc=False,
+        )
+    )
+    start = threading.Thread.start
+
+    def fail_stats(thread):
+        if thread.name == "stats-flusher":
+            raise RuntimeError("no thread")
+        return start(thread)
+
+    try:
+        with patch("threading.Thread.start", fail_stats):
+            assert not handler.connect()
+            assert handler._stats_flusher is not None
+        assert handler.connect()
+        assert handler.healthcheck()
+    finally:
+        # An unstarted thread cannot be joined by close().
+        if handler._stats_flusher is not None and handler._stats_flusher.ident is None:
+            handler._stats_flusher = None
+        handler.close()
+
+
 class TestMaruHandlerCoverage:
     """Unit tests targeting every uncovered line in handler.py.
 
@@ -241,6 +275,7 @@ class TestMaruHandlerCoverage:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = False
@@ -271,6 +306,7 @@ class TestMaruHandlerCoverage:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -893,6 +929,7 @@ class TestMaruHandlerCoverage:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1264,6 +1301,7 @@ class TestMaruHandlerCoverage:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1311,6 +1349,7 @@ class TestMaruHandlerCoverage:
 
         with (
             patch.object(RpcAsyncClient, "connect") as mock_connect,
+            patch.object(RpcAsyncClient, "handshake", return_value={"success": True}),
             patch.object(RpcAsyncClient, "request_alloc", return_value=mock_response),
             patch.object(RpcAsyncClient, "return_alloc", return_value=True),
             patch.object(RpcAsyncClient, "close"),
@@ -1562,6 +1601,7 @@ class TestPremapSharedRegions:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1605,6 +1645,7 @@ class TestPremapSharedRegions:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1638,6 +1679,7 @@ class TestPremapSharedRegions:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1673,6 +1715,7 @@ class TestPremapSharedRegions:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1686,7 +1729,7 @@ class TestPremapSharedRegions:
         )
         mock_rpc.list_allocations = MagicMock(return_value=list_resp)
         mock_rpc.close = MagicMock()
-        mock_rpc.handshake = MagicMock(return_value={"rm_address": "127.0.0.1:9850"})
+        mock_rpc.handshake.return_value["rm_address"] = "127.0.0.1:9850"
 
         handler._rpc = mock_rpc
 
@@ -1726,7 +1769,7 @@ class TestPremapSharedRegions:
 def test_connect_keeps_unix_rm_selection_local(monkeypatch, local, advertised, chosen):
     handler = MaruHandler(MaruConfig(auto_connect=False, rm_address=local))
     handler._rpc = MagicMock()
-    handler._rpc.handshake.return_value = {"rm_address": advertised}
+    handler._rpc.handshake.return_value = {"success": True, "rm_address": advertised}
     handler._rpc.request_alloc.return_value.success = False
     monkeypatch.setattr("maru_shm.device_scanner.scan_dax_devices", lambda: {})
     mapper = MagicMock()
@@ -2216,3 +2259,323 @@ class TestStartRetrieve:
         assert started.done() and started.result() == [None]
 
         handler.close()
+
+
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize("operation", ["retrieve", "batch", "hint"])
+def test_lookup_rejects_a_conflicting_cached_handle(owned, operation):
+    handler = _make_mock_handler()
+    try:
+        local = _make_handle(100 if owned else 200, 8192)
+        if not owned:
+            handler.mapper.map_region(local)
+        entry = handler._rpc.lookup_kv.return_value
+        entry.handle = _make_handle(local.region_id, local.length)
+        entry.handle.auth_token += 1
+        handler._rpc.batch_lookup_kv.return_value.entries = [entry]
+        if operation == "retrieve":
+            assert handler.retrieve("foreign") is None
+        elif operation == "batch":
+            assert handler.batch_retrieve(["foreign"]) == [None]
+        else:
+            assert handler._local_hint_locate(["foreign"]) == []
+        entry.handle = local
+        assert handler.retrieve("local") is not None
+    finally:
+        handler.close()
+
+
+def test_eager_mapping_reports_a_conflicting_handle_and_continues(monkeypatch):
+    handler = _make_mock_handler()
+    try:
+        foreign = _make_handle(100, 8192)
+        foreign.auth_token += 1
+        handler._rpc.list_allocations.return_value.allocations = [
+            foreign,
+            _make_handle(200),
+        ]
+        warning = MagicMock()
+        monkeypatch.setattr("maru_handler.handler.logger.warning", warning)
+        handler._premap_shared_regions()
+        warning.assert_called_once()
+        assert "EACCES" in str(warning.call_args.args[-1])
+        assert handler.is_region_mapped(200)
+        assert handler.retrieve("local") is not None
+    finally:
+        handler.close()
+
+
+@pytest.mark.parametrize("local", ["unused:1", "unix:/unused"])
+def test_cxl_fd_uses_server_socket_without_scanning(tmp_path, monkeypatch, local):
+    address = f"unix:{tmp_path}/rm.sock"
+    scan = MagicMock(return_value=[])
+    mapper = MagicMock()
+    monkeypatch.setattr("maru_shm.device_scanner.scan_dax_devices", scan)
+    monkeypatch.setattr("maru_handler.handler.DaxMapper", mapper)
+    for metadata_only in (True, False):
+        handler = MaruHandler(MaruConfig(rm_address=local, metadata_only=metadata_only))
+        handler._rpc = MagicMock()
+        handler._rpc.handshake.return_value = {
+            "success": True,
+            "capabilities": ["cxl_fd"],
+            "rm_address": address,
+        }
+        handler._rpc.request_alloc.return_value.success = False
+        assert handler.connect() == metadata_only
+        if metadata_only:
+            handler._rpc.handshake.assert_not_called()
+            handler._rpc.request_alloc.assert_not_called()
+            mapper.assert_not_called()
+        else:
+            mapper.assert_called_once_with(rm_address=address, fd_required=True)
+        handler.close()
+    scan.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "address", [None, 17, "tcp:1", "unix:relative", "unix:/a\0b", "unix:/" + "a" * 107]
+)
+def test_cxl_fd_invalid_address_stops_before_allocation(address):
+    handler = MaruHandler(MaruConfig(rm_address="unix:/unused"))
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.return_value = {
+        "success": True,
+        "capabilities": ["cxl_fd"],
+        "rm_address": address,
+    }
+    handler._rpc.request_alloc.return_value.success = False
+    assert not handler.connect()
+    assert handler._rpc.handshake.call_count == 2
+    handler._rpc.request_alloc.assert_not_called()
+    handler._rpc.close.assert_called_once()
+
+
+def test_retry_handshake_recovers_a_missing_fd_address():
+    handler = MaruHandler(
+        MaruConfig(pool_size=4096, chunk_size_bytes=4096, eager_map=False)
+    )
+    handler._rpc = MagicMock()
+    incomplete = {"success": True, "capabilities": ["cxl_fd"]}
+    handler._rpc.handshake.side_effect = [
+        incomplete,
+        {**incomplete, "rm_address": "unix:/rm.sock"},
+    ]
+    handler._rpc.request_alloc.return_value.handle = _make_handle(1)
+    try:
+        with patch("maru_shm.device_scanner.scan_dax_devices") as scan:
+            assert handler.connect()
+            scan.assert_not_called()
+        assert handler._rpc.handshake.call_count == 2
+        handler._rpc.request_alloc.assert_called_once()
+    finally:
+        handler.close()
+
+
+@pytest.mark.parametrize("expand", [False, True])
+def test_cxl_fd_denied_mapping_returns_only_failed_region(
+    tmp_path, monkeypatch, expand, caplog
+):
+    import errno
+    import logging
+    import socket
+
+    monkeypatch.setattr(logging.getLogger("maru_handler"), "propagate", True)
+    address = f"unix:{tmp_path}/rm.sock"
+    handler = MaruHandler(
+        MaruConfig(
+            instance_id="owner", pool_size=4096, chunk_size_bytes=4096, eager_map=False
+        )
+    )
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.return_value = {
+        "success": True,
+        "capabilities": ["cxl_fd"],
+        "rm_address": address,
+    }
+    reply = handler._rpc.request_alloc.return_value
+    reply.success = True
+    reply.handle = _make_handle(1)
+    if expand:
+        assert handler.connect()
+        handler.mapper._client = RealShmClient(address, fd_required=True)
+    else:
+        monkeypatch.setattr("maru_handler.memory.mapper.MaruShmClient", RealShmClient)
+    reply.handle = _make_handle(2)
+
+    def deny(*args):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(socket.socket, "connect", deny)
+    try:
+        if expand:
+            assert not handler._expand_region()
+            assert handler.get_owned_region_ids() == [1]
+        else:
+            assert not handler.connect()
+        handler._rpc.return_alloc.assert_called_once_with("owner", 2)
+        for text in ("EACCES", "--socket-group", "same local RM", str(tmp_path)):
+            assert text in caplog.text
+    finally:
+        handler.close()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"success": False, "error": "timeout"},
+        {"error": "internal server error"},
+        {"success": False},
+        {},
+        {"success": True, "capabilities": "cxl_fd"},
+        ConnectionError("transport closed"),
+    ],
+)
+def test_failed_handshake_stops_before_scan_and_allocation(failure):
+    handler = MaruHandler()
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.side_effect = [failure, failure]
+    with patch("maru_shm.device_scanner.scan_dax_devices", return_value=[]) as scan:
+        assert not handler.connect()
+        scan.assert_not_called()
+    assert handler._rpc.handshake.call_count == 2
+    handler._rpc.request_alloc.assert_not_called()
+    handler._rpc.close.assert_called_once()
+
+
+def test_retry_handshake_accepts_a_legacy_success():
+    handler = MaruHandler()
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.side_effect = [
+        TimeoutError(),
+        {"success": True, "rm_address": "legacy:1234"},
+    ]
+    handler._rpc.request_alloc.return_value.success = False
+    with patch("maru_handler.handler.DaxMapper") as mapper:
+        assert not handler.connect()
+        mapper.assert_called_once_with(rm_address="legacy:1234", device_table={})
+    handler._rpc.request_alloc.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        {"error": "timeout", "success": False},
+        {"error": "server failed", "exists": False},
+        {"success": False, "exists": False},
+        {},
+        {"exists": 0},
+    ],
+)
+def test_store_keeps_the_original_page_on_inconclusive_exists(reply):
+    from maru_handler.rpc_client import RpcClient
+
+    handler = _make_mock_handler(pool_size=2048)
+    try:
+        original = handler.alloc(4)
+        assert handler.store("old", original)
+        duplicate = handler.alloc(4)
+        client = RpcClient()
+        client._send_request = MagicMock(return_value=reply)
+        handler._rpc.exists_kv = client.exists_kv
+        assert not handler.store("old", duplicate)
+        handler._rpc.register_kv.assert_called_once()
+        assert handler._key_to_location["old"] == (
+            original.region_id,
+            original.page_index,
+        )
+        next_page = handler.alloc(4)
+        assert next_page.page_index == duplicate.page_index
+    finally:
+        handler.close()
+
+
+def test_store_rechecking_the_same_handle_keeps_its_page():
+    handler = _make_mock_handler(pool_size=1024, auto_expand=False)
+    try:
+        original = handler.alloc(4)
+        assert handler.store("old", original)
+        handler._rpc.exists_kv.side_effect = [TimeoutError(), True, False]
+        assert not handler.store("old", original)
+        assert handler.store("old", original)
+        assert handler.store("old", original)
+        with pytest.raises(ValueError, match="pool exhausted"):
+            handler.alloc(4)
+    finally:
+        handler.close()
+
+
+@pytest.mark.parametrize("use_async_rpc", [False, True])
+def test_allocation_retries_keep_one_id_until_the_result_is_known(use_async_rpc):
+    from maru_common import MessageType
+
+    handler = MaruHandler(
+        MaruConfig(
+            use_async_rpc=use_async_rpc,
+            pool_size=4096,
+            chunk_size_bytes=4096,
+            eager_map=False,
+        )
+    )
+    rpc = handler._rpc
+    rpc.connect = MagicMock()
+    rpc.close = MagicMock()
+    timeout = {"success": False, "error": "timeout"}
+    refused = {"success": False, "error": "ALLOC -EAGAIN"}
+    success = {
+        "success": True,
+        "capabilities": ["cxl_fd", "alloc_replay"],
+        "rm_address": "unix:/unused",
+    }
+    replies = iter(
+        [
+            timeout,
+            timeout,
+            {"success": True, "handle": _make_handle(1).to_dict()},
+            timeout,
+            timeout,
+            refused,
+            timeout,
+            {"success": True, "handle": _make_handle(2).to_dict()},
+        ]
+    )
+    attempts = []
+
+    def send(kind, data):
+        if kind == MessageType.HANDSHAKE:
+            return success
+        if kind == MessageType.REQUEST_ALLOC:
+            attempts.append(data.copy())
+            return next(replies)
+        return {"success": True}
+
+    rpc._send_request = send
+    try:
+        assert not handler.connect()
+        assert handler.connect()
+        handler.alloc(4).buf.release()
+        with pytest.raises(ValueError, match="expansion attempt"):
+            handler.alloc(4)
+        with pytest.raises(ValueError, match="expansion attempt"):
+            handler.alloc(4)
+        handler.alloc(4).buf.release()
+        ids = [data["request_id"] for data in attempts]
+        assert ids == [ids[0]] * 3 + [ids[3]] * 3 + [ids[6]] * 2
+        assert len(set(ids)) == 3
+        assert handler.get_owned_region_ids() == [1, 2]
+    finally:
+        handler.close()
+
+
+def test_legacy_server_never_gets_an_automatic_alloc_retry():
+    handler = MaruHandler()
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.return_value = {
+        "success": True,
+        "capabilities": ["cxl_fd"],
+        "rm_address": "unix:/unused",
+    }
+    handler._rpc.request_alloc.return_value.success = False
+    handler._rpc.request_alloc.return_value.error = "timeout"
+    assert not handler.connect()
+    handler._rpc.request_alloc.assert_called_once()
+    assert handler._rpc.request_alloc.call_args.kwargs["request_id"]

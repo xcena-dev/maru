@@ -172,7 +172,9 @@ Maru keys a chunk by its token ids alone. A request whose KV also depends on som
 
 ## Setup
 
-Start the Resource Manager as in {ref}`the Shared CXL setup <quickstart-single-host>`. Run MaruServer and each engine in separate terminals. For two GPUs on one host, set `CUDA_VISIBLE_DEVICES=0` in the first engine's environment and `CUDA_VISIBLE_DEVICES=1` in the second.
+For {ref}`FD regions on one host <cxl-fd-setup>`, use `maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock` with the local RM's socket path. Keep the `MaruKVConnector` configuration below, without `maru_node`. Only the data workers map regions. The metadata-only scheduler has no RM connection. For `MAP_HOLD` errors, check that all workers use the same RM. Keep CXL switch deployments on DAX.
+
+For DAX, start the Resource Manager as in {ref}`the Shared CXL setup <quickstart-single-host>`. Run MaruServer and each engine in separate terminals. For two GPUs on one host, set `CUDA_VISIBLE_DEVICES=0` in the first engine's environment and `CUDA_VISIBLE_DEVICES=1` in the second.
 
 **Start MaruServer:**
 

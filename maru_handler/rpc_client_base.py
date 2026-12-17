@@ -31,10 +31,21 @@ from maru_common import (
     RequestAllocResponse,
 )
 from maru_shm import MaruHandle
+from maru_shm.constants import FD_ALLOC_ATTEMPTS, RM_RPC_TIMEOUT_S
+
+_FD_ALLOC_TIMEOUT_MS = (FD_ALLOC_ATTEMPTS * RM_RPC_TIMEOUT_S + 5) * 1000
 
 
 class RpcClientBase(abc.ABC):
     """Mixin providing all RPC API methods on top of ``_send_request``."""
+
+    _cxl_fd = False
+    _timeout_ms: int
+
+    def _response_timeout_ms(self, msg_type: MessageType) -> int:
+        if self._cxl_fd and msg_type == MessageType.REQUEST_ALLOC:
+            return max(self._timeout_ms, _FD_ALLOC_TIMEOUT_MS)
+        return self._timeout_ms
 
     @abc.abstractmethod
     def _send_request(
@@ -105,19 +116,29 @@ class RpcClientBase(abc.ABC):
     # Allocation Management
     # =========================================================================
 
-    def request_alloc(self, instance_id: str, size: int) -> RequestAllocResponse:
+    @staticmethod
+    def _alloc_payload(instance_id: str, size: int, request_id: str | None) -> dict:
+        data = {"instance_id": instance_id, "size": size}
+        if request_id is not None:
+            data["request_id"] = request_id
+        return data
+
+    def request_alloc(
+        self, instance_id: str, size: int, *, request_id: str | None = None
+    ) -> RequestAllocResponse:
         """Request a new memory allocation.
 
         Args:
             instance_id: Client instance identifier
             size: Requested size in bytes
+            request_id: Reuse this ID only to retry the same allocation.
 
         Returns:
             RequestAllocResponse with handle on success
         """
         response = self._send_request(
             MessageType.REQUEST_ALLOC,
-            {"instance_id": instance_id, "size": size},
+            self._alloc_payload(instance_id, size, request_id),
         )
         return self._parse_request_alloc(response)
 
@@ -197,16 +218,25 @@ class RpcClientBase(abc.ABC):
         response = self._send_request(MessageType.LOOKUP_KV, {"key": key})
         return self._parse_lookup_kv(response)
 
-    def exists_kv(self, key: str) -> bool:
+    def exists_kv(self, key: str, *, require_reply: bool = False) -> bool:
         """Check if a KV entry exists.
 
         Args:
             key: Chunk key string
+            require_reply: Raise ConnectionError on an inconclusive result.
 
         Returns:
             True if exists
         """
         response = self._send_request(MessageType.EXISTS_KV, {"key": key})
+        if require_reply and (
+            "error" in response
+            or response.get("success", True) is not True
+            or not isinstance(response.get("exists"), bool)
+        ):
+            raise ConnectionError(
+                f"EXISTS_KV failed: {response.get('error', 'invalid reply')}"
+            )
         return response.get("exists", False)
 
     def pin_kv(self, key: str) -> bool:
@@ -385,4 +415,12 @@ class RpcClientBase(abc.ABC):
 
     def handshake(self) -> dict:
         """Perform handshake with server. Returns server config (rm_address, etc.)."""
-        return self._send_request(MessageType.HANDSHAKE, {})
+        self._cxl_fd = False
+        response = self._send_request(MessageType.HANDSHAKE, {})
+        self._cxl_fd = uses_cxl_fd(response)
+        return response
+
+
+def uses_cxl_fd(handshake: dict) -> bool:
+    capabilities = handshake.get("capabilities")
+    return isinstance(capabilities, list) and "cxl_fd" in capabilities

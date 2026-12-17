@@ -12,6 +12,7 @@ import mmap as mmap_module
 import os
 import threading
 import time
+from dataclasses import replace
 
 from maru_shm import PROT_READ, PROT_WRITE, MaruHandle, MaruShmClient
 
@@ -101,10 +102,15 @@ class DaxMapper:
         self,
         rm_address: str | None = None,
         device_table: dict[str, str] | None = None,
+        *,
+        fd_required: bool = False,
     ):
-        self._client = MaruShmClient(address=rm_address, device_table=device_table)
+        self._client = MaruShmClient(
+            address=rm_address, device_table=device_table, fd_required=fd_required
+        )
+        self._fd_required = fd_required
         self._lock = threading.Lock()
-        self._regions: dict[int, MappedRegion] = {}
+        self._regions: dict[int, tuple[MaruHandle, MappedRegion]] = {}
 
     # =========================================================================
     # Map / Unmap
@@ -142,25 +148,33 @@ class DaxMapper:
         with self._lock:
             region_id = handle.region_id
 
-            existing = self._regions.get(region_id)
+            existing = self.get_region_for_handle(handle)
             if existing is not None and existing.is_mapped:
                 return existing
 
+            handle = replace(handle)
             prot = PROT_READ | PROT_WRITE
             try:
                 t0 = time.monotonic()
                 result = self._client.mmap(handle, prot)
                 mmap_ms = (time.monotonic() - t0) * 1000
             except Exception as e:
-                raise RuntimeError(f"Failed to map region {region_id}: {e}") from e
+                hint = (
+                    ". Use the same local RM and Unix socket as MaruServer."
+                    if self._fd_required
+                    else ""
+                )
+                raise RuntimeError(
+                    f"Failed to map region {region_id}: {e}{hint}"
+                ) from e
 
             region = MappedRegion(
                 region_id=region_id,
-                handle=handle,
+                handle=replace(handle),
                 size=handle.length,
                 _mmap_obj=result,
             )
-            self._regions[region_id] = region
+            self._regions[region_id] = (handle, region)
 
             logger.debug(
                 "Mapped region %d: length=%d",
@@ -276,11 +290,12 @@ class DaxMapper:
             True if successfully unmapped
         """
         with self._lock:
-            region = self._regions.pop(region_id, None)
-            if region is None:
+            entry = self._regions.pop(region_id, None)
+            if entry is None:
                 logger.warning("Region %d not found for unmapping", region_id)
                 return False
 
+            handle, region = entry
             try:
                 # CUDA unpin before munmap (order matters — needs buffer_view for addr)
                 self._cuda_unpin_region(region)
@@ -288,7 +303,7 @@ class DaxMapper:
                 if region.is_mapped:
                     region.release()
                     try:
-                        self._client.munmap(region.handle)
+                        self._client.munmap(handle)
                     except BufferError:
                         logger.debug(
                             "Region %d munmap deferred to GC "
@@ -335,7 +350,20 @@ class DaxMapper:
 
     def get_region(self, region_id: int) -> MappedRegion | None:
         """Get a mapped region by ID."""
-        return self._regions.get(region_id)
+        entry = self._regions.get(region_id)
+        return entry[1] if entry is not None else None
+
+    def get_region_for_handle(self, handle: MaruHandle) -> MappedRegion | None:
+        """Return the mapping only for the handle used to create it."""
+        entry = self._regions.get(handle.region_id)
+        if entry is None:
+            return None
+        original, region = entry
+        if original != handle:
+            raise RuntimeError(
+                f"mmap -EACCES: conflicting handle for region {handle.region_id}"
+            )
+        return region
 
     def get_dax_path(self, region_id: int) -> str | None:
         """Return the DAX device path for a mapped region, or None."""
@@ -349,7 +377,7 @@ class DaxMapper:
         Convenience method combining get_region() + get_buffer_view().
         Returns None if the region is not mapped or buffer unavailable.
         """
-        region = self._regions.get(region_id)
+        region = self.get_region(region_id)
         if region is None:
             return None
         return region.get_buffer_view(offset, size)
@@ -361,9 +389,10 @@ class DaxMapper:
         """
         with self._lock:
             for rid in list(self._regions):
-                region = self._regions.pop(rid, None)
-                if region is None:
+                entry = self._regions.pop(rid, None)
+                if entry is None:
                     continue
+                handle, region = entry
                 try:
                     # CUDA unpin before munmap (order matters!)
                     self._cuda_unpin_region(region)
@@ -371,7 +400,7 @@ class DaxMapper:
                     if region.is_mapped:
                         region.release()
                         try:
-                            self._client.munmap(region.handle)
+                            self._client.munmap(handle)
                         except BufferError:
                             logger.debug(
                                 "Region %d munmap deferred to GC "
@@ -385,3 +414,5 @@ class DaxMapper:
                         "Failed to unmap region %d during close", rid, exc_info=True
                     )
             self._regions.clear()
+            if self._fd_required:
+                self._client.close()

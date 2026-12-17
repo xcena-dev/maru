@@ -5,11 +5,12 @@
 import argparse
 import logging
 import signal
+from concurrent.futures import Executor, Future
 from threading import RLock
 
 from maru_shm.types import MaruHandle
 
-from .allocation_manager import AllocationManager
+from .allocation_manager import AllocationManager, AllocationRequest
 from .kv_manager import DeleteResult, KVManager
 from .stats_manager import StatsManager
 
@@ -33,6 +34,13 @@ class MaruServer:
         self._rm_address = rm_address or "127.0.0.1:9850"
         self._dax_paths = dax_paths
         self._allocation_manager = AllocationManager(rm_address=rm_address)
+        self.cxl_fd = self._allocation_manager.cxl_fd
+        if self.cxl_fd and dax_paths:
+            self._allocation_manager.close()
+            raise ValueError(
+                "FD regions require --rm-address unix:/absolute/path/to/rm.sock "
+                "without --dax-path"
+            )
         self._kv_manager = KVManager()
         self._stats_manager = StatsManager()
         self._lock = RLock()  # Coordinates cross-manager operations
@@ -76,8 +84,30 @@ class MaruServer:
     # Allocation Management
     # =========================================================================
 
+    def submit_alloc(
+        self,
+        instance_id: str,
+        size: int,
+        request_id: str | None,
+        worker: Executor | None,
+    ) -> Future[MaruHandle | None]:
+        return self._allocation_manager.submit(
+            instance_id,
+            size,
+            request_id,
+            lambda request: self.request_alloc(
+                instance_id=instance_id, size=size, request=request
+            ),
+            worker,
+        )
+
     def request_alloc(
-        self, instance_id: str, size: int, *, legacy_visible: bool = True
+        self,
+        instance_id: str,
+        size: int,
+        *,
+        legacy_visible: bool = True,
+        request: AllocationRequest | None = None,
     ) -> MaruHandle | None:
         """Handle allocation request from client.
 
@@ -89,7 +119,7 @@ class MaruServer:
         dax_paths_iter = self._dax_paths if self._dax_paths else [""]
 
         for path in dax_paths_iter:
-            if legacy_visible:
+            if request is None and legacy_visible:
                 handle = self._allocation_manager.allocate(
                     instance_id, size, dax_path=path
                 )
@@ -98,7 +128,8 @@ class MaruServer:
                     instance_id,
                     size,
                     dax_path=path,
-                    legacy_visible=False,
+                    legacy_visible=legacy_visible,
+                    request=request,
                 )
             if handle:
                 logger.info(
@@ -448,7 +479,7 @@ def main(argv: list[str] | None = None) -> None:
         "--rm-address",
         type=str,
         default="127.0.0.1:9850",
-        help="Resource manager address (host:port or unix:/path, default: 127.0.0.1:9850)",
+        help="Resource manager address (host:port or unix:/path, default: 127.0.0.1:9850). FD requires a local unix:/path and no --dax-path.",
     )
     parser.add_argument(
         "--dax-path",

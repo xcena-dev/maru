@@ -30,6 +30,7 @@ PROTOCOL_VERSION = 2
 
 # Maximum payload size (DoS prevention)
 MAX_PAYLOAD_SIZE = 8192
+FD_REQUIRED = 1
 
 
 class MsgType(IntEnum):
@@ -187,7 +188,7 @@ class AllocReq:
 
 
 # AllocResp: status(i32) + accessType(u32) + Handle(32) + requested_size(u64) = 48 bytes
-# accessType: an AccessType (LOCAL: open dax_path; FD: no path, NODE_HOLD gives an fd)
+# accessType: an AccessType (LOCAL: open dax_path; FD: MAP_HOLD or NODE_HOLD gives an fd)
 _ALLOC_RESP_FORMAT = "<iIQQQQQ"
 _ALLOC_RESP_SIZE = struct.calcsize(_ALLOC_RESP_FORMAT)
 
@@ -355,7 +356,7 @@ _GET_ACCESS_RESP_HEADER_SIZE = struct.calcsize(_GET_ACCESS_RESP_HEADER_FORMAT)
 class GetAccessResp:
     """Get access info response — device path, offset, length.
 
-    ``map_fd`` is not on the wire: NODE_HOLD on the resource manager's Unix
+    ``map_fd`` is not on the wire: MAP_HOLD or NODE_HOLD on the resource manager's Unix
     socket sets it to the region's fd (owned by the caller) for an
     ``AccessType.FD`` region, whose ``dax_path`` is empty and offset 0.
     """
@@ -495,6 +496,7 @@ class MapHoldReq:
     pid_ns: int = 0
     client_id: str = ""
     request_id: int = 0
+    reserved: int = 0
 
     def pack(self) -> bytes:
         holder = self.holder.encode("utf-8")
@@ -507,7 +509,7 @@ class MapHoldReq:
                 len(holder),
                 len(boot),
                 self.pid,
-                0,
+                self.reserved,
                 self.pid_start,
                 self.pid_ns,
             )
@@ -902,17 +904,20 @@ class NodeReleaseResp:
         return cls(status=status, released=released)
 
 
-# StatsReq: empty payload (0 bytes)
 @dataclass
 class StatsReq:
-    """Stats request payload (empty)."""
+    """The empty request remains compatible with legacy pool queries."""
+
+    include_access_type: bool = False
 
     def pack(self) -> bytes:
-        return b""
+        return struct.pack("<I", 1) if self.include_access_type else b""
 
     @classmethod
     def unpack(cls, data: bytes) -> "StatsReq":
-        return cls()
+        if data and data != struct.pack("<I", 1):
+            raise ValueError("Invalid STATS options")
+        return cls(include_access_type=bool(data))
 
 
 # StatsResp: num_pools(u32) + PoolInfo[num_pools]
@@ -930,6 +935,7 @@ class StatsResp:
     """Stats response payload."""
 
     pools: list[MaruPoolInfo] | None = None
+    access_type: AccessType | None = None
 
     def pack(self) -> bytes:
         pools = self.pools or []
@@ -947,6 +953,8 @@ class StatsResp:
                 )
             )
             parts.append(path_bytes)
+        if self.access_type is not None:
+            parts.append(struct.pack("<I", self.access_type))
         return b"".join(parts)
 
     @classmethod
@@ -980,7 +988,14 @@ class StatsResp:
                     align_bytes=align_bytes,
                 )
             )
-        return cls(pools=pools)
+        if offset == len(data):
+            return cls(pools=pools)
+        if len(data) - offset != 4:
+            raise ValueError("Invalid STATS access type length")
+        (mode,) = struct.unpack_from("<I", data, offset)
+        if mode not in (AccessType.LOCAL, AccessType.FD):
+            raise ValueError(f"Unknown STATS access type {mode}")
+        return cls(pools=pools, access_type=AccessType(mode))
 
 
 # ErrorResp: status(i32) + msg_len(u32) + message(variable)

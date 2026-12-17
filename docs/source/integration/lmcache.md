@@ -4,6 +4,8 @@
 
 This guide describes LMCache's directly mapped `cxl` integration. Its allocator and memoryview diagrams show mapped CXL pages. The native {doc}`vLLM connector <vllm>` also supports the node backend (selected by `maru_node`) for node-owned pools and worker RDMA.
 
+For {ref}`FD regions on one host <cxl-fd-setup>`, start MaruServer with `--rm-address unix:/var/lib/maru-resourced/rm.sock`. Use the RM's absolute socket path and keep `maru_path` pointing to MaruServer. If the log shows `ALLOC -EAGAIN`, retry once the allocator is ready. Multi-host CXL switch deployments use DAX.
+
 The full stack from inference engine to shared memory:
 
 ![System-level architecture](../image/lmcache_arch.png)
