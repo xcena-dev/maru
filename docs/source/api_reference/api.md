@@ -45,6 +45,14 @@ The following behaviors describe the default `cxl` backend:
 
 For node reads, retain each result until its final CPU read or GPU copy completes, then call `handler.release_retrieved([result])`.
 
+### Local FD regions
+
+For {ref}`an allocator plugin on one host <cxl-fd-setup>`, the same Handler calls work with an fd from the RM. Each mapping holds the region until unmap. Release exported views before closing the Handler. `get_region_dax_path()` returns `None` for FD regions.
+
+On initial failure, `connect()` logs the cause and returns `False`. If expansion fails, `alloc()` raises `ValueError`. Failed shared mappings are skipped during eager mapping or return a miss on retrieval. The Handler tries to return its own failed allocation. `RequestAllocResponse.error` preserves FD failures such as `ALLOC -EAGAIN` and `ALLOC -ENOMEM`. A timeout can leave the allocation pending or complete without a reply.
+
+At the RM client level, `MaruShmClient.allocation_mode()` returns `AccessType.FD`, `AccessType.LOCAL` or `None` for an older RM. `stats()` still returns pool statistics. `MaruShmClient(address, *, fd_required=True)` requires a local Unix socket and checks the mode before ordinary allocation. The keyword defaults to `False`. With it enabled, `mmap()` maps only an fd from `MAP_HOLD` and closes the received descriptor even if mapping fails.
+
 ### Backend-specific operations
 
 | Operation | `cxl` | node |

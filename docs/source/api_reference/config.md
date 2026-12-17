@@ -112,12 +112,12 @@ config = MaruConfig(
 | `chunk_size_bytes` | `1MiB` | Required object/page size on the Python interface |
 | `auto_connect` | `True` | Connect on context-manager entry |
 | `auto_expand` | `True` | Expand `cxl` allocation when full |
-| `timeout_ms` | `2000` | Metadata socket timeout |
+| `timeout_ms` | `2000` | Metadata socket timeout in ms. Only FD initial and expansion `REQUEST_ALLOC` replies wait `max(timeout_ms, 15000)`. |
 | `lookup_timeout_ms` | `100` | Node foreground lookup timeout |
 | `use_async_rpc` | `True` | Async DEALER/ROUTER RPC |
 | `max_inflight` | `64` | Maximum in-flight async RPCs |
 | `eager_map` | `True` | Premap shared `cxl` regions |
-| `rm_address` | `127.0.0.1:9850` | Resource Manager address, either `host:port` or an explicitly configured `unix:/path` |
+| `rm_address` | `127.0.0.1:9850` | DAX address (`host:port` or local `unix:/path`). For FD, the server supplies the Unix address. |
 | `store_timeout_s` | `10` | Python store publication wait on node stores |
 | `credit_wait_s` | `0` | Directly mapped store credit wait budget |
 | `node_connect_timeout_s` | `30` | Initial node connection wait |
@@ -136,6 +136,10 @@ Running `maru-server` without `--backend` selects `cxl`. MaruServer accepts thes
 | `--log-level` | `INFO` | Logging level |
 | `--rm-address` | `127.0.0.1:9850` | Resource Manager address as `host:port` or `unix:/path` |
 | `--dax-path` | Any pool | Repeat for multiple DAX pools |
+
+For {ref}`single-host FD regions <cxl-fd-setup>`, use `maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock` with the RM's absolute socket path. A plugin RM requires this Unix transport and rejects device selection. A malformed mode reply or a failed startup query stops MaruServer.
+
+Only a `cxl_fd` handshake selects the server's Unix address, even if the Handler has another local address. Without this capability, including with an older RM or server, a local Unix address takes priority. Otherwise the Handler accepts an advertised TCP address and warns and ignores an advertised Unix address. Multi-host CXL switches use DAX and local UUID resolution.
 
 The native vLLM `cxl` configuration uses `maru_server_url` (`tcp://localhost:5555`), `maru_pool_size` (`1G`), `maru_chunk_size` (`4M` unless sized from the model), `maru_instance_id` (generated) and `maru_eager_map` (`true`). These are separate from service JSON. `maru_cache_namespace` names the weights in every `cxl` object key; it defaults to the model vLLM loads (`--model`, not `--served-model-name`) and is required when vLLM loads the weights, a `--hf-config-path` directory or a draft model from a local path outside the Hugging Face cache, or applies a callable `hf_overrides` (see {ref}`vllm-chunk-keys`).
 

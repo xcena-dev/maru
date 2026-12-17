@@ -1,24 +1,45 @@
 # Shared CXL
 
-With the `cxl` backend, vLLM engines on nodes attached to the same CXL memory map one shared pool directly through their local DAX devices. Start the services, check sharing with two Python processes, then run two vLLM engines that share KV.
+On one host, the `cxl` backend can map regions from an {ref}`allocator plugin <cxl-fd-setup>`. For the DAX setups below, engines on nodes attached to the same CXL memory map one shared pool through their local DAX devices. Start the services, check sharing with two Python processes, then run two vLLM engines that share KV.
 
 | Setup | Required environment | Where the engines run |
 |-------|----------------------|-----------------------|
 | {ref}`Single node <quickstart-single-host>` | One x86 node with a CXL DEV_DAX device and two NVIDIA GPUs | Both on the same node |
 | {ref}`Multiple nodes <quickstart-multi-host>` | Two x86 nodes connected to shared CXL memory through a CXL switch/fabric, each with an NVIDIA GPU | Engine 1 on Node A, engine 2 on Node B |
 
-Complete {doc}`../bios_setup`. On each GPU node, install vLLM 0.16 or later for async loads before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>` and {doc}`../installation`. Activate the Maru environment in each terminal. Install one Resource Manager on the node that owns the shared CXL pool. Both clients reach that Resource Manager on port `9850` and MaruServer (`maru-server --backend cxl`) on port `5555`.
+For DAX, complete {doc}`../bios_setup`. On each GPU node, install vLLM 0.16 or later for async loads before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>` and {doc}`../installation`. Activate the Maru environment in each terminal. Install one Resource Manager on the node that owns the shared CXL pool. In DAX mode, both clients reach that Resource Manager on port `9850` and MaruServer (`maru-server --backend cxl`) on port `5555`.
 
 ## 1. Start the services
 
 Choose one setup below. Keep the services running for the Python check and the vLLM engines.
+
+(cxl-fd-setup)=
+
+### Allocator plugin on one host
+
+Install an FD-aware Resource Manager (RM), MaruServer and MaruHandler. Run all three on one host in the same PID namespace. Start the RM with its {doc}`allocator plugin <../../design_doc/maru_resource_manager>`. Give MaruServer and the data workers access to the same Unix socket at the same absolute path.
+
+```bash
+maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock
+```
+
+Replace the path if the RM uses a different state directory or `--socket`. Omit `--dax-path`. Only connect to a trusted MaruServer. It checks the allocation mode with `STATS` at startup and advertises `cxl_fd` and the socket address. Each data worker receives its own fd over that socket. Leave engine settings unchanged and continue to {ref}`the Python check <quickstart-clients>`.
+
+| Symptom | What to check |
+|---|---|
+| Startup rejects the address or device option | Use an absolute `unix:` address and remove all `--dax-path` options. TCP cannot carry an fd. |
+| Socket connection fails with `ENOENT` or `EACCES` | Check the socket path in each process and the RM user's permissions or `--socket-group`. |
+| `ALLOC -EAGAIN` or `ALLOC -ENOMEM` | Retry after the allocator becomes available for `EAGAIN`. Check free capacity for `ENOMEM`. A timeout leaves the allocation outcome unknown. |
+| `MAP_HOLD -ENOENT` or `MAP_HOLD -EACCES` | Check that the server and worker use the same local RM. A region may have gone away, or the token may belong to another RM. |
+
+After an RM restart, restart MaruServer and the workers and refill the cache. The RM cannot recover the plugin's previous fds. Keep **CXL switch deployments in DAX mode**. An fd cannot cross hosts even when both hosts can access the same memory.
 
 (single-host)=
 (quickstart-single-host)=
 
 ### Single node
 
-Start the Resource Manager as a systemd service:
+For a local DAX pool, start the Resource Manager as a systemd service.
 
 ```bash
 sudo systemctl start maru-resource-manager
