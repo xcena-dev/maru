@@ -2,9 +2,15 @@
 # Copyright 2026 XCENA
 """Unit tests for RpcHandlerMixin to achieve 100% coverage."""
 
+import errno
+
+import pytest
+
 from maru_common import MessageType
 from maru_server.rpc_handler_mixin import RpcHandlerMixin
 from maru_server.server import MaruServer
+from maru_shm.client import RegionError
+from maru_shm.types import AccessType
 
 
 class MockRequest:
@@ -208,3 +214,30 @@ class TestRpcHandlerMixin:
         ]
         for msg_type in expected_types:
             assert msg_type.value in handlers
+
+
+@pytest.mark.parametrize("mode", [None, AccessType.LOCAL, AccessType.FD])
+def test_handshake_advertises_only_fd_and_preserves_errno(tmp_path, monkeypatch, mode):
+    from maru_server import allocation_manager
+
+    client = allocation_manager.MaruShmClient
+    monkeypatch.setattr(client, "allocation_mode", lambda self: mode)
+    address = f"unix:{tmp_path}/rm.sock"
+    server = MaruServer(rm_address=address)
+    handler = ConcreteHandler(server)
+    try:
+        reply = handler._handle_handshake(MockRequest())
+        assert reply["rm_address"] == address
+        assert reply["capabilities"] == (["cxl_fd"] if mode == AccessType.FD else [])
+        if mode == AccessType.FD:
+
+            def refuse(*args, **kwargs):
+                raise RegionError("ALLOC", -errno.EAGAIN)
+
+            monkeypatch.setattr(client, "alloc", refuse)
+            reply = handler._handle_request_alloc(
+                MockRequest(instance_id="id", size=4096)
+            )
+            assert reply == {"success": False, "error": "ALLOC -EAGAIN"}
+    finally:
+        server.close()

@@ -6,7 +6,8 @@ import logging
 from dataclasses import dataclass
 from threading import RLock
 
-from maru_shm import MaruHandle, MaruShmClient
+from maru_shm import AccessType, MaruHandle, MaruShmClient
+from maru_shm.client import RegionError, validate_fd_address
 
 logger = logging.getLogger(__name__)
 
@@ -27,12 +28,11 @@ class AllocationManager:
 
     def __init__(self, rm_address: str | None = None):
         self._client = MaruShmClient(address=rm_address)
-        if not self._client.is_running():
-            addr = rm_address or "127.0.0.1:9850"
-            raise ConnectionError(
-                f"Resource manager is not running (address: {addr}).\n"
-                f"Start it first: sudo maru-resource-manager"
-            )
+        self.cxl_fd = self._client.allocation_mode() == AccessType.FD
+        if self.cxl_fd:
+            self._client.close()
+            validate_fd_address(rm_address)
+            self._client = MaruShmClient(address=rm_address, fd_required=True)
         self._allocations: dict[int, AllocationInfo] = {}  # region_id -> info
         self._lock = RLock()
 
@@ -51,6 +51,8 @@ class AllocationManager:
         """
         try:
             handle = self._client.alloc(size, dax_path=dax_path)
+        except RegionError:
+            raise
         except RuntimeError as e:
             logger.warning(
                 "alloc failed for instance=%s size=%d dax_path=%s: %s",
@@ -230,7 +232,7 @@ class AllocationManager:
             owner_instance_id -> {dax_path -> allocated_bytes}. The device for
             each region is resolved via the shared-memory client's
             ``get_dax_path`` (served from the cache populated at ``alloc()`` —
-            every region here was allocated by this client, so it is present).
+            FD regions have no device path).
             Resolution is done outside the lock and is best-effort: any failure
             or missing path falls back to ``"(unknown)"`` so GET_USAGE never
             fails on device breakdown alone.

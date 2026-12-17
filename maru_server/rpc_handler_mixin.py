@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from maru_common import MessageType
+from maru_shm.client import RegionError
 
 if TYPE_CHECKING:
     from .server import MaruServer
@@ -63,10 +64,13 @@ class RpcHandlerMixin:
     # =========================================================================
 
     def _handle_request_alloc(self, req: Any) -> dict:
-        handle = self._server.request_alloc(
-            instance_id=req.instance_id,
-            size=req.size,
-        )
+        try:
+            handle = self._server.request_alloc(
+                instance_id=req.instance_id,
+                size=req.size,
+            )
+        except RegionError as exc:
+            return {"success": False, "error": str(exc)}
         if handle is None:
             logger.debug(
                 "[REQUEST_ALLOC] instance=%s, size=%d -> FAILED",
@@ -263,5 +267,5 @@ class RpcHandlerMixin:
         return {
             "success": True,
             "rm_address": self._server.rm_address,
-            "capabilities": [],
+            "capabilities": ["cxl_fd"] if self._server.cxl_fd else [],
         }

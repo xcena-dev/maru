@@ -33,6 +33,13 @@ class MaruServer:
         self._rm_address = rm_address or "127.0.0.1:9850"
         self._dax_paths = dax_paths
         self._allocation_manager = AllocationManager(rm_address=rm_address)
+        self.cxl_fd = self._allocation_manager.cxl_fd
+        if self.cxl_fd and dax_paths:
+            self._allocation_manager.close()
+            raise ValueError(
+                "FD regions require --rm-address unix:/absolute/path/to/rm.sock "
+                "without --dax-path"
+            )
         self._kv_manager = KVManager()
         self._stats_manager = StatsManager()
         self._lock = RLock()  # Coordinates cross-manager operations
@@ -448,7 +455,7 @@ def main(argv: list[str] | None = None) -> None:
         "--rm-address",
         type=str,
         default="127.0.0.1:9850",
-        help="Resource manager address (host:port or unix:/path, default: 127.0.0.1:9850)",
+        help="Resource manager address (host:port or unix:/path, default: 127.0.0.1:9850). FD requires a local unix:/path and no --dax-path.",
     )
     parser.add_argument(
         "--dax-path",
