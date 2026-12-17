@@ -445,7 +445,8 @@ class MaruHandler:
 
         except Exception:
             logger.error("Failed to connect", exc_info=True)
-            self._rpc.close()
+            if not self._connected:
+                self._rpc.close()
             return False
 
     # =========================================================================
