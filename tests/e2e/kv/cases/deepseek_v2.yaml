@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 XCENA Inc.
+# DeepSeek-V2-Lite: MLA, one KV cache group of 27 layers. See
+# tests/e2e/kv/README.md for the fields.
+#
+# Random weights (--load-format dummy): the check is about the latent's
+# bytes, and the case needs only the config and tokenizer files. Batch
+# invariant mode does not cover MLA, so the KV byte comparison judges it.
+cases:
+  - name: deepseek-v2-lite
+    model: deepseek-ai/DeepSeek-V2-Lite-Chat
+    store: dram
+    batch_invariant: false
+    vllm_args: ["--load-format", "dummy", "--trust-remote-code", "--max-model-len", "8192",
+                "--gpu-memory-utilization", "0.85", "--max-num-seqs", "4"]
+    kv_extra: {maru_async_load: true}
+    # a chunk of all 27 layers' latents is 7.6 MiB
+    gpu_storage: {page_size: 8MiB}
+    memory_storage: {page_size: 8MiB}
+    matrix:
+      - {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1, 2]}
+      # 27 layers split 14+13, 9+9+9 and 7+7+7+6
+      - {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1], pp: [2, 3, 4]}
+      - {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [2], pp: [2]}
+    cells:
+      "remote_*":
+        gpu_storage: {budgets: {credit_total_max_bytes: 1GiB}}
+      "dram/tp1-pp2":
+        expect_corrupt_detected:
+          {'kv:lsb': [bytes], 'kv:msb': [bytes], 'kv:zero': [bytes], 'kv:swap': [bytes]}

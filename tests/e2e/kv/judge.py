@@ -132,7 +132,7 @@ def witnessed_loads(case: Case, runs: list[PromptRun], kv: dict) -> list[str]:
     """
     hits = sorted(run.hits["R3"].maru for run in runs)
     reasons: list[str] = []
-    for rank in range(case.tp):
+    for rank in range(case.workers):
         tokens: collections.Counter = collections.Counter()
         for load in kv.get("loads") or []:
             if load["rank"] == rank:
@@ -198,9 +198,9 @@ def judge(
     kv_reasons = (
         [] if kv.get("ok") else list(kv.get("reasons") or ["KV byte comparison failed"])
     )
-    if "ranks" in kv and kv["ranks"] != list(range(case.tp)):
+    if "ranks" in kv and kv["ranks"] != list(range(case.workers)):
         # every rank of the case must have witnessed its KV
-        kv_reasons.append(f"witness ranks {kv['ranks']}, expected 0..{case.tp - 1}")
+        kv_reasons.append(f"witness ranks {kv['ranks']}, expected 0..{case.workers - 1}")
     kv_reasons += witnessed_loads(case, runs, kv)
     kv_ok = not kv_reasons
     reasons = proof_reasons + output_reasons + kv_reasons
@@ -227,7 +227,7 @@ def judge(
                 if (c.get("target"), c.get("mode")) == (target, mode)
             }
         )
-        corrupted = made == list(range(case.tp))
+        corrupted = made == list(range(case.workers))
         # In a corrupt run the analysis is ok only when it reports exactly
         # the corrupted blocks on every rank.
         found = set()
@@ -260,7 +260,7 @@ def judge(
         if not corrupted:
             reasons.append(
                 f"{key}: ranks {made} recorded the corruption, "
-                f"expected 0..{case.tp - 1}"
+                f"expected 0..{case.workers - 1}"
             )
         if missed:
             reasons.append(f"{key}: detected {detected}, expected {expected}")

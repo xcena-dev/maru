@@ -80,6 +80,27 @@ def group_format(group: Any, *, multi_group: bool, slice_heads: int | None) -> l
     return layers
 
 
+def stage_formats(layers: list | None, skip: int) -> list | None:
+    """The distinct formats of a pipeline stage's layers, without the layers.
+
+    Each stage's workers list only their own layers, and the scheduler only
+    the first stage's, so a digest of each layer's name differs from stage
+    to stage. Leaving out the first ``skip`` fields of each entry, which name
+    the layer, every stage whose layers keep the same formats digests alike.
+
+    Args:
+        layers: Per-layer entries of ``group_format`` (skip 1) or
+            ``registered_format`` (skip 2); None passes through.
+        skip: Leading fields of an entry that name its layer.
+    """
+    if layers is None:
+        return None
+    distinct = {
+        json.dumps(entry[skip:], sort_keys=True, default=str) for entry in layers
+    }
+    return [json.loads(entry) for entry in sorted(distinct)]
+
+
 def group_suffix(group: KVGroup, spec, registered=None) -> str:
     """Identify the local packing of one multi-group object."""
     if group.kind == GROUP_SKIP:

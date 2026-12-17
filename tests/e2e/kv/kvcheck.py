@@ -41,6 +41,7 @@ import numpy as np
 import torch
 
 from maru_vllm.connector import MaruConnectorMetadata, MaruKVConnector, _chunk_keys
+from tests.e2e.kv.probe import is_warmup
 
 __all__ = ["CheckedMaruKVConnector"]
 
@@ -52,10 +53,18 @@ _MAMBA = "mamba"
 
 
 def _rank() -> int:
+    """The worker's rank in its engine: ``pp_rank * TP + tp_rank``, as vLLM
+    orders its workers, so the stages' ranks follow one another."""
     try:
-        from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+        from vllm.distributed.parallel_state import (
+            get_pp_group,
+            get_tensor_model_parallel_rank,
+            get_tensor_model_parallel_world_size,
+        )
 
-        return int(get_tensor_model_parallel_rank())
+        return int(get_pp_group().rank_in_group) * int(
+            get_tensor_model_parallel_world_size()
+        ) + int(get_tensor_model_parallel_rank())
     except Exception:
         return 0
 
@@ -180,8 +189,8 @@ class CheckedMaruKVConnector(MaruKVConnector):
         self, ev: str, req: Any, lo: int, hi: int, state_end: int | None, **extra: Any
     ) -> None:
         """Record the KV blocks holding tokens [lo, hi) and, if given, the
-        state at ``state_end``."""
-        if self._kc_out is None:
+        state at ``state_end``. The probe's warm-up is not recorded."""
+        if self._kc_out is None or is_warmup(req.token_ids):
             return
         try:
             torch.cuda.synchronize()  # every stream: queued copies have landed
@@ -262,7 +271,7 @@ class CheckedMaruKVConnector(MaruKVConnector):
 
     def _kc_loaded(self, r: Any, mode: str) -> None:
         lo, hi = r.load_start_token, self._kc_hit_end(r)
-        if _CORRUPT:
+        if _CORRUPT and not is_warmup(r.token_ids):
             try:
                 self._kc_corrupt(r, lo, hi)
             except Exception as e:

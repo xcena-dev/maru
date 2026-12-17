@@ -32,6 +32,10 @@ _STORAGE_MAIN = (
 )
 _DEFAULT_RM = "127.0.0.1:9850"  # MaruResourceManager's default address
 _STORE_SIZE = "32GiB"
+# A node adds a pool of this size when stores first need room, and skips the
+# stores that arrive before it is ready: one pool holds every prompt of a
+# probe, so pools are not added while the probe runs.
+_REGION_SIZE = "8GiB"
 _PAGE_SIZE = "64MiB"
 _STAGING = 2  # GiB of remote staging per rank
 
@@ -84,11 +88,16 @@ def _site(site: dict[str, str], key: str, store: str) -> str:
 
 def _local_tier(kind: str, site: dict[str, str], store: str) -> dict:
     if kind == "dram":
-        return {"store": "dram", "size": _STORE_SIZE, "hugepage": False}
+        return {
+            "store": "dram",
+            "size": _STORE_SIZE,
+            "region_size": _REGION_SIZE,
+            "hugepage": False,
+        }
     return {
         "store": "local_cxl",
         "size": _STORE_SIZE,
-        "region_size": "1GiB",
+        "region_size": _REGION_SIZE,
         "rm": site.get("rm_address", _DEFAULT_RM),
         "dax_path": _site(site, "dax_path", store),
     }
@@ -194,7 +203,7 @@ def plan_stack(
                 "url": listen,
                 "key_file": key_file,
                 "staging_size": f"{_STAGING}GiB",
-                "staging_max_bytes": f"{_STAGING * case.tp}GiB",
+                "staging_max_bytes": f"{_STAGING * case.workers}GiB",
             }
         else:
             tier = _local_tier(store, site, store)
@@ -256,6 +265,8 @@ def plan_stack(
         str(vllm_port),
         "--tensor-parallel-size",
         str(case.tp),
+        "--pipeline-parallel-size",
+        str(case.pp),
         "--served-model-name",
         "m",
         "--kv-transfer-config",

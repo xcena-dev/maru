@@ -9,10 +9,12 @@ them, so a model's flags live in its case file, not in the harness.
 
 ``extends: <name>`` starts a case from another one: mappings are merged,
 lists are appended to, and the child's scalars win. A case with
-``matrix: {store: [...], tp: [...]}`` is not run itself; it expands into one
-case per (store, tp) named ``<name>/<store>/tp<tp>``, and ``cells:`` maps
-patterns of ``<store>/tp<tp>`` to settings merged into the matching cells,
-in order, the way ``extends`` merges them.
+``matrix: {store: [...], tp: [...], pp: [...]}`` is not run itself; it
+expands into one case per (store, tp, pp) named ``<name>/<store>/<layout>``
+(a list of such mappings expands into the cases of each),
+where the layout is ``tp<tp>`` at PP=1 and ``tp<tp>-pp<pp>`` above, and
+``cells:`` maps patterns of ``<store>/<layout>`` to settings merged into the
+matching cells, in order, the way ``extends`` merges them.
 """
 
 from __future__ import annotations
@@ -41,6 +43,8 @@ HARNESS_VLLM_FLAGS = (
     "--kv-transfer-config",
     "--tensor-parallel-size",
     "-tp",
+    "--pipeline-parallel-size",
+    "-pp",
     "--served-model-name",
     "--no-enable-prefix-caching",
 )
@@ -68,6 +72,7 @@ _SCALAR_FIELDS = (
     "model",
     "store",
     "tp",
+    "pp",
     "batch_invariant",
 )
 _META_FIELDS = ("extends", "matrix", "cells")
@@ -97,6 +102,7 @@ class Case:
     model: str
     store: str
     tp: int = 1
+    pp: int = 1
     batch_invariant: bool = False
     expect_corrupt_detected: dict[str, tuple[str, ...]] = field(default_factory=dict)
     probe: Probe = field(default_factory=Probe)
@@ -107,6 +113,11 @@ class Case:
     gpu_storage: dict[str, Any] = field(default_factory=dict)
     memory_storage: dict[str, Any] = field(default_factory=dict)
     source: str = ""
+
+    @property
+    def workers(self) -> int:
+        """vLLM's worker processes, one per GPU: TP x PP."""
+        return self.tp * self.pp
 
 
 @dataclass
@@ -237,26 +248,40 @@ def _expand(entry: dict) -> list[dict]:
             raise CaseError(
                 f"case {name!r}: cells {pattern!r} may set only {_CELL_FIELDS}"
             )
-    if not isinstance(matrix, dict) or set(matrix) - {"store", "tp"}:
-        raise CaseError(f"case {name!r}: matrix takes store and tp lists only")
-    stores = matrix.get("store", [entry.get("store")])
-    tps = matrix.get("tp", [entry.get("tp", 1)])
-    if not isinstance(stores, list) or not isinstance(tps, list):
-        raise CaseError(f"case {name!r}: matrix values must be lists")
+    products = matrix if isinstance(matrix, list) else [matrix]
+    combinations = []
+    for product in products:
+        if not isinstance(product, dict) or set(product) - {"store", "tp", "pp"}:
+            raise CaseError(
+                f"case {name!r}: matrix takes store, tp and pp lists only, or a "
+                "list of such mappings"
+            )
+        stores = product.get("store", [entry.get("store")])
+        tps = product.get("tp", [entry.get("tp", 1)])
+        pps = product.get("pp", [entry.get("pp", 1)])
+        if not all(isinstance(values, list) for values in (stores, tps, pps)):
+            raise CaseError(f"case {name!r}: matrix values must be lists")
+        combinations += [(st, tp, pp) for st in stores for tp in tps for pp in pps]
     cells = []
-    for store in stores:
-        for tp in tps:
-            cell = {
-                k: copy.deepcopy(v)
-                for k, v in entry.items()
-                if k not in ("matrix", "cells")
-            }
-            cell.update(name=f"{name}/{store}/tp{tp}", store=store, tp=tp)
-            for pattern, override in overrides.items():
-                if fnmatch.fnmatchcase(f"{store}/tp{tp}", pattern):
-                    cell = _inherit(cell, override)
-            cells.append(cell)
+    for store, tp, pp in combinations:
+        cell = {
+            k: copy.deepcopy(v)
+            for k, v in entry.items()
+            if k not in ("matrix", "cells")
+        }
+        tail = f"{store}/{layout(tp, pp)}"
+        cell.update(name=f"{name}/{tail}", store=store, tp=tp, pp=pp)
+        for pattern, override in overrides.items():
+            if fnmatch.fnmatchcase(tail, pattern):
+                cell = _inherit(cell, override)
+        cells.append(cell)
     return cells
+
+
+def layout(tp: Any, pp: Any) -> str:
+    """How a case name gives its parallel sizes: ``tp<tp>``, with
+    ``-pp<pp>`` above PP=1."""
+    return f"tp{tp}" if pp == 1 else f"tp{tp}-pp{pp}"
 
 
 def _owned_flag(arg: str) -> str | None:
@@ -301,6 +326,9 @@ def _build(entry: dict, source: str) -> Case:
     tp = entry.get("tp", 1)
     if not isinstance(tp, int) or isinstance(tp, bool) or tp < 1:
         raise CaseError(f"case {name!r}: tp must be a positive integer")
+    pp = entry.get("pp", 1)
+    if not isinstance(pp, int) or isinstance(pp, bool) or pp < 1:
+        raise CaseError(f"case {name!r}: pp must be a positive integer")
     bi = entry.get("batch_invariant", False)
     if not isinstance(bi, bool):
         raise CaseError(f"case {name!r}: batch_invariant must be true or false")
@@ -353,6 +381,7 @@ def _build(entry: dict, source: str) -> Case:
         model=entry["model"],
         store=store,
         tp=tp,
+        pp=pp,
         batch_invariant=bi,
         expect_corrupt_detected=expect,
         probe=Probe(**probe_raw),

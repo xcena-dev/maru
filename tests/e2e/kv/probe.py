@@ -8,6 +8,11 @@ Maru stores its KV; R2 hits vLLM's own prefix cache; after
 greedy, ignores EOS, generates a fixed number of tokens and returns the
 top-5 logprobs keyed by token id. The prefix-cache counters are read before
 and after each request.
+
+A node StorageService adds its pools as stores first ask for room, so a
+store that arrives before a pool is ready is skipped. The probe first stores
+a warm-up prompt until Maru returns all of it; the witness leaves the
+warm-up out (``is_warmup``).
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ from __future__ import annotations
 import json
 import random
 import re
+import time
 import urllib.request
 from typing import Any
 
@@ -22,6 +28,9 @@ from tests.e2e.kv.cases import Case
 from tests.e2e.kv.judge import Hits, Output, PromptRun
 
 MODEL = "m"  # --served-model-name the harness gives vLLM
+# The warm-up prompt repeats this token id, which any vocabulary has
+WARMUP_TOKEN = 1000
+_WARMUP_MARK = 16  # leading tokens that tell the warm-up apart
 _WORDS = (
     "cache tensor latency memory region layer block prefix token chunk store load "
     "server pool device stream kernel batch request engine worker shard"
@@ -109,9 +118,42 @@ def _metrics(base: str) -> dict[str, float]:
     return parse_metrics(_http(f"{base}/metrics"))
 
 
-def run_probe(base: str, case: Case, seed: str) -> list[PromptRun]:
-    """R1, R2, reset, R3 for each of the case's prompts."""
+def is_warmup(token_ids: list[int]) -> bool:
+    """Whether a request is the probe's warm-up prompt."""
+    return list(token_ids[:_WARMUP_MARK]) == [WARMUP_TOKEN] * _WARMUP_MARK
+
+
+def warm_up(base: str, case: Case, timeout_s: float = 180.0) -> bool:
+    """Store the warm-up prompt until Maru returns every whole chunk of it.
+
+    Returns:
+        Whether it did before ``timeout_s``; if not, the probe goes on and
+        its own checks report the misses.
+    """
     n = prompt_length(case)
+    ids = [WARMUP_TOKEN] * n
+    expected = (n // 256) * 256
+    deadline = time.monotonic() + timeout_s
+    _complete(base, ids, 1)
+    while True:
+        _http(f"{base}/reset_prefix_cache", {})
+        before = _metrics(base)
+        _complete(base, ids, 1)
+        after = _metrics(base)
+        hit = after["external_prefix_cache_hits"] - before["external_prefix_cache_hits"]
+        if hit >= expected:
+            return True
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(2.0)
+
+
+def run_probe(base: str, case: Case, seed: str) -> list[PromptRun]:
+    """A warm-up, then R1, R2, reset, R3 for each of the case's prompts."""
+    n = prompt_length(case)
+    if not warm_up(base, case):
+        print("    warm-up: Maru did not return the warm-up prompt", flush=True)
+    _http(f"{base}/reset_prefix_cache", {})
     runs: list[PromptRun] = []
     for p in range(case.probe.prompts):
         ids = _prompt_ids(base, n, f"{seed}-{p}")

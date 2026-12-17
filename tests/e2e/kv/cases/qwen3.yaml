@@ -8,7 +8,11 @@ cases:
     batch_invariant: true
     vllm_args: ["--max-model-len", "8192", "--gpu-memory-utilization", "0.85", "--max-num-seqs", "4"]
     kv_extra: {maru_async_load: true}
-    matrix: {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1, 2]}
+    matrix:
+      - {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1, 2]}
+      # pipeline parallelism: 28 layers split 14+14, 9+10+9 and 7x4
+      - {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1], pp: [2, 3, 4]}
+      - {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [2], pp: [2]}
     cells:
       # node pages sized to the largest object of a chunk
       "*/tp1":
@@ -17,8 +21,14 @@ cases:
       "*/tp2":
         gpu_storage: {page_size: 16MiB}
         memory_storage: {page_size: 16MiB}
+      # a stage's chunk object holds its layers only
+      "*/tp*-pp*":
+        gpu_storage: {page_size: 16MiB}
+        memory_storage: {page_size: 16MiB}
       # with the default a rank can be left without store credit
       "remote_*/tp2":
+        gpu_storage: {budgets: {credit_total_max_bytes: 1GiB}}
+      "remote_*/tp*-pp*":
         gpu_storage: {budgets: {credit_total_max_bytes: 1GiB}}
       # negative control of a batch-invariant model; one flipped low bit
       # changed the output in only one of three prompts (measured 2026-12-04)
@@ -26,3 +36,21 @@ cases:
         expect_corrupt_detected:
           {'kv:lsb': [bytes], 'kv:msb': [bytes, output], 'kv:zero': [bytes, output],
            'kv:swap': [bytes, output]}
+      # each stage corrupts the third block of its first layer
+      "dram/tp1-pp2":
+        expect_corrupt_detected:
+          {'kv:lsb': [bytes], 'kv:msb': [bytes, output], 'kv:zero': [bytes, output],
+           'kv:swap': [bytes, output]}
+
+  # A split vLLM would not choose: VLLM_PP_LAYER_PARTITION puts 10 layers in
+  # the first stage and 18 in the second.
+  - name: qwen3-0.6b/split-10-18
+    extends: qwen3-0.6b
+    env: {VLLM_PP_LAYER_PARTITION: "10,18"}
+    matrix: {store: [cxl, dram, local_cxl, remote_dram, remote_local_cxl], tp: [1], pp: [2]}
+    cells:
+      "*":
+        gpu_storage: {page_size: 32MiB}
+        memory_storage: {page_size: 32MiB}
+      "remote_*":
+        gpu_storage: {budgets: {credit_total_max_bytes: 1GiB}}
