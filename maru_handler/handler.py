@@ -295,15 +295,26 @@ class MaruHandler:
     # Connection Management
     # =========================================================================
 
+    def _handshake(self) -> dict:
+        reply = self._rpc.handshake()
+        if reply.get("success") is not True or reply.get("error") is not None:
+            raise ConnectionError(f"MaruServer handshake failed: {reply.get('error')}")
+        capabilities = reply.get("capabilities", [])
+        if not isinstance(capabilities, list) or not all(
+            isinstance(name, str) for name in capabilities
+        ):
+            raise ConnectionError("Invalid MaruServer handshake capabilities")
+        return reply
+
     def _connect_mapper(self) -> DaxMapper:
         from maru_shm.device_scanner import scan_dax_devices
 
         rm_address = self._config.rm_address
         try:
-            handshake = self._rpc.handshake()
-        except Exception:
-            logger.debug("Handshake failed, using config rm_address", exc_info=True)
-            handshake = {}
+            handshake = self._handshake()
+        except Exception as exc:
+            logger.warning("Retrying MaruServer handshake: %s", exc)
+            handshake = self._handshake()
         advertised = handshake.get("rm_address")
         if uses_cxl_fd(handshake):
             validate_fd_address(advertised)

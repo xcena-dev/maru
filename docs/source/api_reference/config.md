@@ -139,7 +139,9 @@ Running `maru-server` without `--backend` selects `cxl`. MaruServer accepts thes
 
 For {ref}`single-host FD regions <cxl-fd-setup>`, use `maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock` with the RM's absolute socket path. A plugin RM requires this Unix transport and rejects device selection. A malformed mode reply or a failed startup query stops MaruServer.
 
-Only a `cxl_fd` handshake selects the server's Unix address, even if the Handler has another local address. Without this capability, including with an older RM or server, a local Unix address takes priority. Otherwise the Handler accepts an advertised TCP address and warns and ignores an advertised Unix address. Multi-host CXL switches use DAX and local UUID resolution.
+Before scanning devices or requesting memory, a data Handler needs a successful handshake. On timeout, transport error or an invalid or failed reply, it tries once more immediately. Each attempt uses `timeout_ms`. If both fail, `connect()` returns `False` without allocating.
+
+Only a `cxl_fd` handshake selects the server's Unix address, even if the Handler has another local address. On a successful reply without this capability, including an older server reply with no capability list, a local Unix address takes priority. Otherwise the Handler accepts an advertised TCP address and warns and ignores an advertised Unix address. Multi-host CXL switches use DAX and local UUID resolution.
 
 The native vLLM `cxl` configuration uses `maru_server_url` (`tcp://localhost:5555`), `maru_pool_size` (`1G`), `maru_chunk_size` (`4M` unless sized from the model), `maru_instance_id` (generated) and `maru_eager_map` (`true`). These are separate from service JSON. `maru_cache_namespace` names the weights in every `cxl` object key; it defaults to the model vLLM loads (`--model`, not `--served-model-name`) and is required when vLLM loads the weights, a `--hf-config-path` directory or a draft model from a local path outside the Hugging Face cache, or applies a callable `hf_overrides` (see {ref}`vllm-chunk-keys`).
 

@@ -170,6 +170,7 @@ def _make_mock_handler(
 
     mock_rpc = MagicMock()
     mock_rpc.connect = MagicMock()
+    mock_rpc.handshake.return_value = {"success": True}
 
     # request_alloc returns a handle
     alloc_response = MagicMock()
@@ -268,6 +269,7 @@ class TestMaruHandlerCoverage:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = False
@@ -298,6 +300,7 @@ class TestMaruHandlerCoverage:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -920,6 +923,7 @@ class TestMaruHandlerCoverage:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1291,6 +1295,7 @@ class TestMaruHandlerCoverage:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1338,6 +1343,7 @@ class TestMaruHandlerCoverage:
 
         with (
             patch.object(RpcAsyncClient, "connect") as mock_connect,
+            patch.object(RpcAsyncClient, "handshake", return_value={"success": True}),
             patch.object(RpcAsyncClient, "request_alloc", return_value=mock_response),
             patch.object(RpcAsyncClient, "return_alloc", return_value=True),
             patch.object(RpcAsyncClient, "close"),
@@ -1589,6 +1595,7 @@ class TestPremapSharedRegions:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1632,6 +1639,7 @@ class TestPremapSharedRegions:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1665,6 +1673,7 @@ class TestPremapSharedRegions:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1700,6 +1709,7 @@ class TestPremapSharedRegions:
 
         mock_rpc = MagicMock()
         mock_rpc.connect = MagicMock()
+        mock_rpc.handshake.return_value = {"success": True}
 
         alloc_response = MagicMock()
         alloc_response.success = True
@@ -1713,7 +1723,7 @@ class TestPremapSharedRegions:
         )
         mock_rpc.list_allocations = MagicMock(return_value=list_resp)
         mock_rpc.close = MagicMock()
-        mock_rpc.handshake = MagicMock(return_value={"rm_address": "127.0.0.1:9850"})
+        mock_rpc.handshake.return_value["rm_address"] = "127.0.0.1:9850"
 
         handler._rpc = mock_rpc
 
@@ -1753,7 +1763,7 @@ class TestPremapSharedRegions:
 def test_connect_keeps_unix_rm_selection_local(monkeypatch, local, advertised, chosen):
     handler = MaruHandler(MaruConfig(auto_connect=False, rm_address=local))
     handler._rpc = MagicMock()
-    handler._rpc.handshake.return_value = {"rm_address": advertised}
+    handler._rpc.handshake.return_value = {"success": True, "rm_address": advertised}
     handler._rpc.request_alloc.return_value.success = False
     monkeypatch.setattr("maru_shm.device_scanner.scan_dax_devices", lambda: {})
     mapper = MagicMock()
@@ -2300,6 +2310,7 @@ def test_cxl_fd_uses_server_socket_without_scanning(tmp_path, monkeypatch, local
         handler = MaruHandler(MaruConfig(rm_address=local, metadata_only=metadata_only))
         handler._rpc = MagicMock()
         handler._rpc.handshake.return_value = {
+            "success": True,
             "capabilities": ["cxl_fd"],
             "rm_address": address,
         }
@@ -2322,6 +2333,7 @@ def test_cxl_fd_invalid_address_stops_before_allocation(address):
     handler = MaruHandler(MaruConfig(rm_address="unix:/unused"))
     handler._rpc = MagicMock()
     handler._rpc.handshake.return_value = {
+        "success": True,
         "capabilities": ["cxl_fd"],
         "rm_address": address,
     }
@@ -2348,6 +2360,7 @@ def test_cxl_fd_denied_mapping_returns_only_failed_region(
     )
     handler._rpc = MagicMock()
     handler._rpc.handshake.return_value = {
+        "success": True,
         "capabilities": ["cxl_fd"],
         "rm_address": address,
     }
@@ -2376,3 +2389,40 @@ def test_cxl_fd_denied_mapping_returns_only_failed_region(
             assert text in caplog.text
     finally:
         handler.close()
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        {"success": False, "error": "timeout"},
+        {"error": "internal server error"},
+        {"success": False},
+        {},
+        {"success": True, "capabilities": "cxl_fd"},
+        ConnectionError("transport closed"),
+    ],
+)
+def test_failed_handshake_stops_before_scan_and_allocation(failure):
+    handler = MaruHandler()
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.side_effect = [failure, failure]
+    with patch("maru_shm.device_scanner.scan_dax_devices", return_value=[]) as scan:
+        assert not handler.connect()
+        scan.assert_not_called()
+    assert handler._rpc.handshake.call_count == 2
+    handler._rpc.request_alloc.assert_not_called()
+    handler._rpc.close.assert_called_once()
+
+
+def test_retry_handshake_accepts_a_legacy_success():
+    handler = MaruHandler()
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.side_effect = [
+        TimeoutError(),
+        {"success": True, "rm_address": "legacy:1234"},
+    ]
+    handler._rpc.request_alloc.return_value.success = False
+    with patch("maru_handler.handler.DaxMapper") as mapper:
+        assert not handler.connect()
+        mapper.assert_called_once_with(rm_address="legacy:1234", device_table={})
+    handler._rpc.request_alloc.assert_called_once()
