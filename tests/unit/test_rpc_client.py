@@ -743,7 +743,9 @@ class TestRpcClientThreadSafety:
         assert max_in_flight == 1, "send->recv exchanges overlapped on the socket"
 
 
-@pytest.mark.parametrize(("timeout", "expected"), [(2000, 15000), (20000, 20000)])
+@pytest.mark.parametrize(
+    ("timeout", "expected"), [(2000, 25000), (20000, 25000), (30000, 30000)]
+)
 def test_only_fd_alloc_extends_poll(timeout, expected):
     client = RpcClient(timeout_ms=timeout)
     client._socket = MagicMock()

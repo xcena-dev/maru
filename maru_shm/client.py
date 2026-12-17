@@ -17,7 +17,7 @@ import threading
 import time
 from dataclasses import replace
 
-from .constants import DEFAULT_ADDRESS
+from .constants import DEFAULT_ADDRESS, FD_ALLOC_ATTEMPTS, RM_RPC_TIMEOUT_S
 from .device_scanner import read_device_uuid, scan_dax_devices
 from .ipc import (
     FD_REQUIRED,
@@ -355,7 +355,7 @@ class MaruShmClient:
                     f"Resource manager is not running (socket: {path}, {errno.errorcode.get(e.errno, e.errno)}).",
                 ) from e
             try:
-                sock.settimeout(10.0)
+                sock.settimeout(RM_RPC_TIMEOUT_S)
             except OSError:
                 sock.close()
                 raise
@@ -367,9 +367,7 @@ class MaruShmClient:
         try:
             sock.settimeout(5.0)  # 5s connect timeout
             sock.connect((host, port))
-            sock.settimeout(
-                10.0
-            )  # 10s RPC timeout (prevents infinite block on server hang)
+            sock.settimeout(RM_RPC_TIMEOUT_S)
         except OSError as e:
             sock.close()
             raise ConnectionError(
@@ -628,7 +626,7 @@ class MaruShmClient:
     def _request_fd_grant(self, req: AllocReq) -> tuple[MaruHandle, bool]:
         payload = req.pack()
         sent = False
-        for retry in (False, True):
+        for attempt in range(FD_ALLOC_ATTEMPTS):
             try:
                 hdr, body, fds = self._rpc_with_fds(MsgType.ALLOC_REQ, payload)
                 break
@@ -638,7 +636,7 @@ class MaruShmClient:
                 raise
             except OSError as exc:
                 sent |= not isinstance(exc, _AllocNotSentError)
-                if retry:
+                if attempt + 1 == FD_ALLOC_ATTEMPTS:
                     code = (
                         errno.ETIMEDOUT if isinstance(exc, TimeoutError) else exc.errno
                     )

@@ -1180,7 +1180,9 @@ class TestRpcAsyncClientFullAsyncFlow:
         asyncio.run(test_coro())
 
 
-@pytest.mark.parametrize(("timeout", "expected"), [(2000, 15), (20000, 20)])
+@pytest.mark.parametrize(
+    ("timeout", "expected"), [(2000, 25), (20000, 25), (30000, 30)]
+)
 def test_only_fd_alloc_extends_future_wait(timeout, expected):
     client = RpcAsyncClient(timeout_ms=timeout)
     client._running = True

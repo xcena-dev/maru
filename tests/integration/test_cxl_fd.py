@@ -231,6 +231,28 @@ def test_slow_allocator_returns_errno_then_succeeds(start_rm, server_port, tmp_p
         assert rpc.return_alloc("owner", grant.handle.region_id)
 
 
+def test_handler_waits_for_a_grant_after_the_rm_retry(
+    start_rm, server_port, monkeypatch
+):
+    rm, address = start_rm("capacity=1,delay_ms=16000,slow=allocate")
+    requests = []
+    exchange = MaruShmClient._exchange
+
+    def track_attempts(client, sock, kind, payload):
+        if kind == MsgType.ALLOC_REQ:
+            requests.append(payload)
+        return exchange(client, sock, kind, payload)
+
+    monkeypatch.setattr(MaruShmClient, "_exchange", track_attempts)
+    with _server(address, server_port) as url, RpcClient(url, timeout_ms=2000) as rpc:
+        assert "cxl_fd" in rpc.handshake()["capabilities"]
+        grant = rpc.request_alloc("owner", PAGE)
+        assert grant.success, grant.error
+        assert len(requests) == 2 and requests[0] == requests[1]
+        assert rpc.return_alloc("owner", grant.handle.region_id)
+    rm.wait_for_status("live_chunks=0")
+
+
 def test_replay_after_lost_reply_and_grace(start_rm, monkeypatch):
     rm, address = start_rm(grace_period=1)
     with closing(MaruShmClient(address, fd_required=True)) as owner:

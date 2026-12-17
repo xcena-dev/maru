@@ -31,6 +31,9 @@ from maru_common import (
     RequestAllocResponse,
 )
 from maru_shm import MaruHandle
+from maru_shm.constants import FD_ALLOC_ATTEMPTS, RM_RPC_TIMEOUT_S
+
+_FD_ALLOC_TIMEOUT_MS = (FD_ALLOC_ATTEMPTS * RM_RPC_TIMEOUT_S + 5) * 1000
 
 
 class RpcClientBase(abc.ABC):
@@ -41,7 +44,7 @@ class RpcClientBase(abc.ABC):
 
     def _response_timeout_ms(self, msg_type: MessageType) -> int:
         if self._cxl_fd and msg_type == MessageType.REQUEST_ALLOC:
-            return max(self._timeout_ms, 15_000)
+            return max(self._timeout_ms, _FD_ALLOC_TIMEOUT_MS)
         return self._timeout_ms
 
     @abc.abstractmethod
