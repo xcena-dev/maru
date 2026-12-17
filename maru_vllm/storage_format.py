@@ -81,23 +81,33 @@ def group_format(group: Any, *, multi_group: bool, slice_heads: int | None) -> l
 
 
 def stage_formats(layers: list | None, skip: int) -> list | None:
-    """The distinct formats of a pipeline stage's layers, without the layers.
+    """The one format a pipeline stage's layers keep, without the layers.
 
     Each stage's workers list only their own layers, and the scheduler only
     the first stage's, so a digest of each layer's name differs from stage
     to stage. Leaving out the first ``skip`` fields of each entry, which name
-    the layer, every stage whose layers keep the same formats digests alike.
+    the layer, every stage whose layers keep the same format digests alike.
+    A digest of the distinct formats alone would not say which layer keeps
+    which, so layers of different formats are refused.
 
     Args:
         layers: Per-layer entries of ``group_format`` (skip 1) or
             ``registered_format`` (skip 2); None passes through.
         skip: Leading fields of an entry that name its layer.
+
+    Raises:
+        ValueError: If the layers keep more than one format.
     """
     if layers is None:
         return None
     distinct = {
         json.dumps(entry[skip:], sort_keys=True, default=str) for entry in layers
     }
+    if len(distinct) > 1:
+        raise ValueError(
+            "Maru supports pipeline parallelism only for a model whose layers "
+            f"all keep one KV cache format; these keep {len(distinct)}"
+        )
     return [json.loads(entry) for entry in sorted(distinct)]
 
 
@@ -257,6 +267,20 @@ def _stored_dtype(tensor, layer, instance):
 def layer_index_in_name(name: str) -> int | None:
     match = re.search(r"layers\.(\d+)", name)
     return int(match.group(1)) if match else None
+
+
+def model_layer_index(name: str) -> int | None:
+    """The model layer a KV cache's layer name numbers, or None.
+
+    ``layers.<n>`` where the name has it, else the one number among the
+    name's dotted parts (GPT-2's ``transformer.h.<n>.attn.attn``), as
+    vLLM's ``extract_layer_index`` reads it.
+    """
+    index = layer_index_in_name(name)
+    if index is not None:
+        return index
+    numbers = [int(part) for part in name.split(".") if part.isdigit()]
+    return numbers[0] if len(numbers) == 1 else None
 
 
 def _slab_planes(names):

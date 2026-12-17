@@ -37,6 +37,7 @@ from maru_vllm.connector import (
     _chunk_keys,
     _validate_cxl_parallelism,
 )
+from maru_vllm.storage_format import stage_formats
 from tests.unit.test_vllm_node import (  # noqa: F401
     fake,
     format_engine,
@@ -208,6 +209,31 @@ def test_a_stage_refuses_layers_its_keys_do_not_name():
     worker._check_stage_layers(
         dict(zip(names((3, 5)), stage_kv((3, 5), 4), strict=True))
     )
+    # A cache without a layer number would take another layer's position
+    extra = {"model.mtp.attn": stage_kv((3, 4), 4)[0]}
+    stage = dict(zip(names((3, 5)), stage_kv((3, 5), 4), strict=True))
+    with pytest.raises(ValueError, match="without a layer number"):
+        worker._check_stage_layers({**extra, **stage})
+
+
+def test_a_stage_reads_layer_numbers_outside_layers_n():
+    # GPT-2 names its layers transformer.h.<n>
+    worker = make_worker(
+        BLOCK, CHUNK, kv_shard=with_layers(WHOLE_MODEL, 3, 5, TOTAL_LAYERS)
+    )
+    kv = {
+        f"transformer.h.{i}.attn.attn": t
+        for i, t in zip((3, 4), stage_kv((3, 5), 4), strict=True)
+    }
+    worker._check_stage_layers(kv)
+    assert worker._get_layer_index("transformer.h.4.attn.attn") == 1
+
+
+def test_a_stage_digest_refuses_layers_of_different_formats():
+    # A set of formats would not say which layer keeps which
+    assert stage_formats([["a", "fp8"], ["b", "fp8"]], 1) == [["fp8"]]
+    with pytest.raises(ValueError, match="one KV cache format"):
+        stage_formats([["a", "e4m3"], ["b", "e5m2"]], 1)
 
 
 # =============================================================================
@@ -322,6 +348,9 @@ def test_pp_refuses_dspark_and_several_groups(monkeypatch):
         connector_module._check_pipeline_parallelism(
             pp_vllm_config(), [object(), object()], 2
         )
+    mamba = SimpleNamespace(kind="mamba", spec_name="MambaSpec")
+    with pytest.raises(ValueError, match="'mamba'"):
+        connector_module._check_pipeline_parallelism(pp_vllm_config(), [mamba], 2)
     monkeypatch.setattr(connector_module, "_vllm_version_at_least", lambda v: False)
     with pytest.raises(ValueError, match="vLLM 0.32 or later"):
         MaruKVConnector(pp_vllm_config(), KVConnectorRole.SCHEDULER)
@@ -434,3 +463,45 @@ def test_node_stages_share_one_namespace_and_hit_only_together(
         (k0,) = workers[0][0]._worker._slice_chunk_keys(meta)
         (k1,) = workers[1][0]._worker._slice_chunk_keys(meta)
         assert k0.endswith("_l0-3") and k1.endswith("_l3-5")
+
+
+def test_pp_fails_a_layerwise_overlap_load_whose_copies_it_cannot_queue():
+    """As under TP: the resumed forward would issue the copies in the step
+    that computes the request, after the other stages took it as loaded,
+    so the load fails while the request waits for it and every stage
+    recomputes it."""
+    from unittest.mock import MagicMock
+
+    from maru_common.kv_shard import tp_part_shard
+    from tests.unit.vllm_connector_helpers import load_req_meta
+
+    prompt, blocks = 2 * CHUNK, 2 * CHUNK // BLOCK
+    worker = make_worker(
+        BLOCK,
+        CHUNK,
+        {"maru_async_load": True, "maru_overlap_load_with_compute": True},
+        kv_shard=with_layers(WHOLE_MODEL, 3, 5, TOTAL_LAYERS),
+        state_shard=with_layers(tp_part_shard(0, 1), 3, 5, TOTAL_LAYERS),
+    )
+    worker._num_layers = 1
+    worker._handler = MagicMock()
+    worker._handler.batch_retrieve.return_value = [
+        SimpleNamespace(view=memoryview(bytearray(64)), region_id=0, page_index=i)
+        for i in range(prompt // CHUNK)
+    ]
+    worker._issue_layerwise_copies_offthread = lambda *args, **kwargs: None
+    meta = load_req_meta(
+        token_ids=list(range(prompt)),
+        block_ids=list(range(blocks)),
+        num_matched_chunks=prompt // CHUNK,
+    )
+    meta.layerwise_load = True
+
+    worker._async_load_job(
+        meta,
+        [("model.layers.3.attn", torch.zeros(2, 16, 4, 1), 0)],
+        torch.device("cpu"),
+    )
+
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_load_blocks() == set(range(blocks))

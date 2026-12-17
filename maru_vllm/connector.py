@@ -98,6 +98,7 @@ from maru_vllm.storage_format import (
     group_format,
     group_suffix,
     layer_index_in_name,
+    model_layer_index,
     registered_format,
     stage_formats,
     validate_cxl_fp8_encoding,
@@ -1535,6 +1536,13 @@ def _check_pipeline_parallelism(
             f"MaruKVConnector does not support pipeline_parallel_size={pp_size} "
             f"for a model with {len(groups)} KV cache groups yet; it supports "
             "it for a model with one group (dense attention, GQA or MLA)"
+        )
+    if groups and groups[0].kind not in (GROUP_FULL, GROUP_MLA, GROUP_SLIDING_WINDOW):
+        raise ValueError(
+            f"MaruKVConnector does not support pipeline_parallel_size={pp_size} "
+            f"for a model whose KV cache group is {groups[0].kind!r} "
+            f"({groups[0].spec_name}); it supports it for attention KV "
+            "(dense attention, GQA or MLA)"
         )
     if _speculative_method(vllm_config) == DSPARK_METHOD:
         raise ValueError(
@@ -6547,7 +6555,11 @@ class MaruWorkerConnector:
                 )
                 if events is None and self._kept_if_stopped(refs):
                     return
-                if events is None and (self._state_shard.parts > 1 or self._node_mode):
+                if events is None and (
+                    self._state_shard.parts > 1
+                    or self._state_shard.splits_layers
+                    or self._node_mode
+                ):
                     # The resumed forward would issue the copies in the step
                     # that computes the request, where a rank whose copies
                     # failed is the only one that knows (xcena-dev/maru#135),
@@ -6555,12 +6567,15 @@ class MaruWorkerConnector:
                     # the request's next step. Under TP, and on maru_node, the
                     # load fails while waiting for KV instead, so vLLM merges the
                     # failure with the other ranks' results and recomputes the
-                    # request on all of them.
+                    # request on all of them. Under PP the other stages
+                    # likewise merge it before the next stage computes.
                     logger.warning(
                         "Maru: could not queue the layerwise-overlap copies of "
-                        "req %s (TP rank %d); failing its load for recompute",
+                        "req %s (TP rank %d, layers %r); failing its load for "
+                        "recompute",
                         req_meta.req_id,
                         self._state_shard.part,
+                        self._state_shard.suffix,
                     )
                     self._release_reads(infos)
                     self._handle_unavailable_kv(req_meta)
@@ -6903,11 +6918,15 @@ class MaruWorkerConnector:
         """``_trace_req`` with this worker's TP rank appended as ``rank``.
 
         Above TP=1 every rank loads its own slice of a request, so each writes
-        the worker-side events of the same request id.
+        the worker-side events of the same request id. Under PP each stage
+        does too, and ``pp_layers`` names the stage's layers.
         """
         fields.setdefault("attempt", self._trace_attempts.get(req_id, 0))
         fields.setdefault("tp_size", self._state_shard.parts)
         fields.setdefault("dp_rank", self._dp_rank)
+        shard = self._state_shard
+        if shard.splits_layers:
+            fields.setdefault("pp_layers", f"{shard.layer_start}-{shard.layer_end}")
         _trace_req(event, req_id, **fields, rank=self._state_shard.part)
 
     @_best_effort
@@ -11707,19 +11726,18 @@ class MaruWorkerConnector:
             ValueError: If the stage's layers are not its key's range.
         """
         shard = self._kv_shard
-        indices = sorted(
-            index
-            for index in (layer_index_in_name(name) for name in kv_caches)
-            if index is not None
-        )
-        if indices != list(range(shard.layer_start, shard.layer_end)):
+        indices = [model_layer_index(name) for name in kv_caches]
+        named = sorted(index for index in indices if index is not None)
+        if None in indices or named != list(range(shard.layer_start, shard.layer_end)):
+            unnamed = [n for n, i in zip(kv_caches, indices, strict=True) if i is None]
             raise ValueError(
                 f"Maru: this pipeline stage's keys name layers "
                 f"[{shard.layer_start}, {shard.layer_end}) of "
                 f"{shard.total_layers}, but it registered KV caches for "
-                f"{len(kv_caches)} layers numbered {indices[:1]}..{indices[-1:]}; "
-                "Maru supports pipeline parallelism only when every layer of a "
-                "stage keeps one KV cache"
+                f"{len(kv_caches)} layers numbered {named[:1]}..{named[-1:]}"
+                + (f" and {unnamed[:3]} without a layer number" if unnamed else "")
+                + "; Maru supports pipeline parallelism only when every layer "
+                "of a stage keeps one KV cache"
             )
 
     def _get_layer_index(self, layer_name: str) -> int:
@@ -11729,7 +11747,11 @@ class MaruWorkerConnector:
         pipeline stage (0 without pipeline parallelism), whose range the
         worker's keys name.
         """
-        index = layer_index_in_name(layer_name)
+        if self._kv_shard.splits_layers:
+            # Registration checked that every name numbers its layer
+            index = model_layer_index(layer_name)
+        else:
+            index = layer_index_in_name(layer_name)
         if index is not None:
             return index - self._kv_shard.layer_start
         for idx, name in enumerate(self._kv_caches):
