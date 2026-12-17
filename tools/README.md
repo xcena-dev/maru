@@ -34,7 +34,7 @@ The default screen is an `htop`-style curses TUI — the analog of `pxltop`'s DE
 Backends are polled on a background thread, so the UI stays smooth and keys stay responsive even when a server is slow or unreachable (its block just shows `(unavailable: ...)`).
 
 ```bash
-marutop                    # auto-discover local cxl MaruServers started with --port, plus the RM; refresh every 1s
+marutop                    # auto-discover local cxl MaruServers started with --port, poll the RM at 127.0.0.1:9850; refresh every 1s
 marutop -w 2               # refresh every 2s
 marutop -p 11011           # select one MaruServer instance (e.g. a naru run) — disables discovery
 marutop --once             # single plain-text snapshot then exit (scriptable)
