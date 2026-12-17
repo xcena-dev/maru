@@ -132,6 +132,7 @@ def witnessed_loads(case: Case, runs: list[PromptRun], kv: dict) -> list[str]:
     """
     hits = sorted(run.hits["R3"].maru for run in runs)
     reasons: list[str] = []
+    first: collections.Counter | None = None
     for rank in range(case.workers):
         tokens: collections.Counter = collections.Counter()
         for load in kv.get("loads") or []:
@@ -141,6 +142,14 @@ def witnessed_loads(case: Case, runs: list[PromptRun], kv: dict) -> list[str]:
             reasons.append(
                 f"rank {rank}: the witness recorded loads of "
                 f"{sorted(tokens.values())} tokens, R3 hit {hits} tokens in Maru"
+            )
+        if first is None:
+            first = tokens
+        elif tokens != first:
+            # Every rank, of every stage, loads its part of the same requests
+            reasons.append(
+                f"rank {rank}: the witness recorded loads of requests "
+                f"{dict(tokens)}, rank 0 of {dict(first)}"
             )
     return reasons
 
@@ -200,7 +209,9 @@ def judge(
     )
     if "ranks" in kv and kv["ranks"] != list(range(case.workers)):
         # every rank of the case must have witnessed its KV
-        kv_reasons.append(f"witness ranks {kv['ranks']}, expected 0..{case.workers - 1}")
+        kv_reasons.append(
+            f"witness ranks {kv['ranks']}, expected 0..{case.workers - 1}"
+        )
     kv_reasons += witnessed_loads(case, runs, kv)
     kv_ok = not kv_reasons
     reasons = proof_reasons + output_reasons + kv_reasons

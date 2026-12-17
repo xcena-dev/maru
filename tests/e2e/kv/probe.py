@@ -124,25 +124,30 @@ def is_warmup(token_ids: list[int]) -> bool:
 
 
 def warm_up(base: str, case: Case, timeout_s: float = 180.0) -> bool:
-    """Store the warm-up prompt until Maru returns every whole chunk of it.
+    """Store the warm-up prompt until Maru returns as much of it each time.
+
+    A node adds pools and grants store credit only once stores ask for them,
+    so the first prompts store part of their chunks. The chunk size is the
+    engine's, so the warm-up waits until two rounds hit the same nonzero
+    count instead of for a count it would compute.
 
     Returns:
         Whether it did before ``timeout_s``; if not, the probe goes on and
         its own checks report the misses.
     """
-    n = prompt_length(case)
-    ids = [WARMUP_TOKEN] * n
-    expected = (n // 256) * 256
+    ids = [WARMUP_TOKEN] * prompt_length(case)
     deadline = time.monotonic() + timeout_s
     _complete(base, ids, 1)
+    last = -1
     while True:
         _http(f"{base}/reset_prefix_cache", {})
         before = _metrics(base)
         _complete(base, ids, 1)
         after = _metrics(base)
         hit = after["external_prefix_cache_hits"] - before["external_prefix_cache_hits"]
-        if hit >= expected:
+        if hit > 0 and hit == last:
             return True
+        last = hit
         if time.monotonic() > deadline:
             return False
         time.sleep(2.0)

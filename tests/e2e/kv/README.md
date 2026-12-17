@@ -13,10 +13,12 @@ For each prompt (token ids, 256 × `probe.chunks` + 1 tokens) the probe sends:
 
 Every request is greedy, ignores EOS, generates `probe.max_tokens` tokens and returns the top-5 logprobs by token id.
 
+Before R1 the probe stores a warm-up prompt (one token repeated) until two rounds hit the same nonzero count in Maru. A node adds pools and grants store credit only once stores ask for them, so the first prompts store part of their chunks. `kvcheck.py` ignores the warm-up prompt.
+
 | Check | Passes when | Cases |
 |---|---|---|
 | Load proof | R1 and R2 hit nothing in Maru, R2 hits vLLM's prefix cache, R3 hits nothing in vLLM's prefix cache and hits Maru for every whole chunk before the prompt's last token, and vLLM's `external_kv_transfer` token count equals R3's Maru hit | all |
-| KV bytes | on every rank `kvcheck.py` recorded loads of exactly R3's Maru hit, and every block they filled (for a sliding window, the window's blocks; for a Mamba-type group, the state at the hit's end) has the bytes the model computed for the same rank, layer and token prefix in R1; no loaded KV block is all zero | all |
+| KV bytes | on every rank `kvcheck.py` recorded loads of exactly R3's Maru hit, and every block they filled (for a sliding window, the window's blocks; for a Mamba-type group, the state at the hit's end) has the bytes the model computed for the same rank (under PP, stage × TP + TP rank), layer and token prefix in R1; no loaded KV block is all zero | all |
 | Output | R3's tokens, sampled logprobs and top-5 logprobs equal R1's and R2's bit for bit | `batch_invariant: true` |
 
 Without vLLM's batch invariant mode a full prefill and a prefill after a cache hit can round differently even when Maru returns every byte, so cases with `batch_invariant: false` record their outputs without judging them and rely on the byte comparison. The connector subclass (`kvcheck.py`) records a digest of the GPU blocks after the prefill forward and after Maru's load; it synchronizes the device at each record, so it does not show timing races between copies and the forward.
@@ -74,10 +76,10 @@ cases:
 | `server_args` | appended to the MaruServer command |
 | `gpu_storage`, `memory_storage` | merged into the StorageService configs the harness writes |
 | `extends` | start from another case: mappings merge, lists append, scalars are replaced |
-| `matrix` | `{store: [...], tp: [...]}`: run one case per cell, named `<name>/<store>/tp<tp>` |
+| `matrix` | `{store: [...], tp: [...], pp: [...]}`, or a list of them: run one case per cell, named `<name>/<store>/tp<tp>`, or `<name>/<store>/tp<tp>-pp<pp>` at PP > 1 |
 | `cells` | `"<store>/tp<tp>"` patterns → fields merged into the matching cells, in order |
 
-The harness owns `--host`, `--port`, `--tensor-parallel-size`, `--served-model-name` and `--kv-transfer-config` of `vllm serve`, prefix caching, and the `VLLM_SERVER_DEV_MODE`, `VLLM_BATCH_INVARIANT`, `CUDA_VISIBLE_DEVICES`, `PYTHONPATH` and `MARU_E2E_*` variables; a case that sets one is refused. `extends` names a case as written in a file; a case that extends a matrix base inherits neither its `matrix` nor its `cells`.
+The harness owns `--host`, `--port`, `--tensor-parallel-size`, `--pipeline-parallel-size`, `--served-model-name` and `--kv-transfer-config` of `vllm serve`, prefix caching, and the `VLLM_SERVER_DEV_MODE`, `VLLM_BATCH_INVARIANT`, `CUDA_VISIBLE_DEVICES`, `PYTHONPATH` and `MARU_E2E_*` variables; a case that sets one is refused. `extends` names a case as written in a file; a case that extends a matrix base inherits neither its `matrix` nor its `cells`.
 
 `site:` holds the machine's settings, kept in a file outside the repository: `dax_path` for `cxl` and `local_cxl`, which also need a running MaruResourceManager at `rm_address` (default `127.0.0.1:9850`), and for remote stores `rdma_addr` (the RDMA NIC address the memory node listens on) and `key_file`:
 
@@ -92,4 +94,4 @@ The example addresses are placeholders. Settings a machine needs for every case,
 
 ## Adding a model
 
-Add `cases/<model>.yaml` with a `matrix` over the stores and TP sizes, the vLLM flags the model needs in `vllm_args`, and node page sizes in `cells` large enough for one chunk's largest object. Set `batch_invariant: true` only if vLLM's batch invariant mode supports every attention layer of the model; run one cell first and check that R3 equals R1 exactly.
+Add `cases/<model>.yaml` with a `matrix` over the stores and TP sizes, the vLLM flags the model needs in `vllm_args`, and node page sizes in `cells` large enough for one chunk's largest object. Set `batch_invariant: true` only if vLLM's batch invariant mode supports every attention layer of the model; run one cell first and check that R3 equals R1 exactly. vLLM 0.33 hangs in the first decode step at PP > 1 under batch invariant mode, without Maru too, so PP cases set `batch_invariant: false`.

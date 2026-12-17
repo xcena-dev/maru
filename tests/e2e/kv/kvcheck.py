@@ -25,8 +25,11 @@ entries differ.
 
 Use: kv_connector=CheckedMaruKVConnector,
 kv_connector_module_path=tests.e2e.kv.kvcheck, MARU_E2E_KVCHECK_DIR=<dir>.
-The witness synchronizes the device at every record, so it does not show
-timing races between copies and the forward.
+The witness synchronizes the model stream and the connector's copy streams at
+every record, so it does not show timing races between copies and the forward.
+It leaves vLLM's other streams alone: under PP the first stage receives the
+last stage's sampled tokens on a side stream while the connector's hooks run,
+and a device-wide synchronize there waits for a peer that waits for it.
 """
 
 from __future__ import annotations
@@ -83,6 +86,20 @@ class CheckedMaruKVConnector(MaruKVConnector):
         self._kc_async: dict[str, Any] = {}
         self._kc_seq = 0
         self._kc_out: Any = None
+
+    def _kc_sync(self) -> None:
+        """Wait for the model stream and every stream the connector copies on.
+
+        A stream waits for the streams it was made to wait on, so a staging
+        stream behind a copy stream is covered too.
+        """
+        streams = [torch.cuda.current_stream()]
+        for value in vars(self._worker).values():
+            for item in value if isinstance(value, (list, tuple)) else (value,):
+                if isinstance(item, torch.cuda.Stream):
+                    streams.append(item)
+        for stream in streams:
+            stream.synchronize()
 
     # -- setup -----------------------------------------------------------
     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
@@ -193,7 +210,7 @@ class CheckedMaruKVConnector(MaruKVConnector):
         if self._kc_out is None or is_warmup(req.token_ids):
             return
         try:
-            torch.cuda.synchronize()  # every stream: queued copies have landed
+            self._kc_sync()  # queued copies have landed
             rec: dict[str, Any] = {
                 "ev": ev,
                 "req": req.req_id,
@@ -324,13 +341,13 @@ class CheckedMaruKVConnector(MaruKVConnector):
             return
         if _CORRUPT not in ("lsb", "msb", "zero", "swap"):
             raise ValueError(f"MARU_E2E_CORRUPT={_CORRUPT!r}")
-        torch.cuda.synchronize()
+        self._kc_sync()
         with torch.no_grad():
             if _CORRUPT_TARGET == "state":
                 targets = self._kc_corrupt_state(r, hi)
             else:
                 targets = self._kc_corrupt_kv(r, lo, hi)
-        torch.cuda.synchronize()
+        self._kc_sync()
         if targets:
             self._kc_write(
                 {

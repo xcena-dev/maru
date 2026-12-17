@@ -233,6 +233,10 @@ def plan_stack(
             "maru_node": gpu["socket"],
             "maru_engine_id": f"engine-{safe}",
             "maru_cache_namespace": f"{safe}-{run_id}",
+            # A node grants store credit when a step asks for it, and a
+            # sync store does not wait: a prompt prefilled in one step would
+            # store nothing. Async stores wait for the grant off the step.
+            "maru_async_store": True,
         }
 
     kv = {
