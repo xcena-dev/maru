@@ -4,6 +4,8 @@
 go, and the StorageService registering them."""
 
 import dataclasses
+import errno
+import os
 import threading
 import time
 from contextlib import ExitStack
@@ -12,7 +14,9 @@ import pytest
 
 from maru_common.protocol import MessageType
 from maru_common.storage_types import MAX_BATCH, CloseMode, PoolKind, Status, Visibility
+from maru_shm.ipc import GetAccessResp
 from maru_shm.types import (
+    AccessType,
     MaruHandle,
     NodeHostConflictError,
     NodeLeaseExpiredError,
@@ -94,6 +98,21 @@ def test_a_region_on_an_unserved_device_is_kept_but_not_used():
     t.claim(threading.Event())
     assert all(not p.claimed for p in t.pools)
     assert len(rm.regions["n"]) == 2
+
+
+def test_a_claim_adopts_fd_regions_with_room_for_a_page():
+    rm = FakeRm()
+    eligible, too_small = [
+        dataclasses.replace(
+            rm.region(size), dax_path="", device_uuid="", access_type=AccessType.FD
+        )
+        for size in (2 * PAGE, PAGE // 2)
+    ]
+    rm.regions["n"] = [eligible, too_small]
+    t = tier(rm, epoch="e2")
+    t.claim(threading.Event())
+    assert [pool.region.handle for pool in t.pools if pool.claimed] == [eligible.handle]
+    assert len(t.pools) == 2
 
 
 def test_the_claim_waits_for_the_rm():
@@ -301,6 +320,48 @@ def test_a_region_the_node_cannot_map_is_not_left_held():
         map_region(rm, t.pools[0], "ss@e1")
     assert rm.unholds == [(t.pools[0].region.handle.region_id, "ss@e1")]
     assert "ss@e1" not in rm.holds[t.pools[0].region.handle.region_id]
+
+
+@pytest.mark.parametrize("length", [2 * PAGE, PAGE])
+def test_the_node_closes_the_received_fd_after_mapping_attempt(tmp_path, length):
+    from maru_storage_service.drivers.cxl import map_region
+
+    rm = FakeRm()
+    t = tier(rm)
+    t.claim(threading.Event())
+    pool = t.pools[0]
+    pool.region.handle.offset = 0
+    pool.region.device_uuid = ""
+    pool.region.access_type = AccessType.FD
+    backing = tmp_path / "region"
+    with backing.open("w+b") as stream:
+        stream.truncate(length)
+        fd = os.dup(stream.fileno())
+        access = GetAccessResp(length=pool.region.handle.length, map_fd=fd)
+        original_hold = rm.node_hold
+
+        def node_hold(*args, **kwargs):
+            original_hold(*args, **kwargs)
+            return access
+
+        rm.node_hold = node_hold
+        try:
+            if length == pool.capacity:
+                with map_region(rm, pool, "ss@e1") as mapping:
+                    mapping[:4] = b"data"
+                assert os.pread(stream.fileno(), 4, 0) == b"data"
+                assert not rm.unholds
+            else:
+                with pytest.raises(ValueError, match="mmap length"):
+                    map_region(rm, pool, "ss@e1")
+                assert rm.unholds == [(pool.region.handle.region_id, "ss@e1")]
+            assert access.map_fd is None
+            with pytest.raises(OSError) as error:
+                os.fstat(fd)
+            assert error.value.errno == errno.EBADF
+        finally:
+            if access.map_fd is not None:
+                os.close(access.map_fd)
 
 
 # =============================================================================
@@ -1164,6 +1225,9 @@ def holding_rm(monkeypatch):
     for maps in created:
         assert maps.flush(5)
     assert pool_maps._HOLDS.unholds.flush(5)
+    for access in rm.fd_replies:
+        if access.map_fd is not None:
+            os.close(access.map_fd)
     os.close(fd)
 
 
@@ -1281,6 +1345,56 @@ def test_a_failed_second_mapping_does_not_keep_a_count(holding_rm):
         maps.add_dax(descriptor, "e1")
     assert maps.remove(descriptor.pool.pool_id)
     assert unheld(holding_rm, maps) == ("unhold", 5, "w1@e1")
+
+
+@pytest.mark.parametrize("failure", ["hold", "mmap"])
+def test_a_failed_fd_remap_keeps_only_the_first_mapping(holding_rm, tmp_path, failure):
+    from maru_handler.client.pool_maps import PoolMaps, RegionHolder
+
+    holding_rm.use_fd = True
+    maps = PoolMaps(pin_pools=False, holder=RegionHolder.this_process("w1"))
+    descriptor = _cxl_descriptor()
+    first = maps.add_dax(descriptor, "e1")
+    try:
+        if failure == "hold":
+            holding_rm.refuse = RuntimeError("hold refused")
+            error = pytest.raises(RuntimeError, match="hold refused")
+        else:
+            empty = tmp_path / "empty"
+            empty.touch()
+            holding_rm.path = str(empty)
+            error = pytest.raises(ValueError, match="mmap length")
+        with error:
+            maps.add_dax(descriptor, "e1")
+        assert [call[0] for call in holding_rm.calls] == ["hold", "hold"]
+        assert maps.get(descriptor.pool.pool_id) is first
+        with first.mapping.view(0, 4) as view:
+            view[:] = b"data"
+    finally:
+        assert maps.remove(descriptor.pool.pool_id)
+    assert unheld(holding_rm, maps) == ("unhold", 5, "w1@e1")
+
+
+def test_a_path_backed_worker_mapping_uses_the_handle_offset(holding_rm):
+    from maru_handler.client.pool_maps import PoolMaps, RegionHolder
+
+    maps = PoolMaps(pin_pools=False, holder=RegionHolder.this_process("w1"))
+    descriptor = _cxl_descriptor()
+    descriptor = dataclasses.replace(
+        descriptor,
+        dax=dataclasses.replace(
+            descriptor.dax,
+            handle=dataclasses.replace(descriptor.dax.handle, offset=PAGE),
+        ),
+    )
+    with open(holding_rm.path, "r+b") as backing:
+        os.pwrite(backing.fileno(), b"page", PAGE)
+    mapped = maps.add_dax(descriptor, "e1")
+    try:
+        with mapped.mapping.view(0, 4) as view:
+            assert bytes(view) == b"page"
+    finally:
+        assert maps.remove(descriptor.pool.pool_id)
 
 
 def test_a_worker_drops_a_hold_off_the_releasing_thread_and_again_on_failure(
@@ -1443,6 +1557,8 @@ class HoldingRm:
 
     def __init__(self, path: str):
         self.path = path
+        self.use_fd = False
+        self.fd_replies: list[GetAccessResp] = []
         self.calls: list[tuple] = []
         self.refuse: Exception | None = None
         self.unhold_error: Exception | None = None  # the next unhold raises it
@@ -1451,21 +1567,107 @@ class HoldingRm:
         self.calls.append(("hold", handle.region_id, holder, node_epoch))
         if self.refuse is not None:
             raise self.refuse
-        from types import SimpleNamespace
-
-        return SimpleNamespace(dax_path=self.path)
+        if self.use_fd:
+            access = GetAccessResp(map_fd=os.open(self.path, os.O_RDWR))
+            self.fd_replies.append(access)
+            return access
+        return GetAccessResp(dax_path=self.path)
 
     def get_access(self, handle):
-        from types import SimpleNamespace
-
         self.calls.append(("access", handle.region_id))
-        return SimpleNamespace(dax_path=self.path)
+        assert not self.use_fd
+        return GetAccessResp(dax_path=self.path)
 
     def unhold(self, handle, holder, instance):
         self.calls.append(("unhold", handle.region_id, holder))
         if self.unhold_error is not None:
             error, self.unhold_error = self.unhold_error, None
             raise error
+
+
+class _FdRm(FakeRm):
+    def __init__(self, extra_bytes=0):
+        super().__init__()
+        self.extra_bytes = extra_bytes
+
+    def stats(self):
+        return []
+
+    def region(self, size):
+        region = super().region(size)
+        region.handle.offset = 0
+        region.handle.length += self.extra_bytes
+        region.dax_path = region.device_uuid = ""
+        region.access_type = AccessType.FD
+        return region
+
+    def node_alloc(self, node_id, node_epoch, size, dax_path=""):
+        assert not dax_path
+        return super().node_alloc(node_id, node_epoch, size)
+
+
+@pytest.mark.parametrize("extra_pages", [0, 1])
+def test_local_cxl_grows_with_an_fd_region(sockdir, extra_pages):
+    from types import SimpleNamespace
+
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    rm = _FdRm(extra_bytes=extra_pages * PAGE)
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = cxl_only_config(SimpleNamespace(url=catalog.address), sockdir)
+        node = start_node(config, region_source=rm)
+        stack.callback(node.stop)
+        cxl = node.tier("local_cxl")
+        assert cxl.pools == []
+        assert node.pool_set.request(PAGE, 1)
+        wait_until(
+            lambda: node.pools.grade_room("local_cxl", PAGE) > 0,
+            timeout=3,
+            what="FD region registered for growth",
+        )
+        [pool] = cxl.pools
+        assert pool.region.access_type == AccessType.FD
+        assert pool.region.requested_size == cxl.extent
+        assert pool.capacity == cxl.owned_bytes == cxl.extent + extra_pages * PAGE
+        assert pool.pool_id in node.pool_registrations
+        assert cxl.owned_count == rm.calls.count("alloc") == 1
+
+
+def test_local_cxl_adopts_an_fd_region_after_restart(sockdir):
+    from types import SimpleNamespace
+
+    from maru_common.storage_types import RmDomain
+    from maru_storage_service.server_client import read_host_boot_id
+    from tests.unit.ms_fakes import FakeNode
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    rm = _FdRm()
+    region = rm.region(8 * PAGE)
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = cxl_only_config(SimpleNamespace(url=catalog.address), sockdir)
+        rm.regions[config.node_id] = [region]
+        old = FakeNode(catalog.wire(), config.node_id, read_host_boot_id())
+        info = dataclasses.replace(
+            old.cxl(DOMAIN, region.handle.region_id),
+            capacity=region.handle.length,
+            page_size=2 * PAGE,
+            pool_generation=3,
+            device_id=None,
+        )
+        assert old.open([info], [RmDomain(DOMAIN, ())]).status == Status.OK
+        old.close(CloseMode.RESTART)
+
+        node = start_node(config, region_source=rm)
+        stack.callback(node.stop)
+        assert node.adopted == [info.pool_id]
+        [pool] = node.tier("local_cxl").pools
+        assert pool.claimed and pool.region.access_type == AccessType.FD
+        assert pool.info() == info
+        assert "alloc" not in rm.calls
 
 
 class _Unpins:

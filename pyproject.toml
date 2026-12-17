@@ -30,6 +30,8 @@ dependencies = [
 dev = [
     "pytest>=7.0.0",
     "pytest-cov>=4.0.0",
+    # runs the unit tests in several processes (pytest -n)
+    "pytest-xdist>=3.5",
     "hypothesis>=6.0",
     "mypy>=1.0.0",
     "ruff>=0.1.0",

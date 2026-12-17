@@ -871,6 +871,30 @@ int PoolManager::loadPoolsLocked(std::unique_lock<std::mutex> &lock)
     size_t staleHolds = 0;
     rc = loadHoldsLocked(staleHolds);
     if (rc != 0) return rc;
+    if (chunkSource_)
+    {
+        bool hasDaxRegions = false;
+        for (const auto &[id, a] : allocations_)
+        {
+            if (a.poolId == kChunkPoolId) continue;
+            hasDaxRegions = true;
+            logf(LogLevel::Error, "DAX region=%llu pool=%u owner=%s%s",
+                 static_cast<unsigned long long>(id), a.poolId, a.clientId,
+                 holdState(id).c_str());
+        }
+        if (hasDaxRegions)
+        {
+            logf(LogLevel::Error,
+                 "cannot start in allocator plugin mode while DAX regions remain. "
+                 "Stop StorageService, its workers and any other DAX clients, then restart the RM "
+                 "with --allocator-plugin=none. Use 'maru-rm-ctl allocations' to check the ledger. "
+                 "Return regions with 'maru-rm-ctl release-node NODE --confirm' or "
+                 "'maru-rm-ctl release REGION --confirm'. "
+                 "Once a holder is gone, clear remaining holds with "
+                 "'maru-rm-ctl drop-holds HOLDER --confirm'.");
+            return -EBUSY;
+        }
+    }
     rc = loadNodesLocked();
     if (rc != 0) return rc;
     rc = loadRmId(stateDir_, rmId_);
@@ -925,6 +949,9 @@ int PoolManager::loadPoolsLocked(std::unique_lock<std::mutex> &lock)
         }
         logf(LogLevel::Info, "RM ID %s created", rmId_.c_str());
     }
+    bool droppedChunks = false;
+    rc = dropChunkRegionsLocked(droppedChunks);
+    if (rc != 0) return rc;
     for (auto &[regionId, alloc] : allocations_)
         alloc.handle.authToken =
             computeAuthToken(alloc.handle, alloc.nonce, std::string(alloc.clientId));
@@ -950,9 +977,14 @@ int PoolManager::loadPoolsLocked(std::unique_lock<std::mutex> &lock)
     executePlans(lock, plans);
     // The ledger holds every pool's allocations, served or not.
     setCheckpointBlock("");
+    if (droppedChunks)
+    {
+        rc = checkpointLocked();
+        if (rc != 0) return rc;
+    }
     // Holds dropped while the RM was down (or a release that failed) leave
     // draining regions without holds.
-    finishDrainingLocked(staleHolds != 0);
+    finishDrainingLocked(staleHolds != 0 || droppedChunks);
     // Releases cut short before this start end before anything is served.
     finishReleasesLocked();
     return 0;

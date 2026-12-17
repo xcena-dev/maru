@@ -13,7 +13,6 @@ is watched with NODE_HOLDS until those holds are gone.
 
 import logging
 import mmap
-import os
 import platform
 import threading
 import time
@@ -35,7 +34,9 @@ from maru_common.storage_types import (
 )
 from maru_shm.client import MaruShmClient
 from maru_shm.ipc import GetAccessResp
+from maru_shm.region_map import map_node_region
 from maru_shm.types import (
+    AccessType,
     MaruHandle,
     NodeClaim,
     NodeLeaseExpiredError,
@@ -44,6 +45,7 @@ from maru_shm.types import (
     RetryableNodeError,
     StaleNodeEpochError,
 )
+from maru_shm.uds_helpers import close_fds
 from maru_shm.unholds import Unholds
 
 from ..config_fields import (
@@ -216,19 +218,12 @@ def map_region(source: RegionSource, pool: CxlRegionPool, holder: str) -> mmap.m
             handle.offset,
             handle.length,
             pool.region.device_uuid,
-        ):
+        ) or (access.map_fd is not None) != (pool.region.access_type == AccessType.FD):
+            if access.map_fd is not None:
+                close_fds([access.map_fd])
+                access.map_fd = None
             raise CxlTierError(f"RM hold differs from claimed region {pool.pool_id}")
-        fd = os.open(access.dax_path, os.O_RDWR)
-        try:
-            return mmap.mmap(
-                fd,
-                handle.length,
-                flags=mmap.MAP_SHARED,
-                prot=mmap.PROT_READ | mmap.PROT_WRITE,
-                offset=handle.offset,
-            )
-        finally:
-            os.close(fd)
+        return map_node_region(access, handle)
     except BaseException:
         source.unhold(handle, holder, holder)  # nothing maps it
         raise
@@ -323,8 +318,6 @@ class CxlTier(L1Tier, Leased):
         self._renewed_at = sent
         self.rm_domain = claim.rm_domain
         self.lease_s = claim.lease_s
-        # A region on a device the RM does not serve now has no path, and one
-        # smaller than a (new) page holds none: still the node's, not used
         self.owned_bytes = sum(r.handle.length for r in claim.regions)
         self.owned_count = len(claim.regions)
         if self.previous is not None:
@@ -335,7 +328,9 @@ class CxlTier(L1Tier, Leased):
             for region in claim.regions:
                 pool = self._pool(region, claimed=True)
                 previous = self.previous.get(pool.pool_id)
-                if previous is not None and region.dax_path:
+                if previous is not None and (
+                    region.dax_path or region.access_type == AccessType.FD
+                ):
                     pool.page_size = previous.page_size
                     pool.pool_generation = previous.pool_generation
                     if pool.info() == previous:
@@ -347,7 +342,8 @@ class CxlTier(L1Tier, Leased):
         claimed_pools = [
             self._pool(r, claimed=True)
             for r in claim.regions
-            if r.dax_path and r.handle.length >= self.page_size
+            if (r.dax_path or r.access_type == AccessType.FD)
+            and r.handle.length >= self.page_size
         ]
         claimed = len(claim.regions)
         unusable = claimed - len(claimed_pools)
@@ -426,17 +422,24 @@ class CxlTier(L1Tier, Leased):
         return self.tier.region_size
 
     def allocate(self, stride: int):
-        """One aligned region from an eligible device; an unanswered alloc is retained."""
+        """Grow by one region, retaining its budget if the RM does not answer."""
         devices = {d.dax_path: d for d in self.source.stats()}
-        for path in self.tier.options.get("dax_path") or devices:
-            device = devices.get(path)
-            if device is None or device.align_bytes <= 0:
-                continue
-            size = _ceil_div(self.extent, device.align_bytes) * device.align_bytes
-            with self._lock:
-                if self.owned_bytes + size > self.tier.size or device.free_size < size:
+        for path in self.tier.options.get("dax_path") or devices or ("",):
+            size = self.extent
+            if path:
+                device = devices.get(path)
+                if device is None or device.align_bytes <= 0:
                     continue
-                self.owned_bytes += size
+                size = _ceil_div(size, device.align_bytes) * device.align_bytes
+                if device.free_size < size:
+                    continue
+            with self._lock:
+                available = self.tier.size - self.owned_bytes
+                if size > available:
+                    continue
+                # A plugin can round up the request without advertising its alignment.
+                reserved = size if path else available
+                self.owned_bytes += reserved
                 self.owned_count += 1
             try:
                 region = self.source.node_alloc(
@@ -448,15 +451,24 @@ class CxlTier(L1Tier, Leased):
                 raise
             except RuntimeError:
                 with self._lock:
-                    self.owned_bytes -= size
+                    self.owned_bytes -= reserved
                     self.owned_count -= 1
                 continue
+            length = region.handle.length
             with self._lock:
-                self.owned_bytes += region.handle.length - size
+                self.owned_bytes += length - reserved
             if (
-                region.handle.length != size
+                not size <= length <= reserved
                 or region.dax_path != path
                 or region.requested_size != self.extent
+                or (
+                    not path
+                    and (
+                        region.access_type != AccessType.FD
+                        or region.handle.offset != 0
+                        or region.device_uuid
+                    )
+                )
             ):
                 try:
                     self.source.node_free(self.node_id, self.node_epoch, region.handle)
@@ -466,7 +478,7 @@ class CxlTier(L1Tier, Leased):
                         self.quarantined[pool.pool_id] = pool
                     raise
                 with self._lock:
-                    self.owned_bytes -= region.handle.length
+                    self.owned_bytes -= length
                     self.owned_count -= 1
                 raise CxlTierError("allocated region differs from the requested extent")
             pool = self._pool(region, claimed=False)

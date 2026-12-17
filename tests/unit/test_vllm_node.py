@@ -1958,25 +1958,74 @@ def test_an_unfinished_layerwise_chunk_is_dropped_at_the_step_boundary(
     assert fake.keys() == set()
 
 
-def test_store_steps_do_not_wait_for_maruserver_commits(fake, nodes_small):
-    """Every chunk's WRITE_DONE is in flight at once: draining takes two
-    commit rounds (layers, then markers), not one per layer."""
-    from maru_common.protocol import MessageType
+def test_store_steps_do_not_wait_for_maruserver_commits(fake, nodes_small, monkeypatch):
+    """Every chunk's WRITE_DONE is in flight at once, first for its layers and
+    then for its _DONE marker: the step returns, every layer reaches the node
+    while the first COMMIT is still unanswered, and the second marker reaches
+    the node while the reply to the first marker is held.
 
+    The node sends a COMMIT a moment after the first WRITE_DONE arrives, so
+    how many COMMIT rounds the others take depends on machine load. The test
+    therefore holds the first COMMIT, and then the reply to the first marker,
+    until it has seen the WRITE_DONEs it waits for, instead of timing rounds.
+    The marker's reply is held on its own thread, so that a COMMIT carrying
+    the other chunk's layers still goes through."""
     node = nodes_small(credit_pages=16, total_pages=32, rpc_timeout_s=3.0)
     writer = layerwise_writer(node)
+    store = node.store
+    commit = store.metadata.commit
+    commit_written = store.commit_written
+    release = threading.Event()
+    held = []  # the items of the first COMMIT, then whether the test released it
+    release_marker = threading.Event()
+    markers = set()  # the _DONE markers whose WRITE_DONE reached the node
+    marker_held = []  # whether the test released the reply to the first marker
+
+    def hold_first(items):
+        if not held:
+            held.append(list(items))
+            held.append(release.wait(10))
+        return commit(items)
+
+    def held_reply(finish):
+        def answer(items):
+            def send():
+                marker_held.append(release_marker.wait(10))
+                finish(items)
+
+            threading.Thread(target=send, daemon=True).start()
+
+        return answer
+
+    def hold_first_marker_reply(outcomes, pages, finish, **kwargs):
+        keys = {item.key.key for _, item in pages.values()}
+        done = {key for key in keys if key.endswith("_DONE")}
+        if done and not markers:
+            finish = held_reply(finish)
+        markers.update(done)
+        return commit_written(outcomes, pages, finish, **kwargs)
+
+    monkeypatch.setattr(store.metadata, "commit", hold_first)
+    monkeypatch.setattr(store, "commit_written", hold_first_marker_reply)
     try:
         wait_until(lambda: writer._handler._cpu.credits.unused_bytes >= 8 * PAGE)
-        fake.delay(MessageType.COMMIT, 1.0)
-        kv = rank_kv(1, 2)
-        meta = [store_meta("r1", 0)]
-        t0 = time.monotonic()
-        save_step(writer, kv, meta)
-        assert time.monotonic() - t0 < 0.5
+        save_step(writer, rank_kv(1, 2), [store_meta("r1", 0)])
+        wait_until(
+            lambda: held and len(held[0]) + len(store._tickets) >= 2 * NUM_LAYERS,
+            what="every layer's WRITE_DONE at the node",
+        )
+        assert not release.is_set()
+        release.set()
+        wait_until(
+            lambda: len(markers) == 2, what="both markers' WRITE_DONE at the node"
+        )
+        release_marker.set()
         drain(writer)
-        assert time.monotonic() - t0 < 3.0  # two rounds in parallel, four in series
+        assert held[1] and marker_held == [True]  # released above, not by timeouts
         assert len(fake.keys()) == 2 * (NUM_LAYERS + 1)
     finally:
+        release.set()
+        release_marker.set()
         writer.shutdown()
 
 
