@@ -55,10 +55,12 @@ connector's store/load paths would never run.
 This starts `maru-server` + one vLLM instance and sends the same prompt twice.
 `Cache Hit: Yes` means the second request's TTFT was more than 1.5 times
 faster; the script exits non-zero otherwise. To confirm the restore, find the
-worker's load line for the second request in `single.log`, for example
-`Maru: loaded N objects (M chunks) for req …` or
-`Maru: batch-loaded L layers x M chunks (T tokens) for req …` (the wording
-depends on the storage format), and compare the output with recompute.
+worker's load line for the second request in `single.log`,
+`Maru: packed-loaded L layers x M chunks (T tokens) for req …` with the default
+chunkwise format, and compare the output with recompute. vLLM configures only
+its own `vllm` logger, so enable the `maru_vllm` logger first, for example in a
+logging config passed through `VLLM_LOGGING_CONFIG_PATH`, which replaces vLLM's
+default config.
 
 ## Step-by-Step (Manual)
 
