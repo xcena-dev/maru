@@ -2350,7 +2350,7 @@ def test_cxl_fd_invalid_address_stops_before_allocation(address):
     handler._rpc.close.assert_called_once()
 
 
-def test_retry_handshake_recovers_a_missing_fd_address(tmp_path):
+def test_retry_handshake_recovers_a_missing_fd_address():
     handler = MaruHandler(
         MaruConfig(pool_size=4096, chunk_size_bytes=4096, eager_map=False)
     )
@@ -2358,7 +2358,7 @@ def test_retry_handshake_recovers_a_missing_fd_address(tmp_path):
     incomplete = {"success": True, "capabilities": ["cxl_fd"]}
     handler._rpc.handshake.side_effect = [
         incomplete,
-        {**incomplete, "rm_address": f"unix:{tmp_path}/rm.sock"},
+        {**incomplete, "rm_address": "unix:/rm.sock"},
     ]
     handler._rpc.request_alloc.return_value.handle = _make_handle(1)
     try:
