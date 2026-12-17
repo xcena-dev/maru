@@ -47,13 +47,13 @@ class RpcServer(RpcHandlerMixin):
     def start(self) -> None:
         """Start the RPC server."""
         self._stopped_event.clear()
+        self._running = True
         self._loop_thread = threading.current_thread()
         try:
             with zmq.Context() as context, context.socket(zmq.ROUTER) as socket:
                 socket.setsockopt(zmq.LINGER, 0)
                 socket.bind(self.address)
                 self._get_handlers()
-                self._running = True
                 logger.info("RPC Server started on %s", self.address)
                 self._serve(socket)
         finally:

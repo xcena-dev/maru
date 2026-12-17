@@ -594,6 +594,19 @@ class TestRpcServerAdditionalCoverage:
         rpc.stop()
         assert not rpc._running
 
+    def test_stop_during_bind_is_not_overwritten(self):
+        rpc = RpcServer(MaruServer())
+        context = MagicMock()
+        socket = (
+            context.__enter__.return_value.socket.return_value.__enter__.return_value
+        )
+        socket.bind.side_effect = lambda address: rpc.stop()
+        socket.poll.side_effect = lambda timeout: rpc.stop()
+        with patch.object(zmq, "Context", return_value=context):
+            rpc.start()
+        socket.poll.assert_not_called()
+        assert rpc._stopped_event.is_set()
+
     def test_handle_lookup_kv_not_found(self):
         """L180-181: Test _handle_lookup_kv not-found path."""
         server = MaruServer()
