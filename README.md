@@ -9,39 +9,33 @@
   <a href="https://opensource.org/licenses/Apache-2.0"><img src="https://img.shields.io/badge/License-Apache_2.0-green.svg" alt="License"></a>
 </p>
 
-**Maru** stores reusable KV cache in shared memory for LLM inference. The native vLLM connector supports the node backend (selected by `maru_node`). Each GPU node serves one store in DRAM, local CXL or remote memory. The directly mapped `cxl` backend also supports LMCache and SGLang.
+**Maru** is a KV cache storage engine for LLM inference, built on shared memory pools. One engine computes the KV of a prompt and stores it in a shared pool. Other engines load that KV instead of recomputing the prefix.
 
-| Backend | Storage and GPU access | Services |
-|---|---|---|
-| node, `dram` | Node-owned DRAM, mapped by local workers | MaruServer (`maru-server --backend node`) and GPU StorageService (`maru-storage --role gpu`) |
-| node, `local_cxl` | Node-owned CXL, mapped by local workers | MaruServer, GPU StorageService and Resource Manager |
-| node, `remote` | GPU ↔ worker staging ↔ RDMA ↔ memory-node DRAM or CXL | MaruServer, GPU StorageService and memory StorageService (`maru-storage --role memory`). Local CXL needs a Resource Manager on the memory host. |
-| `cxl` | GPU ↔ directly mapped shared CXL | MaruServer (`maru-server --backend cxl`) and Resource Manager |
+Maru supports two kinds of pool. A **CXL memory pool** is CXL memory that CXL-attached nodes reach through a CXL switch and map directly. An **RDMA memory pool** is the DRAM or CXL memory of a memory node, which GPU nodes without CXL reach over one-sided RDMA. Engines on one GPU node can also share a DRAM or CXL store that the node owns.
 
-KV payloads bypass metadata services. Remote workers issue RDMA READ and WRITE directly through their own registered staging. Memory nodes own the remote pages and publish keys only after COMMIT. Reads do not create cached copies on GPU nodes.
+<p align="center">
+  <img src="docs/source/image/maru_shared_kv_cache.png" alt="Engine A stores the KV of request 1 in a shared KV cache, and engines B and C load it for requests 2 and 3. The shared KV cache is one of three pools: a CXL memory pool that CXL-attached nodes map directly (cxl), a local memory pool of DRAM or CXL that the engines on one GPU node share (node), or an RDMA memory pool of memory nodes' DRAM or CXL that GPU nodes reach over one-sided RDMA (node with a remote store)">
+</p>
 
-```mermaid
-flowchart LR
-    W["vLLM worker"] <-.-> C["MaruServer"]
-    W <-.-> G["GPU StorageService"]
-    G <-.-> M["maru-storage --role memory"]
-    M <-.-> C
-    W <==>|"GPU copy"| S["worker staging"]
-    S <==>|"RDMA READ / WRITE"| P[("memory-node store")]
-    M -.->|"map, register, fence"| P
-```
+| [**Documentation**](https://xcena-dev.github.io/maru/) | [**Quick Start**](docs/source/getting_started/quick_start.md) | [**Deployments**](docs/source/getting_started/deployments/index.md) |
 
-Compatible engines reuse keys within the selected store and namespace. GPU-local stores skip new writes when full; memory nodes use a shared LRU. GPU copies and RDMA staging still move bytes. Node components use the same release, and their Catalog is separate from the `cxl` registry.
+## Why Maru?
 
-See [Node StorageService](docs/source/design_doc/node_storage_service.md) for store configuration, capacity and recovery.
+- **Shared KV storage** — Engines reuse KV stored in a common pool instead of recomputing the cached prefix. Each engine still loads the KV it needs into its own GPU cache.
+- **Local and remote pools** — Workers map a node-owned DRAM or CXL store, or a shared CXL pool, directly. GPU nodes without CXL read and write a memory node's pool with one-sided RDMA through their own staging. MaruServer handles metadata only and never relays KV payloads.
+- **Shared capacity** — Engines on a pool reuse one stored KV object. Per-worker GPU caches and transfer buffers stay separate from that storage.
+- **vLLM, LMCache and SGLang** — The native vLLM connector (`MaruKVConnector`) supports every backend. LMCache and SGLang use the directly mapped `cxl` backend.
+
+## Architecture
+
+The connector configuration of a vLLM worker selects one backend.
+
+- **Node backend** (`maru_node`) — Each GPU node runs one GPU StorageService (`maru-storage --role gpu`) that owns one store. With `dram` or `local_cxl`, the store is on the GPU node and workers map it and copy to it. With `remote`, the store is a memory node's DRAM or CXL pool, owned by the memory StorageService (`maru-storage --role memory`), and workers reach it over RDMA. MaruServer (`maru-server --backend node`) keeps the Catalog of published keys.
+- **`cxl`** — Workers map a shared CXL region directly. MaruServer (`maru-server --backend cxl`) keeps the key registry. LMCache and SGLang use this backend.
+
+The Resource Manager runs only where CXL memory is used (`local_cxl` or `cxl`). See the [Architecture Overview](docs/source/design_doc/architecture_overview.md) and [Node StorageService](docs/source/design_doc/node_storage_service.md) for components, capacity and recovery.
 
 ## Quick Start
-
-### System Components
-
-Follow the [Quick Start](docs/source/getting_started/quick_start.md) to share KV cache between two vLLM engines on one GPU node using DRAM. See [Deployments](docs/source/getting_started/deployments/index.md) for shared CXL and RDMA setups. The `cxl` example below uses a Resource Manager, MaruServer and a CXL-attached client.
-
-For allocator-backed `local_cxl`, StorageService and workers map FD regions through the Resource Manager's Unix socket. Upgrade both before installing an allocator plugin, set the tier's `rm` to `unix:/absolute/path/to/rm.sock`, and omit `dax_path`. See [Allocator plugin deployment](docs/source/design_doc/maru_resource_manager.md#allocator-plugins).
 
 ### Prerequisites
 
@@ -72,9 +66,25 @@ source .venv/bin/activate
 ./install.sh
 ```
 
-### 1. Start the Resource Manager
+### Choose a setup
 
-The resource manager must be running before any other Maru service.
+<p align="center">
+  <img src="docs/source/image/quick_start_setups.png" alt="Three setups, each with one MaruServer as the Catalog. Shared CXL: two nodes map one shared CXL memory through a CXL switch, with one Resource Manager. Node store on one GPU node: two vLLM engines map and copy to one DRAM or local CXL pool that maru-storage owns. Node store with a memory node: the vLLM engine on each GPU node reads and writes the memory node's DRAM or CXL pool over RDMA, and maru-storage on each GPU node exchanges control messages with maru-storage --role memory." width="860">
+</p>
+
+| Your setup | Start here |
+|---|---|
+| vLLM engines on one GPU node sharing its DRAM or local CXL | [Quick Start](docs/source/getting_started/quick_start.md) (node backend) |
+| vLLM engines on several GPU nodes sharing a memory node's DRAM or CXL pool over RDMA | [Memory Node over RDMA](docs/source/getting_started/deployments/memory_node.md) (node backend, `remote` store) |
+| Nodes attached to the same CXL memory, or CXL-backed LMCache or SGLang | [Shared CXL](docs/source/getting_started/deployments/shared_cxl.md) (`cxl`), or the example below |
+
+For allocator-backed `local_cxl`, StorageService and workers map FD regions through the Resource Manager's Unix socket. Upgrade both before installing an allocator plugin, set the tier's `rm` to `unix:/absolute/path/to/rm.sock`, and omit `dax_path`. See [Allocator plugin deployment](docs/source/design_doc/maru_resource_manager.md#allocator-plugins).
+
+### Shared CXL example
+
+#### 1. Start the Resource Manager
+
+The Resource Manager must be running before any other Maru service that uses CXL.
 
 **Production** — start as a systemd daemon:
 
@@ -108,7 +118,9 @@ The RM listens on TCP by default. Use `--socket PATH` with an absolute path to o
 
 <a id="2-start-the-metadata-server"></a>
 
-### 2. Start MaruServer
+#### 2. Start MaruServer
+
+`maru-server` without `--backend` runs the `cxl` backend.
 
 ```bash
 # Default (127.0.0.1:5555, connects to resource manager at 127.0.0.1:9850)
@@ -121,7 +133,7 @@ maru-server --host <ip> --port <port>
 maru-server --rm-address <rm-ip>:<rm-port>
 ```
 
-### Basic Usage
+#### 3. Store and retrieve
 
 ```python
 from maru import MaruConfig, MaruHandler
@@ -149,6 +161,39 @@ with MaruHandler(config) as handler:
     assert bytes(result.view[:5]) == b"AAAAA"
 ```
 
+## vLLM Integration
+
+`MaruKVConnector` is a KV connector that plugs Maru into vLLM directly, without LMCache. vLLM loads it from the `maru_vllm` package, and its settings go in `kv_connector_extra_config`. It requires vLLM v0.14 or later, and asynchronous loads require v0.16 or later.
+
+On the node backend, each engine connects to its GPU node's StorageService socket:
+
+```bash
+vllm serve <model> --revision <commit> --kv-transfer-config '{
+    "kv_connector": "MaruKVConnector",
+    "kv_connector_module_path": "maru_vllm",
+    "kv_role": "kv_both",
+    "kv_load_failure_policy": "recompute",
+    "kv_connector_extra_config": {
+        "maru_node": "/run/maru/node.sock",
+        "maru_engine_id": "engine-1",
+        "maru_cache_namespace": "<model>@<commit>"
+    }
+}'
+```
+
+On `cxl`, each engine connects to MaruServer and allocates its pool in shared CXL (`maru_pool_size`):
+
+```bash
+vllm serve <model> --kv-transfer-config '{
+    "kv_connector": "MaruKVConnector",
+    "kv_connector_module_path": "maru_vllm",
+    "kv_role": "kv_both",
+    "kv_connector_extra_config": {"maru_server_url": "tcp://localhost:5555", "maru_pool_size": "4G"}
+}'
+```
+
+See the [vLLM guide](docs/source/integration/vllm.md) for every setting and the supported models.
+
 ## LMCache Integration
 
 Maru works as a native [LMCache](https://github.com/LMCache/LMCache) storage backend via the `maru_path` and `maru_pool_size` config fields. Requires LMCache [`5502419`](https://github.com/LMCache/LMCache/commit/550241961be6edae295cd0a374db1e46f96fe388) (2026-04-03) or later. It supports both **P2P KV cache sharing** and **disaggregated prefill** scenarios.
@@ -162,21 +207,6 @@ maru_pool_size: 4
 For details on LMCache integration, see the [documentation](https://xcena-dev.github.io/maru/source/integration/lmcache.html).
 
 LMCache uses directly mapped `cxl`. GPU nodes without CXL use the native vLLM connector with `maru_node` and a `dram` or `remote` store.
-
-## vLLM Integration
-
-`MaruKVConnector` is a KV connector that plugs Maru into vLLM directly, without LMCache. vLLM loads it from the `maru_vllm` package, and its settings go in `kv_connector_extra_config`. Requires vLLM v0.14 or later.
-
-```bash
-vllm serve <model> --kv-transfer-config '{
-    "kv_connector": "MaruKVConnector",
-    "kv_connector_module_path": "maru_vllm",
-    "kv_role": "kv_both",
-    "kv_connector_extra_config": {"maru_server_url": "tcp://localhost:5555", "maru_pool_size": "4G"}
-}'
-```
-
-For node-owned stores, configure `maru_node`, `maru_engine_id`, `maru_cache_namespace` and `kv_load_failure_policy="recompute"` as shown in the [vLLM guide](docs/source/integration/vllm.md#node-backend).
 
 ## Plugins
 
