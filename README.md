@@ -129,7 +129,7 @@ For a local allocator plugin, start MaruServer with the RM's absolute socket pat
 maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock
 ```
 
-Use FD-aware versions of the RM, MaruServer and MaruHandler on the same host and in the same PID namespace. LMCache, the native vLLM connector and SGLang keep their existing engine settings. See [Single-host FD setup and errors](docs/source/getting_started/deployments/shared_cxl.md#allocator-plugin-on-one-host).
+Use FD-aware versions of the RM, MaruServer and MaruHandler on the same host and in the same PID namespace. Workers must also share the RM's hostname for automatic hold cleanup after a crash. LMCache, the native vLLM connector and SGLang keep their existing engine settings. See [Single-host FD setup and errors](docs/source/getting_started/deployments/shared_cxl.md#allocator-plugin-on-one-host).
 
 ### Basic Usage
 

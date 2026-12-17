@@ -234,8 +234,8 @@ class MaruShmClient:
     hands the range to nobody else before the hold is dropped. A hold that is
     not dropped here (the mapping could not be closed, or the resource manager
     could not be reached) is dropped by the resource manager once it sees this
-    process gone, which it can for a process on its own host, in its pid
-    namespace; otherwise an operator drops it (``maru-rm-ctl drop-holds``).
+    process gone. This requires the same hostname and PID namespace as the
+    resource manager. Otherwise an operator drops it (``maru-rm-ctl drop-holds``).
     """
 
     def __init__(

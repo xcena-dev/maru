@@ -19,6 +19,8 @@ Choose one setup below. Keep the services running for the Python check and the v
 
 Install an FD-aware Resource Manager (RM), MaruServer and MaruHandler. Run all three on one host in the same PID namespace. Start the RM with its {doc}`allocator plugin <../../design_doc/maru_resource_manager>`. Give MaruServer and the data workers access to the same Unix socket at the same absolute path.
 
+**Use the RM's hostname for every worker.** Before checking whether a worker's PID has exited, the RM compares the hostname in the worker's client ID with its own. A container in a separate UTS namespace can report a different hostname even when it shares the PID namespace and socket. If the names differ and the worker crashes, the RM cannot automatically drop its holds. Freed regions can stay in the draining state and later allocations can fail with `ALLOC -ENOMEM`.
+
 ```bash
 maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock
 ```
