@@ -43,7 +43,7 @@ cd examples/vllm/single
 ./single_example.sh --model meta-llama/Llama-3-8B
 ```
 
-The script starts MaruServer and one vLLM instance, then sends the same prompt twice. Check the hit and the worker's completed restore, and compare generated output with recompute. TTFT alone does not prove a correct restore. The script prints `Cache Hit: Yes` when the second request's TTFT is more than 1.5 times faster, and exits non-zero otherwise. To confirm the restore, find the worker's load line for the second request in `single.log`: `Maru: packed-loaded L layers x M chunks (T tokens) for req …` with the default chunkwise format, whose counts show how much KV was loaded. vLLM configures only its own `vllm` logger, so Maru prints this INFO line only once you enable the `maru_vllm` logger, for example in a logging config passed through `VLLM_LOGGING_CONFIG_PATH`, which replaces vLLM's default config.
+The script starts MaruServer and one vLLM instance, then sends the same prompt twice. Check the hit and the worker's completed restore, and compare greedy output (temperature 0) with recompute. TTFT alone does not prove a correct restore. The script prints `Cache Hit: Yes` when the `TTFT Speedup` it prints, rounded to two decimals, is above 1.50x, and exits non-zero otherwise. To confirm the restore, find the worker's load line for the second request in `single.log`. With the example's default model and settings it is `Maru: packed-loaded L layers x M chunks (T tokens) for req …`, and its counts show how much KV was loaded; other models and load modes log other lines. vLLM configures only its own `vllm` logger, so Maru prints this INFO line only once you enable the `maru_vllm` logger, for example in a logging config passed through `VLLM_LOGGING_CONFIG_PATH`, which replaces vLLM's default config.
 
 ### Step-by-step
 
@@ -119,7 +119,7 @@ maru-server --port $MARU_SERVER_PORT
 ./run_benchmark.sh --model Qwen/Qwen2.5-0.5B     # TTFT measurement
 ```
 
-Instance 2 should report a lower TTFT, because it loads the KV cache from CXL instead of recomputing prefill. `Cache Hit: Yes` means only that its TTFT was more than 1.5 times faster; confirm the load as described under Troubleshooting.
+Instance 2 should report a lower TTFT, because it loads the KV cache from CXL instead of recomputing prefill. `Cache Hit: Yes` means only that the printed `TTFT Speedup` is above 1.50x; confirm the load as described under Troubleshooting.
 
 ### Configuration
 
@@ -138,7 +138,7 @@ The two examples use different instance ports, so they do not collide when run o
 
 ### Troubleshooting
 
-**Instance 2 TTFT is not faster.** Check what Instance 2 took from Maru. vLLM counts it in the `vllm:external_prefix_cache_hits` counter, in tokens, on the instance's `/metrics` endpoint, and in the `External prefix cache hit rate` of its stats line, logged every 10 s by default. `p2p_example.sh` stops the instances as soon as the test ends, so read these in the step-by-step setup. With the `maru_vllm` logger enabled, as for the single-instance example, the worker also logs `Maru: packed-loaded L layers x M chunks (T tokens) for req …` for each load. If nothing was loaded, confirm MaruServer is running and that both instances connect to it. For very small models with short prompts the CXL retrieve overhead can exceed the prefill it saves.
+**Instance 2 TTFT is not faster.** Check whether Instance 2 found the prompt in Maru. While it runs, `vllm:external_prefix_cache_hits_total` on its `/metrics` endpoint counts the tokens it matched there, and its stats line, logged every 10 s by default, shows the same matches as `External prefix cache hit rate`. `p2p_example.sh` stops the instances as soon as the test ends, so read these in the step-by-step setup. vLLM counts a match when it schedules the load, so a load that then fails still counts. The worker's load line confirms the restore; see the single-instance example for the line and the logger it needs. If nothing matched, confirm MaruServer is running and that both instances connect to it. For very small models with short prompts the CXL retrieve overhead can exceed the prefill it saves.
 
 **Garbage output on Instance 2.** KV cache corruption — confirm the load is using per-chunk injection rather than a concatenated 1D load.
 

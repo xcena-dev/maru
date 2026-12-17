@@ -92,21 +92,23 @@ All settings are in `env.sh`. Override via environment variables:
 ## Expected Output
 
 Instance 2 should show lower TTFT because it loads the KV cache from CXL instead
-of recomputing prefill. `Cache Hit: Yes` means only that its TTFT was more than
-1.5 times faster; confirm the load as described below.
+of recomputing prefill. `Cache Hit: Yes` means only that the printed
+`TTFT Speedup` is above 1.50x; confirm the load as described below.
 
 ## Troubleshooting
 
 **Instance 2 TTFT is slower, not faster:**
-- Check what Instance 2 took from Maru: the `vllm:external_prefix_cache_hits`
-  counter, in tokens, on its `/metrics` endpoint, or the
-  `External prefix cache hit rate` in its stats line (every 10 s by default).
-  `p2p_example.sh` stops the instances as soon as the test ends, so read these
-  with the instances started by hand
-- With the `maru_vllm` logger enabled (vLLM configures only its own `vllm`
-  logger), the worker also logs
-  `Maru: packed-loaded L layers x M chunks (T tokens) for req …` for each load
-- If nothing was loaded, verify `maru-server` is running and both instances connect to it
+- Check whether Instance 2 found the prompt in Maru: while it runs,
+  `vllm:external_prefix_cache_hits_total` on its `/metrics` endpoint counts the
+  tokens it matched there, as does the `External prefix cache hit rate` in its
+  stats line (every 10 s by default). `p2p_example.sh` stops the instances as
+  soon as the test ends, so read these with the instances started by hand
+- vLLM counts a match when it schedules the load, so a failed load still
+  counts. The worker's load line confirms the restore; with the default model
+  and settings it is
+  `Maru: packed-loaded L layers x M chunks (T tokens) for req …`, logged once
+  the `maru_vllm` logger is enabled (vLLM configures only its own `vllm` logger)
+- If nothing matched, verify `maru-server` is running and both instances connect to it
 - For very small models (0.5B) with short prompts, CXL retrieve overhead may
   exceed prefill savings
 
