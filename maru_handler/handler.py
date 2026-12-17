@@ -23,7 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
-from typing import cast
+from typing import Any, cast
 
 from maru_common import BatchLookupKVResponse, LookupResult, MaruConfig
 from maru_shm import MaruHandle
@@ -1805,12 +1805,25 @@ class MaruHandler:
         capacity = getattr(self._cpu, "retrieve_capacity", None)
         return capacity(wanted) if capacity is not None else None
 
-    def start_retrieve(self, keys: list[str], route_key: str | None = None):
-        """Start a node retrieve; result() hands over its read ownership."""
+    def start_retrieve(
+        self, keys: list[str], route_key: str | None = None, after: Any = None
+    ):
+        """Start a node retrieve; result() hands over its read ownership.
+
+        Args:
+            keys: Keys to read.
+            route_key: Routing key of the keys.
+            after: An earlier retrieve of this handler still reading: the
+                node looks ``keys`` up now and posts their READs once that
+                retrieve's READs ended (one READ batch on the link at a time).
+                Ignored where retrieves are synchronous.
+        """
         if self._config.metadata_only:
             raise RuntimeError("A metadata-only handler cannot access stored buffers")
         start = getattr(self._cpu, "start_retrieve", None)
         if start is not None:
+            if after is not None:
+                return start(keys, route_key=route_key, after=after)
             return start(keys, route_key=route_key)
         retrieved: Future = Future()
         retrieved.set_result(self.batch_retrieve(keys, route_key=route_key))

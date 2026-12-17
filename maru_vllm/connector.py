@@ -2302,6 +2302,13 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             to enable the cap as a fallback safety guard.
         maru_load_read_depth: int - Maximum chunk READ batches in flight
             per node loader across async loads (minimum: 1, default: 2).
+            At 1 the loader looks the next batch up while a READ is on the
+            link and posts it as soon as that READ ends, before queuing the
+            ended batch's copies (see maru_load_prepare_ahead).
+        maru_load_prepare_ahead: bool - With maru_load_read_depth 1, do the
+            next batch's lookup and slot reservation, and the ended batch's
+            copies, while a READ is on the link, so the link waits only for
+            the READ's answer between batches (default: true).
         maru_log_timing: bool - Emit per-request timing diagnostics to stderr:
             per-stage CPU times and a request timeline (REQ-TRACE,
             GPU-LOAD-QOS, STEP-TRACE and STEP-GPU lines) (default: false)
@@ -4653,6 +4660,12 @@ class MaruWorkerConnector:
         self._load_read_depth = int(extra_config.get("maru_load_read_depth", 2))
         if self._load_read_depth < 1:
             raise ValueError("maru_load_read_depth must be 1 or more")
+        # Depth 1 keeps one READ on the link but holds two batches: the one
+        # whose copies are queued and the next one, looked up and posted
+        # when the READ ahead of it ends.
+        self._load_prepare_ahead = bool(
+            extra_config.get("maru_load_prepare_ahead", True)
+        )
         self._copy_ahead: dict[tuple[torch.device, int, int], _CopyAhead] = {}
         self._copy_ahead_lock = threading.Lock()
         # Overlap loads whose off-thread copy issue failed: the loader thread
@@ -7364,7 +7377,9 @@ class MaruWorkerConnector:
                 b += n
                 load.batches += 1
                 try:
-                    if fetches:
+                    if fetches and (ahead := self._read_ahead(load)) is not None:
+                        started = handler.start_retrieve(batch.keys, after=ahead)
+                    elif fetches:
                         started = handler.start_retrieve(batch.keys)
                     else:
                         infos = self._batch_retrieve_all(batch.keys)
@@ -7396,9 +7411,25 @@ class MaruWorkerConnector:
         finally:
             self._cancel_read_window(load)
 
+    def _prepares_ahead(self) -> bool:
+        """Whether depth-1 loads look the next batch up during a READ."""
+        return self._load_read_depth == 1 and self._load_prepare_ahead
+
+    def _read_ahead(self, load: _LeasedLoad) -> Any:
+        """The retrieve whose READs the next post follows (prepare-ahead
+        depth 1): this load's newest batch in flight, else another load's
+        last READ; None when no READ is in flight."""
+        if not self._prepares_ahead():
+            return None
+        if load.window:
+            return load.window[-1][1]
+        if self._node_reads:
+            return self._node_reads[-1].started
+        return None
+
     def _advance_read_window(self, load: _LeasedLoad, last: bool) -> bool:
         """Make room for the next post, taking older loads' answers first."""
-        keep = self._load_read_depth - 1
+        keep = (2 if self._prepares_ahead() else self._load_read_depth) - 1
         if last:
             with self._loader_jobs_lock:
                 if self._loader_jobs <= 1:

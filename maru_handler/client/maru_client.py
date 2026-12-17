@@ -231,6 +231,8 @@ class _ChunkRead:
     epoch: str = ""
     node_epoch: str | None = None
     remote: dict = field(default_factory=dict)
+    # Reserved READs not posted yet (a retrieve started ``after`` another)
+    unposted: list = field(default_factory=list)
 
 
 class PendingRetrieve:
@@ -246,6 +248,15 @@ class PendingRetrieve:
 
     def done(self):
         return all(r.done() for c in self._chunks for r in c.remote.values())
+
+    def wait_reads(self):
+        """Wait until every READ of this retrieve ended or reached its
+        deadline; ownership stays here until ``result()``."""
+        for chunk in list(self._chunks):
+            for request in list(chunk.remote.values()):
+                if request.owner.stopped.is_set():
+                    return
+                request.ready.wait(max(0.0, request.deadline - time.monotonic()))
 
     def result(self):
         try:
@@ -2048,7 +2059,15 @@ class MaruClient:
     def batch_retrieve(self, keys, route_key=None):
         return self.start_retrieve(keys, route_key).result()
 
-    def start_retrieve(self, keys, route_key=None):
+    def start_retrieve(self, keys, route_key=None, after=None):
+        """Look ``keys`` up, reserve their staging slots and post their READs.
+
+        With ``after`` (an earlier ``PendingRetrieve``), the lookup and the
+        slot reservation run now, while ``after``'s READs are on the link,
+        and this retrieve's hints and READs go out once those READs ended:
+        the link carries one READ batch at a time and the next one follows
+        without a lookup in between.
+        """
         pending = PendingRetrieve(self)
         self._retrieve_local.misses = pending.misses
         rdma = self._rdma
@@ -2068,6 +2087,8 @@ class MaruClient:
             pending.misses["unavailable"] += len(keys)
             return pending
         self._ensure()
+        if after is not None:
+            return self._start_after(pending, keys, generation, after)
         try:
             if self.read_hints_enabled and self.role == SessionRole.WORKER:
                 pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
@@ -2088,7 +2109,35 @@ class MaruClient:
             raise
         return pending
 
-    def _start_chunk(self, keys, generation, batch_hint_id=""):
+    def _start_after(self, pending, keys, generation, after):
+        """``start_retrieve`` with ``after``: reserve now, post once
+        ``after``'s READs ended."""
+        try:
+            for i in range(0, len(keys), MAX_BATCH):
+                pending._chunks.append(
+                    self._start_chunk(keys[i : i + MAX_BATCH], generation, post=False)
+                )
+            after.wait_reads()
+            if self.read_hints_enabled and self.role == SessionRole.WORKER:
+                pending.hint_id = f"maru-load-{uuid.uuid4().hex}"
+                self.hint_read(pending.hint_id, keys)
+            if self.batch_hints_enabled and not self._stopped.is_set():
+                pending.batch_hint_id = f"maru-batch-{uuid.uuid4().hex}"
+            for chunk in pending._chunks:
+                batch, chunk.unposted = chunk.unposted, []
+                if batch:
+                    if pending.batch_hint_id:
+                        self._hint_batch(pending.batch_hint_id, batch)
+                    self._rdma.post_reads(batch)
+        except BaseException:
+            try:
+                pending.cancel()
+            except Exception:
+                logger.exception("Failed to clean up a partially started retrieve")
+            raise
+        return pending
+
+    def _start_chunk(self, keys, generation, batch_hint_id="", post=True):
         server = self._server
         if not keys or server is None or not self.storage_connected:
             self._count("retrieve_unavailable", len(keys))
@@ -2133,7 +2182,9 @@ class MaruClient:
                     chunk.out.append(
                         self._take_outcome(server, key, outcome, epoch, node_epoch)
                     )
-            if batch:
+            if batch and not post:
+                chunk.unposted = batch
+            elif batch:
                 if batch_hint_id:
                     self._hint_batch(batch_hint_id, batch)
                 self._rdma.post_reads(batch)
