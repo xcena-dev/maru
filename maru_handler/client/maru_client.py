@@ -2118,6 +2118,18 @@ class MaruClient:
         outcomes, epoch, node_epoch = answered
         chunk = _ChunkRead([], server, keys, outcomes, epoch, node_epoch)
         batch = []
+        remote = []  # (position, outcome, generation): reserved together below
+        # The captured lifetime precedes the LOOKUP.
+        stale = node_epoch != self.node_epoch or epoch in self._ended_epochs
+
+        def current():
+            return (
+                server.server_epoch == epoch
+                and self.node_epoch == node_epoch
+                and not self._closing.is_set()
+                and self.off is None
+            )
+
         try:
             for key, outcome in zip(keys, outcomes, strict=True):
                 if (
@@ -2126,28 +2138,22 @@ class MaruClient:
                     and outcome.location is not None
                     and self.pools.get(outcome.location.pool_id) is None
                 ):
-                    # The captured lifetime precedes the LOOKUP.
-                    if node_epoch != self.node_epoch or epoch in self._ended_epochs:
-                        outcome_generation = -1
-                    else:
-                        outcome_generation = generation
-                    chunk.remote[len(chunk.out)] = self._rdma.start(
-                        outcome,
-                        outcome_generation,
-                        server.unpin,
-                        batch=batch,
-                        current=lambda: (
-                            server.server_epoch == epoch
-                            and self.node_epoch == node_epoch
-                            and not self._closing.is_set()
-                            and self.off is None
-                        ),
+                    remote.append(
+                        (len(chunk.out), outcome, -1 if stale else generation)
                     )
                     chunk.out.append(None)
                 else:
                     chunk.out.append(
                         self._take_outcome(server, key, outcome, epoch, node_epoch)
                     )
+            if remote:
+                requests = self._rdma.start_many(
+                    [(outcome, gen, current) for _, outcome, gen in remote],
+                    server.unpin,
+                    batch=batch,
+                )
+                for (position, _, _), request in zip(remote, requests, strict=True):
+                    chunk.remote[position] = request
             if batch:
                 if batch_hint_id:
                     self._hint_batch(batch_hint_id, batch)
@@ -2155,7 +2161,16 @@ class MaruClient:
         except BaseException:
             self._drop_chunks([chunk])
             if not self._stopped.is_set():
-                server.unpin([o.pin_id for o in outcomes[len(chunk.out) :] if o.pin_id])
+                # Remote hits not reserved yet, and outcomes not reached.
+                unreserved = [
+                    o.pin_id
+                    for position, o, _ in remote
+                    if position not in chunk.remote and o.pin_id
+                ]
+                server.unpin(
+                    unreserved
+                    + [o.pin_id for o in outcomes[len(chunk.out) :] if o.pin_id]
+                )
             raise
         return chunk
 

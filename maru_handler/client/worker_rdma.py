@@ -477,110 +477,108 @@ class WorkerRdma:
         current=lambda: True,
         batch=None,
     ):
-        request = ReadRequest(
-            self,
-            outcome,
-            generation,
-            unpin,
-            deadline
-            if deadline is not None
-            else time.monotonic() + self.config.rdma_timeout_s,
+        own = [] if batch is None else batch
+        (request,) = self.start_many(
+            [(outcome, generation, current)], unpin, deadline=deadline, batch=own
         )
-        if self.stopped.is_set():
-            request.reason = "generation"
-            request.ready.set()
-            return request
-        if not self._acquire_gate(request.deadline):
-            request.reason = "gate_busy"
-            request.ready.set()
-            return request
-        log_kept_limit = False
-        try:
-            loc = outcome.location
-            peer = self._ready_peers.get(loc.pool_id) if loc else None
-            reason = ""
-            if (
-                self.closed
-                or self.stopped.is_set()
-                or self._connection is None
-                or generation != self.generation
-                or not current()
-            ):
-                reason = "generation"
-            elif (
-                not outcome.pin_id
-                or not peer
-                or self._peers.get(loc.pool_id) is not peer
-            ):
-                reason = "no_peer"
-            elif outcome.pool_registration != peer.pool_registration:
-                reason = "stale_reg"
-            elif (
-                loc.kind != peer.kind
-                or loc.offset < 0
-                or loc.length <= 0
-                or loc.offset + loc.length > peer.capacity
-                or loc.length > self.staging.slot_bytes
-                or (
-                    peer.incremental
-                    and (
-                        peer.page_size <= 0
-                        or loc.offset % peer.page_size
-                        or loc.length > peer.page_size
-                    )
-                )
-            ):
-                reason = "bad_location"
-            if reason:
+        if batch is None and own:
+            self.post_reads(own)
+        return request
+
+    def start_many(self, items, unpin, *, deadline=None, batch):
+        """Reserve reads for ``items`` ``(outcome, generation, current)`` under
+        one gate hold; new flights join ``batch`` for ``post_reads``."""
+        if deadline is None:
+            deadline = time.monotonic() + self.config.rdma_timeout_s
+        requests = [ReadRequest(self, o, g, unpin, deadline) for o, g, _ in items]
+        if self.stopped.is_set() or not self._acquire_gate(deadline):
+            reason = "generation" if self.stopped.is_set() else "gate_busy"
+            for request in requests:
                 request.reason = reason
                 request.ready.set()
-                return request
-            join_key = (loc, outcome.pool_registration, id(peer), generation)
-            flight = self._joining.get(join_key)
-            if (
-                flight is not None
-                and flight.state == "reading"
-                and not flight.pending.completed
-            ):
-                request.flight = flight
-                flight.waiters.append(request)
-                return request
+            return requests
+        log_kept_limit = False
+        try:
+            # A batch adds only reading flights, so the kept count holds.
             kept = sum(f.state == "kept" for f in self._flights)
-            if kept >= self.kept_limit:
-                request.reason = "kept_limit"
-                self.stats[request.reason] += 1
-                log_kept_limit = self.stats[request.reason] == 1
-                request.ready.set()
-                return request
-            with self._slot_available:
-                if not self._free:
-                    request.reason = "no_slot"
-                    self.stats[request.reason] += 1
-                    request.ready.set()
-                    return request
-                slot = self._free.popleft()
-            flight = Flight(
-                loc,
-                outcome.pool_registration,
-                peer,
-                generation,
-                slot,
-                current,
-            )
-            request.flight = flight
-            flight.waiters.append(request)
-            self._flights.add(flight)
-            self._joining[join_key] = flight
-            # Ownership is visible before the transport can post.
-            if batch is not None:
-                batch.append(flight)
+            for request, (outcome, generation, current) in zip(
+                requests, items, strict=True
+            ):
+                if self._reserve(request, outcome, generation, current, batch, kept):
+                    log_kept_limit = True
         finally:
             self.gate.release()
             if log_kept_limit:
                 logger.error("RDMA kept slot limit reached")
-        if batch is None:
-            self.post_reads([flight])
-        return request
+        return requests
+
+    def _reserve(self, request, outcome, generation, current, batch, kept):
+        """Join or reserve the read under the gate. True on the first kept-limit stop."""
+        loc = outcome.location
+        peer = self._ready_peers.get(loc.pool_id) if loc else None
+        reason = ""
+        if (
+            self.closed
+            or self.stopped.is_set()
+            or self._connection is None
+            or generation != self.generation
+            or not current()
+        ):
+            reason = "generation"
+        elif not outcome.pin_id or not peer or self._peers.get(loc.pool_id) is not peer:
+            reason = "no_peer"
+        elif outcome.pool_registration != peer.pool_registration:
+            reason = "stale_reg"
+        elif (
+            loc.kind != peer.kind
+            or loc.offset < 0
+            or loc.length <= 0
+            or loc.offset + loc.length > peer.capacity
+            or loc.length > self.staging.slot_bytes
+            or (
+                peer.incremental
+                and (
+                    peer.page_size <= 0
+                    or loc.offset % peer.page_size
+                    or loc.length > peer.page_size
+                )
+            )
+        ):
+            reason = "bad_location"
+        if reason:
+            request.reason = reason
+            request.ready.set()
+            return False
+        join_key = (loc, outcome.pool_registration, id(peer), generation)
+        flight = self._joining.get(join_key)
+        if (
+            flight is not None
+            and flight.state == "reading"
+            and not flight.pending.completed
+        ):
+            request.flight = flight
+            flight.waiters.append(request)
+            return False
+        if kept >= self.kept_limit:
+            request.reason = "kept_limit"
+            self.stats[request.reason] += 1
+            request.ready.set()
+            return self.stats[request.reason] == 1
+        with self._slot_available:
+            if not self._free:
+                request.reason = "no_slot"
+                self.stats[request.reason] += 1
+                request.ready.set()
+                return False
+            slot = self._free.popleft()
+        flight = Flight(loc, outcome.pool_registration, peer, generation, slot, current)
+        request.flight = flight
+        flight.waiters.append(request)
+        self._flights.add(flight)
+        self._joining[join_key] = flight
+        # Ownership is visible before the transport can post.
+        batch.append(flight)
+        return False
 
     def post_reads(self, batch):
         """Post reserved reads by peer, with ownership and checks under the gate."""
