@@ -28,6 +28,7 @@ import os
 import re
 import threading
 import time
+from array import array
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -596,11 +597,14 @@ def _chunk_keys(token_ids: list[int], chunk_tokens: int) -> list[str]:
     num_full_chunks = len(token_ids) // chunk_tokens
     if num_full_chunks == 0:
         return []
-    arr = torch.tensor(token_ids[: num_full_chunks * chunk_tokens]).numpy()
+    # Native int64 bytes, as torch.tensor(...).numpy() gave, without torch.
+    raw = array("q", token_ids[: num_full_chunks * chunk_tokens])
+    data = memoryview(raw).cast("B")
+    step = chunk_tokens * raw.itemsize
     hasher = hashlib.blake2b(digest_size=8)  # 8 bytes → 16 hex chars
     keys = []
     for i in range(num_full_chunks):
-        hasher.update(arr[i * chunk_tokens : (i + 1) * chunk_tokens].tobytes())
+        hasher.update(data[i * step : (i + 1) * step])
         keys.append(f"kv_{hasher.hexdigest()}")
     return keys
 
