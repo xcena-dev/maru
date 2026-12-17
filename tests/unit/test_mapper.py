@@ -30,6 +30,19 @@ class TestDaxMapperMap:
         r2 = mapper.map_region(handle)
         assert r1 is r2
 
+    @pytest.mark.parametrize("field", ["auth_token", "offset", "length"])
+    def test_mapping_reuse_checks_the_original_handle(self, field):
+        mapper = DaxMapper()
+        try:
+            handle = _make_handle(1)
+            region = mapper.map_region(handle)
+            setattr(handle, field, getattr(handle, field) + 1)
+            with pytest.raises(RuntimeError, match="EACCES"):
+                mapper.map_region(handle)
+            assert mapper.map_region(_make_handle(1)) is region
+        finally:
+            mapper.close()
+
     def test_unmap_region(self):
         mapper = DaxMapper()
         handle = _make_handle(1, 4096)

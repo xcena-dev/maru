@@ -179,6 +179,14 @@ def test_two_independent_managers(start_rm):
         with pytest.raises(RuntimeError, match="MAP_HOLD -EACCES"):
             mapper.mmap(handle, RW)
         assert "holds=0 draining=0" in other.ctl("status")[1]
+        local = mapper.mmap(collision, RW)
+        local[:4] = b"kept"
+        with pytest.raises(RuntimeError, match="EACCES"):
+            mapper.mmap(handle, RW)
+        assert mapper.mmap(collision, RW) is local and local[:4] == b"kept"
+        assert "holds=1 draining=0" in other.ctl("status")[1]
+        mapper.munmap(collision)
+        assert "holds=0 draining=0" in other.ctl("status")[1]
         mapper.free(collision)
         owner.free(handle)
 

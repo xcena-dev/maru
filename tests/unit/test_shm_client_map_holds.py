@@ -150,6 +150,43 @@ def _handle(region_id=7):
     return MaruHandle(region_id=region_id, offset=0, length=4096, auth_token=42)
 
 
+@pytest.mark.parametrize("field", ["auth_token", "offset", "length"])
+@pytest.mark.parametrize("second_check", [False, True])
+def test_cached_mapping_checks_the_original_handle(rm, field, second_check):
+    client = MaruShmClient(address=rm.address)
+    try:
+        handle = _handle()
+        original = client.mmap(handle, _RW)
+        setattr(handle, field, getattr(handle, field) + 1)
+        with pytest.raises(RuntimeError, match="EACCES"):
+            if second_check:
+                with client._hold_lock:
+                    client._mmap_held(handle, _RW, None)
+            else:
+                client.mmap(handle, _RW)
+        with pytest.raises(RuntimeError, match="EACCES"):
+            client.munmap(handle)
+        assert client.mmap(_handle(), _RW) is original and not original.closed
+        assert rm.kinds() == ["map_hold"]
+    finally:
+        client.close()
+    assert rm.kinds() == ["map_hold", "unhold"]
+
+
+def test_legacy_path_cache_is_bound_to_the_handle(rm):
+    rm.supports_holds = False
+    client = MaruShmClient(address=rm.address)
+    try:
+        first = _handle()
+        client.mmap(first, _RW)
+        client.munmap(first)
+        first.auth_token += 1
+        client.mmap(first, _RW)
+        assert rm.kinds() == ["map_hold", "get_access", "get_access"]
+    finally:
+        client.close()
+
+
 def _pid_start():
     with open("/proc/self/stat") as f:
         return int(f.read().rsplit(")", 1)[1].split()[19])

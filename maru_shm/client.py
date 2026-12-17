@@ -15,6 +15,7 @@ import socket
 import struct
 import threading
 import time
+from dataclasses import replace
 
 from .constants import DEFAULT_ADDRESS
 from .device_scanner import read_device_uuid, scan_dax_devices
@@ -248,8 +249,8 @@ class MaruShmClient:
         self._device_table = dict(device_table or {})  # uuid -> local_dax_path
         # A client given a table (even an empty one) resolves devices by UUID.
         self._resolve_by_uuid = device_table is not None
-        self._path_cache: dict[int, str] = {}  # region_id -> device path
-        self._mmap_cache: dict[int, mmap_module.mmap] = {}  # region_id -> mmap
+        self._path_cache: dict[int, tuple[MaruHandle, str]] = {}
+        self._mmap_cache: dict[int, tuple[MaruHandle, mmap_module.mmap]] = {}
         self._lock = threading.Lock()
         self._client_id = _make_client_id()
         # This client's holds of the regions it maps: one name per client, so
@@ -987,7 +988,7 @@ class MaruShmClient:
             logger.warning("%s(region_id=%d): %s", context, handle.region_id, exc)
         else:
             with self._lock:
-                self._path_cache[handle.region_id] = path
+                self._path_cache[handle.region_id] = (replace(handle), path)
 
     # =========================================================================
     # Node ownership: a StorageService owns regions as its node. Each run has
@@ -1278,6 +1279,17 @@ class MaruShmClient:
             raise RuntimeError(f"GetAccess failed with status {resp.status}")
         return resp
 
+    def _cached_mapping_locked(
+        self, handle: MaruHandle, operation: str = "mmap"
+    ) -> mmap_module.mmap | None:
+        entry = self._mmap_cache.get(handle.region_id)
+        if entry is None:
+            return None
+        original, mapping = entry
+        if original != handle:
+            raise RegionError(operation, -errno.EACCES)
+        return mapping
+
     def mmap(self, handle: MaruHandle, prot: int) -> mmap_module.mmap:
         """Memory-map a handle into the calling process.
 
@@ -1292,9 +1304,12 @@ class MaruShmClient:
         """
         # Fast path: check cache
         with self._lock:
-            if handle.region_id in self._mmap_cache:
-                return self._mmap_cache[handle.region_id]
-            path = self._path_cache.get(handle.region_id)
+            cached = self._cached_mapping_locked(handle)
+            if cached is not None:
+                return cached
+            handle = replace(handle)
+            entry = self._path_cache.get(handle.region_id)
+            path = entry[1] if entry is not None and entry[0] == handle else None
 
         # Slow path: network RPC outside _lock. The hold comes before the
         # mapping, so that the range is never mapped without one.
@@ -1316,8 +1331,9 @@ class MaruShmClient:
     ) -> mmap_module.mmap:
         """Hold and map a region that is not mapped yet (``_hold_lock`` held)."""
         with self._lock:
-            if handle.region_id in self._mmap_cache:  # Mapped meanwhile.
-                return self._mmap_cache[handle.region_id]
+            cached = self._cached_mapping_locked(handle)
+            if cached is not None:
+                return cached
         if not self._map_holds and time.monotonic() >= self._map_holds_retry_at:
             self._map_holds = True  # Ask again: the RM may be a newer one now.
         access_resp = self._hold_mapping(handle) if self._map_holds else None
@@ -1347,8 +1363,8 @@ class MaruShmClient:
 
             with self._lock:
                 if path is not None:
-                    self._path_cache[handle.region_id] = path
-                self._mmap_cache[handle.region_id] = mm
+                    self._path_cache[handle.region_id] = (handle, path)
+                self._mmap_cache[handle.region_id] = (handle, mm)
                 if held:
                     self._held[handle.region_id] = handle
                 else:
@@ -1403,6 +1419,7 @@ class MaruShmClient:
         """
         with self._hold_lock:
             with self._lock:
+                self._cached_mapping_locked(handle, "munmap")
                 held = self._close_region_locked(handle.region_id, keep_path=True)
             if held is not None:
                 self._unhold_mapping(held)
@@ -1416,7 +1433,8 @@ class MaruShmClient:
         callers treat that as an unresolved device, not an error.
         """
         with self._lock:
-            return self._path_cache.get(region_id)
+            entry = self._path_cache.get(region_id)
+            return entry[1] if entry is not None else None
 
     def _close_region_locked(
         self, region_id: int, keep_path: bool = False
@@ -1431,10 +1449,11 @@ class MaruShmClient:
             BufferError: if the mapping cannot be closed yet. Its hold then
                 stays for good, also if the region is mapped again later.
         """
-        mm = self._mmap_cache.pop(region_id, None)
+        entry = self._mmap_cache.pop(region_id, None)
         held = self._held.pop(region_id, None)
         self._unheld.pop(region_id, None)
-        if mm is not None:
+        if entry is not None:
+            _, mm = entry
             try:
                 mm.close()
             except BufferError:

@@ -53,6 +53,8 @@ On initial failure, `connect()` logs the cause and returns `False`. If expansion
 
 At the RM client level, `MaruShmClient.allocation_mode()` returns `AccessType.FD`, `AccessType.LOCAL` or `None` for an older RM. `stats()` still returns pool statistics. `MaruShmClient(address, *, fd_required=True)` requires a local Unix socket and checks the mode before ordinary allocation. The keyword defaults to `False`. With it enabled, `mmap()` maps only an fd from `MAP_HOLD` and closes the received descriptor even if mapping fails.
 
+For both FD and DAX, a cached mapping belongs to the full handle. If a different token, offset or length arrives for the same region ID, `mmap()` and `munmap()` raise a `RuntimeError` with `-EACCES` and leave the original mapping intact. Handler retrieval treats the conflicting entry as a miss.
+
 ### Backend-specific operations
 
 | Operation | `cxl` | node |

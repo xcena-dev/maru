@@ -2219,6 +2219,50 @@ class TestStartRetrieve:
         handler.close()
 
 
+@pytest.mark.parametrize("owned", [False, True])
+@pytest.mark.parametrize("operation", ["retrieve", "batch", "hint"])
+def test_lookup_rejects_a_conflicting_cached_handle(owned, operation):
+    handler = _make_mock_handler()
+    try:
+        local = _make_handle(100 if owned else 200, 8192)
+        if not owned:
+            handler.mapper.map_region(local)
+        entry = handler._rpc.lookup_kv.return_value
+        entry.handle = _make_handle(local.region_id, local.length)
+        entry.handle.auth_token += 1
+        handler._rpc.batch_lookup_kv.return_value.entries = [entry]
+        if operation == "retrieve":
+            assert handler.retrieve("foreign") is None
+        elif operation == "batch":
+            assert handler.batch_retrieve(["foreign"]) == [None]
+        else:
+            assert handler._local_hint_locate(["foreign"]) == []
+        entry.handle = local
+        assert handler.retrieve("local") is not None
+    finally:
+        handler.close()
+
+
+def test_eager_mapping_reports_a_conflicting_handle_and_continues(monkeypatch):
+    handler = _make_mock_handler()
+    try:
+        foreign = _make_handle(100, 8192)
+        foreign.auth_token += 1
+        handler._rpc.list_allocations.return_value.allocations = [
+            foreign,
+            _make_handle(200),
+        ]
+        warning = MagicMock()
+        monkeypatch.setattr("maru_handler.handler.logger.warning", warning)
+        handler._premap_shared_regions()
+        warning.assert_called_once()
+        assert "EACCES" in str(warning.call_args.args[-1])
+        assert handler.is_region_mapped(200)
+        assert handler.retrieve("local") is not None
+    finally:
+        handler.close()
+
+
 @pytest.mark.parametrize("local", ["unused:1", "unix:/unused"])
 def test_cxl_fd_uses_server_socket_without_scanning(tmp_path, monkeypatch, local):
     address = f"unix:{tmp_path}/rm.sock"

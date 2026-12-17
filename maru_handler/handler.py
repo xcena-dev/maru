@@ -817,6 +817,23 @@ class MaruHandler:
             page_index,
         )
 
+    def _lookup_view(
+        self, handle: MaruHandle, offset: int, size: int
+    ) -> memoryview | None:
+        try:
+            region = self._mapper.get_region_for_handle(handle)
+            if region is None:
+                if self._owned.is_owned(handle.region_id):
+                    return None
+                region = self._mapper.map_region(handle)
+        except Exception:
+            logger.error("Failed to map region %d", handle.region_id, exc_info=True)
+            return None
+        view = region.get_buffer_view(offset, size)
+        if view is None:
+            logger.error("Region %d: get_buffer_view returned None", handle.region_id)
+        return view
+
     def retrieve(self, key: str) -> MemoryInfo | ReadLease | None:
         """Retrieve a mapped view or a backend-specific read lease.
 
@@ -854,22 +871,8 @@ class MaruHandler:
         handle = result.handle
         region_id = handle.region_id
 
-        # Shared region: on-demand mapping
-        if not self._owned.is_owned(region_id):
-            if self._mapper.get_region(region_id) is None:
-                try:
-                    self._mapper.map_region(handle)
-                except Exception:
-                    logger.error(
-                        "Failed to map shared region %d", region_id, exc_info=True
-                    )
-                    return None
-
-        buf = self._mapper.get_buffer_view(
-            region_id, result.kv_offset, result.kv_length
-        )
+        buf = self._lookup_view(handle, result.kv_offset, result.kv_length)
         if buf is None:
-            logger.error("Region %d: get_buffer_view returned None", region_id)
             return None
 
         logger.debug(
@@ -1109,25 +1112,8 @@ class MaruHandler:
             handle = entry.handle
             region_id = handle.region_id
 
-            # Ensure region is mapped
-            if not self._owned.is_owned(region_id):
-                if self._mapper.get_region(region_id) is None:
-                    try:
-                        self._mapper.map_region(handle)
-                    except Exception:
-                        logger.error(
-                            "Failed to map shared region %d",
-                            region_id,
-                            exc_info=True,
-                        )
-                        results.append(None)
-                        continue
-
-            buf = self._mapper.get_buffer_view(
-                region_id, entry.kv_offset, entry.kv_length
-            )
+            buf = self._lookup_view(handle, entry.kv_offset, entry.kv_length)
             if buf is None:
-                logger.error("Region %d: get_buffer_view returned None", region_id)
                 results.append(None)
                 continue
 
@@ -1566,8 +1552,8 @@ class MaruHandler:
             if not self._range_in_region(handle, entry.kv_offset, entry.kv_length):
                 # batch_retrieve gives the load no view of this key either.
                 logger.warning(
-                    "read hint: key=%s names offset=%d length=%d outside "
-                    "region %d; hinting the keys before it only",
+                    "read hint: key=%s offset=%d length=%d does not match "
+                    "region %d or its bounds; hinting the keys before it only",
                     key,
                     entry.kv_offset,
                     entry.kv_length,
@@ -1594,7 +1580,10 @@ class MaruHandler:
         makes; a metadata-only handler maps no region)."""
         size = handle.length
         if self._mapper is not None:
-            region = self._mapper.get_region(handle.region_id)
+            try:
+                region = self._mapper.get_region_for_handle(handle)
+            except RuntimeError:
+                return False
             if region is not None:
                 size = min(size, region.size)
         return offset >= 0 and length >= 0 and offset + length <= size
@@ -1787,9 +1776,9 @@ class MaruHandler:
         # fallback in retrieve() handles it.
         mapped_count = 0
         for handle in response.allocations:
-            if self._mapper.get_region(handle.region_id) is not None:
-                continue  # already mapped (own region)
             try:
+                if self._mapper.get_region_for_handle(handle) is not None:
+                    continue
                 self._mapper.map_region(handle, prefault=False)
                 mapped_count += 1
             except Exception as e:
