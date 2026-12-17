@@ -10643,8 +10643,10 @@ class MaruWorkerConnector:
             return self._store_kernel_ctx
         if not self._kv_caches or self._num_layers <= 0:
             return None  # not registered yet; resolve on a later call
-        if self._node_mode and self._handler is None:
-            # Page-locking of staging or node pools unknown until connected
+        if self._node_mode and not self._lease_buffers_gpu_accessible():
+            # Page-locking of staging or node pools unknown until connected,
+            # and a node adds its first pool only when stores ask for room:
+            # decide once the pools are page-locked
             return None
         layers = [
             (name, kv_cache, self._get_layer_index(name))
