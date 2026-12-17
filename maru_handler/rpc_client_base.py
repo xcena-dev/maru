@@ -36,6 +36,14 @@ from maru_shm import MaruHandle
 class RpcClientBase(abc.ABC):
     """Mixin providing all RPC API methods on top of ``_send_request``."""
 
+    _cxl_fd = False
+    _timeout_ms: int
+
+    def _response_timeout_ms(self, msg_type: MessageType) -> int:
+        if self._cxl_fd and msg_type == MessageType.REQUEST_ALLOC:
+            return max(self._timeout_ms, 15_000)
+        return self._timeout_ms
+
     @abc.abstractmethod
     def _send_request(
         self, msg_type: MessageType, data: dict[str, Any]
@@ -385,4 +393,12 @@ class RpcClientBase(abc.ABC):
 
     def handshake(self) -> dict:
         """Perform handshake with server. Returns server config (rm_address, etc.)."""
-        return self._send_request(MessageType.HANDSHAKE, {})
+        self._cxl_fd = False
+        response = self._send_request(MessageType.HANDSHAKE, {})
+        self._cxl_fd = uses_cxl_fd(response)
+        return response
+
+
+def uses_cxl_fd(handshake: dict) -> bool:
+    capabilities = handshake.get("capabilities")
+    return isinstance(capabilities, list) and "cxl_fd" in capabilities

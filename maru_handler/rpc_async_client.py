@@ -264,7 +264,9 @@ class RpcAsyncClient(RpcClientBase):
             self._send_async(msg_type, data), self._loop
         )
         try:
-            return cf_future.result(timeout=self._timeout_ms / 1000.0)
+            return cf_future.result(
+                timeout=self._response_timeout_ms(msg_type) / 1000.0
+            )
         except TimeoutError:
             cf_future.cancel()
             logger.error(

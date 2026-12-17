@@ -27,7 +27,7 @@ from typing import cast
 
 from maru_common import BatchLookupKVResponse, LookupResult, MaruConfig
 from maru_shm import MaruHandle
-from maru_shm.client import is_unix_rm_address
+from maru_shm.client import is_unix_rm_address, validate_fd_address
 
 from .client.maru_client import CreditHandle
 from .memory import (
@@ -39,6 +39,7 @@ from .memory import (
 )
 from .plugin import load_handler_plugins
 from .rpc_client import RpcClient
+from .rpc_client_base import uses_cxl_fd
 from .storage.lease import ReadLease
 
 logger = logging.getLogger(__name__)
@@ -294,6 +295,45 @@ class MaruHandler:
     # Connection Management
     # =========================================================================
 
+    def _connect_mapper(self) -> DaxMapper:
+        from maru_shm.device_scanner import scan_dax_devices
+
+        rm_address = self._config.rm_address
+        try:
+            handshake = self._rpc.handshake()
+        except Exception:
+            logger.debug("Handshake failed, using config rm_address", exc_info=True)
+            handshake = {}
+        advertised = handshake.get("rm_address")
+        if uses_cxl_fd(handshake):
+            validate_fd_address(advertised)
+            return DaxMapper(rm_address=advertised, fd_required=True)
+
+        if (
+            not is_unix_rm_address(rm_address)
+            and isinstance(advertised, str)
+            and advertised
+        ):
+            if is_unix_rm_address(advertised):
+                logger.warning(
+                    "The server's resource manager is at %s, which is "
+                    "used only when set as rm_address locally; using %s",
+                    advertised,
+                    rm_address,
+                )
+            else:
+                rm_address = advertised
+
+        device_table = dict(scan_dax_devices())
+        if device_table:
+            logger.info("Scanned %d local DAX devices", len(device_table))
+        else:
+            logger.warning(
+                "No local DAX devices with UUID headers found. "
+                "Multi-node UUID resolution will not work."
+            )
+        return DaxMapper(rm_address=rm_address, device_table=device_table)
+
     def connect(self, wait: bool = True) -> bool:
         """Connect to the server and request a memory allocation.
 
@@ -324,38 +364,7 @@ class MaruHandler:
             # 1. Connect RPC client
             self._rpc.connect()
 
-            # 1b. Scan local devices and handshake with server
-            from maru_shm.device_scanner import scan_dax_devices
-
-            local_devices = scan_dax_devices()
-            device_table = dict(local_devices)
-            if device_table:
-                logger.info("Scanned %d local DAX devices", len(device_table))
-            else:
-                logger.warning(
-                    "No local DAX devices with UUID headers found. "
-                    "Multi-node UUID resolution will not work."
-                )
-
-            rm_address = self._config.rm_address
-            if not is_unix_rm_address(rm_address):
-                try:
-                    advertised = self._rpc.handshake().get("rm_address")
-                    if advertised:
-                        if is_unix_rm_address(advertised):
-                            logger.warning(
-                                "The server's resource manager is at %s, which is "
-                                "used only when set as rm_address locally; using %s",
-                                advertised,
-                                rm_address,
-                            )
-                        else:
-                            rm_address = advertised
-                except Exception:
-                    logger.debug(
-                        "Handshake failed, using config rm_address", exc_info=True
-                    )
-            self._mapper = DaxMapper(rm_address=rm_address, device_table=device_table)
+            self._mapper = self._connect_mapper()
 
             # 2. Initialize managers
             self._owned = OwnedRegionManager(
@@ -374,6 +383,7 @@ class MaruHandler:
                     "RPC request_alloc failed during connect",
                     exc_info=True,
                 )
+                self._rpc.close()
                 return False
 
             if not response.success or response.handle is None:
@@ -393,6 +403,7 @@ class MaruHandler:
                 self._owned.add_region(handle)
             except Exception:
                 logger.error("Failed to init region", exc_info=True)
+                self._mapper.close()
                 try:
                     self._rpc.return_alloc(self._config.instance_id, handle.region_id)
                 except Exception:
@@ -434,6 +445,7 @@ class MaruHandler:
 
         except Exception:
             logger.error("Failed to connect", exc_info=True)
+            self._rpc.close()
             return False
 
     # =========================================================================

@@ -101,8 +101,13 @@ class DaxMapper:
         self,
         rm_address: str | None = None,
         device_table: dict[str, str] | None = None,
+        *,
+        fd_required: bool = False,
     ):
-        self._client = MaruShmClient(address=rm_address, device_table=device_table)
+        self._client = MaruShmClient(
+            address=rm_address, device_table=device_table, fd_required=fd_required
+        )
+        self._fd_required = fd_required
         self._lock = threading.Lock()
         self._regions: dict[int, MappedRegion] = {}
 
@@ -152,7 +157,14 @@ class DaxMapper:
                 result = self._client.mmap(handle, prot)
                 mmap_ms = (time.monotonic() - t0) * 1000
             except Exception as e:
-                raise RuntimeError(f"Failed to map region {region_id}: {e}") from e
+                hint = (
+                    ". Use the same local RM and Unix socket as MaruServer."
+                    if self._fd_required
+                    else ""
+                )
+                raise RuntimeError(
+                    f"Failed to map region {region_id}: {e}{hint}"
+                ) from e
 
             region = MappedRegion(
                 region_id=region_id,
@@ -385,3 +397,5 @@ class DaxMapper:
                         "Failed to unmap region %d during close", rid, exc_info=True
                     )
             self._regions.clear()
+            if self._fd_required:
+                self._client.close()

@@ -11,6 +11,7 @@ import pytest
 from conftest import _make_handle
 
 from maru import MaruConfig, MaruHandler
+from maru_shm.client import MaruShmClient as RealShmClient
 from maru_shm.client import is_unix_rm_address
 
 
@@ -2215,4 +2216,93 @@ class TestStartRetrieve:
         started = handler.start_retrieve(keys=["1"])
         assert started.done() and started.result() == [None]
 
+        handler.close()
+
+
+@pytest.mark.parametrize("local", ["unused:1", "unix:/unused"])
+def test_cxl_fd_uses_server_socket_without_scanning(tmp_path, monkeypatch, local):
+    address = f"unix:{tmp_path}/rm.sock"
+    scan = MagicMock(return_value=[])
+    mapper = MagicMock()
+    monkeypatch.setattr("maru_shm.device_scanner.scan_dax_devices", scan)
+    monkeypatch.setattr("maru_handler.handler.DaxMapper", mapper)
+    for metadata_only in (True, False):
+        handler = MaruHandler(MaruConfig(rm_address=local, metadata_only=metadata_only))
+        handler._rpc = MagicMock()
+        handler._rpc.handshake.return_value = {
+            "capabilities": ["cxl_fd"],
+            "rm_address": address,
+        }
+        handler._rpc.request_alloc.return_value.success = False
+        assert handler.connect() == metadata_only
+        if metadata_only:
+            handler._rpc.handshake.assert_not_called()
+            handler._rpc.request_alloc.assert_not_called()
+            mapper.assert_not_called()
+        else:
+            mapper.assert_called_once_with(rm_address=address, fd_required=True)
+        handler.close()
+    scan.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "address", [None, 17, "tcp:1", "unix:relative", "unix:/a\0b", "unix:/" + "a" * 107]
+)
+def test_cxl_fd_invalid_address_stops_before_allocation(address):
+    handler = MaruHandler(MaruConfig(rm_address="unix:/unused"))
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.return_value = {
+        "capabilities": ["cxl_fd"],
+        "rm_address": address,
+    }
+    handler._rpc.request_alloc.return_value.success = False
+    assert not handler.connect()
+    handler._rpc.request_alloc.assert_not_called()
+    handler._rpc.close.assert_called_once()
+
+
+@pytest.mark.parametrize("expand", [False, True])
+def test_cxl_fd_denied_mapping_returns_only_failed_region(
+    tmp_path, monkeypatch, expand, caplog
+):
+    import errno
+    import logging
+    import socket
+
+    monkeypatch.setattr(logging.getLogger("maru_handler"), "propagate", True)
+    address = f"unix:{tmp_path}/rm.sock"
+    handler = MaruHandler(
+        MaruConfig(
+            instance_id="owner", pool_size=4096, chunk_size_bytes=4096, eager_map=False
+        )
+    )
+    handler._rpc = MagicMock()
+    handler._rpc.handshake.return_value = {
+        "capabilities": ["cxl_fd"],
+        "rm_address": address,
+    }
+    reply = handler._rpc.request_alloc.return_value
+    reply.success = True
+    reply.handle = _make_handle(1)
+    if expand:
+        assert handler.connect()
+        handler.mapper._client = RealShmClient(address, fd_required=True)
+    else:
+        monkeypatch.setattr("maru_handler.memory.mapper.MaruShmClient", RealShmClient)
+    reply.handle = _make_handle(2)
+
+    def deny(*args):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(socket.socket, "connect", deny)
+    try:
+        if expand:
+            assert not handler._expand_region()
+            assert handler.get_owned_region_ids() == [1]
+        else:
+            assert not handler.connect()
+        handler._rpc.return_alloc.assert_called_once_with("owner", 2)
+        for text in ("EACCES", "--socket-group", "same local RM", str(tmp_path)):
+            assert text in caplog.text
+    finally:
         handler.close()
