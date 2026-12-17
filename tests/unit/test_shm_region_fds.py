@@ -252,7 +252,7 @@ def fd_peer(tmp_path, monkeypatch):
         def connect(path):
             assert path == str(tmp_path / "rm.sock")
             if not sockets:
-                raise ConnectionRefusedError
+                raise ConnectionRefusedError(errno.ECONNREFUSED, "refused")
             return sockets.pop(0)
 
         def peer():
@@ -400,6 +400,66 @@ def test_fd_alloc_stops_before_sending_flag_to_non_fd_rm(fd_peer, mode):
     assert rm.recv(1) == b""
 
 
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.EACCES])
+def test_fd_alloc_connect_error_preserves_errno(tmp_path, monkeypatch, code):
+    address = f"unix:{tmp_path}/missing.sock"
+    client = RealShmClient(address, fd_required=True)
+    if code == errno.EACCES:
+
+        def deny(sock, path):
+            raise PermissionError(code, "denied")
+
+        monkeypatch.setattr(socket.socket, "connect", deny)
+    try:
+        with pytest.raises(RuntimeError) as exc:
+            client.alloc(4096)
+        assert str(exc.value) == f"ALLOC -{errno.errorcode[code]}"
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("stage", ["stats", "write", "reply"])
+def test_fd_alloc_lost_connection_tracks_completed_send(fd_peer, monkeypatch, stage):
+    client, peer = fd_peer
+    first = peer()
+    if stage != "stats":
+        first.sendall(_frame(MsgType.STATS_RESP, struct.pack("<II", 0, 2)))
+    first.shutdown(socket.SHUT_WR)
+    if stage == "write":
+
+        def write(sock, data):
+            if (
+                len(data) == HEADER_SIZE
+                and MsgHeader.unpack(data).msg_type == MsgType.ALLOC_REQ
+            ):
+                raise BrokenPipeError(errno.EPIPE, "closed")
+            sock.sendall(data)
+
+        monkeypatch.setattr("maru_shm.client.write_full", write)
+    with pytest.raises(RuntimeError) as exc:
+        client.alloc(4096)
+    assert _received(first)[0] == MsgType.STATS_REQ
+    if stage == "reply":
+        assert _received(first)[0] == MsgType.ALLOC_REQ
+    assert first.recv(1) == b""
+    suffix = " (outcome unknown)" if stage == "reply" else ""
+    assert str(exc.value) == "ALLOC -ECONNREFUSED" + suffix
+
+
+def test_fd_alloc_after_failed_stats_is_the_first_send(fd_peer):
+    client, peer = fd_peer
+    first, second = peer(), peer()
+    first.shutdown(socket.SHUT_WR)
+    second.sendall(_frame(MsgType.STATS_RESP, struct.pack("<II", 0, 2)))
+    response = AllocResp(handle=HANDLE, requested_size=4096, access_type=AccessType.FD)
+    second.sendall(_frame(MsgType.ALLOC_RESP, response.pack()))
+    second.shutdown(socket.SHUT_WR)
+    assert client.alloc(4096) == HANDLE
+    assert _received(first)[0] == _received(second)[0] == MsgType.STATS_REQ
+    assert _received(second)[0] == MsgType.ALLOC_REQ
+    assert not select.select([second], [], [], 0)[0]
+
+
 def test_fd_alloc_timeout_reuses_id_and_does_not_claim_refusal(fd_peer, monkeypatch):
     client, _ = fd_peer
     requests = []
@@ -421,7 +481,7 @@ def test_fd_reconnect_rechecks_mode_before_retry(fd_peer):
     first.shutdown(socket.SHUT_WR)
     second.sendall(_frame(MsgType.STATS_RESP, struct.pack("<I", 0)))
     second.shutdown(socket.SHUT_WR)
-    with pytest.raises(RuntimeError, match="STATS -EOPNOTSUPP"):
+    with pytest.raises(RuntimeError, match="STATS -EOPNOTSUPP .*outcome unknown"):
         client.alloc(4096)
     assert _received(first)[0] == MsgType.STATS_REQ
     assert _received(first)[0] == MsgType.ALLOC_REQ

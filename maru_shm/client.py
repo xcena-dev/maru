@@ -65,10 +65,19 @@ from .uds_helpers import close_fds, read_full, read_full_with_fds, write_full
 logger = logging.getLogger(__name__)
 
 
+class _AllocNotSentError(ConnectionError):
+    """The connection failed before a complete FD ALLOC reached the socket."""
+
+    def __init__(self, cause: OSError):
+        code = errno.ETIMEDOUT if isinstance(cause, TimeoutError) else cause.errno
+        super().__init__(code or errno.EIO, str(cause))
+
+
 class RegionError(RuntimeError):
     """An RM failure safe to include in the allocation RPC response."""
 
     def __init__(self, operation: str, status: int, *, unknown: bool = False):
+        self.operation = operation
         self.status = status
         name = errno.errorcode.get(-status, str(-status))
         if status == -errno.EOPNOTSUPP:
@@ -154,13 +163,16 @@ def _connect_unix(path: str) -> socket.socket:
             raise
         if isinstance(e, PermissionError):
             raise ConnectionError(
+                e.errno,
                 f"EACCES: No permission to connect to the resource manager socket {path}: run "
-                f"as the RM's user, or in the group its --socket-group names."
+                f"as the RM's user, or in the group its --socket-group names.",
             ) from e
         if isinstance(e, (BlockingIOError, TimeoutError)):
-            raise ConnectionError(f"Resource manager socket is busy: {path}") from e
+            raise ConnectionError(
+                e.errno or errno.ETIMEDOUT, f"Resource manager socket is busy: {path}"
+            ) from e
         raise ConnectionError(
-            f"Cannot connect to the resource manager socket {path}: {e}"
+            e.errno, f"Cannot connect to the resource manager socket {path}: {e}"
         ) from e
     return sock
 
@@ -339,7 +351,8 @@ class MaruShmClient:
                 sock = _connect_unix(path)
             except (FileNotFoundError, ConnectionRefusedError) as e:
                 raise ConnectionError(
-                    f"Resource manager is not running (socket: {path}, {errno.errorcode.get(e.errno, e.errno)})."
+                    e.errno,
+                    f"Resource manager is not running (socket: {path}, {errno.errorcode.get(e.errno, e.errno)}).",
                 ) from e
             try:
                 sock.settimeout(10.0)
@@ -428,9 +441,9 @@ class MaruShmClient:
     ) -> tuple[MsgHeader, bytes, list[int]]:
         for attempt in range(2):
             with self._conn_lock:
-                sock = self._ensure_conn()
                 fd_alloc = self._fd_required and msg_type == MsgType.ALLOC_REQ
                 try:
+                    sock = self._ensure_conn()
                     if fd_alloc and not self._fd_confirmed:
                         try:
                             mode = self._read_mode(sock)
@@ -439,6 +452,12 @@ class MaruShmClient:
                         if mode != AccessType.FD:
                             raise RegionError("STATS", -errno.EOPNOTSUPP)
                         self._fd_confirmed = True
+                except BaseException as error:
+                    self._close_conn()
+                    if fd_alloc and isinstance(error, OSError):
+                        raise _AllocNotSentError(error) from error
+                    raise
+                try:
                     return self._exchange(sock, msg_type, payload)
                 except BaseException as error:
                     self._close_conn()
@@ -451,14 +470,18 @@ class MaruShmClient:
                     ):
                         raise
 
-    @staticmethod
     def _exchange(
-        sock: socket.socket, msg_type: MsgType, payload: bytes
+        self, sock: socket.socket, msg_type: MsgType, payload: bytes
     ) -> tuple[MsgHeader, bytes, list[int]]:
         hdr = MsgHeader(msg_type=msg_type, payload_len=len(payload))
-        write_full(sock, hdr.pack())
-        if payload:
-            write_full(sock, payload)
+        try:
+            write_full(sock, hdr.pack())
+            if payload:
+                write_full(sock, payload)
+        except OSError as exc:
+            if self._fd_required and msg_type == MsgType.ALLOC_REQ:
+                raise _AllocNotSentError(exc) from exc
+            raise
 
         fds: list[int] = []
         try:
@@ -604,17 +627,23 @@ class MaruShmClient:
 
     def _request_fd_grant(self, req: AllocReq) -> tuple[MaruHandle, bool]:
         payload = req.pack()
-        for replay in (False, True):
+        sent = False
+        for retry in (False, True):
             try:
                 hdr, body, fds = self._rpc_with_fds(MsgType.ALLOC_REQ, payload)
                 break
+            except RegionError as exc:
+                if sent:
+                    raise RegionError(exc.operation, exc.status, unknown=True) from exc
+                raise
             except OSError as exc:
-                if replay:
+                sent |= not isinstance(exc, _AllocNotSentError)
+                if retry:
                     code = (
                         errno.ETIMEDOUT if isinstance(exc, TimeoutError) else exc.errno
                     )
                     raise RegionError(
-                        "ALLOC", -(code or errno.EIO), unknown=True
+                        "ALLOC", -(code or errno.EIO), unknown=sent
                     ) from exc
         close_fds(fds)
         if hdr.msg_type == MsgType.ERROR_RESP:
@@ -644,7 +673,7 @@ class MaruShmClient:
         ):
             self._discard_grant(handle)
             raise RegionError("ALLOC", -errno.EPROTO)
-        return handle, replay
+        return handle, sent
 
     def free(self, handle: MaruHandle) -> None:
         """Free a previously allocated handle.
