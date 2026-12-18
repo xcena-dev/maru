@@ -436,15 +436,20 @@ class WorkerOps(NodeStore):
             self._cv.notify_all()
         return UnmapAckResponse(status=Status.OK)
 
-    def unmap_pools(self, pools: list[tuple[str, int]], timeout_s: float) -> set[str]:
+    def unmap_pools(
+        self,
+        pools: list[tuple[str, int]],
+        timeout_s: float,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> set[str]:
         """Ask every worker of this run that may map ``pools`` (pool_id,
         generation) to unmap them; the pool_ids each one unmapped (UNMAP_ACK)
         or settled (detached, or ended with its GPU drain grace over) within
-        ``timeout_s``. A worker that reconnects is asked again; one whose
-        connection dropped counts only once it settles. A timeout is no
-        confirmation. The caller stops new ATTACHes from mapping them first.
-        Whatever this answers, the RM keeps a region out of reuse while any
-        worker holds it."""
+        ``timeout_s``, or until ``cancelled()``. A worker that reconnects is
+        asked again; one whose connection dropped counts only once it settles.
+        A timeout is no confirmation. The caller stops new ATTACHes from
+        mapping them first. Whatever this answers, the RM keeps a region out
+        of reuse while any worker holds it."""
         asked: dict[str, WorkerEndpoint | None] = {}
         deadline = time.monotonic() + timeout_s
         with self._cv:
@@ -473,7 +478,10 @@ class WorkerOps(NodeStore):
                     )
                 }
                 left = deadline - time.monotonic()
-                if len(done) == len(pools) or left <= 0:
+                if len(done) == len(pools) or left <= 0 or cancelled():
+                    # A generation unmapped by all is never asked about again
+                    gone = {p for p in pools if p[0] in done}
+                    self._unmapped = {u for u in self._unmapped if u[1:] not in gone}
                     return done
                 # An exit or a reconnect does not notify: look again shortly
                 self._cv.wait(min(left, 0.05))

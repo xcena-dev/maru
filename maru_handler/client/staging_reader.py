@@ -218,6 +218,7 @@ class StagingReader:
         key=None,
         session="",
         offthread=True,
+        out=None,
     ):
         own = [] if batch is None else batch
         (request,) = self.start_many(
@@ -227,21 +228,34 @@ class StagingReader:
             batch=own,
             session=session,
             offthread=offthread,
+            out=out,
         )
         if batch is None and own:
             self.post_reads(own)
         return request
 
     def start_many(
-        self, items, unpin, *, deadline=None, batch, session="", offthread=True
+        self,
+        items,
+        unpin,
+        *,
+        deadline=None,
+        batch,
+        session="",
+        offthread=True,
+        out=None,
     ):
         """Reserve reads for ``items`` ``(outcome, generation, current, key)``
-        under one gate hold; new flights join ``batch`` for ``post_reads``."""
+        under one gate hold; new flights join ``batch`` for ``post_reads``. The
+        requests go to ``out`` before any is reserved, so a caller that sees
+        an exception can still finish each one."""
         if deadline is None:
             deadline = self._reservation_deadline()
         requests = [
             ReadRequest(self, o, g, unpin, deadline, offthread) for o, g, _, _ in items
         ]
+        if out is not None:
+            out.extend(requests)
         if self.stopped.is_set() or not self._acquire_gate(
             deadline, offthread=offthread
         ):

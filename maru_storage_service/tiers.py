@@ -120,6 +120,13 @@ class RegionTier(L1Tier):
         pool.page_size = stride
         self.pools.append(self.unassigned.pop(pool.pool_id))
 
+    def unassign(self, pool):
+        """Back to an extent; its next registration is a new generation."""
+        self.pools.remove(pool)
+        pool.page_size = None
+        pool.pool_generation += 1
+        self.unassigned[pool.pool_id] = pool
+
 
 class Leased(ABC):
     """Hooks of a tier whose pools the node leases (an RM's regions): taken

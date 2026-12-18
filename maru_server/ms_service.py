@@ -35,6 +35,7 @@ from maru_common.protocol import (
     NodeOrphansResponse,
     NodePoolAddResponse,
     NodePoolListResponse,
+    NodePoolRemoveResponse,
     NodeRecoverListRequest,
     NodeRecoverListResponse,
     PoolRegistration,
@@ -60,6 +61,7 @@ from maru_common.storage_types import (
     NODE_OPEN_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
     POOL_KINDS,
+    POOL_RECLAIM_CAPABILITY,
     SSD_CAPABILITY,
     ItemOutcome,
     ItemResult,
@@ -583,6 +585,60 @@ class MsService:
             node.registrations.append(PoolRegistration(info, pool.registration, False))
             node.pool_version += 1
             return NodePoolAddResponse(Status.OK, registration=pool.registration)
+
+    def node_pool_remove(self, req, payload):
+        with self.lock:
+            session = self._node_session(req, NodePoolRemoveResponse)
+            if not isinstance(session, NodeSession):
+                return session
+            node = self.registry.nodes[session.node_id]
+            error = self._op_error(req.op, session.node_epoch, op_digest(payload))
+            if (
+                error
+                or req.node_epoch != session.node_epoch
+                or not node.initial_open.manifest
+                or POOL_RECLAIM_CAPABILITY not in session.capabilities
+            ):
+                return NodePoolRemoveResponse(
+                    Status.REJECTED, error or "invalid pool run"
+                )
+            previous = node.add_ops.get(req.op.seq)
+            if previous is not None:
+                if previous != req.op.digest:
+                    return NodePoolRemoveResponse(
+                        Status.REJECTED, "conflicting pool op"
+                    )
+                return NodePoolRemoveResponse(Status.OK)
+            pool = self.catalog.pool(req.pool_id)
+            row = next(
+                (
+                    r
+                    for r in node.registrations
+                    if r.pool.pool_id == req.pool_id
+                    and r.registration == req.registration
+                ),
+                None,
+            )
+            if (
+                row is None
+                or pool is None
+                or pool.state != PoolState.ACTIVE
+                or pool.registration != req.registration
+            ):
+                return NodePoolRemoveResponse(
+                    Status.REJECTED, "unknown pool registration"
+                )
+            if pool.entries:
+                return NodePoolRemoveResponse(Status.REJECTED, "pool has entries")
+            self.catalog.remove_pool(pool)
+            node.registrations.remove(row)
+            node.removed_pools.add(req.pool_id)
+            # Ops at or below the ack are never sent again
+            for seq in [s for s in node.add_ops if s <= req.op.ack]:
+                del node.add_ops[seq]
+            node.add_ops[req.op.seq] = req.op.digest
+            node.pool_version += 1
+            return NodePoolRemoveResponse(Status.OK)
 
     def _check_fixed_open(self, req):
         node = self.registry.nodes.get(req.node_id)

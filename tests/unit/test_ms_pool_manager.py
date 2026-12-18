@@ -101,6 +101,25 @@ class TestTiers:
         assert pm.held_bytes("v") == 2 * PS
         pm.check()
 
+    def test_only_an_idle_pool_of_a_stride_no_writer_has_is_taken_back(self):
+        from types import SimpleNamespace
+
+        pm = manager()
+        size = SimpleNamespace(size=PAGES * PS)
+        pm.growth = SimpleNamespace(tier=SimpleNamespace(name="dram", tier=size))
+        retired = []
+        assert not pm.reclaimable("dram", PS)  # never for its own stride
+        credit = pm.credit("w", PS)
+        assert pm.take_back("dram", 2 * PS, retired.append) is None
+        assert pm.credit_return("w", credit[0])[0]
+        pm.admit_local("writer", PS, PS)
+        assert pm.take_back("dram", 2 * PS, retired.append) is None
+        assert pm.forget_holder("writer")
+        assert pm.take_back("dram", 2 * PS, retired.append) == "dram:n:e"
+        assert retired == ["dram:n:e"] and not pm.creditable("dram:n:e")
+        pm.remove_pool("dram:n:e")
+        assert pm.pool_ids() == []
+
 
 class TestCredit:
     def test_no_credit_before_epoch_seq(self):

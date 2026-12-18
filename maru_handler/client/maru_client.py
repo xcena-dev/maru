@@ -2869,27 +2869,34 @@ class MaruClient:
                     and outcome.location
                     and outcome.location.kind == PoolKind.SSD
                 ):
-                    chunk.remote[len(chunk.out)] = ssd.start(
-                        outcome,
-                        generation,
-                        lambda pins: server.unpin(pins, epoch=epoch),
-                        key=Key(self.identity.namespace, key),
-                        batch=ssd_flights,
-                        deadline=deadline,
-                        session=session,
-                        offthread=offthread,
-                        current=lambda: (
-                            server.server_epoch == epoch
-                            and epoch not in self._ended_epochs
-                            and epoch not in server.ended_epochs
-                            and (epoch, node_epoch) not in server.ended_runs
-                            and session not in server.suspect_sessions
-                            and self.node_epoch == node_epoch
-                            and not self._closing.is_set()
-                            and self.off is None
-                        ),
-                    )
-                    chunk.out.append(None)
+                    requests = []
+                    try:
+                        ssd.start(
+                            outcome,
+                            generation,
+                            lambda pins: server.unpin(pins, epoch=epoch),
+                            key=Key(self.identity.namespace, key),
+                            batch=ssd_flights,
+                            deadline=deadline,
+                            session=session,
+                            offthread=offthread,
+                            current=lambda: (
+                                server.server_epoch == epoch
+                                and epoch not in self._ended_epochs
+                                and epoch not in server.ended_epochs
+                                and (epoch, node_epoch) not in server.ended_runs
+                                and session not in server.suspect_sessions
+                                and self.node_epoch == node_epoch
+                                and not self._closing.is_set()
+                                and self.off is None
+                            ),
+                            out=requests,
+                        )
+                    finally:
+                        # _drop_chunks finishes a created request, reserved or not.
+                        if requests:
+                            chunk.remote[len(chunk.out)] = requests[0]
+                            chunk.out.append(None)
                 elif (
                     self._rdma is not None
                     and outcome.result == ItemResult.HIT
@@ -2905,13 +2912,21 @@ class MaruClient:
                         self._take_outcome(server, key, outcome, epoch, node_epoch)
                     )
             if remote:
-                requests = self._rdma.start_many(
-                    [(outcome, gen, current, None) for _, outcome, gen in remote],
-                    server.unpin,
-                    batch=batch,
-                )
-                for (position, _, _), request in zip(remote, requests, strict=True):
-                    chunk.remote[position] = request
+                requests = []
+                try:
+                    self._rdma.start_many(
+                        [(outcome, gen, current, None) for _, outcome, gen in remote],
+                        server.unpin,
+                        batch=batch,
+                        out=requests,
+                    )
+                finally:
+                    # _drop_chunks finishes every created request, reserved or not.
+                    if requests:
+                        for (position, _, _), request in zip(
+                            remote, requests, strict=True
+                        ):
+                            chunk.remote[position] = request
             if batch:
                 if batch_hint_id:
                     self._hint_batch(batch_hint_id, batch)
@@ -2921,7 +2936,7 @@ class MaruClient:
                 self._drop_chunks([chunk])
             finally:
                 if not self._stopped.is_set():
-                    # Remote hits not reserved yet, and outcomes not reached.
+                    # Remote hits without a request, and outcomes not reached.
                     unreserved = [
                         o.pin_id
                         for position, o, _ in remote

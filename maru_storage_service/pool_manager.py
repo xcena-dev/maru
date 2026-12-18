@@ -144,6 +144,8 @@ class PoolManager:
         self.growth = None
         self.grant_changes = GrantChanges()
         self._local: dict[str, LocalHolder] = {}
+        # Strides of attached workers without local credit (they may write)
+        self._writers: dict[str, int] = {}
         self._epoch_seq: int | None = None
         self._counter = 0
         self._usage_order = []
@@ -248,6 +250,48 @@ class PoolManager:
         with self._lock:
             return list(self._tables)
 
+    def reclaimable(self, tier: str, stride: int) -> bool:
+        with self._lock:
+            return self._reclaimable(tier, stride) is not None
+
+    def take_back(
+        self, tier: str, stride: int, retire: Callable[[str], None]
+    ) -> str | None:
+        """Disable a reclaimable pool and call ``retire(pool_id)`` under the
+        lock, so no grant or local writer comes between; its id, or None."""
+        with self._lock:
+            pool_id = self._reclaimable(tier, stride)
+            if pool_id is not None:
+                self._creditable.discard(pool_id)
+                retire(pool_id)
+            return pool_id
+
+    def remove_pool(self, pool_id: str) -> None:
+        """Forget a disabled pool whose pages are all FREE."""
+        with self._lock:
+            table = self._tables[pool_id]
+            if pool_id in self._creditable or table.free_count() != len(table.pages):
+                raise InvalidTransitionError(f"pool {pool_id} is in use")
+            del self._tables[pool_id]
+            del self._tier[pool_id]
+            self._usage_order.remove(pool_id)
+
+    def _reclaimable(self, tier: str, stride: int) -> str | None:
+        """Caller holds the lock. A pool of another stride with every page
+        FREE, not quarantined, whose stride no attached local writer has."""
+        used = {e.stride for e in self._local.values()} | set(self._writers.values())
+        for pool_id, table in self._tables.items():
+            if (
+                self._tier[pool_id] == tier
+                and table.page_size != stride
+                and table.page_size not in used
+                and pool_id in self._creditable
+                and pool_id not in self._quarantined
+                and table.free_count() == len(table.pages)
+            ):
+                return pool_id
+        return None
+
     # ------------------------------------------------------------------ epoch
 
     def set_epoch_seq(self, epoch_seq: int) -> None:
@@ -326,7 +370,13 @@ class PoolManager:
                 if entry.notify:
                     entry.notify(target)
 
+    def attach_writer(self, holder, stride):
+        """A worker without local credit: its stride's pools stay assigned."""
+        with self._lock:
+            self._writers[holder] = stride
+
     def _forget_local(self, holder):
+        self._writers.pop(holder, None)
         if self._local.pop(holder, None) is not None:
             self._share_local()
 

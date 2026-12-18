@@ -58,7 +58,11 @@ from maru_common.kv_shard import (
     tp_part_shard,
     tp_part_shards,
 )
-from maru_common.storage_types import LOCAL_CREDIT_CAPABILITY, StorageUnavailableError
+from maru_common.storage_types import (
+    LOCAL_CREDIT_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
+    StorageUnavailableError,
+)
 from maru_handler.client import CreditUnavailableError
 from maru_handler.storage.lease import ReadLease
 from maru_vllm.kv_groups import (
@@ -8197,7 +8201,8 @@ class MaruWorkerConnector:
         self._raise_if_stopped()
         if (
             not self._node_mode
-            or not self._uses_local_credit()
+            or self._handler is None
+            or self._stages_stores()
             or not self._stores_anything()
         ):
             return
@@ -11285,6 +11290,11 @@ class MaruWorkerConnector:
     def _uses_local_credit(self):
         info = getattr(getattr(self._handler, "_cpu", None), "attach_info", None)
         return info is not None and LOCAL_CREDIT_CAPABILITY in info.capabilities
+
+    def _stages_stores(self):
+        """Staged remote stores ask for grants only after staging."""
+        info = getattr(getattr(self._handler, "_cpu", None), "attach_info", None)
+        return info is not None and STAGED_STORE_CAPABILITY in info.capabilities
 
     def _reserve_credit_wait(self, nbytes: int) -> bool:
         """Reserve device bytes for a chunk waiting for credit or staging."""

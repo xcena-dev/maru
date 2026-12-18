@@ -39,6 +39,7 @@ from maru_common.storage_types import (
     NODE_OPEN_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
     POOL_KINDS,
+    POOL_RECLAIM_CAPABILITY,
     REMOTE_CAPABILITY,
     SSD_CAPABILITY,
     SSD_REMOTE_CAPABILITY,
@@ -77,6 +78,7 @@ NODE_CAPABILITIES = frozenset(
         SSD_REMOTE_CAPABILITY,
         WORKER_RDMA_CAPABILITY,
         POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
     }
 )
 # ended node_epochs kept per node, so a late old process cannot come back
@@ -181,6 +183,8 @@ class NodeRecord:
     )
     add_ops: dict[int, bytes] = field(default_factory=dict)
     quarantined_pools: set[str] = field(default_factory=set)
+    # OPEN pools since removed with NODE_POOL_REMOVE (registered anew)
+    removed_pools: set[str] = field(default_factory=set)
     pool_version: int = 0
     registrations: list[PoolRegistration] = field(default_factory=list)
     initial_open: NodeOpenRequest | None = None
@@ -548,6 +552,8 @@ class NodeRegistry:
                 "opens with a new node_epoch",
             )
         for info in req.pools:
+            if info.pool_id in node.removed_pools:
+                continue
             pool = self.catalog.pool(info.pool_id)
             if pool is None or pool.state != PoolState.ACTIVE or pool.info != info:
                 raise OpenError(
@@ -600,6 +606,7 @@ class NodeRegistry:
         node.initial_open = req
         node.add_ops.clear()
         node.quarantined_pools.clear()
+        node.removed_pools.clear()
         node.gone = False
         node.adopted = sorted(pool.pool_id for pool in adopt)
         adopted_ids = set(node.adopted)

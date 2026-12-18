@@ -800,6 +800,8 @@ class WorkerRdma(StagingReader):
         deadline = time.monotonic() + self.config.rdma_timeout_s
         with self._post_gate(deadline) as busy:
             if busy:
+                # The deadline bounds the post only; returning the owned slots
+                # and credit bindings waits for the gate.
                 if not self.stopped.is_set():
                     with self.gate:
                         self._prepare_writes(buffers, busy)

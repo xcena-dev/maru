@@ -48,6 +48,8 @@ SSD_STAGE_CAPABILITY = "ssd_stage_v1"
 WORKER_RDMA_CAPABILITY = "worker_rdma_v1"
 LOCAL_CREDIT_CAPABILITY = "local_credit_v1"
 POOL_GROWTH_CAPABILITY = "pool_growth_v1"
+# NODE_POOL_REMOVE: a GPU node takes back an idle pool for another stride
+POOL_RECLAIM_CAPABILITY = "pool_reclaim_v1"
 GRANT_PROGRESS_CAPABILITY = "grant_progress_v1"
 STAGED_STORE_CAPABILITY = "staged_store_v1"
 # Items in one multi-storage request

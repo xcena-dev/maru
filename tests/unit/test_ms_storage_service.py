@@ -2851,6 +2851,163 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
         )
 
 
+def test_a_refill_override_below_the_stride_still_gives_a_page(sockdir, handlers):
+    from maru_storage_service.config import parse_node_config
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    catalog = MetadataServer()
+    try:
+        config = parse_node_config(
+            {
+                "node_id": "override",
+                "socket": f"{sockdir}/node.sock",
+                "state_dir": sockdir,
+                "server": catalog.address,
+                "page_size": PAGE // 2,
+                "tiers": [{"store": "dram", "size": 8 * PAGE, "hugepage": False}],
+                "budgets": {
+                    "credit_refill_high": PAGE // 2,
+                    "credit_max_bytes": 4 * PAGE,
+                    "credit_total_max_bytes": 4 * PAGE,
+                },
+            }
+        )
+        node = start_node(config)
+        try:
+            h = handlers(node)  # PAGE objects: twice the configured page
+            wait_until(
+                lambda: h.get_stats()["maru_node"]["unused_credit_bytes"] == PAGE
+            )
+            h.close()
+        finally:
+            node.stop()
+    finally:
+        catalog.close()
+
+
+def one_region_config(sockdir, server):
+    from maru_storage_service.config import parse_node_config
+
+    return parse_node_config(
+        {
+            "node_id": "one-region",
+            "socket": f"{sockdir}/node.sock",
+            "state_dir": sockdir,
+            "server": server,
+            "page_size": PAGE,
+            "tiers": [
+                {
+                    "store": "dram",
+                    "size": 16 * PAGE,
+                    "region_size": 16 * PAGE,
+                    "hugepage": False,
+                }
+            ],
+            "budgets": {
+                "credit_max_bytes": 4 * PAGE,
+                "credit_total_max_bytes": 4 * PAGE,
+            },
+        }
+    )
+
+
+def test_a_writer_that_left_leaves_its_region_to_another_stride(sockdir):
+    from contextlib import ExitStack
+
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = one_region_config(sockdir, catalog.address)
+        node = start_node(config)
+        stack.callback(node.stop)
+
+        def writer(engine, stride):
+            handler = MaruHandler(
+                MaruConfig(
+                    maru_node=config.socket,
+                    engine_id=engine,
+                    cache_namespace=NS,
+                    chunk_size_bytes=stride,
+                    pool_size=stride,
+                    auto_connect=False,
+                    lookup_timeout_ms=LOOKUP_TIMEOUT_MS,
+                )
+            )
+            handler.connect()
+            return handler
+
+        small = writer("small", PAGE)  # ATTACH assigns the region to its stride
+        wait_credit(small)
+        small.close()
+        large = writer("large", 2 * PAGE)
+        stack.callback(large.close)
+        wait_until(lambda: large._cpu.credits.unused_bytes == 2 * PAGE)
+        assert put(large, "large", b"two pages")
+        hit = large.retrieve("large")
+        assert bytes(hit.view) == b"two pages"
+        large.release_retrieved([hit])
+
+
+def test_a_region_a_worker_may_still_map_is_not_reused(sockdir, monkeypatch):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from maru_common.node_protocol import GroupLayout, UnmapAckRequest
+    from maru_common.storage_types import (
+        LOCAL_CREDIT_CAPABILITY,
+        POOL_GROWTH_CAPABILITY,
+    )
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = one_region_config(sockdir, catalog.address)
+        node = start_node(config, unmap_timeout_s=0.1)
+        stack.callback(node.stop)
+        node.pool_set.request(PAGE, 1)
+        wait_until(lambda: node.pools.grade_room("dram", PAGE))
+        (pool_id,) = node.pools.pool_ids()
+        w = RawWorker(config.socket)
+        stack.callback(w.close)
+
+        def notice(n, conn, fds=()):
+            for fd in fds:
+                os.close(fd)
+            w.notices.append(n)
+            if n.kind == NotifyKind.POOL_ADD:
+                w.map_ack(n)
+
+        w.conn._on_notify = notice
+        w.attach(
+            groups=[GroupLayout(object_bytes=2 * PAGE, layout="opaque")],
+            capabilities=[POOL_GROWTH_CAPABILITY, LOCAL_CREDIT_CAPABILITY],
+        )
+        now = 0.0
+        monkeypatch.setattr(
+            "maru_storage_service.pool_set.time", SimpleNamespace(monotonic=lambda: now)
+        )
+        # w maps the region and never answers its POOL_REMOVE
+        assert w.credit(2 * PAGE, demand=True).credits == []
+        removed = wait_until(
+            lambda: next(
+                (n for n in w.notices if n.kind == NotifyKind.POOL_REMOVE), None
+            )
+        )
+        wait_until(lambda: not node.pool_set.can_grow(2 * PAGE))
+        assert node.pools.pool_info(pool_id).page_size == PAGE
+        assert not node.pools.creditable(pool_id)
+        assert catalog.server.ms_service.catalog.pool(pool_id) is not None
+        unmapped = UnmapAckRequest(pool_id, removed.pool_generation)
+        assert w.request(NodeMessageType.UNMAP_ACK, unmapped).status == Status.OK
+        now += 1.0
+        assert w.credit(2 * PAGE, demand=True).credits == []
+        got = wait_until(lambda: w.credit(2 * PAGE).credits)
+        assert [(c.pool_id, c.length) for c in got] == [(pool_id, 2 * PAGE)]
+
+
 def test_local_steps_refill_and_lend_only_unused_pages(sockdir, handlers, monkeypatch):
     from contextlib import ExitStack
 

@@ -359,6 +359,8 @@ class LocalServer:
         self._conns: set[Connection] = set()
         self._ssd_readers: list[Connection] = []
         self._registered = []
+        # Positions of _registered whose pool went back to an extent
+        self._retired = set()
         self._sock: socket.socket | None = None
         self._ownership = ownership or FileLock(f"{path}.lock")
         self._owns_ownership = ownership is None
@@ -462,14 +464,24 @@ class LocalServer:
             for conn in self._conns:
                 self._send_pool(conn)
 
+    def retire_pool(self, pool_id):
+        """No worker gets the pool's registrations any more, nor counts as
+        mapping them."""
+        with self._lock:
+            for i, (descriptor, _, _) in enumerate(self._registered):
+                if descriptor.pool.pool_id == pool_id:
+                    self._retired.add(i)
+            for conn in self._conns:
+                conn.mapped.discard(pool_id)
+                conn.failed_mappings.pop(pool_id, None)
+
     def _send_pool(self, conn):
         pos = conn.pool_cursor
-        if (
-            pos is None
-            or pos >= len(self._registered)
-            or conn.map_pending
-            or conn.closed
-        ):
+        if pos is None or conn.map_pending or conn.closed:
+            return
+        while pos in self._retired:
+            pos += 1
+        if pos >= len(self._registered):
             return
         descriptor, fd, registration = self._registered[pos]
         conn.map_pending = (descriptor.pool.pool_id, registration, pos + 1)
@@ -638,7 +650,9 @@ class LocalServer:
                         and descriptor.pool.pool_id == request.pool_id
                     )
                 if ok:
-                    if request.installed and request.pool_id in conn.failed_mappings:
+                    if request.cursor - 1 in self._retired:
+                        pass  # its pool went back to an extent since
+                    elif request.installed and request.pool_id in conn.failed_mappings:
                         ok = False
                     elif request.installed:
                         conn.mapped.add(request.pool_id)
@@ -886,7 +900,7 @@ class LocalServer:
         if local_credit:
             goal = max(req.step_objects, 1) * page_size
             if "credit_refill_high" in self.refill_overrides:
-                goal = budgets.credit_refill_high
+                goal = max(budgets.credit_refill_high, page_size)
             elif "credit_refill_low" in self.refill_overrides:
                 goal = max(goal, budgets.credit_refill_low)
             target = manager.workers.while_attached(
@@ -906,10 +920,16 @@ class LocalServer:
                     (
                         i
                         for i, (d, _, _) in enumerate(self._registered, 1)
-                        if d.pool.page_size == page_size
+                        if d.pool.page_size == page_size and i - 1 not in self._retired
                     ),
                     default=0,
                 )
+        elif dynamic and not probe and not hasattr(manager, "remote"):
+            manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.attach_writer(rec.incarnation, page_size),
+                conn=conn,
+            )
         response = AttachResponse(
             status=Status.OK,
             node_id=self.node_id,

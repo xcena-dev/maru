@@ -1786,3 +1786,86 @@ def test_ssd_node_open_rejects_invalid_pool(env, bad):
         node.open(pools=[replace(pool, **invalid.get(bad, {}))]).status
         == Status.REJECTED
     )
+
+
+def test_pool_remove_replays_and_waits_for_an_empty_pool(env):
+    from maru_common.storage_types import (
+        POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
+        KeyLocation,
+    )
+
+    _, service, wire = env
+    node = FakeNode(wire, "n1")
+    client = ServerClient(
+        "tcp://127.0.0.1:1", node.node_id, node.epoch, host_boot_id=node.boot
+    )
+    removed = []
+
+    def call(code, req):
+        reply = wire.call(code, req)
+        if code == MessageType.NODE_POOL_REMOVE and reply.status == Status.OK:
+            removed.append(req.op.seq)
+            if len(removed) == 1:
+                raise RpcUnknownError("lost REMOVE response")
+        return reply
+
+    client._rpc.call = call
+    try:
+        client.open(
+            [],
+            [],
+            [POOL_GROWTH_CAPABILITY, POOL_RECLAIM_CAPABILITY],
+            observed=service.node_handshake(node.node_id),
+        )
+        node.epoch_seq = client.epoch_seq
+        info = replace(node.dram(), pool_id=f"{node.dram_id}:1")
+        reg = client.add_pool(info)
+        loc = node.loc(info, 1)
+        committed = client.commit([CommitItem(key("k"), loc, PAGE)])
+        assert results(committed) == ["ADDED"]
+        with pytest.raises(RuntimeError, match="pool has entries"):
+            client.remove_pool(info.pool_id, reg)
+        assert results(client.retire([KeyLocation(key("k"), loc)])) == ["RETIRED"]
+        record = service.registry.nodes[node.node_id]
+        version = record.pool_version
+        client.remove_pool(info.pool_id, reg)
+        assert len(removed) == 2 and removed[0] == removed[1]
+        assert record.pool_version == version + 1 and record.registrations == []
+        assert service.catalog.pool(info.pool_id) is None
+        again = replace(info, pool_generation=2, page_size=2 * PAGE)
+        assert client.add_pool(again) > reg
+    finally:
+        client.close()
+
+
+def test_renew_after_an_opened_pool_was_removed_and_added_again(env):
+    from maru_common.storage_types import (
+        POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
+    )
+
+    clock, service, wire = env
+    node = FakeNode(wire, "n1")
+    info = node.cxl(region_id=1)
+    node.open(pools=[info])
+    node.restart()  # the same boot: the next run adopts the region
+    client = ServerClient(
+        "tcp://127.0.0.1:1", node.node_id, node.epoch, host_boot_id=node.boot
+    )
+    client._rpc.call = wire.call
+    try:
+        opened = client.open(
+            [info],
+            [RmDomain("rm1", ("dev0",))],
+            [POOL_GROWTH_CAPABILITY, POOL_RECLAIM_CAPABILITY],
+            observed=service.node_handshake(node.node_id),
+        )
+        assert info in opened.adopted
+        client.remove_pool(info.pool_id, opened.pool_registrations[info.pool_id])
+        client.add_pool(replace(info, pool_generation=2, page_size=2 * PAGE))
+        clock.advance(31)  # the session expires
+        assert client._renew(client.session) is True
+        assert not client.epoch_lost
+    finally:
+        client.close()

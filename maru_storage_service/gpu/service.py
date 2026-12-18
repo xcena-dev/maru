@@ -156,6 +156,9 @@ class GpuNode:
     def publish_pool(self, pool, registration):
         self.local.register_pool(pool, registration)
 
+    def retire_pool(self, pool_id):
+        self.local.retire_pool(pool_id)
+
     def worker_settled(self, run: NodeRun, incarnation: str) -> None:
         """Its GPU drain grace is over: its holds on leased pools can go."""
         for lease in run._leases():

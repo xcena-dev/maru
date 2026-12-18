@@ -1410,7 +1410,7 @@ def client(env, writer):
             "server",
             c.node_epoch,
         ),
-        unpin=env.unpins.extend,
+        unpin=lambda pins, *, epoch=None: env.unpins.extend(pins),
         freeze=lambda: None,
     )
     yield c
@@ -1428,6 +1428,30 @@ def test_client_start_retrieve_and_release_preserve_gpu_ownership(env, client):
     assert env.reader.capacity() == 3
     client.release_retrieved(reads)
     assert env.reader.capacity() == 4
+
+
+def test_a_failed_reservation_returns_the_batch_slots_and_pins(
+    env, client, monkeypatch
+):
+    client._server.lookup_and_pin = lambda keys: (
+        [env.outcome(0 if k.key == "a" else PAGE, pin=k.key) for k in keys],
+        "server",
+        client.node_epoch,
+    )
+    reserve, calls = env.reader._reserve, []
+
+    def fail_second(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise RuntimeError("injected")
+        return reserve(*args)
+
+    monkeypatch.setattr(env.reader, "_reserve", fail_second)
+    with pytest.raises(RuntimeError, match="injected"):
+        client.start_retrieve(["a", "b"])
+    env.reader.progress()
+    assert env.reader.capacity() == 4
+    assert sorted(env.unpins) == ["a", "b"]
 
 
 @pytest.mark.parametrize("end", ["success", "cancel", "late"])

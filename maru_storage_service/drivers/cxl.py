@@ -501,6 +501,11 @@ class CxlTier(RegionTier, Leased):
         with self._lock:
             super().assign(pool, stride)
 
+    def unassign(self, pool):
+        with self._lock:
+            super().unassign(pool)
+            pool.released_pool = ""  # MaruServer took it with the first add
+
     def _pool(self, region: NodeRegion, claimed: bool) -> CxlRegionPool:
         assert self.rm_domain is not None and self.tier.visibility is not None
         return CxlRegionPool(
@@ -727,9 +732,7 @@ class CxlTier(RegionTier, Leased):
         """Drop ``holder``'s hold on every region; one that fails is sent
         again in the background. Dropping one that is gone does nothing."""
         with self._lock:
-            pools = [*self.pools, *self.quarantined.values()]
-            if holder == self.own_holder:
-                pools.extend(self.unassigned.values())
+            pools = [*self.pools, *self.quarantined.values(), *self.unassigned.values()]
         for pool in pools:
             self._drop(pool, holder)
 

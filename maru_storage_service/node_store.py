@@ -383,10 +383,10 @@ class NodeStore:
             grades = {}
             for pool_id in pools:
                 stride = self.pools.pool_info(pool_id).page_size
-                if not growth.can_grow(stride):
-                    grades.setdefault(stride, []).append(pool_id)
+                grades.setdefault(stride, []).append(pool_id)
             for stride, group in grades.items():
-                self._evict_pools(name, group, traits.credit, stride)
+                if not growth.can_grow(stride):
+                    self._evict_pools(name, group, traits.credit, stride)
 
     def _evict_pools(self, name, pools, credit, stride=None):
         refs, items = self._eviction_batch(name, pools, credit, stride)

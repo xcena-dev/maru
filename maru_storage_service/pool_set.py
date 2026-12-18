@@ -37,6 +37,10 @@ class PoolSet:
         self._ready = deque()
         self._preparing = False
         self._requests = {}
+        # Requested strides that may take back an idle pool of another stride
+        self._reclaims = set()
+        # Pools taken back that a worker may still map, or MaruServer still lists
+        self._parked = []
         self._busy = None
         self._stopped = False
         self._prepare_backoff = _Backoff()
@@ -63,27 +67,42 @@ class PoolSet:
         with self._cv:
             self._cv.notify_all()
 
-    def can_grow(self, stride):
+    def _fresh(self, now):
+        """Caller holds _cv: an extent is ready or on its way."""
+        return (
+            bool(self._ready)
+            or self._preparing
+            or (self._has_capacity() and now >= self._prepare_backoff.until)
+        )
+
+    def _reclaimable(self, stride):
+        """Never under _cv: grant() takes the PoolManager lock, then _cv."""
+        return self.run.pool_reclaim and (
+            bool(self._parked) or self.run.pools.reclaimable(self.tier.name, stride)
+        )
+
+    def can_grow(self, stride, reclaim=None):
+        """``reclaim``: _reclaimable(stride), when the caller holds _cv."""
+        if reclaim is None:
+            reclaim = self._reclaimable(stride)
         with self._cv:
             now = time.monotonic()
             return (
                 not self._stopped
                 and stride <= self.tier.extent
                 and now >= self._assign_backoff.until
-                and (
-                    self._busy == stride
-                    or bool(self._ready)
-                    or self._preparing
-                    or (self._has_capacity() and now >= self._prepare_backoff.until)
-                )
+                and (self._busy == stride or self._fresh(now) or reclaim)
             )
 
     def request(self, stride, pages):
+        reclaim = self._reclaimable(stride)
         with self._cv:
-            if not self.can_grow(stride):
+            if not self.can_grow(stride, reclaim):
                 return False
             if self._busy != stride or self.run.config.role == "gpu":
                 self._requests[stride] = max(pages, self._requests.get(stride, 0))
+                if reclaim and not self._fresh(time.monotonic()):
+                    self._reclaims.add(stride)
                 self._cv.notify_all()
             return True
 
@@ -95,7 +114,7 @@ class PoolSet:
             if self.run.pools.grade_room(self.tier.name, stride) >= pages:
                 break
             with self._cv:
-                if self._busy or not self._ready or not self.can_grow(stride):
+                if self._busy or not self._ready or not self.can_grow(stride, False):
                     break
                 self._busy = stride
                 pool = self._ready.popleft()
@@ -155,32 +174,42 @@ class PoolSet:
                         *(("growth", s) for s in waiting)
                     )
 
+    def _next(self):
+        """Caller holds _cv: the requested stride to serve now, if any."""
+        if self._busy:
+            return None
+        for stride in self._requests:
+            if self._ready or stride in self._reclaims:
+                return stride
+        return None
+
     def _work(self):
         while True:
             with self._cv:
-                self._cv.wait_for(
-                    lambda: (
-                        self._stopped
-                        or (self._requests and self._ready and not self._busy)
-                    )
-                )
+                self._cv.wait_for(lambda: self._stopped or self._next() is not None)
                 if self._stopped:
                     return
-                stride = next(iter(self._requests))
+                stride = self._next()
                 need = self._requests.pop(stride)
+                reclaim = stride in self._reclaims and not self._ready
+                self._reclaims.discard(stride)
                 self._busy = stride
             try:
                 if self.run.pools.grade_room(self.tier.name, stride) < need:
+                    if reclaim:
+                        self._take_back(stride)
                     with self._cv:
-                        pool = self._ready.popleft()
-                    self._assign(pool, stride)
-                    with self._cv:
-                        self._assign_backoff.reset()
+                        pool = self._ready.popleft() if self._ready else None
+                    if pool is not None:
+                        self._assign(pool, stride)
+                        with self._cv:
+                            self._assign_backoff.reset()
             except Exception as exc:
                 with self._cv:
                     self._assign_backoff.fail(exc)
                     waiting = list(self._requests)
                     self._requests.clear()
+                    self._reclaims.clear()
                 self.run.pools.grant_changes.changed(*(("growth", s) for s in waiting))
                 self.run.store.wake_eviction()
             finally:
@@ -204,6 +233,43 @@ class PoolSet:
         self.run.pool_registrations[pool.pool_id] = reg
         self.run.role.publish_pool(pool, reg)
         self.run.pools.add_pool(info, tier=self.tier.name)
+
+    def _take_back(self, stride):
+        """Return an idle pool of another stride to _ready: no worker maps it
+        and MaruServer no longer lists it. Not done yet (a worker did not
+        unmap in time, MaruServer did not answer): parked and tried again."""
+        if self._parked:
+            pool = self._parked.pop(0)
+        else:
+            pool_id = self.run.pools.take_back(
+                self.tier.name, stride, self.run.role.retire_pool
+            )
+            if pool_id is None:
+                return
+            pool = next(p for p in self.tier.pools if p.pool_id == pool_id)
+        try:
+            done = self.run.store.unmap_pools(
+                [(pool.pool_id, pool.pool_generation)],
+                self.run.unmap_timeout_s,
+                lambda: self._stopped,
+            )
+            if pool.pool_id not in done:
+                raise RuntimeError(f"a worker still maps {pool.pool_id}")
+            self.run.server.remove_pool(
+                pool.pool_id, self.run.pool_registrations[pool.pool_id]
+            )
+        except BaseException:
+            self._parked.append(pool)
+            raise
+        del self.run.pool_registrations[pool.pool_id]
+        self.run.pools.remove_pool(pool.pool_id)
+        old = pool.page_size
+        self.tier.unassign(pool)
+        with self._cv:
+            self._ready.append(pool)
+        logger.info(
+            "pool %s of %d-byte pages taken back for %d", pool.pool_id, old, stride
+        )
 
     def prepare(self, pool):
         if self.run.config.role == "memory":
