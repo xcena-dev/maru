@@ -78,12 +78,15 @@ class NodeStore:
         self.pools = pool_manager
         self.placement = placement
         self.local_pins = local_pins
+        self.ssd_staging = None
         self.metadata = metadata
         self.evict_interval_s = evict_interval_s
         self._on_end = on_end
         self._lock = threading.RLock()
         self._cv = threading.Condition(self._lock)
         self._tickets: collections.deque[_Ticket] = collections.deque()
+        self._demand_retire = collections.deque()
+        self._active_retire = collections.Counter()
         self._retiring: set[PageRef] = set()
         # Pages of block requests to RETIRE at a time (they stay blocked)
         self._retire_queue: dict[PageRef, float] = {}
@@ -120,7 +123,10 @@ class NodeStore:
         """Stop the threads; unresolved requests are given up."""
         with self._cv:
             self._stopping = True
+            abandoned = list(self._tickets)
+            self._tickets.clear()
             self._cv.notify_all()
+        self._abandon(abandoned)
         self._evict_wake.set()
         self.metadata.stop()
         for thread in self._threads:
@@ -149,6 +155,11 @@ class NodeStore:
     def stats(self) -> dict:
         with self._lock:
             return {
+                **(
+                    {"ssd_staging": self.ssd_staging.stats()}
+                    if self.ssd_staging
+                    else {}
+                ),
                 "ended": self._ended,
                 "pending_commits": len(self._tickets),
                 "retire_results": dict(self.retire_results),
@@ -181,17 +192,22 @@ class NodeStore:
             self._finish_write_done(wd)
             return
         with self._cv:
-            self._tickets.extend(tickets)
-            self._cv.notify_all()
+            if on_unknown is None or (not self._stopping and self._ended is None):
+                self._tickets.extend(tickets)
+                self._cv.notify_all()
+                return
+        self._finish_write_done(wd)
 
     def _finish_write_done(self, wd: _WriteDone) -> None:
-        items = [o for o in wd.outcomes if o is not None]
-        assert len(items) == len(wd.outcomes)  # every item has its outcome
+        unknown = None in wd.outcomes
+        assert wd.on_unknown is not None or not unknown
         try:
-            if wd.unknown and wd.on_unknown is not None:
+            if wd.on_unknown is not None and (
+                wd.unknown or self._stopping or self._ended or unknown
+            ):
                 wd.on_unknown()
             else:
-                wd.finish(items)
+                wd.finish(wd.outcomes)
         except Exception:
             logger.exception("finishing a WRITE_DONE failed")
 
@@ -221,13 +237,26 @@ class NodeStore:
             if self._stopping:
                 return
 
+    def _abandon(self, batch):
+        with self._cv:
+            self._tickets.extendleft(
+                t for t in reversed(batch) if t.write_done.on_unknown is None
+            )
+        for ticket in batch:
+            wd = ticket.write_done
+            if wd.on_unknown is not None:
+                with self._lock:
+                    wd.remaining -= 1
+                    finished = wd.remaining == 0
+                if finished:
+                    self._finish_write_done(wd)
+
     def _commit_batch(self, batch: list[_Ticket]) -> None:
         try:
             response = self.metadata.commit([t.item for t in batch])
         except (EpochChanged, ServerStopped) as e:
             # Not sent again: the run is over
-            with self._cv:
-                self._tickets.extendleft(reversed(batch))
+            self._abandon(batch)
             if isinstance(e, EpochChanged):
                 self.end_run(f"MaruServer no longer knows the session ({e})")
             return
@@ -238,7 +267,11 @@ class NodeStore:
         except Exception:
             logger.exception("COMMIT failed; the pages stay PENDING")
             with self._cv:
-                self._tickets.extendleft(reversed(batch))
+                retry = not self._stopping and not self._ended
+                if retry:
+                    self._tickets.extendleft(reversed(batch))
+            if not retry:
+                self._abandon(batch)
             time.sleep(0.1)
             return
         self._apply_commit(batch, response)
@@ -262,12 +295,21 @@ class NodeStore:
         finished = []
         for ticket, outcome in zip(batch, outcomes, strict=True):
             try:
-                answer, freshly_added = self._apply_outcome(ticket, outcome)
-                added = added or freshly_added
+                if ticket.item.location.kind == PoolKind.SSD and (
+                    self._stopping or self._ended
+                ):
+                    answer = None
+                else:
+                    answer, freshly_added = self._apply_outcome(ticket, outcome)
+                    added = added or freshly_added
             except Exception:
                 logger.exception("applying the COMMIT result of %s failed", ticket.ref)
-                answer = ItemOutcome(ItemResult.REJECTED)
+                answer = None
+                if ticket.write_done.on_unknown is not None:
+                    self.end_run("could not apply COMMIT result")
             wd = ticket.write_done
+            if answer is None and wd.on_unknown is None:
+                answer = ItemOutcome(ItemResult.REJECTED)
             with self._lock:
                 wd.outcomes[ticket.index] = answer
                 wd.remaining -= 1
@@ -284,6 +326,11 @@ class NodeStore:
         if result == ItemResult.ADDED:
             self.pools.commit_added(ticket.ref)
             self.placement.on_ready(ticket.ref)
+            if self.pools.grant_changes.enabled:
+                self.pools.grant_changes.changed(
+                    "pending",
+                    ("space", self.pools.pool_info(ticket.ref.pool_id).page_size),
+                )
             return outcome, True
         if result in (ItemResult.DUPLICATE, ItemResult.REJECTED):
             self.pools.commit_freed(ticket.ref)
@@ -292,7 +339,7 @@ class NodeStore:
         # PENDING and goes with the run
         ticket.write_done.unknown = True
         self.end_run(f"COMMIT of page {ticket.ref} answered {result}")
-        return ItemOutcome(ItemResult.REJECTED), False
+        return None, False
 
     def wake_eviction(self) -> None:
         self._evict_wake.set()
@@ -308,6 +355,11 @@ class NodeStore:
             try:
                 self._reclaim_retiring()
                 if run:
+                    with self._lock:
+                        demand = list(self._demand_retire)
+                        self._demand_retire.clear()
+                    for refs, items in demand:
+                        self.retire(refs, items)
                     self._retire_queued()
                     self._evict_once()
             except ServerStopped:
@@ -331,12 +383,43 @@ class NodeStore:
             grades = {}
             for pool_id in pools:
                 stride = self.pools.pool_info(pool_id).page_size
-                if not growth.can_grow(stride):
-                    grades.setdefault(stride, []).append(pool_id)
+                grades.setdefault(stride, []).append(pool_id)
             for stride, group in grades.items():
-                self._evict_pools(name, group, traits.credit, stride)
+                if not growth.can_grow(stride):
+                    self._evict_pools(name, group, traits.credit, stride)
 
     def _evict_pools(self, name, pools, credit, stride=None):
+        refs, items = self._eviction_batch(name, pools, credit, stride)
+        if refs:
+            self.retire(refs, items)
+
+    def request_remote_retire(self, stride, excluded):
+        for name, traits in self.traits.items():
+            if not traits.evicts or not traits.credit:
+                continue
+            pools = [
+                p
+                for p in self._evictable_pools(name)
+                if p not in excluded and self.pools.pool_info(p).page_size == stride
+            ]
+            if not pools:
+                continue
+            with self._lock:
+                if any(self._active_retire[p] for p in pools):
+                    return True
+            if self.placement.retiring_from(pools):
+                return True
+            refs, items = self._eviction_batch(name, pools, True, stride)
+            if refs:
+                with self._lock:
+                    self._demand_retire.append((refs, items))
+                self.wake_eviction()
+                return True
+            if self.placement.retiring_from(pools):
+                return True
+        return False
+
+    def _eviction_batch(self, name, pools, credit, stride):
         capacity, free, retiring, strides = self._tier_usage(pools)
         page_size = min(strides.values())
         reserve = self.pools.budgets.transfer_reserve_bytes.get(name, 0)
@@ -354,9 +437,7 @@ class NodeStore:
             strides=strides,
             demand_bytes=(reserve + page_size if credit else 0),
         )
-        refs, items = self._ready_items(candidates)
-        if refs:
-            self.retire(refs, items)
+        return self._ready_items(candidates)
 
     def _halted(self) -> bool:
         """Nothing may go to MaruServer now."""
@@ -432,6 +513,20 @@ class NodeStore:
         """Block local pins, RETIRE, act on each result; returns the results,
         None if there are none. A result left unknown holds the pages (never
         reused) and ends the run."""
+        if not self.pools.grant_changes.enabled:
+            return self._retire(refs, items)
+        pools = {r.pool_id for r in refs}
+        with self._lock:
+            self._active_retire.update(pools)
+        try:
+            return self._retire(refs, items)
+        finally:
+            with self._lock:
+                self._active_retire.subtract(pools)
+            strides = {self.pools.pool_info(r.pool_id).page_size for r in refs}
+            self.pools.grant_changes.changed(*(("space", stride) for stride in strides))
+
+    def _retire(self, refs, items):
         with self._lock:
             paused = self._paused()
         if paused or self.metadata.epoch_lost:

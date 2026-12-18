@@ -21,11 +21,13 @@ from maru_common.storage_types import (
     EPOCH_SEQ_MAX,
     MEMORY_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     CloseMode,
     KeptCause,
     MissReason,
     OpRef,
+    PoolKind,
     PoolUsage,
     RmDomain,
     SessionRole,
@@ -82,14 +84,21 @@ class TestNodeOpen:
         node = FakeNode(wire, "n1")
         node.capabilities = [
             REMOTE_CAPABILITY,
+            SSD_CAPABILITY,
             "stage_v1",
             WORKER_RDMA_CAPABILITY,
             "finalizer_v1",
             MEMORY_CAPABILITY,
             REMOTE_CAPABILITY,
+            SSD_CAPABILITY,
         ]
         response = node.open(pid_ns=101)
-        accepted = [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, MEMORY_CAPABILITY]
+        accepted = [
+            REMOTE_CAPABILITY,
+            SSD_CAPABILITY,
+            WORKER_RDMA_CAPABILITY,
+            MEMORY_CAPABILITY,
+        ]
         assert response.status == Status.OK and response.capabilities == accepted
         assert service.registry.capabilities_of("n1") == tuple(accepted)
 
@@ -1705,5 +1714,158 @@ def test_split_open_preserves_the_last_pool_until_the_manifest_commits(env):
             client.add_pool(node.cxl(region_id=10000))
         assert client.add_pool(node.cxl(region_id=10000), "held-0") > reg
         assert service.pins.get(pin).location == locs[-1]
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("change", ["next", "generation", "device", "boot", "path"])
+def test_ssd_restart_and_local_lookup(env, change):
+    clock, service, wire = env
+    node = FakeNode(wire, "n")
+    node.capabilities = [SSD_CAPABILITY]
+    pool = replace(
+        node.dram(),
+        kind=PoolKind.SSD,
+        pool_id="ssd:n:/pool",
+        path="/pool",
+        device_id="file",
+    )
+    assert node.open(pools=[pool]).status == Status.OK
+    k = key("local")
+    assert results(node.commit((k, node.loc(pool, 1)))) == ["ADDED"]
+    local = FakeWorker(wire, node)
+    local.open()
+    assert results(local.lookup(k)) == ["HIT"]
+    stale = replace(service.registry.known_worker(local.token), node_epoch="old")
+    assert not service.registry.can_read_ssd(
+        stale, service.catalog.pool(pool.pool_id), clock()
+    )
+    probe = FakeWorker(wire, node, role=SessionRole.PROBE)
+    probe.open()
+    assert results(probe.probe(k)) == ["HIT"]
+    other = FakeNode(wire, "other")
+    other.open()
+    foreign = FakeWorker(wire, other)
+    foreign.open()
+    assert results(foreign.lookup(k)) == ["MISS"]
+    node.restart(boot="different" if change == "boot" else None)
+    pool = replace(
+        pool,
+        pool_generation=3 if change == "generation" else 2,
+        device_id="replacement" if change == "device" else pool.device_id,
+    )
+    if change == "path":
+        pool = replace(pool, path="/other", pool_id="ssd:n:/other")
+    opened = node.open(pools=[pool])
+    assert opened.status == Status.OK
+    assert opened.adopted == ([pool] if change == "next" else [])
+    assert local.lookup(k).status == Status.EPOCH
+    local.open()
+    assert results(local.lookup(k)) == (["HIT"] if change == "next" else ["MISS"])
+
+
+@pytest.mark.parametrize("bad", ["capability", "path", "pool_id", "region", "identity"])
+def test_ssd_node_open_rejects_invalid_pool(env, bad):
+    _, _, wire = env
+    node = FakeNode(wire, "n")
+    node.capabilities = [] if bad == "capability" else [SSD_CAPABILITY]
+    pool = replace(
+        node.dram(),
+        kind=PoolKind.SSD,
+        pool_id="ssd:n:/pool",
+        path="/pool",
+        device_id="file",
+    )
+    invalid = {
+        "path": {"path": "relative"},
+        "pool_id": {"pool_id": "invalid"},
+        "region": {"region_id": 1},
+        "identity": {"device_id": ""},
+    }
+    assert (
+        node.open(pools=[replace(pool, **invalid.get(bad, {}))]).status
+        == Status.REJECTED
+    )
+
+
+def test_pool_remove_replays_and_waits_for_an_empty_pool(env):
+    from maru_common.storage_types import (
+        POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
+        KeyLocation,
+    )
+
+    _, service, wire = env
+    node = FakeNode(wire, "n1")
+    client = ServerClient(
+        "tcp://127.0.0.1:1", node.node_id, node.epoch, host_boot_id=node.boot
+    )
+    removed = []
+
+    def call(code, req):
+        reply = wire.call(code, req)
+        if code == MessageType.NODE_POOL_REMOVE and reply.status == Status.OK:
+            removed.append(req.op.seq)
+            if len(removed) == 1:
+                raise RpcUnknownError("lost REMOVE response")
+        return reply
+
+    client._rpc.call = call
+    try:
+        client.open(
+            [],
+            [],
+            [POOL_GROWTH_CAPABILITY, POOL_RECLAIM_CAPABILITY],
+            observed=service.node_handshake(node.node_id),
+        )
+        node.epoch_seq = client.epoch_seq
+        info = replace(node.dram(), pool_id=f"{node.dram_id}:1")
+        reg = client.add_pool(info)
+        loc = node.loc(info, 1)
+        committed = client.commit([CommitItem(key("k"), loc, PAGE)])
+        assert results(committed) == ["ADDED"]
+        with pytest.raises(RuntimeError, match="pool has entries"):
+            client.remove_pool(info.pool_id, reg)
+        assert results(client.retire([KeyLocation(key("k"), loc)])) == ["RETIRED"]
+        record = service.registry.nodes[node.node_id]
+        version = record.pool_version
+        client.remove_pool(info.pool_id, reg)
+        assert len(removed) == 2 and removed[0] == removed[1]
+        assert record.pool_version == version + 1 and record.registrations == []
+        assert service.catalog.pool(info.pool_id) is None
+        again = replace(info, pool_generation=2, page_size=2 * PAGE)
+        assert client.add_pool(again) > reg
+    finally:
+        client.close()
+
+
+def test_renew_after_an_opened_pool_was_removed_and_added_again(env):
+    from maru_common.storage_types import (
+        POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
+    )
+
+    clock, service, wire = env
+    node = FakeNode(wire, "n1")
+    info = node.cxl(region_id=1)
+    node.open(pools=[info])
+    node.restart()  # the same boot: the next run adopts the region
+    client = ServerClient(
+        "tcp://127.0.0.1:1", node.node_id, node.epoch, host_boot_id=node.boot
+    )
+    client._rpc.call = wire.call
+    try:
+        opened = client.open(
+            [info],
+            [RmDomain("rm1", ("dev0",))],
+            [POOL_GROWTH_CAPABILITY, POOL_RECLAIM_CAPABILITY],
+            observed=service.node_handshake(node.node_id),
+        )
+        assert info in opened.adopted
+        client.remove_pool(info.pool_id, opened.pool_registrations[info.pool_id])
+        client.add_pool(replace(info, pool_generation=2, page_size=2 * PAGE))
+        clock.advance(31)  # the session expires
+        assert client._renew(client.session) is True
+        assert not client.epoch_lost
     finally:
         client.close()

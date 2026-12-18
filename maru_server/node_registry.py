@@ -9,6 +9,7 @@ Not thread safe: callers hold the service lock.
 import heapq
 import itertools
 import logging
+import os
 import re
 import time
 import uuid
@@ -38,7 +39,10 @@ from maru_common.storage_types import (
     NODE_OPEN_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
     POOL_KINDS,
+    POOL_RECLAIM_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     AccessHints,
     BlockRequest,
@@ -70,8 +74,11 @@ NODE_CAPABILITIES = frozenset(
     {
         REMOTE_CAPABILITY,
         MEMORY_CAPABILITY,
+        SSD_CAPABILITY,
+        SSD_REMOTE_CAPABILITY,
         WORKER_RDMA_CAPABILITY,
         POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
     }
 )
 # ended node_epochs kept per node, so a late old process cannot come back
@@ -176,6 +183,8 @@ class NodeRecord:
     )
     add_ops: dict[int, bytes] = field(default_factory=dict)
     quarantined_pools: set[str] = field(default_factory=set)
+    # OPEN pools since removed with NODE_POOL_REMOVE (registered anew)
+    removed_pools: set[str] = field(default_factory=set)
     pool_version: int = 0
     registrations: list[PoolRegistration] = field(default_factory=list)
     initial_open: NodeOpenRequest | None = None
@@ -320,7 +329,10 @@ class NodeRegistry:
         return Requester(
             node_id=worker.node_id,
             can_map=lambda pool: (
-                self.can_map(worker, pool) or self.can_rdma(worker, pool, now)
+                self.can_map(worker, pool)
+                or self.can_read_ssd(worker, pool, now)
+                or self.can_stage_ssd(worker, pool, now)
+                or self.can_rdma(worker, pool, now)
             ),
             online=lambda node_id: self.node_online(node_id, now),
         )
@@ -338,8 +350,54 @@ class NodeRegistry:
             return pool.since_epoch_seq == worker.node_epoch_seq
         return pool.since_epoch_seq <= worker.node_epoch_seq
 
+    def can_read_ssd(self, worker, pool, now):
+        if (
+            not POOL_KINDS[pool.kind].service_io
+            or pool.state != PoolState.ACTIVE
+            or pool.node_id != worker.node_id
+        ):
+            return False
+        node = self._live_session(worker.node_id, now)
+        return (
+            node is not None
+            and SSD_CAPABILITY in node.capabilities
+            and (
+                worker.role == SessionRole.PROBE
+                or (
+                    worker.node_epoch == node.node_epoch
+                    and pool.since_epoch_seq <= worker.node_epoch_seq
+                )
+            )
+        )
+
+    def can_stage_ssd(self, worker, pool, now):
+        if (
+            not POOL_KINDS[pool.kind].service_io
+            or pool.state != PoolState.ACTIVE
+            or pool.node_id == worker.node_id
+        ):
+            return False
+        gpu = self._live_session(worker.node_id, now)
+        memory = self._live_session(pool.node_id, now)
+        return (
+            gpu is not None
+            and memory is not None
+            and (
+                worker.role == SessionRole.PROBE or worker.node_epoch == gpu.node_epoch
+            )
+            and gpu.memory_peer == memory.creator
+            and {SSD_REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, REMOTE_CAPABILITY}
+            <= set(gpu.capabilities)
+            and {SSD_CAPABILITY, SSD_REMOTE_CAPABILITY, MEMORY_CAPABILITY}
+            <= set(memory.capabilities)
+        )
+
     def can_rdma(self, worker: WorkerSession, pool: PoolRecord, now: float) -> bool:
-        if pool.node_id == worker.node_id or pool.state != PoolState.ACTIVE:
+        if (
+            POOL_KINDS[pool.kind].service_io
+            or pool.node_id == worker.node_id
+            or pool.state != PoolState.ACTIVE
+        ):
             return False
         gpu = self._live_session(worker.node_id, now)
         memory = self._live_session(pool.node_id, now)
@@ -438,7 +496,18 @@ class NodeRegistry:
             return "pool_generation starts at 1"
         if info.page_size <= 0 or info.capacity < info.page_size:
             return "needs page_size > 0 and capacity >= page_size"
-        if info.kind == PoolKind.DRAM:
+        if POOL_KINDS[info.kind].service_io:
+            if (
+                SSD_CAPABILITY not in req.capabilities
+                or not info.path
+                or not os.path.isabs(info.path)
+                or info.rm_domain is not None
+                or info.region_id is not None
+                or not info.device_id
+            ):
+                return "invalid SSD pool or missing ssd_v1"
+            expected = f"ssd:{req.node_id}:{info.path}"
+        elif info.kind == PoolKind.DRAM:
             expected = f"dram:{req.node_id}:{req.node_epoch}"
             if req.manifest and info.pool_id.startswith(expected + ":"):
                 suffix = info.pool_id[len(expected) + 1 :]
@@ -483,6 +552,8 @@ class NodeRegistry:
                 "opens with a new node_epoch",
             )
         for info in req.pools:
+            if info.pool_id in node.removed_pools:
+                continue
             pool = self.catalog.pool(info.pool_id)
             if pool is None or pool.state != PoolState.ACTIVE or pool.info != info:
                 raise OpenError(
@@ -535,6 +606,7 @@ class NodeRegistry:
         node.initial_open = req
         node.add_ops.clear()
         node.quarantined_pools.clear()
+        node.removed_pools.clear()
         node.gone = False
         node.adopted = sorted(pool.pool_id for pool in adopt)
         adopted_ids = set(node.adopted)
@@ -585,15 +657,20 @@ class NodeRegistry:
         req: NodeOpenRequest,
         listed: dict[str, PoolInfo],
     ) -> bool:
-        """Only a listed CXL pool, with a run before on the same boot, of the
-        same region. A changed one starts empty; DRAM never stays."""
+        """Adopt the same region or the next generation of the same SSD file."""
         info, was = listed.get(pool.pool_id), pool.info
-        if info is None or not POOL_KINDS[pool.kind].rm_region:
+        if info is None or info.kind != pool.kind:
             return False
         if old is None or old.host_boot_id != req.host_boot_id:
             return False
+        if POOL_KINDS[pool.kind].service_io:
+            return (
+                info == replace(was, pool_generation=was.pool_generation + 1)
+                and SSD_CAPABILITY in old.capabilities
+            )
         return (
-            info.rm_domain == was.rm_domain
+            POOL_KINDS[pool.kind].rm_region
+            and info.rm_domain == was.rm_domain
             and info.region_id == was.region_id
             and info.capacity == was.capacity
             and info.page_size == was.page_size

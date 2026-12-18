@@ -75,6 +75,7 @@ _REMOTE_SERVER_KEYS = {
     "listen",
     "key_file",
     "rdma_device",
+    "ssd_write_qualified",
     "reserve_ttl_s",
     "peer_quarantine_max",
     "quarantine_max",
@@ -107,6 +108,7 @@ class RemoteServerConfig:
     rdma_device: str = ""  # UCX device of the NIC; empty for UCX's choice
     # A GPU-node run silent this long has its open write domains revoked.
     reserve_ttl_s: float = DEFAULT_RESERVE_TTL_S
+    ssd_write_qualified: bool = False
 
 
 @dataclass(frozen=True)
@@ -134,6 +136,7 @@ class NodeConfig:
     # Group the socket is given to (mode 0660); None keeps the service's group
     socket_group: str | None = None
     source: str = field(default="", compare=False)
+    refill_overrides: frozenset[str] = frozenset()
 
     @property
     def top(self) -> TierConfig:
@@ -148,13 +151,19 @@ class NodeConfig:
         spec = TIERS[t.store]
         return {
             t.store: TierTraits(
-                t.store, spec.level, spec.kind, True, self.role == "memory"
+                t.store,
+                spec.level,
+                spec.kind,
+                True,
+                self.role == "memory" and t.store != "ssd",
             )
         }
 
     def transfer_defaults(self) -> TransferDefaults:
         remote = self.top.store == "remote"
-        return TransferDefaults(async_load=remote, async_store=remote)
+        return TransferDefaults(
+            async_load=remote or self.top.store == "ssd", async_store=remote
+        )
 
 
 def _parse_tier(
@@ -210,7 +219,9 @@ def _parse_tier(
             low_watermark=low if role == "memory" else None,
         )
 
-    ctx = TierContext(what=what, index=index, page_size=page_size, last=last, size=size)
+    ctx = TierContext(
+        what=what, index=index, page_size=page_size, last=last, size=size, role=role
+    )
     tier.update(spec.parse(raw, ctx))
     return TierConfig(**tier)
 
@@ -236,9 +247,16 @@ def _parse_budgets(
     credit_tiers = [top]
     sized = [t for t in credit_tiers if t.size is not None]
     refill_target = max(CREDIT_MAX_PAGES * page_size, CREDIT_MAX_MIN_BYTES)
+    default_total = share(top, CREDIT_TOTAL_FRACTION)
+    if top.store == "remote":
+        default_total = refill_target
+    elif top.store == "ssd":
+        default_total = top.options.get(
+            "write_staging_size", min(refill_target, max(page_size, default_total))
+        )
     credit_total = size_or(
         "credit_total_max_bytes",
-        refill_target if top.store == "remote" else share(top, CREDIT_TOTAL_FRACTION),
+        default_total,
         no_size,
     )
     # A worker may hold up to the node total: it asks for each step's stores
@@ -295,7 +313,10 @@ def _parse_budgets(
             f"{credit_total} (values not set in budgets are defaults; a top tier this "
             "small cannot give one page of credit)"
         )
-    if top.size is not None:
+    if role == "memory" and top.store == "ssd":
+        if credit_total > top.options["write_staging_size"]:
+            raise NodeConfigError("credit_total_max_bytes exceeds write_staging_size")
+    elif top.size is not None:
         # Credit and pending writes leave the transfer reserve free
         capacity = sum(t.size or 0 for t in sized)
         used = (
@@ -318,7 +339,9 @@ def _parse_budgets(
     )
 
 
-def _parse_remote_server(raw: Any, budgets: Budgets) -> RemoteServerConfig:
+def _parse_remote_server(
+    raw: Any, budgets: Budgets, quarantine_max=None
+) -> RemoteServerConfig:
     what = "config.remote_server"
     rs = _require_keys(raw, _REMOTE_SERVER_KEYS, what)
     listen = _str(rs, "listen", what)
@@ -346,9 +369,10 @@ def _parse_remote_server(raw: Any, budgets: Budgets) -> RemoteServerConfig:
         listen=f"{host}:{port}",
         key_file=os.path.expanduser(_str(rs, "key_file", what)),
         rdma_device=device,
+        ssd_write_qualified=_bool(rs, "ssd_write_qualified", what, False),
         reserve_ttl_s=float(ttl),
         peer_quarantine_max=peer_max,
-        quarantine_max=cap("quarantine_max", None),
+        quarantine_max=cap("quarantine_max", quarantine_max),
     )
 
 
@@ -424,7 +448,7 @@ def parse_node_config(raw: Any, source: str = "", *, role: str = "gpu") -> NodeC
         raise NodeConfigError("config.tiers: required, a list")
     if len(raw_tiers) != 1:
         raise NodeConfigError(
-            f"tiers: a node serves one store (dram, local_cxl or remote), got {len(raw_tiers)}"
+            f"tiers: a node serves one store (dram, local_cxl, remote or ssd), got {len(raw_tiers)}"
         )
     tiers = (_parse_tier(raw_tiers[0], 0, page_size, last=True, role=role),)
     spec = TIERS[tiers[0].store]
@@ -436,7 +460,11 @@ def parse_node_config(raw: Any, source: str = "", *, role: str = "gpu") -> NodeC
     budgets = _parse_budgets(raw.get("budgets"), page_size, tiers, role)
     remote_server = None
     if raw.get("remote_server") is not None:
-        remote_server = _parse_remote_server(raw["remote_server"], budgets)
+        remote_server = _parse_remote_server(
+            raw["remote_server"], budgets, tiers[0].options.get("write_staging_size")
+        )
+    elif role == "memory" and tiers[0].store == "ssd":
+        raise NodeConfigError("memory SSD requires remote_server")
     extension = None
     if raw.get("region_extension") is not None:
         if tiers[0].store != "local_cxl":
@@ -456,6 +484,12 @@ def parse_node_config(raw: Any, source: str = "", *, role: str = "gpu") -> NodeC
         remote_server=remote_server,
         region_extension=extension,
         source=source,
+        refill_overrides=(
+            frozenset(raw.get("budgets") or {})
+            & {"credit_refill_low", "credit_refill_high"}
+            if role == "gpu" and tiers[0].store != "remote"
+            else frozenset()
+        ),
     )
 
 

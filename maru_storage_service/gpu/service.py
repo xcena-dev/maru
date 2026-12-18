@@ -8,9 +8,14 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     HINT_CAPABILITY,
+    LOCAL_CREDIT_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
+    SSD_STAGE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     CloseMode,
@@ -23,6 +28,8 @@ from ..tiers import L1Pool, L1Tier, Leased
 from .local_pin import LocalPins
 from .local_server import LocalServer
 from .peer_watcher import PeerWatcher
+from .ssd_ops import SsdOps
+from .ssd_staging import StagingLedger
 from .workers import WorkerOps
 
 if TYPE_CHECKING:
@@ -34,13 +41,20 @@ class GpuNode:
 
     name = "gpu"
 
-    def __init__(self, remote=False):
+    def __init__(self, remote=False, ssd=False):
         self.remote = remote
+        self.ssd = ssd
         self.orphans = None
         self.local: LocalServer | None = None
 
     def capabilities(self) -> list[str]:
-        return [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY] if self.remote else []
+        if self.ssd:
+            return [SSD_CAPABILITY]
+        return (
+            [REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY, SSD_REMOTE_CAPABILITY]
+            if self.remote
+            else []
+        )
 
     def make_store(
         self, run: NodeRun, placement: PlacementPolicy, traits: dict[str, TierTraits]
@@ -92,10 +106,32 @@ class GpuNode:
         if self.remote:
             if run.store.remote.staged_store:
                 self.local.capabilities |= {STAGED_STORE_CAPABILITY}
+                if run.store.remote.grant_progress:
+                    self.local.capabilities |= {GRANT_PROGRESS_CAPABILITY}
             else:
                 self.local.transfer_defaults.async_store = False
-        if run.dynamic:
+        if (
+            run.dynamic
+            and not self.ssd
+            and (not self.remote or run.store.remote.dynamic)
+        ):
             self.local.capabilities |= {POOL_GROWTH_CAPABILITY}
+            if not self.remote:
+                self.local.capabilities |= {LOCAL_CREDIT_CAPABILITY}
+                self.local.refill_overrides = run.config.refill_overrides
+        if self.ssd:
+            tier = run.tier("ssd")
+            self.local.capabilities = frozenset([SSD_STAGE_CAPABILITY])
+            self.local.ssd = tier
+            if tier.extents is not None:
+                self.local.ssd_ops = SsdOps(
+                    tier.extents, tier.config.options["instance_inflight_max_bytes"]
+                )
+            if run.staging_ledger is None:
+                run.staging_ledger = StagingLedger()
+            self.local.staging_ledger = run.staging_ledger
+            run.store.staging_ledger = run.staging_ledger
+            run.store.ssd_extents = tier.extents
         from .orphans import OrphanWatch
 
         self.orphans = OrphanWatch(run.store, run.server.host_boot_id)
@@ -119,6 +155,9 @@ class GpuNode:
 
     def publish_pool(self, pool, registration):
         self.local.register_pool(pool, registration)
+
+    def retire_pool(self, pool_id):
+        self.local.retire_pool(pool_id)
 
     def worker_settled(self, run: NodeRun, incarnation: str) -> None:
         """Its GPU drain grace is over: its holds on leased pools can go."""

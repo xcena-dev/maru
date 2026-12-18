@@ -36,7 +36,14 @@ import maru_vllm.connector as connector_module
 from maru_common.kv_shard import WHOLE_MODEL, tp_kv_shard
 from maru_common.node_protocol import AttachResponse, TransferDefaults
 from maru_common.protocol import MessageType
-from maru_common.storage_types import Key, Status, StorageUnavailableError
+from maru_common.storage_types import (
+    LOCAL_CREDIT_CAPABILITY,
+    POOL_GROWTH_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
+    Key,
+    Status,
+    StorageUnavailableError,
+)
 from maru_handler.client import CreditUnavailableError
 from maru_handler.memory.types import MemoryInfo
 from maru_handler.storage.cpu import CpuReadLease
@@ -58,14 +65,19 @@ from maru_vllm.kv_groups import describe_kv_groups, group_object_key
 from tests.unit.ms_fake_server import FakeMaruServer
 from tests.unit.ms_node_helpers import (
     PAGE,
+    MetadataServer,
     node_config,
     remove_tree,
     short_tmpdir,
     start_node,
     wait_until,
 )
+from tests.unit.ssd_harness import PAGE as SSD_PAGE
+from tests.unit.ssd_harness import attached as attached
+from tests.unit.ssd_harness import pool_file as pool_file
 from tests.unit.test_ms_gpu_remote import pair as remote_pair  # noqa: F401
 from tests.unit.test_ms_gpu_remote import pause_call
+from tests.unit.test_ms_gpu_remote import ssd_pair as ssd_pair
 from tests.unit.test_vllm_kv_groups import (
     _FORWARD,
     B_BLOCKS,
@@ -1156,13 +1168,23 @@ def test_only_expected_miss_reasons_make_a_warning(reasons, expected):
     assert error.expected is expected
 
 
+def credit_worker(capability=LOCAL_CREDIT_CAPABILITY, **extra):
+    worker = make_worker(BLOCK, CHUNK, node_extra(**extra))
+    worker._num_layers = NUM_LAYERS
+    worker._handler = Mock()
+    worker._handler._cpu.attach_info.capabilities = [capability]
+    worker._handler.has_local.return_value = False
+    return worker
+
+
+@pytest.mark.parametrize(
+    "capability", [LOCAL_CREDIT_CAPABILITY, POOL_GROWTH_CAPABILITY]
+)
 @pytest.mark.parametrize("start, layerwise", [(0, False), (CHUNK, False), (0, True)])
-def test_a_step_asks_for_its_stores_credit(workers, monkeypatch, start, layerwise):
-    """want_step_credit asks the node for the pages the step's stores take:
-    one per chunk the step completes, or one per layer and its marker."""
-    worker = workers(maru_use_layerwise=layerwise)
-    asked = []
-    monkeypatch.setattr(worker._handler, "want_credit", asked.append)
+def test_a_step_asks_for_its_stores_credit(start, layerwise, capability):
+    """Each distinct completed chunk takes one page or its layers plus a marker,
+    also on a node that predates local credit."""
+    worker = credit_worker(capability, maru_use_layerwise=layerwise)
     meta = MaruReqMeta(
         req_id="r1",
         token_ids=list(range(PROMPT)),
@@ -1172,24 +1194,21 @@ def test_a_step_asks_for_its_stores_credit(workers, monkeypatch, start, layerwis
         num_computed_tokens=start,
         store_start_token=start,
     )
-    worker.want_step_credit(MaruConnectorMetadata(requests=[meta]))
+    shared = dataclasses.replace(meta, req_id="r2")
+    worker.want_step_credit(MaruConnectorMetadata(requests=[meta, shared]))
     chunks = (PROMPT - start) // CHUNK
-    assert asked == [chunks * (NUM_LAYERS + 1) if layerwise else chunks]
-    # a step that stores nothing asks for nothing; loads do not ask
-    asked.clear()
+    worker._handler.want_credit.assert_called_with(
+        chunks * (NUM_LAYERS + 1) if layerwise else chunks
+    )
     load_only = dataclasses.replace(meta, is_store=False)
     worker.want_step_credit(MaruConnectorMetadata(requests=[load_only]))
-    dst = [torch.zeros_like(layer) for layer in rank_kv(0, 2)]
-    worker.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
-    assert asked == []
+    worker._handler.want_credit.assert_called_with(0, idle=False)
 
 
-def test_write_behind_asks_on_the_step_that_completes_the_prompt(workers, monkeypatch):
+def test_write_behind_asks_on_the_step_that_completes_the_prompt():
     """Write-behind stores a chunked prefill's chunks in its last step."""
-    worker = workers(maru_async_store=True)
+    worker = credit_worker(maru_async_store=True)
     assert worker._write_behind
-    asked = []
-    monkeypatch.setattr(worker._handler, "want_credit", asked.append)
 
     def step(computed: int, scheduled: int) -> None:
         meta = MaruReqMeta(
@@ -1202,10 +1221,52 @@ def test_write_behind_asks_on_the_step_that_completes_the_prompt(workers, monkey
         )
         worker.want_step_credit(MaruConnectorMetadata(requests=[meta]))
 
-    step(0, CHUNK)  # the prompt goes on: nothing stored yet
-    assert asked == []
-    step(CHUNK, PROMPT - CHUNK)  # completes it: every chunk at once
-    assert asked == [PROMPT // CHUNK]
+    step(0, CHUNK)
+    worker._handler.want_credit.assert_called_with(0, idle=False)
+    step(CHUNK, PROMPT - CHUNK)
+    worker._handler.want_credit.assert_called_with(PROMPT // CHUNK)
+
+
+@pytest.mark.parametrize("preempted", [False, True])
+def test_credit_hashes_only_newly_completed_chunks(preempted):
+    worker = credit_worker()
+    tokens = list(range(32 * CHUNK + 1))
+    expected = _chunk_keys(tokens, CHUNK)
+    step = 2 * CHUNK + 1
+    for start in range(0, len(tokens), step):
+        end = min(start + step, len(tokens))
+        first, stop = start // CHUNK, end // CHUNK
+        # Only the newly completed chunks can be read in this step.
+        visible = [None] * len(tokens)
+        visible[first * CHUNK : stop * CHUNK] = tokens[first * CHUNK : stop * CHUNK]
+        req = MaruReqMeta(
+            "r",
+            visible,
+            [],
+            True,
+            num_computed_tokens=start,
+            num_scheduled_tokens=end - start,
+        )
+        worker.want_step_credit(MaruConnectorMetadata(requests=[req]))
+        assert list(worker._store_chunk_keys(req).values()) == expected[first:stop]
+
+    if preempted:
+        worker.handle_preemptions(MaruConnectorMetadata(preempted_req_ids={"r"}))
+    else:
+        worker.get_finished_saving({"r"})
+    reused = store_meta("r", 1000)
+    worker.want_step_credit(MaruConnectorMetadata(requests=[reused]))
+    assert list(worker._store_chunk_keys(reused).values()) == _chunk_keys(
+        reused.token_ids, CHUNK
+    )
+
+
+def test_staged_step_skips_credit_demand():
+    worker = credit_worker(STAGED_STORE_CAPABILITY)
+    req = store_meta("r", 0)
+    req.token_ids = Mock(spec=list)
+    worker.want_step_credit(MaruConnectorMetadata(requests=[req]))
+    worker._handler.want_credit.assert_not_called()
 
 
 def test_the_connector_asks_when_vllm_binds_the_steps_metadata(monkeypatch):
@@ -1533,7 +1594,9 @@ def test_chunks_waiting_for_credit_stay_with_an_unconfirmed_batch():
     wait_on(worker, "r", "k")
     wait_on(worker, "r2", "d")
     slab = torch.zeros(4)
-    worker._finish_write_behind_store(FailedWait(), ["k"], [page()], [], [("d", slab)])
+    worker._finish_write_behind_store(
+        FailedWait(), ["k"], [page()], [], [("d", slab, False)]
+    )
     assert "r" in worker._request_pending_store_keys
     assert "r2" in worker._request_pending_store_keys
     worker._release_credit_wait.assert_not_called()
@@ -1548,7 +1611,7 @@ def test_a_batch_without_a_handler_still_waits_for_its_copies(ended):
     worker = write_behind_worker()
     wait_on(worker, "r", "k", "d")
     handler, worker._handler = worker._handler, None
-    credit_waiting = [("d", torch.zeros(4))]
+    credit_waiting = [("d", torch.zeros(4), False)]
     worker._finish_write_behind_store(
         Done() if ended else FailedWait(), ["k"], [page()], [], credit_waiting
     )
@@ -2826,11 +2889,13 @@ def async_loader(
 
     worker._load_packed = copy
     handler = worker._handler
+    handler.ssd_max_frame_items = 32
+    handler.ssd_staging_pages = 1 << 20
     handler.start_retrieve.side_effect = retrieve
     handler.release_retrieved.side_effect = lambda infos: log.append(
         f"release {[reads.index(info) for info in infos if info is not None]}"
     )
-    handler.retrieve_capacity.side_effect = lambda _wanted=None: (
+    handler.retrieve_capacity.side_effect = lambda _wanted=None, *, offthread=False: (
         None if slots is None else slots - len(reads) + len(released(worker))
     )
     return worker, stream, log, reads
@@ -4342,50 +4407,45 @@ def test_vllm_scheduler_limits_reach_the_worker(monkeypatch):
     assert (extra["_maru_step_tokens"], extra["_maru_step_seqs"]) == (8192, 256)
 
 
-def test_one_step_of_32_chunks_is_stored_on_the_credit_it_asks_for(fake, monkeypatch):
-    """The credit at hand (16 pages, as at 32 MiB pages) holds half the step;
-    what the step asks for as it starts holds all of it before the stores."""
-    import maru_storage_service.config as node_config_module
-    from maru_storage_service.config import parse_node_config
-
-    monkeypatch.setattr(node_config_module, "CREDIT_MAX_MIN_BYTES", 0)
-    requests = [store_meta(f"r{i}", 1000 * i) for i in range(16)]  # 32 chunks
-    sockdir = short_tmpdir()
-    config = parse_node_config(
-        {
-            "node_id": "gpu-step",
-            "state_dir": sockdir,
-            "socket": f"{sockdir}/node.sock",
-            "server": fake.url,
-            "page_size": PAGE,
-            "tiers": [{"store": "dram", "size": 256 * PAGE, "hugepage": False}],
-            "budgets": {
-                "credit_total_max_bytes": 64 * PAGE,
-                "commit_pending_max_bytes": 64 * PAGE,
-                "transfer_reserve_bytes": PAGE,
+def test_one_step_of_32_chunks_is_stored_on_the_credit_it_asks_for():
+    """A local writer resumes from idle with enough credit for all 32 chunks."""
+    requests = [store_meta(f"r{i}", 1000 * i) for i in range(16)]
+    with contextlib.ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        sockdir = short_tmpdir()
+        stack.callback(remove_tree, sockdir)
+        stride = 2 * CHUNK * 2 * HEAD_SIZE * 4 * NUM_LAYERS
+        config = node_config(
+            catalog.address,
+            f"{sockdir}/node.sock",
+            budgets={
+                "credit_refill_low": 16 * stride,
+                "credit_refill_high": 32 * stride,
             },
-        }
-    )
-    service = start_node(config)
-    writer = make_worker(BLOCK, CHUNK, node_extra(config.socket), head_size=HEAD_SIZE)
-    writer._num_layers = NUM_LAYERS
-    writer._page_size_bytes = 2 * CHUNK * 2 * HEAD_SIZE * 4 * NUM_LAYERS
-    try:
+        )
+        service = start_node(config)
+        stack.callback(service.stop)
+        writer = make_worker(
+            BLOCK, CHUNK, node_extra(config.socket), head_size=HEAD_SIZE
+        )
+        stack.callback(writer.shutdown)
+        writer._num_layers = NUM_LAYERS
+        writer._page_size_bytes = stride
         writer._take_node_handler(wait=True)
         client = writer._handler._cpu
-        wait_until(lambda: client.credits.unused_bytes == 16 * PAGE, what="credit")
+        writer.want_step_credit(MaruConnectorMetadata(worker_idle=True))
+        assert client.credits.unused_bytes == 0
         writer.want_step_credit(MaruConnectorMetadata(requests=requests))
         wait_until(
-            lambda: client.credits.unused_bytes == 32 * PAGE, what="the step's credit"
+            lambda: client.credits.unused_bytes == 32 * stride,
+            what="the step's credit",
         )
         save_step(writer, rank_kv(1, 2), requests)
         drain(writer)
-        assert len(fake.keys()) == 32
+        keys = [key for req in requests for key in _chunk_keys(req.token_ids, CHUNK)]
+        assert all(writer._handler.batch_exists(keys))
         assert client.stats["store_skipped_no_credit"] == 0
-    finally:
-        writer.shutdown()
-        service.stop()
-        remove_tree(sockdir)
 
 
 # =============================================================================
@@ -4404,7 +4464,9 @@ class FakeCredit:
         self.waiting = threading.Event()
         self.pages = []
 
-    def alloc(self, nbytes, route_key=None, wait_s=0.0, retry_later=False):
+    def alloc(
+        self, nbytes, route_key=None, wait_s=0.0, retry_later=False, *, offthread=False
+    ):
         deadline = time.monotonic() + wait_s
         if wait_s > 0:
             self.waiting.set()
@@ -4639,15 +4701,26 @@ def test_uncertain_write_releases_the_connector_key(monkeypatch, remote_pair, en
         worker.shutdown()
 
 
-@pytest.mark.parametrize("write_behind", [False, True])
+@pytest.mark.parametrize(
+    ("write_behind", "load_share", "buffer_chunks", "stored"),
+    [
+        (False, 0, 0, 8),
+        (True, 0, 0, 8),
+        (True, 0.5, 4, 8),
+        (True, 0.5, 2, 6),
+    ],
+)
 def test_final_prefill_keeps_staged_sources_until_granted(
     monkeypatch,
     write_behind,
+    load_share,
+    buffer_chunks,
+    stored,
     remote_pair,  # noqa: F811
 ):
     from maru_handler import MaruHandler
 
-    client = remote_pair.client()
+    client = remote_pair.client(rdma_load_reserve=load_share)
     worker, kernel, _, _ = wait_worker(monkeypatch, blocks=16)
     worker._extra_config.update(
         _maru_step_tokens=8, _maru_step_seqs=1, _maru_max_model_len=64
@@ -4661,6 +4734,19 @@ def test_final_prefill_keeps_staged_sources_until_granted(
     assert len(held) == 6
     kv = next(iter(worker._kv_caches.values()))
     kv.fill_(7)
+    slab_bytes = kv.nbytes // 8  # eight chunks in this prompt
+    monkeypatch.setattr(
+        connector_module, "_CREDIT_WAIT_MAX_BYTES", buffer_chunks * slab_bytes
+    )
+    promoting = threading.Event()
+    alloc = client.alloc
+
+    def observe_alloc(*args, **kwargs):
+        if kwargs.get("wait_s", 0) is None:
+            promoting.set()
+        return alloc(*args, **kwargs)
+
+    monkeypatch.setattr(client, "alloc", observe_alloc)
     kernel[0].multi_layer_kv_transfer = lambda dst, *_args, **_kw: dst.fill_(
         kv.flatten()[0]
     )
@@ -4678,18 +4764,26 @@ def test_final_prefill_keeps_staged_sources_until_granted(
             assert entered.wait(5)
             if write_behind:
                 assert worker.get_finished_saving({"r1"}) == {"r1"}
+            if buffer_chunks:
+                assert promoting.wait(5)
+                assert client.retrieve_capacity() == 4
             kv.fill_(19)
+        drain_behind(worker)
         worker._wait_node_stores(5)
         keys = _chunk_keys(list(range(64)), 8)
         reader = remote_pair.client("reader", load_only=True)
         reads = reader.batch_retrieve(keys)
         try:
-            assert len(reads) == 8
-            assert all(
-                r is not None
-                and torch.all(torch.frombuffer(r.view, dtype=torch.float32) == 7)
-                for r in reads
+            assert [r is not None for r in reads] == [True] * stored + [False] * (
+                8 - stored
             )
+            assert all(
+                torch.all(torch.frombuffer(r.view, dtype=torch.float32) == 7)
+                for r in reads[:stored]
+            )
+            assert client.stats["store_skipped_no_staging"] == 8 - stored
+            assert client.stats["store_skipped_approved_range"] == 8 - stored
+            assert client.stats["store_skipped_device_buffer_full"] == 8 - stored
         finally:
             reader.release_retrieved(reads)
     finally:
@@ -4840,14 +4934,14 @@ def test_a_failed_credit_copy_keeps_its_page_slab_and_room_once_queued(
     else:
         handle = SimpleNamespace(buf=memoryview(bytearray(8)))  # too short
     worker._handler.alloc.return_value = handle
-    waiting = [("k", slab), ("k2", behind)]
+    waiting = [("k", slab, False), ("k2", behind, False)]
     worker._store_after_credit(worker._handler, waiting)
     if queued:
         worker._handler.free.assert_not_called()
         worker._handler.store_async.assert_not_called()
         assert worker._credit_wait_bytes == 32
         assert holds(worker, handle) and holds(worker, slab)
-        assert waiting == [("k2", behind)] and holds(worker, behind)
+        assert waiting == [("k2", behind, False)] and holds(worker, behind)
         assert stopped(worker, UNCONFIRMED)
     else:
         assert worker._handler.free.call_args_list == [mock.call(handle)] * 2
@@ -5301,3 +5395,446 @@ def test_aborting_a_queued_loader_prevents_late_store_skip_state(monkeypatch):
     assert not worker._loaded_request_keys
     worker._async_load_executor = None
     worker.shutdown()
+
+
+@pytest.mark.parametrize("window,slots", [(1, None), (0, 2), (0, 1)])
+def test_ssd_loader_misses_without_waiting_for_gpu(monkeypatch, window, slots):
+    worker, stream, log, reads = async_loader(monkeypatch, slots=slots, window=window)
+    worker._handler.ssd_load_timeout = 2.0
+    worker._handler.get_chunk_size.return_value = 4096
+    run_async_load(worker, "r1")
+    run_async_load(worker, "r2")
+    assert not any(entry.startswith("wait e") for entry in log)
+    assert reads and len(stream.events) == len(reads)
+    assert worker.take_failed_load_blocks()
+    for event in stream.events:
+        event.ended = True
+    worker.get_finished_loading()
+    assert released(worker) == reads
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_ssd_mixed_batch_copies_only_the_remote_prefix(monkeypatch, remote):
+    worker, stream, log, reads = async_loader(monkeypatch, pipeline=3)
+    worker._handler.remote_ssd = remote
+    worker._handler.ssd_load_timeout = 3
+    worker._handler.get_chunk_size.return_value = 4096
+
+    def partial(keys, **kwargs):
+        future = Future()
+        result = [lease("first"), None, lease("last")]
+        reads.extend([result[0], result[-1]])
+        future.set_result(result)
+        return future
+
+    worker._handler.start_retrieve.side_effect = partial
+    meta = async_meta("mix", chunks=3)
+    worker._async_load_job(meta, [("layer", torch.zeros(1), 0)], torch.device("cpu"))
+    if remote:
+        (copy,) = stream.events
+        assert reads[0] not in released(worker) and reads[1] in released(worker)
+        copy.ended = True
+        assert worker.get_finished_loading() == {"mix"}
+    else:
+        assert not stream.events
+    first_failed = CHUNK // BLOCK if remote else 0
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[first_failed:])
+    assert {id(r) for r in released(worker) if r} == {id(r) for r in reads}
+
+
+def test_remote_ssd_frame_copies_the_hit_prefix_before_a_miss(monkeypatch, ssd_pair):
+    """A Catalog MISS inside one SSD frame recomputes only the blocks after it."""
+    from maru_handler import MaruHandler
+
+    writer = ssd_pair.client()
+    handle = writer.alloc(1)
+    handle.buf[0] = ord("a")
+    assert writer.batch_store(["a"], [handle]) == [True]
+    writer.close()
+    reader = ssd_pair.client("reader", load_only=True)
+    worker, stream, _, _ = async_loader(monkeypatch, pipeline=None)
+    handler = MaruHandler(reader.config)
+    handler._cpu = reader
+    worker._handler = handler
+    worker._num_layers = 1
+    worker._kv_caches = {"layer": SimpleNamespace(device=torch.device("cuda"))}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    stream.record_event = Done
+    worker._slice_chunk_keys = lambda req, group=None: req.token_ids[::CHUNK]
+    targets = {}
+
+    def copy(layers, entries, attn, **kwargs):
+        req, _, _, infos = entries[0]
+        for i, read in enumerate(infos, req.load_start_token // CHUNK):
+            targets[req.block_ids[i * CHUNK // BLOCK]] = bytes(read.view)
+        return set()
+
+    worker._load_packed = copy
+    pins = ssd_pair.catalog.server.ms_service.pins
+    req = async_meta("split", chunks=3)
+    req.token_ids = [key for key in ("gpu", "a", "absent") for _ in range(CHUNK)]
+    # The first chunk already belongs to the GPU prefix.
+    req.load_start_token = CHUNK
+    try:
+        assert handler.remote_ssd and handler.ssd_max_frame_items >= 2
+        assert worker._try_submit_async_load(req)
+        wait_until(lambda: worker.get_finished_loading() == {"split"})
+        per_chunk = CHUNK // BLOCK
+        assert targets == {per_chunk: b"a"}
+        assert worker.take_failed_load_blocks() == set(
+            range(2 * per_chunk, 3 * per_chunk)
+        )
+        wait_until(lambda: not len(pins))
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("prior_copy", [False, True])
+def test_ssd_read_window_recomputes_from_first_missed_batch(monkeypatch, prior_copy):
+    worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=2)
+    worker._handler.ssd_load_timeout = 2.0
+    worker._handler.get_chunk_size.return_value = 4096
+    start = worker._handler.start_retrieve.side_effect
+
+    def retrieve(keys, **kwargs):
+        fetch = start(keys, **kwargs)
+        if len(fetches) == 1 + int(prior_copy):
+            fetch.reads[-1] = None
+        return fetch
+
+    worker._handler.start_retrieve.side_effect = retrieve
+    (meta,) = submit(worker, "r1", chunks=6 if prior_copy else 4)
+    run(worker, meta)
+    assert len(fetches) == 2 + int(prior_copy)
+    assert log[-1] == f"cancel {fetches[-1].name}"
+    assert len(stream.events) == int(prior_copy)
+    if prior_copy:
+        assert not worker.take_failed_load_blocks()
+        assert not worker.get_finished_loading()
+        stream.events[0].ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_load_blocks() == set(
+        range(4, 12) if prior_copy else range(8)
+    )
+
+
+def test_real_ssd_attach_rejects_layerwise_and_overlap(attached):
+    from maru_vllm.connector import _wait_node_handler
+
+    for role in ("worker", "scheduler"):
+        for knob in ("maru_use_layerwise", "maru_overlap_load_with_compute"):
+            with pytest.raises(ValueError, match=f"{role}: .*SSD nodes do not support"):
+                _wait_node_handler(attached.handler, role, extra_config={knob: True})
+    assert _wait_node_handler(attached.handler, "worker")
+
+
+@pytest.mark.parametrize(
+    "attached",
+    [
+        {
+            "size": 128 * SSD_PAGE,
+            "staging_size": 32 * SSD_PAGE,
+            "staging_max_bytes": 32 * SSD_PAGE,
+            "io_threads": 1,
+        }
+    ],
+    indirect=True,
+)
+def test_ssd_async_connector_load_hits_all_stored_keys(attached, monkeypatch):
+    a = attached
+    worker, stream, _, _ = async_loader(monkeypatch, pipeline=None)
+    worker._handler = a.handler
+    meta = async_meta("warm", chunks=16)
+    keys = worker._slice_chunk_keys(meta)
+    values = [bytes([i]) * SSD_PAGE for i in range(16)]
+    for key, value in zip(keys, values, strict=True):
+        a.store(key, value)
+    assert a.client.batch_exists(keys) == [True] * 16
+
+    copied = []
+
+    def copy(layers, entries, attn, stream, wait):
+        assert not wait
+        copied.extend(bytes(info.view) for info in entries[0][3])
+        return set()
+
+    worker._load_packed = copy
+    worker._num_layers = 1
+    worker._kv_caches = {LAYER_NAMES[0]: SimpleNamespace(device=torch.device("cuda"))}
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    with ThreadPoolExecutor(1) as worker._async_load_executor:
+        worker.start_load_kv(
+            forward_of(sentinel_kv()), MaruConnectorMetadata(requests=[meta])
+        )
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"warm"}
+    assert not worker.take_failed_load_blocks()
+    assert copied == values
+
+
+@pytest.mark.parametrize(
+    "remote,width,depth", [(False, 32, 2), (True, 4, 2), (True, 3, 1)]
+)
+def test_ssd_chunk_batches_leave_room_for_a_copying_batch(
+    monkeypatch, remote, width, depth
+):
+    """Outstanding READs fit the frame budget and leave staging for a copy."""
+    worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=8)
+    monkeypatch.setattr(connector_module, "_LOAD_PIPELINE_CHUNKS", 8)
+    handler = worker._handler
+    handler.remote_ssd = remote
+    handler.ssd_max_frame_items = width
+    handler.ssd_load_timeout = 2.0
+    handler.ssd_staging_pages = 8
+    handler.get_chunk_size.return_value = 4096
+    # Copies end before the next READ is answered, as on a GPU
+    monkeypatch.setattr(Copies, "query", lambda self: True)
+    (meta,) = submit(worker, "r1", chunks=16)
+    run(worker, meta)
+    assert log.index("wait f0") == depth
+    assert [len(f.reads) for f in fetches] == [2] * 8
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert not worker.take_failed_load_blocks()
+    assert released(worker) == reads
+
+
+def test_ssd_capacity_loss_recomputes_from_unanswered_batch(monkeypatch):
+    worker, stream, log, _, fetches = fetching_loader(monkeypatch, depth=2)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2
+    handler.ssd_max_frame_items = 4
+    handler.get_chunk_size.return_value = 4096
+    handler.retrieve_capacity.side_effect = lambda n, *, offthread: (
+        0 if len(fetches) == 2 else n
+    )
+    (meta,) = submit(worker, "r1", chunks=6)
+    run(worker, meta)
+    assert len(fetches) == 2 and "cancel f1" in log
+    (copy,) = stream.events
+    assert not copy.ended
+    assert not worker.get_finished_loading() and not worker.take_failed_load_blocks()
+    copy.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_load_blocks() == set(range(4, 12))
+
+
+@pytest.mark.parametrize("stall", ["read", "event"])
+def test_ssd_loader_never_waits_for_same_load_event_or_other_read(monkeypatch, stall):
+    """r1's copies keep four of six slots. r2's second batch finds no slot
+    and misses at once: no wait for a READ (r1's or its own) or a copy."""
+    worker, stream, log, reads, fetches = fetching_loader(monkeypatch, slots=6)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2.0
+    handler.get_chunk_size.return_value = 4096
+    start = handler.start_retrieve.side_effect
+
+    def retrieve(keys, **kwargs):
+        fetch = start(keys, **kwargs)
+        # r2's first READ stays unanswered, or is answered and copying.
+        fetch.answered = stall == "event" and len(fetches) == 3
+        return fetch
+
+    handler.start_retrieve.side_effect = retrieve
+    r1, r2 = submit(worker, "r1", "r2", chunks=4)
+    run(worker, r1)
+    # r1 takes its own READs, so no READ of r1 is left in flight for r2.
+    assert log == ["read 0", "read 2", "wait f0", "copy r1", "wait f1", "copy r1"]
+    mark = len(log)
+    run(worker, r2)
+    first = "cancel f2" if stall == "read" else "copy r2"
+    assert log[mark:] == ["read 4", first]
+    assert not any(event.ended for event in stream.events)
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1", "r2"}
+    missed = range(8) if stall == "read" else range(4, 8)
+    assert worker.take_failed_load_blocks() == set(missed)
+    assert released(worker) == (reads[:4] if stall == "read" else reads)
+
+
+def test_ssd_sync_capacity_loss_recomputes_only_the_uncopied_range(monkeypatch):
+    worker, _, log, _ = async_loader(monkeypatch)
+    handler = worker._handler
+    handler.ssd_load_timeout = 2
+    handler.get_chunk_size.return_value = 4096
+    handler.retrieve_capacity.side_effect = [2, 0]
+    handler.release_retrieved.side_effect = None
+    handler.batch_retrieve.side_effect = lambda keys, **kwargs: [lease(k) for k in keys]
+    meta = dataclasses.replace(
+        async_meta("r1", chunks=6),
+        async_load=False,
+        load_start_token=CHUNK,
+        load_end_token=5 * CHUNK,
+    )
+    worker.start_load_kv(
+        forward_of(sentinel_kv()), MaruConnectorMetadata(requests=[meta])
+    )
+    assert worker.take_failed_load_blocks() == set(range(6, 10))
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["gpu-ssd", "memory-ssd"])
+def test_ssd_write_behind_with_full_worker_staging(monkeypatch, request, remote):
+    from maru_handler import MaruHandler
+
+    if remote:
+        client = request.getfixturevalue("ssd_pair").client()
+        handler = MaruHandler(client.config)
+        handler._cpu = client
+    else:
+        local = request.getfixturevalue("attached")
+        client, handler = local.client, local.handler
+        wait_until(lambda: client.credits.unused_bytes >= 2 * SSD_PAGE)
+    client.config.rdma_load_reserve = 0.9  # Leave one slot for writes.
+    worker, kernel, _, _ = wait_worker(monkeypatch)
+    worker._handler = handler
+    gather = MagicMock(wraps=kernel[0].multi_layer_kv_transfer)
+    kernel[0].multi_layer_kv_transfer = gather
+    try:
+        held = handler.alloc(1)
+        try:
+            worker._store_packed_slabs_write_behind(kernel, behind_meta("r1", tokens=8))
+            assert client.stats["store_deferred_no_staging"] == int(remote)
+            assert gather.called == remote
+        finally:
+            handler.free(held)
+        drain_behind(worker)
+        worker._wait_node_stores(5)
+        assert client.batch_exists(_chunk_keys(list(range(8)), 8)) == [remote]
+        assert worker.get_finished_saving({"r1"}) == {"r1"}
+    finally:
+        worker.shutdown()
+
+
+@pytest.mark.parametrize("offthread", [False, True])
+def test_node_layerwise_miss_recomputes_blocks(offthread):
+    worker = pinning_worker()
+    worker._use_layerwise = True
+    worker._handler.ssd_load_timeout = None
+    worker._handler.get_chunk_size.return_value = 1024
+    worker._handler.batch_retrieve.side_effect = lambda keys, **kw: [None] * len(keys)
+    meta = external_meta(offthread, layerwise_load=True)
+    dst = sentinel_kv()
+    if offthread:
+        layers = [
+            (name, layer, i)
+            for i, (name, layer) in enumerate(zip(LAYER_NAMES, dst, strict=True))
+        ]
+        worker._async_load_job(meta, layers, torch.device("cpu"))
+    else:
+        worker.start_load_kv(forward_of(dst), MaruConnectorMetadata(requests=[meta]))
+    assert worker.take_failed_load_blocks() == set(meta.block_ids[1:])
+
+
+@pytest.mark.parametrize(
+    "offthread,missing", [(False, True), (True, True), (True, False)]
+)
+def test_ssd_group_offthread_and_copy_boundaries(monkeypatch, offthread, missing):
+    worker = pinning_worker()
+    handler = worker._handler
+    handler.ssd_load_timeout = 5
+    handler.ssd_staging_pages = 2
+    meta = dataclasses.replace(
+        group_meta(async_load=offthread),
+        group_block_ids=[[1, 2, 3], [4, 5, 6]],
+        load_start_token=BLOCK,
+        load_end_token=2 * BLOCK,
+    )
+    group = SimpleNamespace(object_bytes=lambda tokens: 512)
+    cache = SimpleNamespace(group=group)
+    monkeypatch.setattr(
+        worker, "_group_load_plan", lambda _: (1, [(cache, 0, None)] * 2, ["a", "b"])
+    )
+    monkeypatch.setattr(worker, "_slice_chunk_keys", lambda _: ["a"])
+    place = MagicMock()
+    monkeypatch.setattr(worker, "_place_group_objects", place)
+    handler.retrieve_capacity.return_value = 1
+    handler.batch_retrieve.side_effect = lambda keys, **kw: [
+        None if missing and keys == ["b"] else lease(keys[0])
+    ]
+    stream = LoaderStream([])
+    if offthread:
+        worker._inflight_async_load_req_ids.add(meta.req_id)
+    result = worker._load_group_leased(
+        meta, torch.device("cpu"), stream, offthread=offthread
+    )
+    assert result == (None if missing else (1, 2))
+    if offthread:
+        assert not worker.get_finished_loading()
+        assert not worker.take_failed_recv_req_ids({meta.req_id})
+        for event in stream.events:
+            event.ended = True
+        assert worker.get_finished_loading() == {meta.req_id}
+        assert worker.take_failed_recv_req_ids({meta.req_id}) == (
+            {meta.req_id} if missing else set()
+        )
+    else:
+        assert not stream.events
+    assert worker.take_failed_load_blocks() == (
+        {2, 5} if missing and not offthread else set()
+    )
+
+
+def ssd_group_loader(monkeypatch):
+    worker, stream, log, reads = async_loader(monkeypatch, slots=64)
+    handler = worker._handler
+    handler.ssd_staging_pages = 64
+    handler.ssd_load_timeout = 30
+    cache = SimpleNamespace(group=SimpleNamespace(object_bytes=lambda tokens: 4096))
+    monkeypatch.setattr(worker, "_place_group_objects", Mock())
+
+    def load(req_id, count, *, progress):
+        meta = dataclasses.replace(group_meta(async_load=True), req_id=req_id)
+        keys = [f"{req_id}-{i}" for i in range(count)]
+        plan = [(cache, i, None) for i in range(count)]
+        monkeypatch.setattr(worker, "_group_load_plan", lambda _: (1, plan, keys))
+
+        def retrieve(batch, **options):
+            if progress and stream.events:
+                stream.events[-1].ended = True
+            infos = [lease(key) for key in batch]
+            reads.extend(infos)
+            return infos
+
+        handler.batch_retrieve.side_effect = retrieve
+        return worker._load_group_leased(meta, torch.device("cpu"), stream, True)
+
+    return worker, stream, log, reads, load
+
+
+@pytest.mark.parametrize("progress", [False, True], ids=["stalled", "completed"])
+def test_ssd_group_batches_overlap_without_waiting(monkeypatch, caplog, progress):
+    worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
+    with caplog.at_level("WARNING", logger="maru_vllm.connector"):
+        result = load("r1", 129, progress=progress)
+    if progress:
+        assert result == (1, 129)
+    else:
+        assert result is None
+        assert "no staging slot free" in caplog.text
+        assert not released(worker)
+    assert not worker.get_finished_loading()
+    assert not worker.take_failed_recv_req_ids({"r1"})
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1"}
+    assert worker.take_failed_recv_req_ids({"r1"}) == (set() if progress else {"r1"})
+    assert released(worker) == reads
+    assert not any(entry.startswith("wait ") for entry in log)
+
+
+def test_ssd_group_reclaims_previous_request_before_read(monkeypatch):
+    worker, stream, log, reads, load = ssd_group_loader(monkeypatch)
+    assert load("r1", 64, progress=False) == (1, 64)
+    assert worker._handler.retrieve_capacity() == 0
+    for event in stream.events:
+        event.ended = True
+    assert load("r2", 129, progress=True) == (1, 129)
+    for event in stream.events:
+        event.ended = True
+    assert worker.get_finished_loading() == {"r1", "r2"}
+    assert not worker.take_failed_recv_req_ids({"r1", "r2"})
+    assert released(worker) == reads
+    assert not any(entry.startswith("wait ") for entry in log)

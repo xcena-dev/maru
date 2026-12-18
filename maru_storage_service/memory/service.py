@@ -16,8 +16,12 @@ from maru_common.remote_protocol import RemoteHintResponse
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
+    SSD_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     CloseMode,
     KeptCause,
+    PoolInfo,
+    PoolKind,
 )
 
 from .. import region_extension
@@ -123,7 +127,8 @@ class MemoryNode:
     name = "memory"
     local = None
 
-    def __init__(self):
+    def __init__(self, ssd=False):
+        self.ssd = ssd
         self.parts = None
         self.ops = None
         self.run = None
@@ -133,6 +138,7 @@ class MemoryNode:
         # The extension takes write hint ends (region_extension.WRITE_HINT_END)
         self.write_ends = False
         self._regions = {}
+        self._mappings = []
         self._hint_requests = {}
         # Pages whose write hint awaits an end
         self._write_hinted = _WriteHinted()
@@ -144,7 +150,11 @@ class MemoryNode:
         self.remote_ops = RunOps()
 
     def capabilities(self) -> list[str]:
-        return [MEMORY_CAPABILITY]
+        return (
+            [MEMORY_CAPABILITY, SSD_CAPABILITY, SSD_REMOTE_CAPABILITY]
+            if self.ssd
+            else [MEMORY_CAPABILITY]
+        )
 
     def bind(self, run: NodeRun) -> None:
         self.run = run
@@ -218,8 +228,6 @@ class MemoryNode:
         )
 
     def prepare_pool(self, tier, pool):
-        if self.parts is None:
-            return
         if not self.check_generation():
             raise ServerStopped("memory generation changed before mapping")
         handle = None
@@ -240,7 +248,10 @@ class MemoryNode:
         mapping = tier.map_for_transfers(pool)
         if mapping is None:
             raise RuntimeError("pool mapping failed")
-        self.parts.attach(pool.info(), mapping)
+        if self.parts is None:
+            self._mappings.append(mapping)
+        else:
+            self.parts.attach(pool.pool_id, mapping)
         if handle is not None:
             try:
                 self.extension.mapped(handle, pool.region, fresh=not pool.claimed)
@@ -268,11 +279,11 @@ class MemoryNode:
             info.capacity
             for info in (run.pools.pool_info(p) for p in run.pools.pool_ids())
         )
-        self.parts.pool_registrations = run.pool_registrations
-        if run.dynamic:
+        if run.dynamic and not self.ssd:
             self.parts.dynamic = True
             self.parts.server.capabilities.append(POOL_GROWTH_CAPABILITY)
             self.parts.server.agent_metadata = lambda: self.parts.identity
+        if not self.ssd:
             for pool_id in run.pools.pool_ids():
                 self.parts.publish(
                     run.pools.pool_info(pool_id), run.pool_registrations[pool_id]
@@ -290,10 +301,69 @@ class MemoryNode:
             check_memory=self.check_generation,
         )
         self.parts.extension_finished = self.ops.extension_finished
+        stage = None
+        if self.ssd:
+            from .ssd_remote import (
+                ReadLeases,
+                StagingRegions,
+                WriteStaging,
+                check_alignment,
+            )
+
+            tier = run.tier("ssd")
+            if tier.extents is None:
+                return
+            regions = run.staging_regions
+            if regions is None:
+                run.staging_regions = regions = StagingRegions(run.config)
+            check_alignment(regions, tier.file.alignment.memory)
+            registration = run.pool_registrations[tier.file.info.pool_id]
+
+            def staging_info(label, region):
+                return PoolInfo(
+                    f"{label}:{run.config.node_id}@{run.node_epoch}",
+                    PoolKind.DRAM,
+                    run.config.node_id,
+                    run.opened.epoch_seq,
+                    len(region.mapping),
+                    regions.page,
+                )
+
+            read_stage = self.parts.register_staging(
+                staging_info("rstage", regions.read),
+                regions.read.mapping,
+                registration,
+                write=False,
+            )
+            write_info = staging_info("wstage", regions.write)
+            self.parts.register_staging(
+                write_info, regions.write.mapping, registration, write=True
+            )
+            reads = ReadLeases(
+                regions,
+                tier.extents,
+                run.node_epoch,
+                registration,
+                read_stage,
+                tier.config.options,
+            )
+            self.parts.server.reads = reads
+            self.ops.write_staging = WriteStaging(
+                regions,
+                tier.extents,
+                write_info.pool_id,
+                run.config,
+                enabled=rs.ssd_write_qualified and self.parts.server.write_pinned,
+            )
+            run.store.ssd_staging = regions
+            regions.metrics["writes_closed"] = int(not self.ops.write_staging.enabled)
+            stage = reads.peer
         self.remote_ops.target = self.ops
         self.ops.start()
         self.parts.server.boot = run.server.host_boot_id
-        self.parts.server.ready(run.server.server_epoch, self.parts.remote_pools())
+        self.parts.server.ready(
+            run.server.server_epoch, [] if stage else self.parts.remote_pools()
+        )
         if self.generation is not None:
             self.generation.start(run.config.region_extension.generation_poll_s)
 
@@ -343,8 +413,8 @@ class MemoryNode:
                 "memory registration revocation failed"
             ) from self._fence_failed
         if self.parts is not None:
-            if not self.parts.revoke() and self.run._leases():
-                raise TimeoutError("private registration still holds leased memory")
+            if not self.parts.revoke() and (self.ssd or self.run._leases()):
+                raise TimeoutError("private registration still holds memory")
         if self.extension is not None:
             deadline = time.monotonic() + EXTENSION_DRAIN_S
             try:
@@ -361,6 +431,9 @@ class MemoryNode:
             self.extension = None
         if self.parts is not None:
             self.parts.close()
+        for mapping in self._mappings:
+            mapping.close()
+        self._mappings.clear()
 
     def sweep_regions(self) -> bool:
         """Ask about fenced regions; False keeps mappings and RM holds alive."""

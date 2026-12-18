@@ -5,12 +5,16 @@ import dataclasses
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from queue import Queue
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from maru_common import remote_protocol as peer_wire
 from maru_common.config import MaruConfig
+from maru_common.node_protocol import NodeMessageType, RemoteStageResponse
 from maru_common.remote_protocol import TransferEnd
 from maru_common.storage_types import (
     HINT_CAPABILITY,
@@ -21,15 +25,61 @@ from maru_common.storage_types import (
     PoolKind,
     ReadPeer,
     RemotePool,
+    StagePeer,
+    Status,
     WriteAgent,
     WriteDomain,
 )
+from maru_handler.client.storage_conn import SSD_BUSY
 from maru_handler.client.worker_rdma import _KEPT_UNTIL_EXIT, WorkerRdma
 from maru_remote.transport import NixlTransport, buffer_address
 from tests.unit.remote_fakes import FakeNixlAgent
 from tests.unit.remote_transport_fakes import FakeTransport
 
 PAGE = 4096
+
+
+class StageConnection:
+    closed = False
+
+    def __init__(self, max_items):
+        self.seq = 0
+        self.frames = []
+        self.releases = Queue()
+        self.max_items = max_items
+        self.attach_response = SimpleNamespace(ssd_frame_items=max_items)
+
+    def submit_ssd(self, code, make, *, nowait, deadline=None, inline=False):
+        if code == NodeMessageType.UNSTAGE:
+            req = make()
+            return self.submit(code, req, deadline=deadline) if req else None
+        assert code == NodeMessageType.REMOTE_STAGE and nowait
+        req = make()
+        assert req.seq > self.seq and 0 < len(req.items) <= self.max_items
+        self.seq = req.seq
+        self.frames.append(req)
+        future = Future()
+        future.set_result(
+            RemoteStageResponse(
+                Status.OK,
+                op=req.seq,
+                items=[
+                    peer_wire.StageAnswer(
+                        peer_wire.StageEnd.READY, i + 1, item.location.offset
+                    )
+                    for i, item in enumerate(req.items)
+                ],
+            )
+        )
+        return future
+
+    def submit(self, code, req, *, deadline):
+        assert code == NodeMessageType.UNSTAGE
+        for item in req.items:
+            self.releases.put(item)
+        future = Future()
+        future.set_result(peer_wire.UnstageResponse(Status.OK))
+        return future
 
 
 @pytest.fixture
@@ -82,14 +132,30 @@ def env(request):
             pool, metadata=remote.partial_metadata(registration), page_size=PAGE
         )
         peer = dataclasses.replace(peer, pools=[pool], incremental=True)
-    reader.notify_peers([peer])
+    conn = None
+    if settings.get("staged"):
+        conn = StageConnection(settings.get("max_frame_items", 2))
+        peer = dataclasses.replace(
+            peer,
+            pools=[],
+            stage=StagePeer(pool, "ssd:memory:/pool", 7, conn.max_items, 2, 2),
+        )
+        reader.attach_connection(conn, drop_credits=True)
+        reader.notify_peers([peer], conn)
+    else:
+        reader.notify_peers([peer])
     unpins = []
 
     def outcome(offset=0, pin=None, **kwargs):
         return ItemOutcome(
             ItemResult.HIT,
             location=Location(
-                pool.pool_id, f"alloc-{offset}", 1, offset, PAGE, PoolKind.DRAM
+                peer.stage.ssd_pool_id if conn else pool.pool_id,
+                f"alloc-{offset}",
+                1,
+                offset,
+                PAGE,
+                PoolKind.SSD if conn else PoolKind.DRAM,
             ),
             pin_id=pin or uuid.uuid4().hex,
             pool_registration=7,
@@ -111,6 +177,7 @@ def env(request):
         pool,
         peer,
     )
+    e.conn = conn
     e.unpins, e.outcome, e.start = unpins, outcome, start
     yield e
     reader.close()
@@ -465,7 +532,11 @@ def test_batched_reads_recheck_lifetimes_before_post(env, monkeypatch, change):
     assert env.reader.capacity() == 4
 
 
-@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize(
+    "env,complete",
+    [({}, True), ({}, False), ({"staged": True}, True)],
+    indirect=["env"],
+)
 def test_uncertain_batch_keeps_every_slot_until_completion(env, monkeypatch, complete):
     batch = []
     env.agent.stall = True
@@ -480,16 +551,23 @@ def test_uncertain_batch_keeps_every_slot_until_completion(env, monkeypatch, com
 
     monkeypatch.setattr(env.reader.transport, "post_locked", uncertain)
     env.reader.post_reads(batch)
+    staged = env.peer.stage is not None
+    if staged:
+        env.reader.progress()
+        same = env.start()
+        assert same.result() is None and same.reason == "kept_limit"
     assert all(r.result() is None and r.reason == "io_error" for r in requests)
     assert env.reader.snapshot()["free_slots"] == 2
     assert env.reader.capacity() == 0
-    assert not env.unpins
+    if not staged:
+        assert not env.unpins
     if complete:
         env.agent.finish_stalled()
     else:
         env.agent.fail_stalled(late=True)
     env.reader.progress()
-    assert len(env.unpins) == (2 if complete else 0)
+    if not staged:
+        assert len(env.unpins) == (2 if complete else 0)
     assert env.reader.snapshot()["free_slots"] == (4 if complete else 2)
     if not complete:
         env.agent.deliver_late()
@@ -524,9 +602,15 @@ def test_joined_copies_free_the_slot_after_the_last(env):
     assert env.reader.capacity() == 4
 
 
+@pytest.mark.parametrize("env", [{}, {"staged": True}], indirect=True)
 def test_finished_copy_keeps_the_slot_for_undecided_joiners(env):
     env.agent.stall = True
     first, second = env.start(), env.start()
+    if env.conn:
+        env.reader.progress()
+        assert sorted(env.unpins) == sorted(
+            [first.outcome.pin_id, second.outcome.pin_id]
+        )
     env.agent.finish_stalled()
     env.reader.progress()
     a = first.result()
@@ -574,11 +658,18 @@ def test_busy_post_is_a_terminal_miss(env, which):
         assert env.reader.capacity() == 4
 
 
-@pytest.mark.parametrize("which", ["gate", "transport"])
-@pytest.mark.parametrize("operation", ["read", "write"])
-@pytest.mark.parametrize("hold", [0.050, 2.0], ids=["released", "expired"])
+@pytest.mark.parametrize(
+    "which,operation,hold",
+    [
+        (which, operation, hold)
+        for which in ("gate", "transport")
+        for operation in ("read", "write")
+        for hold in (0.050, 2.0)
+    ]
+    + [("gate", "ssd_capacity", 0.005), ("gate", "ssd_capacity", 0.011)],
+)
 def test_transfer_waits_for_the_lock_until_its_deadline(
-    env, writer, monkeypatch, which, operation, hold
+    env, writer, client, monkeypatch, which, operation, hold
 ):
     reader = env.reader
     buffer = reader.alloc_write(writer[3], PAGE)
@@ -586,6 +677,7 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
     contended = threading.Event()
     lock = threading.RLock()
     now = 100.0
+    ssd_budget = 0.010
     expired_write = (
         which == "gate"
         and operation == "write"
@@ -601,6 +693,9 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
                 return False
             start = now
             contended.set()
+            if operation == "ssd_capacity" and 0 <= timeout <= hold:
+                assert expire.wait(5)
+                return False
             if expired_write:
                 if timeout >= 0:
                     assert expire.wait(5)
@@ -619,6 +714,10 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
             lock.release()
 
     def transfer():
+        if operation == "ssd_capacity":
+            # The remaining budget of a load submitted earlier.
+            with reader.stages._request(now + ssd_budget):
+                return client.retrieve_capacity(offthread=True)
         if operation == "write":
             return reader.write(buffer)
         return env.start()
@@ -629,10 +728,14 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
             patch.setattr(reader, "gate", ContendedLock())
         else:
             patch.setattr(reader.transport, "_lock", ContendedLock())
+            patch.setattr(reader.transport, "_released", threading.Condition(lock))
         with lock:
             result = threads.submit(transfer)
             assert contended.wait(5)
             now += hold
+            if operation == "ssd_capacity" and hold >= ssd_budget:
+                expire.set()
+                assert result.result(5) == 0
             if expired_write:
                 result.add_done_callback(lambda _: cleanup.set())
                 expire.set()
@@ -640,7 +743,9 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
                 assert reader.owns_credit(buffer.location)
                 assert not buffer.released
         answer = result.result(5)
-        if operation == "read":
+        if operation == "ssd_capacity":
+            assert answer == (reader.slot_count - 1 if hold < ssd_budget else 0)
+        elif operation == "read":
             read = take(env, answer)
             if hold < reader.config.rdma_timeout_s:
                 assert bytes(read.view) == b"a" * PAGE
@@ -1118,6 +1223,7 @@ def test_concurrent_reads_and_writes_share_staging(env, writer, reads_first):
             assert buffer is not None
             writes.append(buffer)
         assert reader.alloc_write(credits[available], PAGE) is None
+        assert reader.alloc_write(None, PAGE, wait_s=None) is None
         if reads_first > 2:
             reads.pop().release()
             buffer = reader.alloc_write(credits[available], PAGE)
@@ -1214,6 +1320,7 @@ def test_ref_is_owned_before_hit_handoff_is_visible(env, monkeypatch):
     read.release()
 
 
+@pytest.mark.parametrize("env", [{}, {"staged": True}], indirect=True)
 def test_unknown_post_keeps_the_slot_until_late_done(env, monkeypatch):
     env.agent.stall = True
     post = env.agent.transfer
@@ -1224,6 +1331,8 @@ def test_unknown_post_keeps_the_slot_until_late_done(env, monkeypatch):
 
     monkeypatch.setattr(env.agent, "transfer", uncertain)
     request = env.start()
+    if env.conn:
+        env.reader.progress()
     assert request.result() is None
     assert env.reader.capacity() == 3
     env.agent.finish_stalled()
@@ -1301,7 +1410,7 @@ def client(env, writer):
             "server",
             c.node_epoch,
         ),
-        unpin=env.unpins.extend,
+        unpin=lambda pins, *, epoch=None: env.unpins.extend(pins),
         freeze=lambda: None,
     )
     yield c
@@ -1687,6 +1796,12 @@ def test_client_reports_every_range_of_a_batched_write(
     stored = client.store_async(keys, handles)
     run_sender(client)
     assert submitted == [("WRITE", writer[2].agent_name, expected)]
+    assert client.stats["store_skipped_write_not_posted"] == (
+        len(handles) if end == TransferEnd.NOT_POSTED else 0
+    )
+    assert client.stats["store_skipped_write_unknown"] == (
+        len(handles) if end == TransferEnd.UNKNOWN else 0
+    )
     assert not control.published
     if end == TransferEnd.NOT_POSTED:
         assert stored.result(1) == [False, False]
@@ -1978,15 +2093,22 @@ def test_checked_settings_precede_agent_creation(env, monkeypatch):
     def native(name, **kwargs):
         import os
 
-        observed.append((os.environ["UCX_TLS"], os.environ["UCX_RCACHE_ENABLE"]))
+        observed.append(
+            (
+                os.environ["UCX_TLS"],
+                os.environ["UCX_RCACHE_ENABLE"],
+                os.environ.get("UCX_IB_PCI_RELAXED_ORDERING"),
+            )
+        )
         return FakeNixlAgent(name)
 
     monkeypatch.setenv("UCX_TLS", "")
     monkeypatch.setenv("UCX_RCACHE_ENABLE", "")
+    monkeypatch.delenv("UCX_IB_PCI_RELAXED_ORDERING", raising=False)
     monkeypatch.setattr(maru_remote.native_agent, "NativeNixlAgent", native)
     transport = _transport(env.reader.config, uuid.uuid4().hex)
     try:
-        assert observed == [("rc,dc,cuda_copy", "n")]
+        assert observed == [("rc,dc,cuda_copy", "n", None)]
     finally:
         transport.close()
 
@@ -2123,3 +2245,159 @@ def test_a_read_batch_hint_that_cannot_be_queued_leaves_the_retrieve(
     assert not request.reason
     pending.cancel()
     hints.end.assert_called_once_with(pending.batch_hint_id)
+
+
+@pytest.mark.parametrize("env", [{"staged": True, "max_frame_items": 1}], indirect=True)
+@pytest.mark.parametrize(
+    "result", ["done", "send_busy", "next_load", "reconnect", "busy", "expired"]
+)
+def test_remote_stage_frames_and_release_on_a_new_connection(env, monkeypatch, result):
+    from maru_handler.client import remote_stage, staging_reader
+
+    now = [time.monotonic()]
+    clock = SimpleNamespace(monotonic=lambda: now[0])
+    monkeypatch.setattr(remote_stage, "time", clock)
+    monkeypatch.setattr(staging_reader, "time", clock)
+    if result == "next_load":
+        submit = env.conn.submit_ssd
+        resume = threading.Event()
+
+        def delayed(code, make, **kwargs):
+            if code == NodeMessageType.UNSTAGE:
+                assert resume.wait(5)
+            return submit(code, make, **kwargs)
+
+        monkeypatch.setattr(env.conn, "submit_ssd", delayed)
+        try:
+            for offset in (0, PAGE):
+                with env.reader.stages.load():
+                    read = take(env, env.start(env.outcome(offset)))
+                    assert bytes(read.view) == bytes(env.memory[offset : offset + PAGE])
+                    read.release()
+            assert env.conn.frames[1].unstage == [
+                peer_wire.Unstaged(env.peer.node_epoch, 1, 0, peer_wire.UnstageEnd.DONE)
+            ]
+        finally:
+            resume.set()
+        assert env.conn.releases.get(timeout=2).offset == PAGE
+        return
+    if result == "busy":
+
+        def busy(code, make, *, nowait, inline=False):
+            req = make()
+            env.conn.frames.append(req)
+            future = Future()
+            future.set_result(
+                RemoteStageResponse(
+                    Status.BUSY,
+                    op=req.seq,
+                    items=[
+                        peer_wire.StageAnswer(
+                            peer_wire.StageEnd.CANCELLED, reason="busy"
+                        )
+                    ],
+                )
+            )
+            return future
+
+        monkeypatch.setattr(env.conn, "submit_ssd", busy)
+    if result == "send_busy":
+        submit = env.conn.submit_ssd
+        held = [True]
+
+        def contended(code, make, **kwargs):
+            if code == NodeMessageType.REMOTE_STAGE and held:
+                held.clear()  # another sender holds the send lock once
+                assert kwargs["inline"]
+                return SSD_BUSY
+            return submit(code, make, **kwargs)
+
+        monkeypatch.setattr(env.conn, "submit_ssd", contended)
+    batch = []
+    requests = [env.start(env.outcome(offset), batch=batch) for offset in (0, PAGE)]
+    env.reader.post_reads(batch)
+    if result in ("done", "send_busy"):
+        now[0] += env.reader.config.rdma_timeout_s / 2
+    if result == "expired":
+        now[0] += env.reader.config.rdma_timeout_s + 1
+    env.agent.stall = result == "reconnect"
+    env.reader.progress()
+    conn = env.conn
+    if result == "reconnect":
+        env.reader.connection_lost(conn)
+        env.agent.finish_stalled()
+        conn = StageConnection(1)
+        env.reader.attach_connection(conn, drop_credits=True)
+        env.reader.notify_peers([env.peer], conn)
+    env.reader.progress()
+    if result == "send_busy":
+        env.reader.progress()
+    reads = [req.result() for req in requests]
+    if result in ("done", "send_busy"):
+        assert [bytes(r.view) for r in reads] == [b"a" * PAGE, b"b" * PAGE]
+        for r in reads:
+            r.release()
+        first, second = env.conn.frames
+        # A frame held back by a busy send lock goes out with the later budget.
+        assert 0 < second.budget_ms <= first.budget_ms
+        assert (second.budget_ms < first.budget_ms) == (result == "done")
+        assert not first.unstage and second.unstage == [
+            peer_wire.Unstaged(env.peer.node_epoch, 1, 0, peer_wire.UnstageEnd.DONE)
+        ]
+        assert conn.releases.get(timeout=2).offset == PAGE
+    else:
+        assert reads == [None, None]
+        assert len(env.conn.frames) == 1
+        if result != "busy":
+            evidence = (
+                peer_wire.UnstageEnd.DONE
+                if result == "reconnect"
+                else peer_wire.UnstageEnd.NOT_POSTED
+            )
+            assert conn.releases.get(timeout=2) == peer_wire.Unstaged(
+                env.peer.node_epoch, 1, 0, evidence
+            )
+    assert set(env.unpins) == {r.outcome.pin_id for r in requests}
+    assert env.reader.capacity() == 4
+
+
+@pytest.mark.parametrize("env", [{"staged": True}], indirect=True)
+@pytest.mark.parametrize(
+    "fault", ["lost_answer", "refused_session", "not_posted", "read_error"]
+)
+def test_stage_miss_returns_only_resources_with_evidence(env, monkeypatch, fault):
+    current = True
+    if fault == "lost_answer":
+
+        def lost(code, make, *, nowait, inline=False):
+            req = make()
+            future = Future()
+            future.set_result(
+                RemoteStageResponse(
+                    Status.REJECTED,
+                    op=req.seq,
+                    known=False,
+                    items=[
+                        peer_wire.StageAnswer(
+                            peer_wire.StageEnd.CANCELLED, reason="lost"
+                        )
+                    ],
+                )
+            )
+            return future
+
+        monkeypatch.setattr(env.conn, "submit_ssd", lost)
+    elif fault == "not_posted":
+        monkeypatch.setattr(env.reader.transport, "post_locked", lambda *args: None)
+    elif fault == "read_error":
+        env.agent.fail_next = True
+    request = env.start(current=lambda: current)
+    if fault == "refused_session":
+        current = False
+        env.reader.invalidate_reads()
+    env.reader.progress()
+    assert request.result() is None
+    assert env.unpins == [request.outcome.pin_id]
+    assert env.reader.snapshot()["free_slots"] == (3 if fault == "read_error" else 4)
+    if fault in ("refused_session", "not_posted"):
+        assert env.conn.releases.get(timeout=2).end == peer_wire.UnstageEnd.NOT_POSTED

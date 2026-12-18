@@ -12,8 +12,8 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Iterable, Sequence, Set
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Sequence, Set
+from dataclasses import dataclass, replace
 
 from maru_common.node_protocol import Budgets
 from maru_common.storage_types import (
@@ -62,21 +62,90 @@ def holder_tag(holder: str) -> str:
     return f"worker:{holder}"
 
 
+@dataclass
+class LocalHolder:
+    stride: int
+    requested: int
+    target: int = 0
+    notify: Callable[[int], None] | None = None
+    waiting: bool = False
+
+
+class GrantChanges:
+    """One-shot subscriptions to the work named by a short remote grant."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.enabled = False
+        self.version = 0
+        self._versions = {}
+        self._waiting = {}
+
+    def advanced(self, key, version):
+        with self._lock:
+            return self._versions.get(key, 0) > version
+
+    def watch(self, owner, key, version, notify):
+        with self._lock:
+            if self._versions.get(key, 0) <= version:
+                self._waiting[owner] = (key, notify)
+                return
+        notify()
+
+    def changed(self, *keys, error=None):
+        if not self.enabled:
+            return
+        with self._lock:
+            self.version += 1
+            for key in keys:
+                self._versions[key] = self.version
+            ready = [owner for owner, (key, _) in self._waiting.items() if key in keys]
+            callbacks = [self._waiting.pop(owner)[1] for owner in ready]
+        for notify in callbacks:
+            notify(error)
+
+    def forget_domain(self, domain):
+        with self._lock:
+            for owner in list(self._waiting):
+                if owner[3] == domain:
+                    del self._waiting[owner]
+
+    def cancel(self, origin, worker=None, seq=None):
+        with self._lock:
+            for owner in list(self._waiting):
+                if (
+                    owner[0] == origin
+                    and worker in (None, owner[1])
+                    and seq in (None, owner[2])
+                ):
+                    del self._waiting[owner]
+
+
 class PoolManager:
     """The pools of this node and their PageTables. Thread safe."""
 
-    def __init__(self, budgets: Budgets, page_size: int):
+    def __init__(
+        self, budgets: Budgets, page_size: int, *, ssd_write_timeout_s: float = 30.0
+    ):
         self.budgets = budgets
         self.page_size = page_size
         self._lock = threading.RLock()
         self._tables: dict[str, PageTable] = {}
         # The tier (store name) of each pool
         self._tier: dict[str, str] = {}
+        self._io_refs: collections.Counter[PageRef] = collections.Counter()
+        self.ssd_persist_slots: int | None = None
+        self._ssd_writes: dict[PageRef, float] = {}
+        self._ssd_write_timeout_s = ssd_write_timeout_s
         # Pools that give credit; a quarantined or a disabled one does not
         self._creditable: set[str] = set()
         # Pools an earlier run may still write (see quarantine_pool)
         self._quarantined: set[str] = set()
         self.growth = None
+        self.grant_changes = GrantChanges()
+        self._local: dict[str, LocalHolder] = {}
+        # Strides of attached workers without local credit (they may write)
+        self._writers: dict[str, int] = {}
         self._epoch_seq: int | None = None
         self._counter = 0
         self._usage_order = []
@@ -109,7 +178,7 @@ class PoolManager:
         """Add a pool under its store name, FREE or QUARANTINED."""
         if state not in (PageState.FREE, PageState.QUARANTINED):
             raise ValueError(f"a pool starts FREE or QUARANTINED, not {state}")
-        if creditable and not POOL_KINDS[info.kind].mappable:
+        if creditable and not POOL_KINDS[info.kind].gives_credit:
             raise ValueError(f"pool {info.pool_id}: an unmapped pool gives no credit")
         table = PageTable(info, state, self.transitions)
         with self._lock:
@@ -120,6 +189,7 @@ class PoolManager:
             self._tier[info.pool_id] = tier
             if creditable:
                 self._creditable.add(info.pool_id)
+                self.notify_room()
 
     def pool_info(self, pool_id: str) -> PoolInfo | None:
         with self._lock:
@@ -148,8 +218,9 @@ class PoolManager:
         """Enable credit from a mapped pool."""
         with self._lock:
             table = self._tables.get(pool_id)
-            if table is not None and POOL_KINDS[table.info.kind].mappable:
+            if table is not None and POOL_KINDS[table.info.kind].gives_credit:
                 self._creditable.add(pool_id)
+                self.notify_room()
 
     def quarantine_pool(self, pool_id: str) -> None:
         """An earlier run may still write the pool: no credit from it, and a
@@ -178,6 +249,48 @@ class PoolManager:
     def pool_ids(self) -> list[str]:
         with self._lock:
             return list(self._tables)
+
+    def reclaimable(self, tier: str, stride: int) -> bool:
+        with self._lock:
+            return self._reclaimable(tier, stride) is not None
+
+    def take_back(
+        self, tier: str, stride: int, retire: Callable[[str], None]
+    ) -> str | None:
+        """Disable a reclaimable pool and call ``retire(pool_id)`` under the
+        lock, so no grant or local writer comes between; its id, or None."""
+        with self._lock:
+            pool_id = self._reclaimable(tier, stride)
+            if pool_id is not None:
+                self._creditable.discard(pool_id)
+                retire(pool_id)
+            return pool_id
+
+    def remove_pool(self, pool_id: str) -> None:
+        """Forget a disabled pool whose pages are all FREE."""
+        with self._lock:
+            table = self._tables[pool_id]
+            if pool_id in self._creditable or table.free_count() != len(table.pages):
+                raise InvalidTransitionError(f"pool {pool_id} is in use")
+            del self._tables[pool_id]
+            del self._tier[pool_id]
+            self._usage_order.remove(pool_id)
+
+    def _reclaimable(self, tier: str, stride: int) -> str | None:
+        """Caller holds the lock. A pool of another stride with every page
+        FREE, not quarantined, whose stride no attached local writer has."""
+        used = {e.stride for e in self._local.values()} | set(self._writers.values())
+        for pool_id, table in self._tables.items():
+            if (
+                self._tier[pool_id] == tier
+                and table.page_size != stride
+                and table.page_size not in used
+                and pool_id in self._creditable
+                and pool_id not in self._quarantined
+                and table.free_count() == len(table.pages)
+            ):
+                return pool_id
+        return None
 
     # ------------------------------------------------------------------ epoch
 
@@ -216,6 +329,111 @@ class PoolManager:
 
     # ----------------------------------------------------------------- credit
 
+    def admit_local(self, holder, stride, requested):
+        """Divide the node credit budget among attached writers in whole pages."""
+        with self._lock:
+            self._local[holder] = LocalHolder(
+                stride, min(requested, self.budgets.credit_max_bytes)
+            )
+            self._share_local()
+            return self._local[holder].target
+
+    def subscribe_local(self, holder, target, notify):
+        with self._lock:
+            entry = self._local.get(holder)
+            if entry is not None:
+                entry.notify = notify
+                if entry.target != target:
+                    notify(entry.target)
+
+    def _share_local(self, first=None):
+        tier = self.growth.tier
+        usable = (
+            tier.tier.size
+            - self._bytes(PageState.QUARANTINED)
+            - self.budgets.transfer_reserve_bytes.get(tier.name, 0)
+        )
+        other_credit = sum(
+            held for h, held in self._held.items() if h not in self._local
+        )
+        room = max(0, min(self.budgets.credit_total_max_bytes, usable) - other_credit)
+        writers = sorted(self._local.values(), key=lambda entry: entry.requested)
+        reserved = first.stride if first and first.stride <= room else 0
+        room -= reserved
+        for i, entry in enumerate(writers):
+            base = reserved if entry is first else 0
+            share = min(entry.requested - base, room // (len(writers) - i))
+            target = base + share // entry.stride * entry.stride
+            room -= target - base
+            if entry.target != target:
+                entry.target = target
+                if entry.notify:
+                    entry.notify(target)
+
+    def attach_writer(self, holder, stride):
+        """A worker without local credit: its stride's pools stay assigned."""
+        with self._lock:
+            self._writers[holder] = stride
+
+    def _forget_local(self, holder):
+        self._writers.pop(holder, None)
+        if self._local.pop(holder, None) is not None:
+            self._share_local()
+
+    def notify_room(self):
+        with self._lock:
+            for entry in self._local.values():
+                if entry.waiting and entry.notify:
+                    entry.waiting = False
+                    entry.notify(entry.target)
+
+    def grant_local(self, holder, want, real_need, tiers, mapped, failed, workers):
+        """Check room, record a short grant and select donors under one lock."""
+        with self._lock:
+            entry = self._local[holder]
+            if real_need and not entry.target and entry.requested >= entry.stride:
+                self._share_local(first=entry)
+            limit = min(want, entry.target)
+            worker_room = max(0, self.budgets.credit_max_bytes - self._held[holder])
+            credits, cause = self.grant(
+                holder,
+                limit,
+                tiers,
+                page_size=entry.stride,
+                allowed=mapped,
+                demand=not failed,
+                local=True,
+            )
+            if not limit:
+                cause = "node_cap"
+            elif cause in ("ineligible", "unmapped") or failed and cause == "space":
+                cause = (
+                    "mapping"
+                    if failed or self.grade_room(tiers[0], entry.stride)
+                    else "space"
+                )
+            entry.waiting = cause is not None
+            deficit = min(real_need, want, worker_room) - len(credits) * entry.stride
+            asks = []
+            if (
+                entry.requested >= entry.stride
+                and deficit > 0
+                and cause in ("space", "preparing", "node_cap")
+            ):
+                for other, held in self._held.most_common():
+                    donor = workers.get(other)
+                    if other == holder or not donor or not donor.conn or not held:
+                        continue
+                    stride = donor.ident.page_size or self.page_size
+                    if cause != "node_cap" and stride != entry.stride:
+                        continue
+                    amount = min(
+                        held,
+                        (deficit + stride - 1) // stride * stride,
+                    )
+                    asks.append((other, amount))
+            return credits, cause, asks
+
     def credit(
         self,
         holder: str,
@@ -249,6 +467,9 @@ class PoolManager:
         page_size: int | None = None,
         allowed: Set[str] | None = None,
         demand: bool = False,
+        local: bool = False,
+        remote: bool = False,
+        probe: bool = False,
     ) -> tuple[list[Location], str | None]:
         """Allocate pages and report the limiting resource under the same lock."""
         if want_bytes <= 0:
@@ -261,18 +482,24 @@ class PoolManager:
             if self._credit_stopped is not None or self._epoch_seq is None:
                 self._short("stopped", want * ps)
                 return [], "stopped"
+            if self.ssd_stalled():
+                self._short("stalled", want * ps)
+                return [], "stalled"
             if self._write_pending() >= self.budgets.commit_pending_max_bytes:
                 self._short("pending", want * ps)
                 return [], "pending"
             rooms, space, worker_room, node_room = self._rooms(
-                holder, tiers, unmapped_pools, ps, allowed
+                holder, tiers, unmapped_pools, ps, allowed, remote=remote
             )
             held = self._held[holder]
             uncapped = min(want, worker_room, space)
             granted = max(min(uncapped, node_room), 0)
-            self._note_waiting(
-                holder, (uncapped - granted) * ps, held + granted * ps, ps
-            )
+            if probe and granted > 0:
+                return [], None
+            if not local and not remote:
+                self._note_waiting(
+                    holder, (uncapped - granted) * ps, held + granted * ps, ps
+                )
             cause = None
             if granted < want:
                 limits = {
@@ -346,7 +573,10 @@ class PoolManager:
         with self._lock:
             if self._credit_stopped is not None or self._epoch_seq is None:
                 return 0
-            if self._write_pending() >= self.budgets.commit_pending_max_bytes:
+            if (
+                self.ssd_stalled()
+                or self._write_pending() >= self.budgets.commit_pending_max_bytes
+            ):
                 return 0
             _, space, worker_room, node_room = self._rooms(
                 holder, tiers, frozenset(), self.page_size
@@ -360,6 +590,8 @@ class PoolManager:
         unmapped_pools: Set[str],
         ps: int,
         allowed: Set[str] | None = None,
+        *,
+        remote: bool = False,
     ) -> tuple[list[tuple[list[PageTable], int]], int, int, int]:
         """Caller holds the lock. The credit tiers' rooms, and the pages
         ``holder`` may get by space, by its own cap and by the node cap."""
@@ -369,7 +601,9 @@ class PoolManager:
             h: w for h, w in self._waiting.items() if now - w[1] < CREDIT_WAIT_S
         }
         # Room owed to other waiting holders is not given away
-        owed = sum(w[0] for h, w in self._waiting.items() if h != holder)
+        owed = (
+            0 if remote else sum(w[0] for h, w in self._waiting.items() if h != holder)
+        )
         worker_room = (self.budgets.credit_max_bytes - self._held[holder]) // ps
         node_room = (
             self.budgets.credit_total_max_bytes - self._bytes(PageState.CREDITED) - owed
@@ -407,6 +641,12 @@ class PoolManager:
             reserve = self.budgets.transfer_reserve_bytes.get(tier, 0)
             free = sum(t.bytes[PageState.FREE] for t in tables)
             room = max(0, (free - reserve) // ps)
+            if tier == "ssd" and self.ssd_persist_slots is not None:
+                credited = sum(t.bytes[PageState.CREDITED] for t in tables) // ps
+                room = min(
+                    room,
+                    max(0, self.ssd_persist_slots - credited - len(self._ssd_writes)),
+                )
             tables = [
                 t
                 for t in tables
@@ -418,6 +658,16 @@ class PoolManager:
             out.append((tables, room))
         return out
 
+    def settling_for(self, stride, excluded):
+        with self._lock:
+            return any(
+                t.page_size == stride
+                and p in self._creditable
+                and p not in excluded
+                and (t.bytes[PageState.PENDING] or t.bytes[PageState.RETIRING])
+                for p, t in self._tables.items()
+            )
+
     def write_pending_bytes(self) -> int:
         """Bytes waiting for a COMMIT result."""
         with self._lock:
@@ -425,7 +675,14 @@ class PoolManager:
 
     def _write_pending(self) -> int:
         """Caller holds the lock."""
-        return sum(t.bytes[PageState.PENDING] for t in self._tables.values())
+        return self._bytes(PageState.PENDING) + self._bytes(PageState.TRANSFER)
+
+    def ssd_stalled(self) -> bool:
+        """Caller holds io_lock."""
+        if not self._ssd_writes:
+            return False
+        oldest = next(iter(self._ssd_writes.values()))
+        return time.monotonic() - oldest >= self._ssd_write_timeout_s
 
     def _short(self, cause: str, nbytes: int) -> None:
         """Caller holds the lock."""
@@ -484,6 +741,7 @@ class PoolManager:
             del self._held[holder]
             self._waiting.pop(holder, None)
             self._asked.pop(holder, None)
+            self._forget_local(holder)
             return True
 
     # ------------------------------------------------- worker-named transitions
@@ -524,6 +782,8 @@ class PoolManager:
             page, reason = self.check_credit(holder, credit)
             if page is None:
                 return None, None, reason
+            if POOL_KINDS[credit.kind].service_io:
+                return None, None, "SSD writes require service I/O"
             if not 0 < logical_bytes <= credit.length:
                 return (
                     None,
@@ -536,6 +796,10 @@ class PoolManager:
             page.holder = None
             page.key = key
             page.location = replace(credit, length=logical_bytes)
+            self.grant_changes.changed(
+                "credit", ("credit", holder), ("space", table.page_size)
+            )
+            self.notify_room()
             return table.ref(page), page.location, ""
 
     def abort(self, holder: str, credit: Location) -> tuple[bool, str]:
@@ -576,8 +840,73 @@ class PoolManager:
         table = self._tables[pool_id]
         table.free(page, PageState.CREDITED)
         self._held[holder] -= table.page_size
+        self.grant_changes.changed(
+            "credit", ("credit", holder), ("space", table.page_size)
+        )
+        self.notify_room()
 
     # ------------------------------------------------ service-side transitions
+
+    @property
+    def io_lock(self):
+        """Serialize SSD admission, staging retirement and slot transitions."""
+        return self._lock
+
+    @property
+    def io_ref_count(self) -> int:
+        with self._lock:
+            return self._io_refs.total()
+
+    def check_ssd_slot(
+        self, holder: str, location: Location, key: Key, write: bool
+    ) -> PageRef | None:
+        """Caller holds io_lock through acquisition of the whole batch."""
+        table = self._tables.get(location.pool_id)
+        if table is None or not POOL_KINDS[table.info.kind].service_io:
+            return None
+        if write:
+            page, _ = self.check_credit(holder, location)
+        else:
+            page = table.at(location.offset)
+            if (
+                page is None
+                or page.state != PageState.READY
+                or page.key != key
+                or page.location != location
+            ):
+                return None
+        return None if page is None else table.ref(page)
+
+    def acquire_io(
+        self, ref: PageRef, write_location: Location | None, key: Key
+    ) -> None:
+        """Acquire a validated slot under io_lock."""
+        if write_location is not None:
+            table, page = self._page(ref, PageState.CREDITED)
+            table.move(page, PageState.CREDITED, PageState.TRANSFER)
+            self._held[page.holder] -= table.page_size
+            self.grant_changes.changed("credit", ("credit", page.holder))
+            page.holder = None
+            self._ssd_writes[ref] = time.monotonic()
+            page.location = write_location
+            page.key = key
+        self._io_refs[ref] += 1
+
+    def finish_io(self, ref: PageRef, *, write: bool, success: bool) -> None:
+        with self._lock:
+            if not self._io_refs[ref]:
+                raise InvalidTransitionError(f"no I/O ref for {ref}")
+            if write:
+                table, page = self._page(ref, PageState.TRANSFER)
+                del self._ssd_writes[ref]
+                if success:
+                    table.move(page, PageState.TRANSFER, PageState.PENDING)
+                else:
+                    self._to_free(table, page, PageState.TRANSFER)
+                    self.grant_changes.changed("pending")
+            self._io_refs[ref] -= 1
+            if not self._io_refs[ref]:
+                del self._io_refs[ref]
 
     def commit_added(self, ref: PageRef) -> Location:
         """PENDING -> READY: MaruServer added the location."""
@@ -586,6 +915,7 @@ class PoolManager:
             if page.location is None:
                 raise InvalidTransitionError(f"PENDING page {ref} has no location")
             table.move(page, PageState.PENDING, PageState.READY)
+            self.notify_room()
             return page.location
 
     def commit_freed(self, ref: PageRef) -> None:
@@ -604,6 +934,8 @@ class PoolManager:
         """RETIRING -> FREE after local readers release the page."""
         with self._lock:
             table, page = self._page(ref, PageState.RETIRING)
+            if self._io_refs[ref]:
+                return False
             self._to_free(table, page, PageState.RETIRING)
             return True
 
@@ -619,6 +951,8 @@ class PoolManager:
                 or location.kind != table.info.kind
             ):
                 raise InvalidTransitionError(f"{location} is not page {page.index}")
+            if self._io_refs[ref]:
+                raise InvalidTransitionError(f"SSD I/O still holds {ref}")
             other = table.index_of(location.allocation_id)
             if other is not None and other != page.index:
                 raise InvalidTransitionError(
@@ -638,6 +972,9 @@ class PoolManager:
             for table in self._tables.values():
                 for page in table.pages:
                     if page.state == PageState.CREDITED and page.holder == holder:
+                        if POOL_KINDS[table.info.kind].service_io:
+                            self._free_credited(page, table.pool_id, holder)
+                            continue
                         table.quarantine(page, PageState.CREDITED, tag)
                         self._held[holder] -= table.page_size
                         out.append(table.ref(page))
@@ -645,6 +982,7 @@ class PoolManager:
                 del self._held[holder]
             self._waiting.pop(holder, None)
             self._asked.pop(holder, None)
+            self._forget_local(holder)
             return out
 
     def quarantine_credit(
@@ -817,5 +1155,9 @@ class PoolManager:
                 page.tag = RECOVERY_TAG
             else:
                 table.quarantine(page, src, RECOVERY_TAG)
-            return
-        table.free(page, src)
+        else:
+            table.free(page, src)
+            self.grant_changes.changed(("space", table.page_size))
+        if src == PageState.PENDING:
+            self.grant_changes.changed("pending")
+        self.notify_room()

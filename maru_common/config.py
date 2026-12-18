@@ -79,6 +79,8 @@ class MaruConfig:
     storage_schema: str = "opaque-bytes-v1"
     pin_pools: bool = True  # Register mapped node pools with CUDA
     rdma_device: str = ""  # RDMA NIC for NIXL/UCX, e.g. "mlx5_0:1"; empty = default
+    # Objects in one maximum request on this rank
+    staging_objects: int = field(default=0, kw_only=True)
     rdma_staging_size: int | None = None  # Host staging buffer; None = derived
     rdma_timeout_s: float = 30.0  # Deadline of one RDMA batch
     # Share of worker staging slots reserved for concurrent loads.

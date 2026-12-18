@@ -82,10 +82,9 @@ def _write_done(end: TransferEnd = TransferEnd.DONE) -> RemoteWriteDoneRequest:
 
 
 def test_codes_are_unique_and_below_the_response_bit():
-    assert len(set(CODES)) == len(CODES) == len(RemoteMessageType) == 9
+    assert len(set(CODES)) == len(CODES) == len(RemoteMessageType) == 13
     assert all(code & RESPONSE_BIT == 0 for code in CODES)
-    # reserved (DROP, STAGE, UNSTAGE): never reused
-    assert not {0x13, 0x18, 0x19} & set(CODES)
+    assert 0x13 not in CODES
     assert RemoteMessageType.FENCE_DOMAIN == 0x14
 
 
@@ -139,7 +138,9 @@ def test_round_trip(code, minimal):
     assert back == response
 
 
-@pytest.mark.parametrize("code", CODES, ids=_name)
+@pytest.mark.parametrize(
+    "code", [c for c in CODES if c != RemoteMessageType.GRANT_READY], ids=_name
+)
 def test_a_response_with_its_status_alone_gets_the_defaults(code):
     request_cls, response_cls = REMOTE_MESSAGE_CLASSES[code]
     ser = _ser()

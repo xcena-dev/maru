@@ -1630,9 +1630,20 @@ def test_local_cxl_grows_with_an_fd_region(sockdir, extra_pages):
         [pool] = cxl.pools
         assert pool.region.access_type == AccessType.FD
         assert pool.region.requested_size == cxl.extent
-        assert pool.capacity == cxl.owned_bytes == cxl.extent + extra_pages * PAGE
+        assert pool.capacity == cxl.extent + extra_pages * PAGE
         assert pool.pool_id in node.pool_registrations
-        assert cxl.owned_count == rm.calls.count("alloc") == 1
+
+        # Regions prepared ahead of demand count toward ownership too.
+        def owned():
+            return [*cxl.pools, *cxl.unassigned.values()]
+
+        wait_until(
+            lambda: cxl.owned_count == len(owned()),
+            timeout=3,
+            what="prepared regions settled",
+        )
+        assert cxl.owned_bytes == sum(p.region.handle.length for p in owned())
+        assert cxl.owned_count == rm.calls.count("alloc")
 
 
 def test_local_cxl_adopts_an_fd_region_after_restart(sockdir):
@@ -1667,14 +1678,17 @@ def test_local_cxl_adopts_an_fd_region_after_restart(sockdir):
         [pool] = node.tier("local_cxl").pools
         assert pool.claimed and pool.region.access_type == AccessType.FD
         assert pool.info() == info
-        assert "alloc" not in rm.calls
+        # The restart claims the old region; an alloc only prepares a new one.
+        assert pool.region.handle.region_id == region.handle.region_id
+        assert rm.calls[0] == "claim"
 
 
 class _Unpins:
     def __init__(self):
         self.pins: list[str] = []
 
-    def unpin(self, pin_ids):
+    def unpin(self, pin_ids, *, epoch):
+        assert epoch == "srv"
         self.pins.extend(pin_ids)
 
 
@@ -1694,9 +1708,10 @@ def test_claimed_unregistered_regions_count_toward_growth_limit(sockdir, monkeyp
     rm = FakeRm()
     regions = rm.regions["gpu-test"] = [
         rm.region(2 * PAGE if i < MAX_BATCH else PAGE)
-        for i in range(MAX_POOLS_PER_NODE - 1)
+        for i in range(MAX_POOLS_PER_NODE)
     ]
-    for region in regions[MAX_BATCH:]:
+    unassigned = regions[-1].handle.region_id
+    for region in regions[MAX_BATCH:-1]:
         rm.hold(region, "old-worker", "old-run")
     with ExitStack() as stack:
         catalog = MetadataServer()
@@ -1719,9 +1734,16 @@ def test_claimed_unregistered_regions_count_toward_growth_limit(sockdir, monkeyp
             pages=MAX_POOLS_PER_NODE + MAX_BATCH + 8,
             region_pages=4,
         )
+        monkeypatch.setattr("maru_storage_service.pool_set.ALLOCATION_RETRY_S", 0)
         node = start_node(config, region_source=rm)
         stack.callback(node.stop)
-        assert len(node.adopted) == MAX_BATCH
+        assert unassigned in rm.freed
+        wait_until(lambda: len(rm.regions["gpu-test"]) == MAX_POOLS_PER_NODE)
+        assert (
+            set(node.pools.pool_ids())
+            == set(node.adopted)
+            == {info.pool_id for info in infos}
+        )
         first, other = RawWorker(config.socket), RawWorker(config.socket)
         stack.callback(first.close)
         stack.callback(other.close)
@@ -1757,6 +1779,8 @@ def test_claimed_unregistered_regions_count_toward_growth_limit(sockdir, monkeyp
         stack.callback(third.close)
         subscribe(third, 3 * PAGE)
 
+        assert credit.pool_id != large.pool_id
+        assert not node.pool_set.can_grow(3 * PAGE)
         assert not third.credit(3 * PAGE, demand=True).credits
         assert len(rm.regions["gpu-test"]) == MAX_POOLS_PER_NODE
         released = regions[-2].handle
@@ -1769,9 +1793,9 @@ def test_claimed_unregistered_regions_count_toward_growth_limit(sockdir, monkeyp
             raise RetryableNodeError("device busy")
 
         monkeypatch.setattr(rm, "node_alloc", refused_once)
-        monkeypatch.setattr("maru_storage_service.pool_set.ALLOCATION_RETRY_S", 0)
         rm.unhold(released, "old-worker", "old-worker")
         wait_until(lambda: released.region_id in rm.freed, what="earlier hold cleared")
+        wait_until(lambda: len(rm.regions["gpu-test"]) == MAX_POOLS_PER_NODE)
         wait_until(
             lambda: third.credit(3 * PAGE, demand=True).credits,
             what="new stride granted",

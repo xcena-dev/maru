@@ -24,7 +24,7 @@ _SELF_CGROUP = "/proc/self/cgroup"
 _CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
-def _available_memory() -> int | None:
+def _available_memory(*, staging_headroom: bool = False) -> int | None:
     """Bytes the process can still commit before the OOM killer acts.
 
     MemAvailable, capped by the headroom of each cgroup (v2) on the way to the
@@ -36,12 +36,15 @@ def _available_memory() -> int | None:
     """
     try:
         with open(_MEMINFO) as meminfo:
-            available = next(
-                int(line.split()[1]) << 10
+            sizes = {
+                line.split()[0]: int(line.split()[1]) << 10
                 for line in meminfo
-                if line.startswith("MemAvailable:")
-            )
-    except (OSError, ValueError, IndexError, StopIteration):
+                if line.startswith(("MemAvailable:", "MemTotal:"))
+            }
+            available = sizes["MemAvailable:"]
+            if staging_headroom:
+                available -= max((sizes["MemTotal:"] + 9) // 10, 4 << 30)
+    except (OSError, ValueError, IndexError, KeyError):
         return None
     try:
         with open(_SELF_CGROUP) as cgroup:

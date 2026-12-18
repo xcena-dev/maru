@@ -19,6 +19,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from typing import Any
 
+from maru_common import remote_protocol as peer
 from maru_common.ms_rpc import OpOrigin
 from maru_common.node_protocol import (
     MAX_NODE_FDS,
@@ -29,13 +30,18 @@ from maru_common.node_protocol import (
     NodeMessageType,
     Notify,
     Peers,
+    StageEnd,
     recv_frame,
+    recv_frame_header,
+    recv_frame_payload,
     send_frame,
     send_frame_nowait,
+    send_frame_until,
 )
 from maru_common.protocol import HEADER_SIZE, MessageHeader
 from maru_common.serializer import RESPONSE_BIT, MessageDecodeError, Serializer
 from maru_common.storage_types import (
+    ItemResult,
     NotifyKind,
     Status,
     StorageUnavailableError,
@@ -69,6 +75,38 @@ def close_fds(fds: list[int]) -> None:
             pass
 
 
+# A fork child closes sockets with queued SCM_RIGHTS and descriptors in transit.
+_attach_fd_lock = threading.Lock()
+_attaching = {}
+
+
+def _close_inherited_attaches():
+    try:
+        for sock, fds in _attaching.items():
+            close_fds(fds)
+            sock.close()
+        _attaching.clear()
+    finally:
+        _attach_fd_lock.release()
+
+
+os.register_at_fork(
+    before=_attach_fd_lock.acquire,
+    after_in_parent=_attach_fd_lock.release,
+    after_in_child=_close_inherited_attaches,
+)
+
+
+SSD_BUSY = object()  # submit_ssd(inline=True) sent nothing
+# Linux AF_UNIX streams send up to this much as one buffer: all of it or none.
+WHOLE_SEND_MAX = 32 << 10
+
+
+def _sent_whole_or_not(sock: socket.socket, frame: bytes) -> bool:
+    sndbuf = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+    return len(frame) <= min(WHOLE_SEND_MAX, sndbuf // 2 - 64)
+
+
 class StorageConn:
     """One connection to the StorageService; make a new one to reconnect."""
 
@@ -98,39 +136,46 @@ class StorageConn:
     # ------------------------------------------------------------- lifecycle
 
     def connect(
-        self, request: AttachRequest, timeout_s: float
+        self, request: AttachRequest, timeout_s: float, *, prepare=None
     ) -> tuple[AttachResponse, list[int]]:
         """Connect and ATTACH within ``timeout_s``; returns the reply and its
         memfds (caller owns them). StorageUnavailableError if unreachable,
         refused, malformed, timed out or closed meanwhile."""
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
-        with self._lock:
-            if self._closed.is_set():
-                sock.close()
-                raise StorageUnavailableError("the connection was closed")
-            self._sock = sock  # close() shuts it down
-        try:
-            sock.settimeout(timeout_s)
-            sock.connect(self.path)
-        except OSError as e:
-            sock.close()
-            error = (
-                NodeNotListeningError
-                if e.errno in (errno.ENOENT, errno.ECONNREFUSED)
-                else StorageUnavailableError
+        with _attach_fd_lock:
+            sock = socket.socket(
+                socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC
             )
-            raise error(f"cannot reach the StorageService at {self.path}: {e}") from e
-        fds: list[int] = []
+            _attaching[sock] = []
         try:
+            with self._lock:
+                if self._closed.is_set():
+                    raise StorageUnavailableError("the connection was closed")
+                self._sock = sock
+            sock.settimeout(timeout_s)
+            try:
+                sock.connect(self.path)
+            except OSError as e:
+                error = (
+                    NodeNotListeningError
+                    if e.errno in (errno.ENOENT, errno.ECONNREFUSED)
+                    else StorageUnavailableError
+                )
+                raise error(
+                    f"cannot reach the StorageService at {self.path}: {e}"
+                ) from e
             frame = self._serializer.encode(NodeMessageType.ATTACH, request)
             send_frame(sock, frame)
             seq = MessageHeader.unpack(frame[:HEADER_SIZE]).sequence
-            got = recv_frame(sock, max_fds=MAX_NODE_FDS)
-            if got is None:
+            # Only this thread receives until ATTACH completes.
+            sock.recv(1, socket.MSG_PEEK)
+            with _attach_fd_lock:
+                data, fds, flags = recv_frame_header(sock)
+                _attaching[sock] = fds
+            reply = recv_frame_payload(sock, data, len(fds), flags, MAX_NODE_FDS)
+            if reply is None:
                 raise StorageUnavailableError(
                     "the StorageService closed the connection"
                 )
-            reply, fds = got
             header, response = self._serializer.decode_response(reply)
             if header.sequence != seq or header.msg_type != (
                 NodeMessageType.ATTACH | RESPONSE_BIT
@@ -143,6 +188,8 @@ class StorageConn:
                     and bool(response.node_id),
                 )
             wanted = sorted(d.memfd for d in response.pools if d.memfd is not None)
+            if response.ssd is not None:
+                wanted = sorted([*wanted, response.ssd.memfd])
             if wanted != list(range(len(fds))):
                 raise StorageUnavailableError(
                     f"the ATTACH reply carried {len(fds)} descriptors for memfd "
@@ -153,19 +200,22 @@ class StorageConn:
                 if self._closed.is_set():
                     raise StorageUnavailableError("closed")
                 self.attach_response = response
+            with _attach_fd_lock:
+                if prepare:
+                    prepare(self, response, fds)
+                del _attaching[sock]
         except (OSError, ValueError, MessageDecodeError) as e:
             # A timeout leaves the stream out of step: the socket goes too
-            close_fds(fds)
-            sock.close()
             if self._closed.is_set():
                 raise StorageUnavailableError("closed while attaching") from e
             if isinstance(e, StorageUnavailableError):
                 raise
             raise StorageUnavailableError(f"ATTACH failed: {e}") from e
-        except BaseException:
-            close_fds(fds)
-            sock.close()
-            raise
+        finally:
+            with _attach_fd_lock:
+                if sock in _attaching:
+                    close_fds(_attaching.pop(sock))
+                    sock.close()
         self._receiver = threading.Thread(
             target=self._receive_loop, name="maru-storage-recv", daemon=True
         )
@@ -262,6 +312,70 @@ class StorageConn:
             failed.set_exception(StorageUnavailableError(reason))
         return future
 
+    def submit_ssd(self, code, make_request, *, nowait, deadline=None, inline=False):
+        """Assign the operation sequence in send order. None means unsent.
+
+        ``inline`` sends like ``nowait`` but answers SSD_BUSY instead of None
+        when the send lock or the socket is busy, or the frame could go out in
+        part, so the caller can queue it.
+        """
+        bounded_send = code == NodeMessageType.UNSTAGE and deadline is not None
+        timeout = max(0, deadline - time.monotonic()) if bounded_send else -1
+        if not self._send_lock.acquire(timeout=0 if nowait or inline else timeout):
+            return SSD_BUSY if inline else None
+        pending = None
+        try:
+            request = make_request()
+            if request is None:
+                return None
+            frame = self._serializer.encode(code, request)
+            seq = MessageHeader.unpack(frame).sequence
+            future = Future()
+            if code != NodeMessageType.UNSTAGE:
+                future.ssd_request = request
+            with self._lock:
+                if (
+                    self.closed
+                    or self._sock is None
+                    or (deadline is not None and time.monotonic() >= deadline)
+                ):
+                    return None
+                sock = self._sock
+                if inline and not _sent_whole_or_not(sock, frame):
+                    return SSD_BUSY
+                self._pending[seq] = (int(code), future)
+            try:
+                if nowait or inline:
+                    sent = send_frame_nowait(sock, frame)
+                    if not sent:
+                        with self._lock:
+                            self._pending.pop(seq, None)
+                        return SSD_BUSY if inline else None
+                    if sent != len(frame):
+                        raise OSError("partial SSD frame")
+                elif bounded_send:
+                    send_frame_until(sock, frame, deadline)
+                else:
+                    send_frame(sock, frame)
+            except (OSError, ValueError):
+                pending = self._disconnect()
+            return future
+        finally:
+            self._send_lock.release()
+            if pending is not None:
+                self._ssd_failure(pending, "SSD send failed")
+
+    def break_ssd_link(self, reason):
+        pending = self._disconnect()
+        if pending is not None:
+            self._ssd_failure(pending, reason)
+
+    def _ssd_failure(self, pending, reason):
+        # The synchronous sender can hold the reader gate.
+        threading.Thread(
+            target=self._finish_failure, args=(pending, reason), daemon=True
+        ).start()
+
     def request(
         self, code: NodeMessageType, request: Any, timeout: float | None = None
     ) -> Any:
@@ -302,6 +416,20 @@ class StorageConn:
                         and not notify.peers
                     ):
                         self.peers_withdrawn = True
+                    if (
+                        isinstance(notify, Notify)
+                        and notify.kind == NotifyKind.SSD_READ_FRAME
+                    ):
+                        attach = self.attach_response
+                        if (
+                            not attach.remote_stage
+                            or not 0
+                            <= notify.ssd_frame_items
+                            <= attach.remote_stage.frame_width(1, 0)
+                        ):
+                            raise ValueError("invalid SSD frame width")
+                        attach.ssd_frame_items = notify.ssd_frame_items
+                        continue
                     with self._notices_cv:
                         if self.closed:
                             break
@@ -312,23 +440,32 @@ class StorageConn:
                 if fds:
                     raise ValueError("unexpected response descriptor")
                 with self._lock:
-                    entry = self._pending.pop(header.sequence, None)
+                    entry = self._pending.get(header.sequence)
                 if entry is None:
                     logger.warning(
                         "response to an unknown request (seq %d)", header.sequence
                     )
+                    attach = self.attach_response
+                    if attach and (attach.ssd or attach.remote_stage):
+                        reason = f"unknown SSD response sequence {header.sequence}"
+                        break
                     continue
                 code, future = entry
                 if header.msg_type != (code | RESPONSE_BIT):
                     reason = f"response 0x{header.msg_type:02X} to request 0x{code:02X}"
-                    future.set_exception(StorageUnavailableError(reason))
                     break
                 try:
                     _, response = self._serializer.decode_response(frame)
+                    if hasattr(future, "ssd_request"):
+                        _check_answer(
+                            future.ssd_request, response, code, self.attach_response
+                        )
                 except (MessageDecodeError, ValueError) as e:
-                    future.set_exception(StorageUnavailableError(f"bad response: {e}"))
                     reason = f"bad response: {e}"
                     break
+                with self._lock:
+                    if self._pending.pop(header.sequence, None) is None:
+                        break
                 future.set_result(response)
         except (OSError, ValueError, MessageDecodeError) as e:
             reason = f"the connection broke: {e}"
@@ -390,6 +527,46 @@ class StorageConn:
         logger.info("StorageService connection closed: %s", reason)
         if notify:
             self._on_lost(self)
+
+
+def _check_answer(request, response, code, attach=None):
+    if code == NodeMessageType.REMOTE_STAGE:
+        if response.op != request.seq or not peer.valid_stage_answer(
+            response.status, response.known, response.items, len(request.items)
+        ):
+            raise ValueError("invalid remote STAGE reply")
+        ready = [i for i in response.items if i.end == peer.StageEnd.READY]
+        stage = attach.remote_stage
+        if (
+            not stage
+            or len({i.lease for i in ready}) != len(ready)
+            or len({i.offset for i in ready}) != len(ready)
+            or any(
+                i.lease <= 0
+                or i.offset < 0
+                or i.offset % attach.page_size
+                or i.offset > stage.staging.capacity - attach.page_size
+                for i in ready
+            )
+        ):
+            raise ValueError("invalid READY lease")
+        return
+    if response.op != request.op or len(response.items) != len(request.items):
+        raise ValueError("mismatched SSD answer")
+    refused = response.status in (Status.REJECTED, Status.BUSY)
+    if not refused and response.status != Status.OK:
+        raise ValueError("invalid SSD status")
+    if code == NodeMessageType.STAGE:
+        valid = all(not refused or i.end == StageEnd.CANCELLED for i in response.items)
+    else:
+        allowed = (
+            {ItemResult.REJECTED}
+            if refused
+            else {ItemResult.ADDED, ItemResult.DUPLICATE, ItemResult.REJECTED}
+        )
+        valid = all(i.result in allowed for i in response.items)
+    if not valid:
+        raise ValueError("contradictory SSD answer")
 
 
 class OpTracker:

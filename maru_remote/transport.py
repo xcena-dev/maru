@@ -267,6 +267,7 @@ class NixlTransport:
         self._tainted: set[str] = set()
         self._pending: dict[int, PendingTransfer] = {}
         self._lock = threading.Lock()
+        self._released = threading.Condition(self._lock)
 
     def register(self, addr: int, nbytes: int, tag: str = "") -> Any:
         """Register ``[addr, addr+nbytes)`` as DRAM.
@@ -376,12 +377,19 @@ class NixlTransport:
                 transfer.poll()
             time.sleep(min(_POLL_SLEEP_S, max(0.0, deadline - time.monotonic())))
 
-    def add_range(self, name: str, metadata: bytes) -> bool:
+    def add_range(
+        self, name: str, metadata: bytes, *, wait_s: float | None = None
+    ) -> bool:
         """Install one partial registration when the peer has no active handles."""
-        if not self._lock.acquire(False):
+        timeout = max(0.0, wait_s or 0.0)
+        deadline = time.monotonic() + timeout
+        if not self._lock.acquire(timeout=timeout):
             return False
         try:
-            if any(p.peer == name for p in self._pending.values()):
+            if not self._released.wait_for(
+                lambda: all(p.peer != name for p in self._pending.values()),
+                max(0.0, deadline - time.monotonic()),
+            ):
                 return False
             if name in self._tainted:
                 raise RuntimeError("peer is unavailable")
@@ -615,6 +623,7 @@ class NixlTransport:
                 return False
             pending.finished = True
             self._pending.pop(id(pending.handle), None)
+            self._released.notify_all()
             return True
         finally:
             if locked:
@@ -763,6 +772,7 @@ class NixlTransport:
             with self._lock:
                 self._agent.release_xfer_handle(handle)
                 self._pending.pop(id(handle), None)
+                self._released.notify_all()
             return True
         except Exception as exc:
             logger.warning("releasing NIXL %s handle to %s failed: %s", op, peer, exc)

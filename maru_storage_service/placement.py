@@ -88,6 +88,10 @@ class PlacementPolicy:
                     moved += 1
         return moved
 
+    def retiring_from(self, pools):
+        with self._lock:
+            return any(ref.pool_id in pools for ref in self._inflight)
+
     def candidates(
         self,
         tier: str,

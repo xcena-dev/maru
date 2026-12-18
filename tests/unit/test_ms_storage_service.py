@@ -1101,6 +1101,23 @@ def test_whole_request_rejected_commit_frees_the_pages(fake, raw):
     node.pools.check()
 
 
+def test_dram_commit_apply_error_rejects_only_the_write(raw, monkeypatch):
+    node, worker = raw
+
+    def fail(*args):
+        raise RuntimeError("cannot apply outcome")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(node.pools, "commit_added", fail)
+        answer = worker.write_done(worker.credit(PAGE).credits, ["first"])
+    assert answer.items[0].result == ItemResult.REJECTED
+    assert node.pools.bytes_in(PageState.PENDING) == PAGE
+    assert (
+        worker.write_done(worker.credit(PAGE).credits, ["next"]).items[0].result
+        == ItemResult.ADDED
+    )
+
+
 @pytest.mark.parametrize("wrong_count", [False, True])
 def test_unknown_commit_results_end_the_run(fake, raw, wrong_count):
     node, worker = raw
@@ -1749,6 +1766,7 @@ def handlers(nodes):
         store_timeout_s=10.0,
         timeout_ms=300,
         pin_pools=False,
+        background=False,
         **options,
     ):
         handler = MaruHandler(
@@ -1765,8 +1783,10 @@ def handlers(nodes):
                 **{"lookup_timeout_ms": LOOKUP_TIMEOUT_MS, **options},
             )
         )
-        handler.connect()
+        handler.connect(wait=not background)
         made.append(handler)
+        if background:
+            assert handler.wait_connected(5)
         return handler
 
     yield make
@@ -2727,6 +2747,7 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
     from types import SimpleNamespace
 
     from maru_common.storage_types import POOL_GROWTH_CAPABILITY
+    from maru_storage_service.drivers.dram import DramTier
     from tests.unit.ms_node_helpers import MetadataServer
 
     with ExitStack() as stack:
@@ -2741,8 +2762,20 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
         config = dataclasses.replace(
             config, tiers=(dataclasses.replace(config.top, region_size=PAGE),)
         )
+        last_extent, resume = threading.Event(), threading.Event()
+        map_extent = DramTier.map_for_transfers
+
+        def map_pool(tier, pool):
+            if tier.owned_bytes == config.top.size:
+                last_extent.set()
+                assert resume.wait(30)
+            return map_extent(tier, pool)
+
+        monkeypatch.setattr(DramTier, "map_for_transfers", map_pool)
         node = start_node(config)
         stack.callback(node.stop)
+        stack.callback(resume.set)
+        assert last_extent.wait(5)
         w = RawWorker(config.socket)
         stack.callback(w.close)
         notices = []
@@ -2799,9 +2832,277 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
             assert w.write_done(got, [f"k{i}"]).items[0].result == ItemResult.ADDED
         h = handlers(node)
         stack.callback(h.close)
-        h.want_credit(1)
+        assert h.get_stats()["maru_node"]["credit_target_bytes"] == 4 * PAGE
+        with pytest.raises(CreditUnavailableError, match="preparing"):
+            h.alloc(8)
+        resume.set()
         wait_credit(h)
         assert put(h, "newest", b"seventeenth")
         hit = h.retrieve("newest")
         assert bytes(hit.view) == b"seventeenth"
         h.release_retrieved([hit])
+        full = handlers(node, engine="full")
+        stack.callback(full.close)
+        with pytest.raises(CreditUnavailableError, match="space"):
+            full.alloc(8)
+        assert (
+            full.get_stats()["maru_node"]["counters"]["store_skipped_no_credit_space"]
+            == 1
+        )
+
+
+def test_a_refill_override_below_the_stride_still_gives_a_page(sockdir, handlers):
+    from maru_storage_service.config import parse_node_config
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    catalog = MetadataServer()
+    try:
+        config = parse_node_config(
+            {
+                "node_id": "override",
+                "socket": f"{sockdir}/node.sock",
+                "state_dir": sockdir,
+                "server": catalog.address,
+                "page_size": PAGE // 2,
+                "tiers": [{"store": "dram", "size": 8 * PAGE, "hugepage": False}],
+                "budgets": {
+                    "credit_refill_high": PAGE // 2,
+                    "credit_max_bytes": 4 * PAGE,
+                    "credit_total_max_bytes": 4 * PAGE,
+                },
+            }
+        )
+        node = start_node(config)
+        try:
+            h = handlers(node)  # PAGE objects: twice the configured page
+            wait_until(
+                lambda: h.get_stats()["maru_node"]["unused_credit_bytes"] == PAGE
+            )
+            h.close()
+        finally:
+            node.stop()
+    finally:
+        catalog.close()
+
+
+def one_region_config(sockdir, server):
+    from maru_storage_service.config import parse_node_config
+
+    return parse_node_config(
+        {
+            "node_id": "one-region",
+            "socket": f"{sockdir}/node.sock",
+            "state_dir": sockdir,
+            "server": server,
+            "page_size": PAGE,
+            "tiers": [
+                {
+                    "store": "dram",
+                    "size": 16 * PAGE,
+                    "region_size": 16 * PAGE,
+                    "hugepage": False,
+                }
+            ],
+            "budgets": {
+                "credit_max_bytes": 4 * PAGE,
+                "credit_total_max_bytes": 4 * PAGE,
+            },
+        }
+    )
+
+
+def test_a_writer_that_left_leaves_its_region_to_another_stride(sockdir):
+    from contextlib import ExitStack
+
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = one_region_config(sockdir, catalog.address)
+        node = start_node(config)
+        stack.callback(node.stop)
+
+        def writer(engine, stride):
+            handler = MaruHandler(
+                MaruConfig(
+                    maru_node=config.socket,
+                    engine_id=engine,
+                    cache_namespace=NS,
+                    chunk_size_bytes=stride,
+                    pool_size=stride,
+                    auto_connect=False,
+                    lookup_timeout_ms=LOOKUP_TIMEOUT_MS,
+                )
+            )
+            handler.connect()
+            return handler
+
+        small = writer("small", PAGE)  # ATTACH assigns the region to its stride
+        wait_credit(small)
+        small.close()
+        large = writer("large", 2 * PAGE)
+        stack.callback(large.close)
+        wait_until(lambda: large._cpu.credits.unused_bytes == 2 * PAGE)
+        assert put(large, "large", b"two pages")
+        hit = large.retrieve("large")
+        assert bytes(hit.view) == b"two pages"
+        large.release_retrieved([hit])
+
+
+def test_a_region_a_worker_may_still_map_is_not_reused(sockdir, monkeypatch):
+    from contextlib import ExitStack
+    from types import SimpleNamespace
+
+    from maru_common.node_protocol import GroupLayout, UnmapAckRequest
+    from maru_common.storage_types import (
+        LOCAL_CREDIT_CAPABILITY,
+        POOL_GROWTH_CAPABILITY,
+    )
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = one_region_config(sockdir, catalog.address)
+        node = start_node(config, unmap_timeout_s=0.1)
+        stack.callback(node.stop)
+        node.pool_set.request(PAGE, 1)
+        wait_until(lambda: node.pools.grade_room("dram", PAGE))
+        (pool_id,) = node.pools.pool_ids()
+        w = RawWorker(config.socket)
+        stack.callback(w.close)
+
+        def notice(n, conn, fds=()):
+            for fd in fds:
+                os.close(fd)
+            w.notices.append(n)
+            if n.kind == NotifyKind.POOL_ADD:
+                w.map_ack(n)
+
+        w.conn._on_notify = notice
+        w.attach(
+            groups=[GroupLayout(object_bytes=2 * PAGE, layout="opaque")],
+            capabilities=[POOL_GROWTH_CAPABILITY, LOCAL_CREDIT_CAPABILITY],
+        )
+        now = 0.0
+        monkeypatch.setattr(
+            "maru_storage_service.pool_set.time", SimpleNamespace(monotonic=lambda: now)
+        )
+        # w maps the region and never answers its POOL_REMOVE
+        assert w.credit(2 * PAGE, demand=True).credits == []
+        removed = wait_until(
+            lambda: next(
+                (n for n in w.notices if n.kind == NotifyKind.POOL_REMOVE), None
+            )
+        )
+        wait_until(lambda: not node.pool_set.can_grow(2 * PAGE))
+        assert node.pools.pool_info(pool_id).page_size == PAGE
+        assert not node.pools.creditable(pool_id)
+        assert catalog.server.ms_service.catalog.pool(pool_id) is not None
+        unmapped = UnmapAckRequest(pool_id, removed.pool_generation)
+        assert w.request(NodeMessageType.UNMAP_ACK, unmapped).status == Status.OK
+        now += 1.0
+        assert w.credit(2 * PAGE, demand=True).credits == []
+        got = wait_until(lambda: w.credit(2 * PAGE).credits)
+        assert [(c.pool_id, c.length) for c in got] == [(pool_id, 2 * PAGE)]
+
+
+def test_local_steps_refill_and_lend_only_unused_pages(sockdir, handlers, monkeypatch):
+    from contextlib import ExitStack
+
+    from maru_handler.client.credit_cache import CreditCache
+    from maru_storage_service.config import parse_node_config
+    from maru_storage_service.drivers.dram import DramTier
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    with ExitStack() as stack:
+        catalog = MetadataServer()
+        stack.callback(catalog.close)
+        config = parse_node_config(
+            {
+                "node_id": "local-step",
+                "socket": f"{sockdir}/node.sock",
+                "state_dir": sockdir,
+                "server": catalog.address,
+                "page_size": PAGE,
+                "tiers": [
+                    {
+                        "store": "dram",
+                        "size": 8 * PAGE,
+                        "region_size": 4 * PAGE,
+                        "hugepage": False,
+                    }
+                ],
+                "budgets": {"credit_total_max_bytes": 4 * PAGE},
+            }
+        )
+        preparing, resume = threading.Event(), threading.Event()
+        map_extent = DramTier.map_for_transfers
+
+        def prepare(tier, pool):
+            if tier.owned_bytes == config.top.size:
+                preparing.set()
+                assert resume.wait(30)
+            return map_extent(tier, pool)
+
+        monkeypatch.setattr(DramTier, "map_for_transfers", prepare)
+        node = start_node(config)
+        stack.callback(node.stop)
+        stack.callback(resume.set)
+        assert preparing.wait(5)
+        x = handlers(node, engine="x", step_objects=2, background=True)
+        stack.callback(x.close)
+        assert x.get_stats()["maru_node"]["unused_credit_bytes"] == 2 * PAGE
+
+        supplied = threading.Event()
+        put = CreditCache.put
+
+        def receive(cache, pages, epoch):
+            ok = put(cache, pages, epoch)
+            if pages and ok:
+                supplied.set()
+            return ok
+
+        def two_pages_at_hand(handler):
+            while True:
+                supplied.clear()
+                if handler.get_stats()["maru_node"]["unused_credit_bytes"] == 2 * PAGE:
+                    return
+                assert supplied.wait(5)
+
+        monkeypatch.setattr(CreditCache, "put", receive)
+        active = [x.alloc(8)]
+        two_pages_at_hand(x)
+        x.want_credit(2)
+        active.append(x.alloc(8))
+        two_pages_at_hand(x)
+        loans = [x.alloc(8), x.alloc(8)]
+        old = {
+            (h.location.pool_id, h.location.offset): h.location.generation
+            for h in loans
+        }
+        for h in loans:
+            x.free(h)
+
+        y = handlers(node, engine="y", step_objects=3)
+        stack.callback(y.close)
+        assert y.get_stats()["maru_node"]["credit_target_bytes"] == 2 * PAGE
+        with pytest.raises(CreditUnavailableError, match="space|node_cap"):
+            y.alloc(8)
+        y.want_credit(2)
+        two_pages_at_hand(y)
+        for _ in range(2):
+            h = y.alloc(8)
+            assert h.location.generation > old.pop(
+                (h.location.pool_id, h.location.offset)
+            )
+            assert y.store(str(h.location.offset), h)
+        for i, h in enumerate(active):
+            assert x.store(f"active-{i}", h)
+        resume.set()
+        y.want_credit(2)
+        two_pages_at_hand(y)
+        y.want_credit(0, idle=True)
+        assert y.get_stats()["maru_node"]["unused_credit_bytes"] == 0
+        assert x.get_stats()["maru_node"]["unused_credit_bytes"] == 0

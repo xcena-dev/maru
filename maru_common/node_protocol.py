@@ -17,8 +17,9 @@ import struct
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from enum import IntEnum, unique
+from enum import IntEnum, StrEnum, unique
 
+from . import remote_protocol as peer
 from .protocol import HEADER_SIZE, PROTOCOL_MAGIC, PROTOCOL_VERSION, MessageHeader
 from .remote_protocol import TransferEnd
 from .storage_types import (
@@ -33,6 +34,7 @@ from .storage_types import (
     PoolDescriptor,
     ReadPeer,
     SessionRole,
+    StagePeer,
     Status,
     WaitLevel,
     WriteAgent,
@@ -58,6 +60,10 @@ class NodeMessageType(IntEnum):
     # 0x18, 0x19, 0x1A: reserved; never reuse
     HINT = 0x1B
     READ_JOIN = 0x1C
+    STAGE = 0x1D
+    SSD_WRITE = 0x1E
+    REMOTE_STAGE = 0x1F
+    UNSTAGE = 0x22
     LOCAL_PIN = 0x20
     LOCAL_UNPIN = 0x21
     # 0x28: retired (DRAIN_ACK); never reuse it
@@ -116,6 +122,112 @@ class WriteDoneItem:
 # =============================================================================
 
 
+@dataclass(frozen=True)
+class SsdOp:
+    run: str
+    origin: str
+    staging_id: str
+    seq: int
+
+
+@dataclass
+class StageItem:
+    key: Key
+    location: Location
+    pin_id: str
+    offset: int
+
+
+@dataclass
+class StageRequest:
+    op: SsdOp
+    items: list[StageItem]
+    budget_ms: int
+
+
+class StageEnd(StrEnum):
+    DONE = "DONE"
+    ERR = "ERR"
+    CANCELLED = "CANCELLED"
+
+
+@dataclass
+class StageAnswer:
+    end: StageEnd
+    reason: str = ""
+
+
+@dataclass
+class StageResponse:
+    status: Status
+    op: SsdOp | None = None
+    error: str | None = None
+    items: list[StageAnswer] = field(default_factory=list)
+
+
+@dataclass
+class RemoteStageRequest:
+    seq: int
+    items: list[peer.StageItem]
+    registration: int
+    budget_ms: int
+    unstage: list[peer.Unstaged] = field(default_factory=list)
+
+
+@dataclass
+class RemoteStageResponse:
+    status: Status
+    error: str | None = None
+    op: int = 0
+    known: bool = True
+    items: list[peer.StageAnswer] = field(default_factory=list)
+
+
+@dataclass
+class UnstageRequest:
+    items: list[peer.Unstaged]
+
+
+@dataclass
+class SsdWriteItem:
+    key: Key
+    credit: Location
+    offset: int
+    logical_bytes: int
+
+
+@dataclass
+class SsdWriteRequest:
+    op: SsdOp
+    items: list[SsdWriteItem]
+
+
+@dataclass
+class SsdWriteResponse:
+    status: Status
+    op: SsdOp | None = None
+    error: str | None = None
+    items: list[ItemOutcome] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class SsdStaging:
+    staging_id: str
+    memfd: int
+    size: int
+    offset_align: int
+    pool_id: str
+    pool_generation: int
+    timeout_s: float = 30.0
+    max_frame_items: int = 1
+
+
+@dataclass(frozen=True)
+class SsdMapped:
+    staging_id: str
+    size: int
+
+
 @dataclass
 class AttachRequest:
     """ATTACH (0x01).
@@ -145,6 +257,10 @@ class AttachRequest:
     instance: str = ""
     staging_id: str = ""
     staging_load_slots: int = 0
+    staging_slots: int = 0
+    registered_staging: int = 0
+    ssd_mapped: list[SsdMapped] = field(default_factory=list)
+    ssd_report_seq: int = 0
 
     def __post_init__(self):
         if (
@@ -161,6 +277,7 @@ class WorkerStaging:
     rdma_device: str
     timeout_s: float
     quarantine_max: int
+    write_slots: int = 0
 
 
 @dataclass
@@ -184,6 +301,18 @@ class AttachResponse:
     capabilities: list[str] = field(default_factory=list)
     peers: list[ReadPeer] = field(default_factory=list)
     staging: WorkerStaging | None = None
+    initial_pool_cursor: int = 0
+    local_refill_low: int | None = None
+    ssd: SsdStaging | None = None
+    ssd_frame_items: int = 0
+
+    @property
+    def remote_stage(self) -> StagePeer | None:
+        return next((p.stage for p in self.peers if p.stage), None)
+
+    @property
+    def ssd_load_staging(self) -> SsdStaging | WorkerStaging | None:
+        return self.ssd or (self.staging if self.remote_stage else None)
 
 
 @dataclass
@@ -192,12 +321,16 @@ class ReadJoinRequest:
 
     agent_name: str
     agent_metadata: bytes
+    staging_bytes: int = 0
+    write_slots: int = 0
 
 
 @dataclass
 class ReadJoinResponse:
     status: Status
     error: str | None = None
+    staging_bytes: int = 0
+    write_slots: int = 0
 
 
 @dataclass
@@ -253,6 +386,7 @@ class CreditRequest:
     store_demand: bool = False
     installed: int = 0
     installed_domain: WriteDomain | None = None
+    demand_bytes: int = 0
 
 
 @dataclass
@@ -262,6 +396,8 @@ class CreditResponse:
     credits: list[Location] = field(default_factory=list)
     write_agent: WriteAgent | None = None
     space_limited: bool = False
+    short_reason: str | None = None
+    waiting: bool = False
 
 
 @dataclass
@@ -270,6 +406,7 @@ class CreditReturnRequest:
     request."""
 
     credits: list[Location]
+    grant_seq: int = 0
 
 
 @dataclass
@@ -377,8 +514,8 @@ class UnmapAckResponse:
 class Notify:
     """NOTIFY (0x30), StorageService to worker, no response.
 
-    Fields by kind: credit_return (bytes), pool_add (pool), pool_remove
-    (pool_id, pool_generation).
+    CREDIT_ROOM carries the approved target in bytes. CREDIT_RETURN asks for
+    unused bytes. Pool notices identify a mapping to install or remove.
     """
 
     kind: NotifyKind
@@ -389,6 +526,9 @@ class Notify:
     registration: int = 0
     node_epoch: str = ""
     cursor: int = 0
+    grant_seq: int = 0
+    error: str | None = None
+    ssd_frame_items: int = 0
 
 
 @dataclass
@@ -409,6 +549,10 @@ class NotifyAck:
 
 
 NODE_MESSAGE_CLASSES = {
+    NodeMessageType.REMOTE_STAGE: (RemoteStageRequest, RemoteStageResponse),
+    NodeMessageType.UNSTAGE: (UnstageRequest, peer.UnstageResponse),
+    NodeMessageType.STAGE: (StageRequest, StageResponse),
+    NodeMessageType.SSD_WRITE: (SsdWriteRequest, SsdWriteResponse),
     NodeMessageType.READ_JOIN: (ReadJoinRequest, ReadJoinResponse),
     NodeMessageType.PEERS_PAGE: (PeerPageRequest, PeerPageResponse),
     NodeMessageType.PEERS: (Peers, PeersAck),
@@ -478,8 +622,8 @@ def send_frame(sock: socket.socket, frame: bytes, fds: Sequence[int] = ()) -> No
 
 def send_frame_nowait(sock: socket.socket, frame: bytes) -> int:
     """Send what a socket with no timeout takes of one encoded message now
-    (no descriptors); returns the bytes sent, 0 if it would wait. Hold the
-    send lock until the rest is sent."""
+    (no descriptors); returns the bytes sent, 0 if it would wait. Reserve
+    the stream until the rest is sent."""
     _check_frame(frame)
     try:
         return sock.send(frame, socket.MSG_DONTWAIT)
@@ -487,10 +631,12 @@ def send_frame_nowait(sock: socket.socket, frame: bytes) -> int:
         return 0
 
 
-def send_frame_until(sock: socket.socket, frame: bytes, deadline: float) -> None:
-    """Send one frame by the monotonic deadline. Hold the send lock."""
+def send_frame_until(
+    sock: socket.socket, frame: bytes, deadline: float, *, sent: int = 0
+) -> None:
+    """Finish sending a frame by the monotonic deadline. Keep ownership of the stream."""
     _check_frame(frame)
-    view = memoryview(frame)
+    view = memoryview(frame)[sent:]
     with selectors.PollSelector() as writable:
         writable.register(sock, selectors.EVENT_WRITE)
         while view:
@@ -525,45 +671,55 @@ def recv_frame(sock: socket.socket, max_fds: int = 0) -> tuple[bytes, list[int]]
     """
     if not 0 <= max_fds <= MAX_NODE_FDS:
         raise ValueError(f"max_fds must be within 0..{MAX_NODE_FDS}, got {max_fds}")
-    data, fds, flags = _recv_with_fds(sock, HEADER_SIZE)
-    if not data:
-        for fd in fds:
-            _close_quietly(fd)
-        return None
+    data, fds, flags = recv_frame_header(sock)
     try:
-        if flags & socket.MSG_CTRUNC:
-            raise FrameError("descriptors were truncated")
-        if len(fds) > max_fds:
-            raise FrameError(f"{len(fds)} descriptors where at most {max_fds} may come")
-        if len(data) < HEADER_SIZE:
-            data += _recv_exact(sock, HEADER_SIZE - len(data))
-        header = MessageHeader.unpack(data)
-        if header.magic != PROTOCOL_MAGIC:
-            raise FrameHeaderError(
-                f"not a maru message (magic 0x{header.magic:04X})", header
-            )
-        if header.version != PROTOCOL_VERSION:
-            raise FrameHeaderError(
-                f"protocol version {header.version}, this side speaks {PROTOCOL_VERSION}",
-                header,
-            )
-        if header.payload_length > MAX_NODE_PAYLOAD:
-            raise FrameHeaderError(
-                f"message too large: {header.payload_length} bytes", header
-            )
-        payload = _recv_exact(sock, header.payload_length)
+        frame = recv_frame_payload(sock, data, len(fds), flags, max_fds)
+        if frame is not None:
+            return frame, fds
     except BaseException:
         for fd in fds:
             _close_quietly(fd)
         raise
-    return data + payload, fds
+    for fd in fds:
+        _close_quietly(fd)
+    return None
 
 
-def _recv_with_fds(sock: socket.socket, n: int) -> tuple[bytes, list[int], int]:
-    """recvmsg with MSG_CMSG_CLOEXEC (socket.recv_fds drops its flags argument)."""
+def recv_frame_payload(sock, data, fd_count, flags, max_fds):
+    """Read the rest of a frame. The caller owns the received descriptors."""
+    if not data:
+        return None
+    if flags & socket.MSG_CTRUNC:
+        raise FrameError("descriptors were truncated")
+    if fd_count > max_fds:
+        raise FrameError(f"{fd_count} descriptors where at most {max_fds} may come")
+    if len(data) < HEADER_SIZE:
+        data += _recv_exact(sock, HEADER_SIZE - len(data))
+    header = MessageHeader.unpack(data)
+    if header.magic != PROTOCOL_MAGIC:
+        raise FrameHeaderError(
+            f"not a maru message (magic 0x{header.magic:04X})", header
+        )
+    if header.version != PROTOCOL_VERSION:
+        raise FrameHeaderError(
+            f"protocol version {header.version}, this side speaks {PROTOCOL_VERSION}",
+            header,
+        )
+    if header.payload_length > MAX_NODE_PAYLOAD:
+        raise FrameHeaderError(
+            f"message too large: {header.payload_length} bytes", header
+        )
+    payload = _recv_exact(sock, header.payload_length)
+    return data + payload
+
+
+def recv_frame_header(sock: socket.socket) -> tuple[bytes, list[int], int]:
+    """Receive the initial header bytes and close-on-exec descriptors."""
     fds = array.array("i")
     data, ancdata, flags, _ = sock.recvmsg(
-        n, socket.CMSG_SPACE(MAX_NODE_FDS * fds.itemsize), socket.MSG_CMSG_CLOEXEC
+        HEADER_SIZE,
+        socket.CMSG_SPACE(MAX_NODE_FDS * fds.itemsize),
+        socket.MSG_CMSG_CLOEXEC,
     )
     for level, kind, payload in ancdata:
         if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:

@@ -21,8 +21,10 @@ if TYPE_CHECKING:
 
 
 class Level(StrEnum):
-    L1 = "l1"  # workers map its pools and copy themselves
-    L2 = "l2"  # only the node moves its pages, by I/O
+    """Where a tier sits; who moves its bytes depends on the store."""
+
+    L1 = "l1"  # the node's memory: workers map its pools and copy themselves
+    L2 = "l2"  # below it: remote (workers use RDMA) or ssd (the service's I/O)
 
 
 @dataclass(frozen=True)
@@ -105,6 +107,25 @@ class L1Tier(Tier):
     def map_for_transfers(self, pool: L1Pool) -> mmap.mmap | None:
         """The node's own mapping of ``pool`` for transfers; None (logged)
         if it takes none."""
+
+
+class RegionTier(L1Tier):
+    """Owned extents and the pools with an assigned page size."""
+
+    def __init__(self):
+        self.pools = []
+        self.unassigned = {}
+
+    def assign(self, pool, stride):
+        pool.page_size = stride
+        self.pools.append(self.unassigned.pop(pool.pool_id))
+
+    def unassign(self, pool):
+        """Back to an extent; its next registration is a new generation."""
+        self.pools.remove(pool)
+        pool.page_size = None
+        pool.pool_generation += 1
+        self.unassigned[pool.pool_id] = pool
 
 
 class Leased(ABC):

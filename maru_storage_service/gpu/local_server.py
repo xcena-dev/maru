@@ -17,6 +17,7 @@ import socket
 import stat
 import threading
 import uuid
+from dataclasses import replace
 
 from maru_common.node_protocol import (
     NODE_MESSAGE_CLASSES,
@@ -28,6 +29,7 @@ from maru_common.node_protocol import (
     Notify,
     Peers,
     ReadJoinResponse,
+    SsdStaging,
     TransferDefaults,
     peer_credentials,
     process_start_time,
@@ -37,11 +39,17 @@ from maru_common.node_protocol import (
     send_frame_nowait,
 )
 from maru_common.protocol import MessageHeader
+from maru_common.remote_protocol import UnstageResponse
 from maru_common.serializer import DecodedRequest, MessageDecodeError, Serializer
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     HINT_CAPABILITY,
+    LOCAL_CREDIT_CAPABILITY,
+    MAX_BATCH,
     MS_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
+    SSD_STAGE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     NotifyKind,
@@ -51,12 +59,17 @@ from maru_common.storage_types import (
 )
 
 from ..drivers.remote import worker_staging
+from ..drivers.ssd import ssd_staging_size
 from ..ownership import FileLock, LocalServerError, NodeOwnership
+from .remote_stage import StageRelay
+from .ssd_staging import Owner, StagingBusyError
 from .worker_registry import AttachIdentity, AttachRefusal, WorkerRecord
 from .workers import WorkerOps
 
 logger = logging.getLogger("maru_storage_service.local_server")
 
+OUTBOX_MAX_FRAMES = 4096
+_SSD_REQUESTS = {NodeMessageType.STAGE, NodeMessageType.SSD_WRITE}
 _LISTEN_BACKLOG = 128
 _DISABLED = {
     NodeMessageType.LOCAL_PIN: "local pins are not supported",
@@ -71,6 +84,9 @@ class Connection:
         self.server = server
         self.sock = sock
         self.send_lock = threading.Lock()
+        self.stage_seq = 0
+        self.ssd_frame_items = 0
+        self.staging = None
         self.worker: WorkerRecord | None = None
         self.writer_id = uuid.uuid4().hex
         self.peer_subscribed = False
@@ -116,11 +132,22 @@ class Connection:
             return False
 
     def respond(self, header: MessageHeader, response, fds=()) -> bool:
+        if (
+            self.server.ssd or self.server.relay
+        ) and header.msg_type != NodeMessageType.ATTACH:
+            self.post_response(header, response)
+            return not self.closed
         return self.send(self.server.serializer.encode_response(header, response), fds)
 
-    def post_response(self, header: MessageHeader, response) -> None:
-        """Send from the writer thread."""
-        self._post(self.server.serializer.encode_response(header, response))
+    def post_response(self, header: MessageHeader, response, fds=()) -> None:
+        """Send from the writer thread, after every frame posted before."""
+        frame = self.server.serializer.encode_response(header, response)
+        if not fds:
+            self._post(frame)
+            return
+        with self._outbox_cv:
+            self._outbox.append((frame, fds))
+            self._outbox_cv.notify()
 
     def post_notify(self, notify: Notify) -> None:
         self._post(
@@ -146,6 +173,13 @@ class Connection:
         takes it at once; the writer sends the rest, in order."""
         with self._outbox_cv:
             if self.closed:
+                return
+            if (self.server.ssd or self.server.relay) and len(self._outbox) + int(
+                self._sending or self._rest is not None
+            ) >= OUTBOX_MAX_FRAMES:
+                if self.server.relay:
+                    self.server.relay.metrics["outbox_overflow"] += 1
+                self.close()
                 return
             if self._outbox or self._sending or self._rest is not None:
                 self._outbox.append(frame)
@@ -257,6 +291,11 @@ class Connection:
                     if e.header is None:
                         logger.warning("undecodable message from pid %d", self.peer_pid)
                         break
+                    if e.header.msg_type in _SSD_REQUESTS | {
+                        NodeMessageType.REMOTE_STAGE,
+                        NodeMessageType.UNSTAGE,
+                    }:
+                        break
                     self.respond(
                         e.header, {"status": Status.REJECTED.value, "error": str(e)}
                     )
@@ -265,6 +304,11 @@ class Connection:
                     self.server.dispatch(self, decoded)
                 except Exception as e:
                     logger.exception("request 0x%02X failed", decoded.header.msg_type)
+                    if decoded.header.msg_type in _SSD_REQUESTS | {
+                        NodeMessageType.REMOTE_STAGE,
+                        NodeMessageType.UNSTAGE,
+                    }:
+                        break
                     self.respond(
                         decoded.header,
                         {
@@ -299,8 +343,13 @@ class LocalServer:
         ownership: NodeOwnership | None = None,
     ):
         self.path = path
+        self.relay = None
+        self.ssd_ops = None
+        self.ssd = None
+        self.staging_ledger = None
         # ATTACH capabilities this endpoint serves
         self.capabilities = capabilities
+        self.refill_overrides = frozenset()
         self.socket_group = socket_group
         self.manager = manager
         self.node_id = node_id
@@ -314,7 +363,10 @@ class LocalServer:
         self.serializer = Serializer(NODE_MESSAGE_CLASSES)
         self._lock = threading.Lock()
         self._conns: set[Connection] = set()
+        self._ssd_readers: list[Connection] = []
         self._registered = []
+        # Positions of _registered whose pool went back to an extent
+        self._retired = set()
         self._sock: socket.socket | None = None
         self._ownership = ownership or FileLock(f"{path}.lock")
         self._owns_ownership = ownership is None
@@ -418,14 +470,24 @@ class LocalServer:
             for conn in self._conns:
                 self._send_pool(conn)
 
+    def retire_pool(self, pool_id):
+        """No worker gets the pool's registrations any more, nor counts as
+        mapping them."""
+        with self._lock:
+            for i, (descriptor, _, _) in enumerate(self._registered):
+                if descriptor.pool.pool_id == pool_id:
+                    self._retired.add(i)
+            for conn in self._conns:
+                conn.mapped.discard(pool_id)
+                conn.failed_mappings.pop(pool_id, None)
+
     def _send_pool(self, conn):
         pos = conn.pool_cursor
-        if (
-            pos is None
-            or pos >= len(self._registered)
-            or conn.map_pending
-            or conn.closed
-        ):
+        if pos is None or conn.map_pending or conn.closed:
+            return
+        while pos in self._retired:
+            pos += 1
+        if pos >= len(self._registered):
             return
         descriptor, fd, registration = self._registered[pos]
         conn.map_pending = (descriptor.pool.pool_id, registration, pos + 1)
@@ -440,11 +502,30 @@ class LocalServer:
             fd,
         )
 
+    def _resize_ssd_frames(self, stage, attaching=None):
+        for index, conn in enumerate(self._ssd_readers):
+            width = stage.frame_width(len(self._ssd_readers), index)
+            if conn.ssd_frame_items != width:
+                conn.ssd_frame_items = width
+                if conn is not attaching:
+                    conn.post_notify(
+                        Notify(NotifyKind.SSD_READ_FRAME, ssd_frame_items=width)
+                    )
+
+    def _remove_ssd_reader(self, conn):
+        with self._lock:
+            if conn in self._ssd_readers:
+                self._ssd_readers.remove(conn)
+                self._resize_ssd_frames(self.relay.peer.stage)
+
     def forget(self, conn: Connection) -> None:
+        self._remove_ssd_reader(conn)
         with self._lock:
             self._conns.discard(conn)
         if conn.worker is not None and self.manager is not None:
             self.manager.workers.connection_lost(conn.worker, conn)
+        elif conn.staging is not None:
+            conn.staging.retire()
 
     def _accept_loop(self) -> None:
         listener = self._sock
@@ -495,6 +576,19 @@ class LocalServer:
                 header, response_cls(status=Status.DISABLED, error=_DISABLED[code])
             )
             return
+        if code in _SSD_REQUESTS:
+            if self.ssd_ops is None:
+                conn.close()
+            else:
+                self.ssd_ops.dispatch(
+                    self._manager(),
+                    conn,
+                    header,
+                    decoded.request,
+                    write=code == NodeMessageType.SSD_WRITE,
+                    timeout=self.ssd.config.options["timeout_s"],
+                )
+            return
         rec = conn.worker
         if rec is None or rec.conn is not conn or rec.detached or rec.exited:
             conn.respond(
@@ -510,6 +604,33 @@ class LocalServer:
             conn.respond(
                 header,
                 response_cls(status=Status.REJECTED, error="a probe only detaches"),
+            )
+            return
+        if code == NodeMessageType.REMOTE_STAGE:
+            if self.relay:
+                self.relay.stage(conn, header, request)
+            else:
+                StageRelay.refuse(conn, header, request, Status.REJECTED, "no_peer")
+            return
+        if code == NodeMessageType.UNSTAGE:
+            if not 0 < len(request.items) <= MAX_BATCH:
+                conn.close()
+                return
+            accepted = self.relay and self.relay.unstage(rec.incarnation, request.items)
+            conn.post_response(
+                header, UnstageResponse(Status.OK if accepted else Status.BUSY)
+            )
+            return
+        if self.relay and code in (
+            NodeMessageType.CREDIT_RETURN,
+            NodeMessageType.ABORT,
+        ):
+            manager.queue_control(
+                conn,
+                header,
+                getattr(manager, code.name.lower()),
+                rec,
+                request if code == NodeMessageType.CREDIT_RETURN else decoded,
             )
             return
         if code == NodeMessageType.MAP_ACK:
@@ -535,7 +656,9 @@ class LocalServer:
                         and descriptor.pool.pool_id == request.pool_id
                     )
                 if ok:
-                    if request.installed and request.pool_id in conn.failed_mappings:
+                    if request.cursor - 1 in self._retired:
+                        pass  # its pool went back to an extent since
+                    elif request.installed and request.pool_id in conn.failed_mappings:
                         ok = False
                     elif request.installed:
                         conn.mapped.add(request.pool_id)
@@ -596,6 +719,7 @@ class LocalServer:
                 join(rec, request) if join else ReadJoinResponse(Status.DISABLED),
             )
         elif code == NodeMessageType.DETACH:
+            self._remove_ssd_reader(conn)
             conn.respond(
                 header, manager.workers.detach(rec, conn, request.staging_released)
             )
@@ -619,7 +743,7 @@ class LocalServer:
             return reject(f"protocol {req.protocol!r}; this node speaks {MS_PROTOCOL}")
         if not req.incarnation:
             return reject("incarnation is empty")
-        if req.staging_load_slots < 0:
+        if min(req.staging_load_slots, req.staging_slots, req.registered_staging) < 0:
             return reject("negative staging load slots")
         if req.step_objects < 0:
             return reject(f"step_objects {req.step_objects} is negative")
@@ -680,9 +804,55 @@ class LocalServer:
         if WORKER_RDMA_CAPABILITY in self.capabilities:
             if not probe and WORKER_RDMA_CAPABILITY not in req.capabilities:
                 return reject("remote requires worker_rdma_v1")
+        if (
+            not probe
+            and SSD_REMOTE_CAPABILITY in self.capabilities
+            and not {SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY}
+            <= set(req.capabilities)
+        ):
+            return reject("remote SSD requires ssd_remote_v1 and staged_store_v1")
         agreed = [c for c in req.capabilities if c in self.capabilities]
         staging = None
-        if probe:
+        ssd_staging = None
+        if self.ssd and not probe and SSD_STAGE_CAPABILITY not in req.capabilities:
+            return reject("ssd requires ssd_stage_v1")
+        if self.ssd and self.ssd.file and not probe:
+            opts = self.ssd.config.options
+            mapped = {m.staging_id: m.size for m in req.ssd_mapped}
+            if len(mapped) != len(req.ssd_mapped):
+                return reject("duplicate SSD mapping")
+            try:
+                ssd_staging = self.staging_ledger.attach(
+                    manager.pools,
+                    Owner(req.incarnation, node_pid, pid_start, ident),
+                    conn.peer_pid,
+                    req.ssd_report_seq,
+                    mapped,
+                    size=ssd_staging_size(
+                        opts,
+                        self.page_size,
+                        req.step_objects + req.staging_load_slots
+                        if req.step_objects
+                        else 0,
+                        hugepage=self.ssd.config.hugepage,
+                    ),
+                    limit=opts.get("staging_max_bytes"),
+                    alignment=self.ssd.file.alignment.memory,
+                    hugepage=self.ssd.config.hugepage,
+                )
+            except StagingBusyError as exc:
+                self.staging_ledger.refused(str(exc))
+                return reject(str(exc), Status.BUSY)
+            conn.staging = ssd_staging
+            try:
+                rec = self.staging_ledger.install(
+                    ssd_staging, lambda: manager.workers.attach(conn, ident)
+                )
+            except BaseException:
+                self.staging_ledger.undelivered(ssd_staging)
+                ssd_staging.sent()
+                raise
+        elif probe:
             rec = manager.workers.attach_probe(conn, ident)
         elif hasattr(manager, "remote"):
             slots = (
@@ -690,21 +860,82 @@ class LocalServer:
                 if req.step_objects and STAGED_STORE_CAPABILITY in agreed
                 else 0
             )
+            resize = GRANT_PROGRESS_CAPABILITY in agreed
+            if req.staging_slots and resize:
+                slots = req.staging_slots
             staging = worker_staging(
-                manager.remote.options, page_size, slots, dynamic=dynamic
+                manager.remote.options, page_size, slots, dynamic=dynamic, resize=resize
             )
-            if dynamic and staging.size < 2 * page_size:
+            if staging.size < 2 * page_size:
                 return reject("worker staging does not fit the object stride")
             if staging.size > (1 << 63) - 1:
                 return reject("worker staging too large")
-            rec = manager.workers.attach(conn, ident, staging.size)
+            if resize and req.registered_staging:
+                if (
+                    req.registered_staging > staging.size
+                    or req.registered_staging < 2 * page_size
+                    or req.registered_staging % page_size
+                ):
+                    return reject("registered staging does not fit the worker budget")
+                staging.size = req.registered_staging
+            rec = manager.workers.attach(
+                conn, ident, staging.size, resize=resize and not req.registered_staging
+            )
+            if resize and not isinstance(rec, AttachRefusal):
+                if rec.staging_bytes < staging.size:
+                    logger.warning(
+                        "worker staging admission reduced from %d to %d bytes",
+                        staging.size,
+                        rec.staging_bytes,
+                    )
+                staging.size = rec.staging_bytes
+                staging.quarantine_max = min(staging.quarantine_max, staging.size)
         else:
             rec = manager.workers.attach(conn, ident)
         if isinstance(rec, AttachRefusal):
+            if ssd_staging:
+                self.staging_ledger.undelivered(ssd_staging)
+                ssd_staging.sent()
             return reject(rec.error, rec.status)
         rec.capabilities = frozenset(agreed)
         conn.worker = rec
         budgets = None if probe else self.budgets
+        local_credit = not probe and LOCAL_CREDIT_CAPABILITY in agreed
+        initial_cursor = 0
+        low_override = None
+        if local_credit:
+            goal = max(req.step_objects, 1) * page_size
+            if "credit_refill_high" in self.refill_overrides:
+                goal = max(budgets.credit_refill_high, page_size)
+            elif "credit_refill_low" in self.refill_overrides:
+                goal = max(goal, budgets.credit_refill_low)
+            target = manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.admit_local(rec.incarnation, page_size, goal),
+                conn=conn,
+            )
+            if target is None:
+                return reject("worker connection ended", Status.BUSY)
+            if "credit_refill_low" in self.refill_overrides:
+                low_override = budgets.credit_refill_low
+            low = target if low_override is None else min(low_override, target)
+            budgets = replace(budgets, credit_refill_low=low, credit_refill_high=target)
+            manager.pools.growth.assign_ready(page_size, target // page_size)
+            with self._lock:
+                initial_cursor = max(
+                    (
+                        i
+                        for i, (d, _, _) in enumerate(self._registered, 1)
+                        if d.pool.page_size == page_size and i - 1 not in self._retired
+                    ),
+                    default=0,
+                )
+        elif dynamic and not probe and not hasattr(manager, "remote"):
+            manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.attach_writer(rec.incarnation, page_size),
+                conn=conn,
+            )
         response = AttachResponse(
             status=Status.OK,
             node_id=self.node_id,
@@ -713,6 +944,8 @@ class LocalServer:
             page_size=page_size,
             pools=[] if probe else [descriptor for descriptor, _ in self.pools],
             budgets=budgets,
+            initial_pool_cursor=initial_cursor,
+            local_refill_low=low_override,
             transfer_defaults=self.transfer_defaults,
             local_pin=False,
             pid=node_pid,
@@ -724,8 +957,52 @@ class LocalServer:
             staging=staging,
         )
         fds = [] if probe else [fd for _, fd in self.pools if fd is not None]
-        if not conn.respond(header, response, fds):
-            return
+        try:
+            if ssd_staging:
+                file = self.ssd.file
+                response.ssd = SsdStaging(
+                    ssd_staging.id,
+                    len(fds),
+                    ssd_staging.size,
+                    file.alignment.offset,
+                    file.info.pool_id,
+                    file.info.pool_generation,
+                    opts["timeout_s"],
+                    min(
+                        MAX_BATCH,
+                        ssd_staging.size // self.page_size,
+                        opts["instance_inflight_max_bytes"] // self.page_size,
+                        opts["io_inflight_max_bytes"] // self.page_size,
+                    ),
+                )
+                fds.append(ssd_staging.fd)
+            if response.remote_stage and not probe:
+                with self._lock:
+                    self._ssd_readers.append(conn)
+                    self._resize_ssd_frames(response.remote_stage, attaching=conn)
+                    response.ssd_frame_items = conn.ssd_frame_items
+                    # Queued ahead of any later SSD_READ_FRAME to this
+                    # connection; the writer sends it outside the lock
+                    conn.post_response(header, response, fds)
+                if conn.closed:
+                    return
+            elif not conn.respond(header, response, fds):
+                return
+        finally:
+            if ssd_staging:
+                ssd_staging.sent()
+        if local_credit:
+
+            def room_changed(amount):
+                conn.post_notify(Notify(NotifyKind.CREDIT_ROOM, bytes=amount))
+
+            manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.subscribe_local(
+                    rec.incarnation, target, room_changed
+                ),
+                conn=conn,
+            )
         if dynamic and not probe and hasattr(manager, "remote"):
             with manager.remote.lock:
                 conn.peer_subscribed = True
@@ -749,6 +1026,6 @@ class LocalServer:
             if budgets is None
             else f"; staging {staging.size} bytes"
             if staging
-            else f"; credit {budgets.credit_refill_high // self.page_size} pages "
-            f"at hand, up to {budgets.credit_max_bytes // self.page_size} pages",
+            else f"; credit {budgets.credit_refill_high // page_size} pages "
+            f"at hand, up to {budgets.credit_max_bytes // page_size} pages",
         )
