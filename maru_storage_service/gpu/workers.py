@@ -477,6 +477,9 @@ class WorkerOps(NodeStore):
                 }
                 left = deadline - time.monotonic()
                 if len(done) == len(pools) or left <= 0 or cancelled():
+                    # A generation unmapped by all is never asked about again
+                    gone = {p for p in pools if p[0] in done}
+                    self._unmapped = {u for u in self._unmapped if u[1:] not in gone}
                     return done
                 # An exit or a reconnect does not notify: look again shortly
                 self._cv.wait(min(left, 0.05))

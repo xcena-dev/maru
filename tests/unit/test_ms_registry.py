@@ -1758,3 +1758,35 @@ def test_pool_remove_replays_and_waits_for_an_empty_pool(env):
         assert client.add_pool(again) > reg
     finally:
         client.close()
+
+
+def test_renew_after_an_opened_pool_was_removed_and_added_again(env):
+    from maru_common.storage_types import (
+        POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
+    )
+
+    clock, service, wire = env
+    node = FakeNode(wire, "n1")
+    info = node.cxl(region_id=1)
+    node.open(pools=[info])
+    node.restart()  # the same boot: the next run adopts the region
+    client = ServerClient(
+        "tcp://127.0.0.1:1", node.node_id, node.epoch, host_boot_id=node.boot
+    )
+    client._rpc.call = wire.call
+    try:
+        opened = client.open(
+            [info],
+            [RmDomain("rm1", ("dev0",))],
+            [POOL_GROWTH_CAPABILITY, POOL_RECLAIM_CAPABILITY],
+            observed=service.node_handshake(node.node_id),
+        )
+        assert info in opened.adopted
+        client.remove_pool(info.pool_id, opened.pool_registrations[info.pool_id])
+        client.add_pool(replace(info, pool_generation=2, page_size=2 * PAGE))
+        clock.advance(31)  # the session expires
+        assert client._renew(client.session) is True
+        assert not client.epoch_lost
+    finally:
+        client.close()

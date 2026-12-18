@@ -628,6 +628,7 @@ class MsService:
                 return NodePoolRemoveResponse(Status.REJECTED, "pool has entries")
             self.catalog.remove_pool(pool)
             node.registrations.remove(row)
+            node.removed_pools.add(req.pool_id)
             # Ops at or below the ack are never sent again
             for seq in [s for s in node.add_ops if s <= req.op.ack]:
                 del node.add_ops[seq]
