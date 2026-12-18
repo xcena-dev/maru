@@ -72,6 +72,19 @@ protected:
 };
 } // namespace
 
+TEST_F(MapHoldTest, FdRequestCannotRecordAHoldOnADaxRegion) {
+    auto pm = start();
+    Handle h{};
+    ASSERT_EQ(allocate(*pm, h, 0, "owner:17"), 0);
+    std::string path;
+    UniqueFd fd;
+    EXPECT_EQ(pm->mapHold(h, "p", process(), path, &fd), -EOPNOTSUPP);
+    EXPECT_TRUE(holders(*pm, h).empty());
+    EXPECT_TRUE(path.empty());
+    EXPECT_FALSE(fd.valid());
+    EXPECT_EQ(hold(*pm, h, "p", process()), 0);
+}
+
 // maru#115: the owner (a maru-server) is gone and its region is reclaimed
 // while a Handler still maps it. The range must not go to the next owner.
 TEST_F(MapHoldTest, ReclaimedRegionStaysOutOfUseWhileAProcessMapsIt) {

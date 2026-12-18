@@ -8,8 +8,8 @@
  * outside Maru, one chunk at a time, as a file descriptor. At startup the RM
  * looks for plugins in its configured library directory. It uses probe()
  * to find an installed backing allocator and calls open() on the selected
- * plugin. Each chunk becomes an FD node region. Processes map it through
- * the fd that NODE_HOLD returns on the RM's Unix socket.
+ * plugin. Each chunk becomes an FD region. Processes map it using the fd
+ * from MAP_HOLD or, for node regions, NODE_HOLD on the RM's Unix socket.
  *
  * The RM loads the checked plugin file through /proc/self/fd/N. In the
  * plugin's RUNPATH, $ORIGIN resolves to /proc/self/fd. Install shared

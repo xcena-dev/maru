@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -114,12 +115,16 @@ private:
     void cacheInsert(const std::string &key, uint64_t requestId,
                      uint16_t type, const void *payload, size_t payloadSize, bool hasFd = false);
 
-    struct PendingNodeAlloc {
+    struct PendingAlloc {
         std::promise<std::vector<uint8_t>> result;
         std::shared_future<std::vector<uint8_t>> reply = result.get_future().share();
     };
-    std::mutex nodeAllocMutex_;
-    std::unordered_map<std::string, std::shared_ptr<PendingNodeAlloc>> pendingNodeAllocs_;
+    std::mutex allocMutex_;
+    std::unordered_map<std::string, std::shared_ptr<PendingAlloc>> pendingAllocs_;
+    std::vector<uint8_t> sharedAllocResponse(const std::string &key, uint64_t requestId,
+                                             MsgType replyType,
+                                             const std::function<AllocResult()> &run,
+                                             const std::function<int()> &runStatus);
     std::vector<uint8_t> nodeAllocResponse(const NodeAllocReq &req, const std::string &nodeId,
                                            const std::string &epoch, const std::string &daxPath,
                                            const std::string &key, uint64_t requestId);

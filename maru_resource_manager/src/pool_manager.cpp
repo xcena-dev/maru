@@ -937,12 +937,23 @@ std::string PoolManager::getDeviceUuidForRegion(uint64_t regionId)
 
 int PoolManager::alloc(uint64_t size, const std::string &clientId, Handle &out,
                        std::string &devPath, std::string &deviceUuid,
-                       const std::string &daxPath, uint64_t &requestedSizeOut)
+                       const std::string &daxPath, uint64_t &requestedSizeOut, bool fdRequired)
 {
-    // A node's regions are allocated by NODE_ALLOC only.
-    if (clientId.empty() || !nodeIdOfOwner(clientId.c_str()).empty())
+    if (clientId.empty() || clientId.size() >= kMaxClientIdLen ||
+        clientId.find('\0') != std::string::npos || !nodeIdOfOwner(clientId.c_str()).empty())
     {
         return -EINVAL;
+    }
+    if (fdRequired != usesChunks()) return -EOPNOTSUPP;
+    if (fdRequired)
+    {
+        if (!daxPath.empty()) return -EINVAL;
+        const int rc = allocChunk(clientId, {}, size, out);
+        if (rc != 0) return rc;
+        devPath.clear();
+        deviceUuid.clear();
+        requestedSizeOut = size;
+        return 0;
     }
     std::lock_guard<std::mutex> lock(mu_);
     return allocLocked(size, clientId, out, devPath, deviceUuid, daxPath, requestedSizeOut);
@@ -1026,23 +1037,7 @@ int PoolManager::allocLocked(uint64_t size, const std::string &clientId, Handle 
         return walRc;
     }
 
-    // Cache owner PID start time for reaper PID-reuse detection (local only)
-    if (nodeIdOfOwner(clientId.c_str()).empty())
-    {
-        ++clientAllocCounts_[clientId];
-        if (isLocalClient(clientId))
-        {
-            pid_t pid = pidFromClientId(clientId);
-            if (pid > 0 && pidStartTimes_.find(pid) == pidStartTimes_.end())
-            {
-                uint64_t st = getPidStartTime(pid);
-                if (st != 0)
-                {
-                    pidStartTimes_[pid] = st;
-                }
-            }
-        }
-    }
+    if (nodeIdOfOwner(clientId.c_str()).empty()) addClientRefLocked(clientId);
 
     allocations_[alloc.handle.regionId] = alloc;
 
@@ -1173,18 +1168,17 @@ void PoolManager::reapExpired(uint64_t &reapedCount)
             continue;
         }
 
-        // Grace expiry frees allocations of served pools only. A pool that is
-        // not served may be refused because its device lost its contents; a
-        // remote owner cut off by the network can still be running, and
-        // releasing its allocations would let that pool start over under it.
         if (expiredClients.count(cid))
         {
-            if (findPoolById(kv.second.poolId))
+            const bool served = kv.second.poolId == kChunkPoolId
+                                    ? chunks_.count(kv.first) != 0
+                                    : findPoolById(kv.second.poolId) != nullptr;
+            if (served)
             {
                 toFree.push_back(kv.first);
                 continue;
             }
-            reapRetries_.insert(cid); // Reaped once its pool is served again.
+            reapRetries_.insert(cid);
         }
 
         // For local clients, also check PID liveness
@@ -1395,6 +1389,16 @@ int PoolManager::doFreeAllocation(uint64_t regionId)
     return syncRc;
 }
 
+void PoolManager::addClientRefLocked(const std::string &clientId)
+{
+    ++clientAllocCounts_[clientId];
+    if (!isLocalClient(clientId)) return;
+    const pid_t pid = pidFromClientId(clientId);
+    if (pid <= 0 || pidStartTimes_.count(pid)) return;
+    const uint64_t start = getPidStartTime(pid);
+    if (start != 0) pidStartTimes_[pid] = start;
+}
+
 void PoolManager::dropClientRef(const char *clientId)
 {
     if (clientId[0] == '\0')
@@ -1495,19 +1499,17 @@ int PoolManager::releaseAllocation(uint64_t regionId)
 int PoolManager::verifyAndGetPath(const Handle &handle, std::string &outPath)
 {
     std::lock_guard<std::mutex> lock(mu_);
-    return verifyAndGetPathLocked(handle, outPath);
+    return verifyMappingLocked(handle, outPath, nullptr);
 }
 
-int PoolManager::verifyAndGetPathLocked(const Handle &handle, std::string &outPath)
+int PoolManager::verifyMappingLocked(const Handle &handle, std::string &outPath, UniqueFd *outFd)
 {
-    // A draining region reads as freed, whoever asks.
     auto globalIt = allocations_.find(handle.regionId);
     if (globalIt == allocations_.end() || isDraining(handle.regionId))
     {
         return -ENOENT;
     }
 
-    // Verify auth token (bound to the allocating client_id)
     const Allocation &alloc = globalIt->second;
     uint64_t expectedToken = computeAuthToken(handle, alloc.nonce,
                                                std::string(alloc.clientId));
@@ -1517,8 +1519,10 @@ int PoolManager::verifyAndGetPathLocked(const Handle &handle, std::string &outPa
     }
     if (alloc.poolId == kChunkPoolId)
     {
-        return -EOPNOTSUPP;
+        if (!outFd || !nodeIdOfOwner(alloc.clientId).empty()) return -EOPNOTSUPP;
+        return dupChunkFdLocked(handle.regionId, *outFd);
     }
+    if (outFd) return -EOPNOTSUPP;
 
     PoolState *pool = findPoolById(alloc.poolId);
     if (!pool)
