@@ -612,7 +612,6 @@ def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, rea
 @pytest.mark.parametrize("pair", ["growth_dram"], indirect=True)
 def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
     from maru_storage_service.drivers.dram import DramTier
-    from tests.unit.remote_fakes import FakeNixlAgent
 
     assert pair.prepared.wait(5)
     memory = pair.memory
@@ -620,11 +619,8 @@ def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
     parts = memory.role.parts
     read_ranges = set(parts.transport.agent.registered)
     assert sum(size for _, size in read_ranges) == top.size
-    [spare] = [
-        a
-        for a in FakeNixlAgent.registry.values()
-        if set(a.registered) == read_ranges and a.name != parts.name
-    ]
+    # The spare writer registers assigned pools only.
+    assert not parts._spare[0].transport.agent.registered
     assert not memory.pools.pool_ids()
     observed = memory.server.observe_run()
     assert not memory.server.pool_list(
@@ -636,11 +632,10 @@ def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
         pair.client(legacy=True)
 
     def unexpected(*args, **kwargs):
-        raise AssertionError("first store allocated or registered memory")
+        raise AssertionError("first store allocated memory or registered it for READ")
 
     monkeypatch.setattr(DramTier, "allocate", unexpected)
-    for agent in (parts.transport.agent, spare):
-        monkeypatch.setattr(agent, "register_memory", unexpected)
+    monkeypatch.setattr(parts.transport.agent, "register_memory", unexpected)
     stride = PAGE - 1
     writer = pair.client(chunk_size_bytes=stride)
     ops = pair.gpu.store
@@ -704,6 +699,38 @@ def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
         assert prior.result(5) == [True]
         assert batch.result(5) == [True] * len(keys)
     wait_until(lambda: read_value(writer, keys[-1]) == b"b" * stride)
+
+
+@pytest.mark.parametrize("pair", ["growth_dram"], indirect=True)
+def test_writers_register_assigned_pools_only(pair, monkeypatch):
+    assert pair.prepared.wait(5)
+    memory = pair.memory
+    parts = memory.role.parts
+    store(pair)
+    (entry,) = parts._writers.values()
+
+    def registered():
+        return {base for base, _ in entry.transport.agent.registered}
+
+    wait_until(lambda: registered() == {p.base for p in parts.remote_pools()})
+    assert len(parts.remote_pools()) < len(parts._maps)
+    checked = []
+    add_pool = memory.pools.add_pool
+
+    def add_after_registration(info, *args, **kwargs):
+        [pool] = [p for p in parts.remote_pools() if p.pool_id == info.pool_id]
+        checked.append(pool.base in registered() and pool.pool_id in entry.pools)
+        return add_pool(info, *args, **kwargs)
+
+    # Credit in a pool is granted only after the pool manager adds it.
+    monkeypatch.setattr(memory.pools, "add_pool", add_after_registration)
+    stride = PAGE - 1
+    writer = pair.client(chunk_size_bytes=stride)
+    handle = writer.alloc(stride)
+    handle.buf[:] = b"b" * stride
+    assert writer.batch_store(["small"], [handle]) == [True]
+    assert checked and all(checked)
+    wait_until(lambda: read_value(writer, "small") == b"b" * stride)
 
 
 @pytest.mark.parametrize(

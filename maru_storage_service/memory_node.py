@@ -105,8 +105,11 @@ class RemoteParts:
         self._registering = False
         self._extending = None
         self._deferred_removals = {}
-        self._prepared = []
+        # Published ranges in publish order; writers register only these.
+        self._writable = []
         self._published = {}
+        # Keeps attach and publish from sharing the registration flags.
+        self._registration_lock = threading.Lock()
         self.exporter = NixlExporter(self.transport)
         self.progress = ConnectProgress(self.transport)
         self.server: TcpRemoteServer | None = None
@@ -134,12 +137,30 @@ class RemoteParts:
         except Exception:
             logger.exception("Could not prepare initial spare writer")
 
+    @contextmanager
+    def _registration(self, *, read: bool):
+        with self._registration_lock:
+            with self._lock:
+                if self._closed:
+                    raise WriterClosedError("registration closed")
+                self._registering, self._read_registering = True, read
+            try:
+                yield
+            finally:
+                with self._lock:
+                    self._registering = self._read_registering = False
+                    if self._closed:
+                        self._revoke()
+                    else:
+                        for origin, names in self._deferred_removals.items():
+                            self.agents(origin, AgentsRequest(remove=list(names)))
+                        self._deferred_removals.clear()
+        if self._closed:
+            raise WriterClosedError("registration closed")
+
     def attach(self, pool_id: str, memory: mmap.mmap) -> None:
-        with self._lock:
-            if self._closed:
-                raise WriterClosedError("registration closed")
-            self._registering = self._read_registering = True
-        try:
+        """Register a prepared range for READ only."""
+        with self._registration(read=True):
             try:
                 self._attach_range(self.exporter, pool_id, memory)
             except Exception:
@@ -148,38 +169,6 @@ class RemoteParts:
                 raise
             with self._lock:
                 self._maps[pool_id] = memory
-                self._read_registering = False
-                if self._closed:
-                    raise WriterClosedError("registration closed")
-                self._prepared.append((pool_id, memory))
-                writers = list(self._writers.items())
-            for domain, entry in writers:
-                with self._lock:
-                    if self._closed:
-                        raise WriterClosedError("registration closed")
-                    if domain in self._closed_domains:
-                        continue
-                    self._extending = domain
-                try:
-                    self._attach_range(entry.exporter, pool_id, memory)
-                finally:
-                    with self._lock:
-                        self._extending = None
-                        fenced = domain in self._closed_domains
-                    if fenced:
-                        self.extension_finished(domain)
-            self._extend_spare()
-        finally:
-            with self._lock:
-                self._registering = self._read_registering = False
-                if self._closed:
-                    self._revoke()
-                else:
-                    for origin, names in self._deferred_removals.items():
-                        self.agents(origin, AgentsRequest(remove=list(names)))
-                    self._deferred_removals.clear()
-        if self._closed:
-            raise WriterClosedError("registration closed")
 
     @staticmethod
     def _attach_range(exporter, pool_id, memory):
@@ -202,15 +191,40 @@ class RemoteParts:
         )
 
     def publish(self, info, registration):
-        with self._lock:
-            if self._closed:
-                raise WriterClosedError("registration closed")
-            remote = self._descriptor(info, registration, self.exporter)
-            self._published[info.pool_id] = remote
-            for domain, entry in self._writers.items():
-                if domain not in self._closed_domains:
-                    entry.publish(self._descriptor(info, registration, entry.exporter))
-            return remote
+        """Return once every open writer can write the range."""
+        with self._registration(read=False):
+            with self._lock:
+                if self._closed:
+                    raise WriterClosedError("registration closed")
+                remote = self._descriptor(info, registration, self.exporter)
+                memory = self._maps[info.pool_id]
+                self._published[info.pool_id] = remote
+                self._writable.append((info.pool_id, memory))
+                writers = list(self._writers.items())
+            for domain, entry in writers:
+                with self._lock:
+                    if self._closed:
+                        raise WriterClosedError("registration closed")
+                    if domain in self._closed_domains:
+                        continue
+                    self._extending = domain
+                try:
+                    self._attach_range(entry.exporter, info.pool_id, memory)
+                finally:
+                    with self._lock:
+                        self._extending = None
+                        fenced = domain in self._closed_domains
+                    if fenced:
+                        self.extension_finished(domain)
+                with self._lock:
+                    if self._closed:
+                        raise WriterClosedError("registration closed")
+                    if domain not in self._closed_domains:
+                        entry.publish(
+                            self._descriptor(info, registration, entry.exporter)
+                        )
+            self._extend_spare()
+        return remote
 
     def writer_pool(self, domain, pool_id):
         with self._lock:
@@ -267,7 +281,7 @@ class RemoteParts:
     def _extend_spare(self):
         with self._lock:
             self._check_domain(None)
-            if self._spare is None or self._spare[1] == len(self._prepared):
+            if self._spare is None or self._spare[1] == len(self._writable):
                 return
             spare, self._spare = self._spare, None
             self._refilling = True
@@ -294,13 +308,13 @@ class RemoteParts:
                     self._check_domain(None)
                     if deadline is not None and time.monotonic() >= deadline:
                         raise TimeoutError("spare writer setup timed out")
-                    if registered == len(self._prepared):
+                    if registered == len(self._writable):
                         self._spare = entry, registered
                         self._spare_registration_deadline = None
                         self._refilling = False
                         self._lock.notify_all()
                         return
-                    pool_id, memory = self._prepared[registered]
+                    pool_id, memory = self._writable[registered]
                     self._spare_registration_deadline = registration_deadline
                 self._attach_range(entry.exporter, pool_id, memory)
                 registered += 1
@@ -361,7 +375,7 @@ class RemoteParts:
                     self._check_domain(domain)
                     if time.monotonic() >= deadline:
                         raise TimeoutError("writer setup timed out")
-                    ranges = self._prepared[registered:]
+                    ranges = self._writable[registered:]
                     if agent is not None and not ranges and installed == self._agents:
                         for pool in self._published.values():
                             entry.publish(
