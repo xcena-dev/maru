@@ -339,11 +339,11 @@ def test_cpu_backend_refusals_are_lifted():
 
 @pytest.mark.parametrize(
     "parallel",
-    [{"pipeline_parallel_size": 2}, {"prefill_context_parallel_size": 2}],
+    [{"decode_context_parallel_size": 2}, {"prefill_context_parallel_size": 2}],
 )
-def test_pipeline_and_context_parallelism_stay_refused(parallel):
+def test_context_parallelism_stays_refused(parallel):
     config = node_vllm_config(1, **parallel)
-    with pytest.raises(ValueError, match="supports tensor parallelism but not"):
+    with pytest.raises(ValueError, match="supports tensor and pipeline parallelism"):
         _node_engine_config(config.kv_transfer_config.kv_connector_extra_config, config)
 
 

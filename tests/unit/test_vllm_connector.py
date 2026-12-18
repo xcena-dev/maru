@@ -5164,6 +5164,32 @@ class TestPackedStorage:
         assert worker2._packed_store_kernel_ctx(attn) is sentinel
         assert worker2._packed_load_kernel_ctx.call_count == 1
 
+    def test_node_kernel_ctx_waits_for_page_locked_pools(self):
+        """On maru_node the kernel is decided only once the node's pools are
+        page-locked: a node adds its first pool when stores ask for room, so
+        deciding at the first store would fall back to the per-layer path
+        for good."""
+        worker, _ = self._make_worker()
+        attn = self._flash_attn()
+        names = [f"model.layers.{i}.self_attn" for i in range(self.NUM_LAYERS)]
+        worker._kv_caches = dict(zip(names, self._kv_layers(), strict=True))
+        worker._node_mode = True
+        locked = False
+        worker._handler.storage_gpu_accessible = lambda: locked
+        sentinel = ("ops",) * 6
+        # Like the real probe: no kernel over pageable node buffers
+        worker._packed_load_kernel_ctx = MagicMock(
+            side_effect=lambda *args, **kwargs: sentinel if locked else None
+        )
+
+        assert worker._packed_store_kernel_ctx(attn) is None
+        assert worker._store_kernel_unusable is False
+        worker._packed_load_kernel_ctx.assert_not_called()
+
+        locked = True
+        assert worker._packed_store_kernel_ctx(attn) is sentinel
+        assert worker._store_kernel_ctx is sentinel
+
     def test_kernel_store_dedupes_shared_prefix_across_requests(self):
         """Two same-step requests sharing a prefix store each chunk once."""
         from maru_vllm.connector import (

@@ -38,13 +38,21 @@ the same bytes in it. Engines of different TP sizes never share a part, and
 every rank stores its own, at the cost of storing replicated heads once per
 rank.
 
+Under pipeline parallelism a worker holds only its stage's layers, so a
+slice also names its range of layers as ``_l<start>-<end>`` (end excluded),
+after the heads. The range rather than the stage's rank is named, so that
+engines that split the layers differently, by another PP size or another
+partition of the same size, never load each other's layers. A worker
+holding every layer names no range, so keys without pipeline parallelism do
+not change.
+
 Pure: integers in, names out, with no inference engine imported. Each
 engine's connector supplies the parallel sizes and the rank.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 
@@ -62,6 +70,10 @@ class KVShard:
         part: For a slice named by rank, the rank's part of its TP group.
         parts: Parts of a slice named by rank (the TP size), or 1 for a
             slice named by KV heads.
+        layer_start: First layer of the slice, by the model's layer index.
+        layer_end: One past the last layer of the slice.
+        total_layers: The model's layers when the slice holds a range of
+            them (a pipeline stage's); 0 for every layer.
     """
 
     head_start: int = 0
@@ -70,6 +82,9 @@ class KVShard:
     replica_index: int = 0
     part: int = 0
     parts: int = 1
+    layer_start: int = 0
+    layer_end: int = 0
+    total_layers: int = 0
 
     @property
     def num_heads(self) -> int:
@@ -81,12 +96,21 @@ class KVShard:
         """Whether the slice holds only some of the KV heads."""
         return (self.head_start, self.head_end) != (0, self.total_heads)
 
+    @property
+    def splits_layers(self) -> bool:
+        """Whether the slice holds only some of the layers (a pipeline stage)."""
+        return self.total_layers > 0 and (self.layer_start, self.layer_end) != (
+            0,
+            self.total_layers,
+        )
+
     @cached_property
     def suffix(self) -> str:
         """What a chunk key appends to name this slice; empty for the whole.
 
-        ``_h<start>-<end>`` names a range of KV heads, and
-        ``_tp<parts>_r<part>`` a rank's part at that TP size. The suffix
+        ``_h<start>-<end>`` names a range of KV heads,
+        ``_tp<parts>_r<part>`` a rank's part at that TP size, and
+        ``_l<start>-<end>`` a pipeline stage's range of layers. The suffix
         names only the slice. In vLLM, single-group CXL keys and all
         multi-group keys append ``_c<chunk_tokens>`` after the slice.
         Single-group node keys rely on the node namespace for the chunk
@@ -97,6 +121,8 @@ class KVShard:
             suffix += f"_h{self.head_start}-{self.head_end}"
         if self.parts > 1:
             suffix += f"_tp{self.parts}_r{self.part}"
+        if self.splits_layers:
+            suffix += f"_l{self.layer_start}-{self.layer_end}"
         return suffix
 
     @property
@@ -194,6 +220,24 @@ def tp_part_shard(tp_rank: int, tp_size: int) -> KVShard:
     """
     _check_rank(tp_rank, tp_size)
     return KVShard(part=tp_rank, parts=tp_size)
+
+
+def with_layers(
+    shard: KVShard, layer_start: int, layer_end: int, total: int
+) -> KVShard:
+    """``shard`` restricted to the layers ``[layer_start, layer_end)`` of
+    ``total``, as one pipeline stage holds them.
+
+    Raises:
+        ValueError: On an empty range or one outside the model's layers.
+    """
+    if not 0 <= layer_start < layer_end <= total:
+        raise ValueError(
+            f"Layers [{layer_start}, {layer_end}) are not a range of {total} layers"
+        )
+    return replace(
+        shard, layer_start=layer_start, layer_end=layer_end, total_layers=total
+    )
 
 
 def tp_part_shards(tp_size: int) -> list[KVShard]:

@@ -56,6 +56,7 @@ from maru_common.kv_shard import (
     tp_kv_shards,
     tp_part_shard,
     tp_part_shards,
+    with_layers,
 )
 from maru_common.storage_types import StorageUnavailableError
 from maru_handler.client import CreditUnavailableError
@@ -98,7 +99,9 @@ from maru_vllm.storage_format import (
     group_format,
     group_suffix,
     layer_index_in_name,
+    model_layer_index,
     registered_format,
+    stage_formats,
     validate_cxl_fp8_encoding,
 )
 from maru_vllm.trace import (
@@ -868,32 +871,38 @@ def _several_group_defaults(
     return {**extra, knob: True}
 
 
-def _tensor_parallel_defaults(extra: dict[str, Any], tp_size: int) -> dict[str, Any]:
-    """Load every hit asynchronously above TP=1, and refuse ``maru_async_load=false``.
+def _tensor_parallel_defaults(
+    extra: dict[str, Any], tp_size: int, pp_size: int = 1
+) -> dict[str, Any]:
+    """Load every hit asynchronously above one worker, and refuse
+    ``maru_async_load=false``.
 
-    A sync load runs in the step that computes its request, and a rank
-    whose load fails is the only one that knows: the all-reduce in every layer
-    spreads its unfilled KV to every rank, and the other ranks store what they
-    computed from it (xcena-dev/maru#135). With async loads, vLLM combines
-    the ranks' results before scheduling the request, so it can apply a
-    failure on one rank to the whole request.
+    A sync load runs in the step that computes its request, and a worker
+    whose load fails is the only one that knows. Under tensor parallelism the
+    all-reduce in every layer spreads its unfilled KV to every rank, and the
+    other ranks store what they computed from it (xcena-dev/maru#135). Under
+    pipeline parallelism a stage passes the hidden states it computed from
+    unfilled KV to the next stage. With async loads, vLLM combines the
+    workers' results before scheduling the request, so it can apply a
+    failure on one worker to the whole request.
 
     Raises:
         ValueError: If ``maru_async_load`` is set to false.
     """
     knob = "maru_async_load"
+    sizes = f"TP={tp_size}" + (f", PP={pp_size}" if pp_size > 1 else "")
     if knob in extra or _RENAMED_KNOBS[knob] in extra:
         if not _get_knob(extra, knob):
             raise ValueError(
-                "MaruKVConnector loads only between steps under tensor "
-                "parallelism (maru_async_load=true, its default above TP=1), "
-                f"so it does not take maru_async_load=false at TP={tp_size}: "
-                "a rank whose sync load failed would compute from unfilled "
-                "KV with every other rank, and the other ranks would store the "
+                "MaruKVConnector loads only between steps under tensor or "
+                "pipeline parallelism (maru_async_load=true, its default "
+                f"there), so it does not take maru_async_load=false at {sizes}: "
+                "a worker whose sync load failed would compute from unfilled "
+                "KV, and the other workers would compute and store from its "
                 "result (xcena-dev/maru#135)"
             )
         return extra
-    logger.info("Maru: TP=%d, so loads are async (maru_async_load=true)", tp_size)
+    logger.info("Maru: %s, so loads are async (maru_async_load=true)", sizes)
     return {**extra, knob: True}
 
 
@@ -1000,10 +1009,15 @@ def _namespace_digest(
             group_format(g, multi_group=len(groups) > 1, slice_heads=slice_heads)
             for g in groups
         ],
+        # Under pipeline parallelism each process lists its own stage's
+        # layers: every stage names the formats they keep instead, and keys
+        # name each stage's layers
         "skip_layers": sorted(
             getattr(config.cache_config, "kv_cache_dtype_skip_layers", ()) or ()
         ),
     }
+    if _pp_size(config) > 1:
+        identity["kv_groups"] = [stage_formats(g, 1) for g in identity["kv_groups"]]
     load_format = getattr(getattr(config, "load_config", None), "load_format", None)
     if str(getattr(load_format, "value", load_format)) == "dummy":
         identity["load_format"] = "dummy"
@@ -1245,11 +1259,11 @@ def _cxl_engine_config(
     where ``log`` is set: in the scheduler, whose namespace the workers use.
 
     Raises:
-        ValueError: For pipeline or context parallelism, for FP8 KV cache
+        ValueError: For context parallelism, for FP8 KV cache
             scales calculated at runtime, and without ``maru_cache_namespace``
             for files loaded from a local path or a callable hf_overrides.
     """
-    # No key names a pipeline stage's layers or a context-parallel rank's tokens
+    # No key names a context-parallel rank's tokens
     _validate_cxl_parallelism(getattr(config, "parallel_config", None))
     _require_fixed_kv_scales(config.cache_config, "Maru on the cxl backend")
     model = config.model_config
@@ -1302,7 +1316,7 @@ def _node_engine_config(
 
     Raises:
         ValueError: If vLLM would not recompute a failed load, or for
-            pipeline or context parallelism.
+            context parallelism.
     """
     if (
         getattr(config.kv_transfer_config, "kv_load_failure_policy", None)
@@ -1312,7 +1326,7 @@ def _node_engine_config(
             "maru_node requires kv_load_failure_policy='recompute': a load whose "
             "KV is unavailable or gone is computed again"
         )
-    # No key names a pipeline stage's layers or a context-parallel rank's tokens
+    # No key names a context-parallel rank's tokens
     _validate_cxl_parallelism(getattr(config, "parallel_config", None))
     cache = config.cache_config
     _require_fixed_kv_scales(cache, "maru_node")
@@ -1422,28 +1436,25 @@ def _node_transfer_defaults(
 
 
 def _validate_cxl_parallelism(parallel_config: Any) -> None:
-    """Refuse parallel layouts whose KV the CXL backend cannot address yet.
+    """Refuse parallel layouts whose KV Maru cannot address yet.
 
     Tensor parallelism is supported: every rank's keys name the slice it
     holds, a range of KV heads or its part of each Mamba-type state (see
-    ``maru_common.kv_shard``). Pipeline parallelism additionally
-    needs each stage to address its own layers, but the placement kernel's
-    pointer table and the slab's layer axis are indexed by global layer
-    number, and no key names a stage's layers yet. Context parallelism
-    splits a chunk's tokens across ranks, which no key names either. Rather
-    than fail mid-request or load another stage's or rank's KV, both are
-    refused at startup.
+    ``maru_common.kv_shard``). Pipeline parallelism is checked on its own
+    (``_check_pipeline_parallelism``): every stage's keys name its range of
+    layers. Context parallelism splits a chunk's tokens across ranks, which
+    no key names. Rather than fail mid-request or load another rank's KV, it
+    is refused at startup.
 
     Args:
         parallel_config: vLLM's ``ParallelConfig``.
 
     Raises:
-        ValueError: If pipeline or context parallelism is enabled.
+        ValueError: If context parallelism is enabled.
     """
     sizes = {
         name: int(getattr(parallel_config, name, 1) or 1)
         for name in (
-            "pipeline_parallel_size",
             "decode_context_parallel_size",
             "prefill_context_parallel_size",
         )
@@ -1451,8 +1462,96 @@ def _validate_cxl_parallelism(parallel_config: Any) -> None:
     unsupported = {name: size for name, size in sizes.items() if size != 1}
     if unsupported:
         raise ValueError(
-            "MaruKVConnector supports tensor parallelism but not "
+            "MaruKVConnector supports tensor and pipeline parallelism but not "
             + ", ".join(f"{name}={size}" for name, size in unsupported.items())
+        )
+
+
+def _pp_size(vllm_config: Any) -> int:
+    """vLLM's pipeline parallel size; 1 without pipeline parallelism."""
+    parallel_config = getattr(vllm_config, "parallel_config", None)
+    return int(getattr(parallel_config, "pipeline_parallel_size", 1) or 1)
+
+
+def _pp_rank() -> int:
+    """This worker's pipeline stage; vLLM builds the group beforehand."""
+    from vllm.distributed.parallel_state import get_pp_group
+
+    return int(get_pp_group().rank_in_group)
+
+
+def _pp_stage_layers(vllm_config: Any) -> tuple[int, list[tuple[int, int]]]:
+    """The model's layer count and each pipeline stage's layers.
+
+    Each stage's range ``[start, end)`` comes from vLLM's own split
+    (``get_pp_indices``, which follows ``VLLM_PP_LAYER_PARTITION``), so the
+    scheduler names every stage's keys as that stage's workers do. The
+    scheduler cannot read them from its KV cache config, which lists the
+    first stage's layers only.
+
+    Returns:
+        ``(0, [])`` at PP=1, else ``(total layers, [range per stage])``.
+    """
+    pp_size = _pp_size(vllm_config)
+    if pp_size == 1:
+        return 0, []
+    from vllm.distributed.utils import get_pp_indices
+
+    model = vllm_config.model_config
+    total = (
+        model.get_total_num_hidden_layers()
+        if hasattr(model, "get_total_num_hidden_layers")
+        else model.hf_text_config.num_hidden_layers
+    )
+    total = int(total)
+    return total, [get_pp_indices(total, rank, pp_size) for rank in range(pp_size)]
+
+
+def _in_stage(
+    shard: KVShard, stage: tuple[int, int] | None, total_layers: int
+) -> KVShard:
+    """``shard`` as a pipeline stage holding ``stage`` holds it; unchanged
+    without pipeline parallelism (``stage`` None)."""
+    if stage is None:
+        return shard
+    return with_layers(shard, stage[0], stage[1], total_layers)
+
+
+def _check_pipeline_parallelism(
+    vllm_config: Any, groups: Sequence[KVGroup], pp_size: int
+) -> None:
+    """Refuse what Maru does not yet store under pipeline parallelism.
+
+    Each stage stores and loads its own layers under keys that name them,
+    for a model with one KV cache group (dense attention, GQA or MLA).
+
+    Raises:
+        ValueError: On vLLM before 0.32, whose handshake does not tell the
+            stages' workers apart; on a model with several KV cache groups;
+            or with DSpark speculative decoding.
+    """
+    if not _vllm_version_at_least("0.32.0"):
+        raise ValueError(
+            f"MaruKVConnector supports pipeline_parallel_size={pp_size} on "
+            "vLLM 0.32 or later, whose handshake names each worker's stage"
+        )
+    if len(groups) > 1:
+        raise ValueError(
+            f"MaruKVConnector does not support pipeline_parallel_size={pp_size} "
+            f"for a model with {len(groups)} KV cache groups yet; it supports "
+            "it for a model with one group (dense attention, GQA or MLA)"
+        )
+    if groups and groups[0].kind not in (GROUP_FULL, GROUP_MLA, GROUP_SLIDING_WINDOW):
+        raise ValueError(
+            f"MaruKVConnector does not support pipeline_parallel_size={pp_size} "
+            f"for a model whose KV cache group is {groups[0].kind!r} "
+            f"({groups[0].spec_name}); it supports it for attention KV "
+            "(dense attention, GQA or MLA)"
+        )
+    if _speculative_method(vllm_config) == DSPARK_METHOD:
+        raise ValueError(
+            "MaruKVConnector does not support DSpark speculative decoding with "
+            f"pipeline_parallel_size={pp_size} yet"
         )
 
 
@@ -1523,18 +1622,33 @@ def _dp_index(vllm_config: VllmConfig) -> int:
     return int(index or 0)
 
 
-def _rank_scoped_id(value: str, tp_rank: int, tp_size: int, dp_index: int) -> str:
+def _rank_scoped_id(
+    value: str,
+    tp_rank: int,
+    tp_size: int,
+    dp_index: int,
+    pp_rank: int = 0,
+    pp_size: int = 1,
+) -> str:
     """``value`` for one worker process: ``-dp<index>`` names a data-parallel
-    replica after the first, and ``-tp<rank>`` a rank above TP=1."""
+    replica after the first, ``-pp<rank>`` a pipeline stage above PP=1, and
+    ``-tp<rank>`` a rank above TP=1."""
     if dp_index > 0:
         value = f"{value}-dp{dp_index}"
+    if pp_size > 1:
+        value = f"{value}-pp{pp_rank}"
     if tp_size > 1:
         value = f"{value}-tp{tp_rank}"
     return value
 
 
 def _rank_scoped_extra(
-    extra_config: dict[str, Any], tp_rank: int, tp_size: int, dp_index: int = 0
+    extra_config: dict[str, Any],
+    tp_rank: int,
+    tp_size: int,
+    dp_index: int = 0,
+    pp_rank: int = 0,
+    pp_size: int = 1,
 ) -> dict[str, Any]:
     """Give each worker process its own ``maru_instance_id`` and ``maru_engine_id``.
 
@@ -1543,16 +1657,19 @@ def _rank_scoped_extra(
     single owner: pre-mapping skips the siblings' regions, usage is merged,
     and owner-scoped cleanup would reach regions a sibling still uses. A
     data-parallel replica runs its own TP
-    group, so ``-dp<index>`` tells replicas apart and ``-tp<rank>`` the ranks
-    of one; replica 0 keeps the ids it has without data parallelism. Without
-    a configured instance id each process already draws its own UUID.
+    group, so ``-dp<index>`` tells replicas apart, ``-pp<rank>`` the
+    pipeline stages of one and ``-tp<rank>`` the ranks of a stage; replica 0
+    keeps the ids it has without data parallelism. Without a configured
+    instance id each process already draws its own UUID.
     """
-    if tp_size == 1 and dp_index == 0:
+    if tp_size == 1 and pp_size == 1 and dp_index == 0:
         return extra_config
     out = dict(extra_config)
     for name in ("maru_instance_id", "maru_engine_id"):
         if extra_config.get(name):
-            out[name] = _rank_scoped_id(extra_config[name], tp_rank, tp_size, dp_index)
+            out[name] = _rank_scoped_id(
+                extra_config[name], tp_rank, tp_size, dp_index, pp_rank, pp_size
+            )
     return out
 
 
@@ -2352,12 +2469,20 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                 log=role == KVConnectorRole.SCHEDULER,
             )
         tp_size, total_kv_heads = _tp_geometry(vllm_config)
-        if tp_size > 1:
-            extra = _tensor_parallel_defaults(extra, tp_size)
-        # Node TP and multi-group workers report the namespace and group suffixes.
-        # A single-group TP=1 worker reports only a nondefault storage format.
-        # CXL workers take the scheduler's key suffix from each step's metadata.
-        self._namespace_handshake = node and (tp_size > 1 or len(self._kv_groups) > 1)
+        pp_size = _pp_size(vllm_config)
+        if pp_size > 1:
+            _check_pipeline_parallelism(vllm_config, self._kv_groups, pp_size)
+        # Each pipeline stage's layers, which its keys name; none at PP=1
+        total_layers, stage_layers = _pp_stage_layers(vllm_config)
+        if tp_size > 1 or pp_size > 1:
+            extra = _tensor_parallel_defaults(extra, tp_size, pp_size)
+        # Node TP, PP and multi-group workers report the namespace and group
+        # suffixes. A single-group TP=1, PP=1 worker reports only a nondefault
+        # storage format. CXL workers take the scheduler's key suffix from each
+        # step's metadata.
+        self._namespace_handshake = node and (
+            tp_size > 1 or pp_size > 1 or len(self._kv_groups) > 1
+        )
         attention_by_rank = _names_attention_by_rank(
             self._kv_groups, tp_size, total_kv_heads
         )
@@ -2439,8 +2564,11 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                     if kv_cache_config is not None and len(self._kv_groups) > 1
                     else ()
                 ),
+                # Every stage's slices, stage by stage: a chunk counts as
+                # cached once every stage stored its layers
                 shard_suffixes=[
-                    layout_suffix + shard.suffix
+                    layout_suffix + _in_stage(shard, stage, total_layers).suffix
+                    for stage in stage_layers or [None]
                     for shard in (
                         tp_part_shards(tp_size)
                         if attention_by_rank
@@ -2448,12 +2576,18 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                     )
                 ],
                 state_suffixes=[
-                    layout_suffix + shard.suffix for shard in tp_part_shards(tp_size)
+                    layout_suffix + _in_stage(shard, stage, total_layers).suffix
+                    for stage in stage_layers or [None]
+                    for shard in tp_part_shards(tp_size)
                 ],
                 dp_rank=_dp_index(vllm_config),
                 layer_indices=_scheduler_layer_indices(self._kv_groups, vllm_config),
+                # A stage keys its per-layer objects by position from its
+                # first layer
+                stage_layer_counts=[end - start for start, end in stage_layers],
                 layout_suffix=None if node else layout_suffix,
                 handshake_ranks=tp_size if self._namespace_handshake else 0,
+                handshake_stages=pp_size,
             )
             # The first request's lookup finds the node handler connected
             self._scheduler.connect_node()
@@ -2524,6 +2658,22 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                     if any(g.kind == GROUP_MAMBA for g in self._kv_groups)
                     else "",
                 )
+            pp_rank = 0
+            if pp_size > 1:
+                pp_rank = _pp_rank()
+                stage = stage_layers[pp_rank]
+                kv_shard = _in_stage(kv_shard, stage, total_layers)
+                state_shard = _in_stage(state_shard, stage, total_layers)
+                logger.info(
+                    "Maru: PP stage %d of %d holds layers [%d, %d) of %d under "
+                    "key suffix %r",
+                    pp_rank,
+                    pp_size,
+                    stage[0],
+                    stage[1],
+                    total_layers,
+                    kv_shard.suffix,
+                )
             if node:
                 # Every rank keeps the engine id; ATTACH names its ranks and
                 # what one step may store
@@ -2549,7 +2699,7 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
                 }
             else:
                 extra = _rank_scoped_extra(
-                    extra, tp_rank, tp_size, _dp_index(vllm_config)
+                    extra, tp_rank, tp_size, _dp_index(vllm_config), pp_rank, pp_size
                 )
             self._worker = MaruWorkerConnector(
                 block_size=self._block_size,
@@ -2795,6 +2945,15 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         if self._scheduler is not None and self._scheduler._node_mode:
             self._scheduler.take_worker_namespace(metadata)
 
+    def set_xfer_handshake_metadata_pp_aware(
+        self, metadata: dict[tuple[int, int], KVConnectorHandshakeMetadata]
+    ) -> None:
+        """As ``set_xfer_handshake_metadata``, for every pipeline stage's
+        workers (vLLM 0.32+ keys them by ``(pp_rank, tp_rank)``): every stage
+        stores in the namespace the scheduler looks chunks up in."""
+        if self._scheduler is not None and self._scheduler._node_mode:
+            self._scheduler.take_worker_namespace(metadata)
+
     def shutdown(self):
         if self._worker is not None:
             self._worker.shutdown()
@@ -2915,6 +3074,8 @@ class MaruSchedulerConnector:
         layout_suffix: str | None = None,
         handshake_ranks: int = 0,
         enable_prefix_caching: bool = False,
+        stage_layer_counts: Sequence[int] = (),
+        handshake_stages: int = 1,
     ):
         self._block_size = block_size
         self._dp_rank = dp_rank
@@ -2926,6 +3087,7 @@ class MaruSchedulerConnector:
         # read hints name those objects. Empty when unknown.
         self._layer_indices = tuple(layer_indices)
         self._handshake_ranks = handshake_ranks
+        self._handshake_stages = handshake_stages
         self._kv_chunk_tokens = kv_chunk_tokens
         self._extra_config = extra_config
         self._kv_groups = list(kv_groups or ())
@@ -2955,6 +3117,22 @@ class MaruSchedulerConnector:
         self._state_suffixes = tuple(state_suffixes)
         if not self._state_suffixes:
             raise ValueError("state_suffixes must name at least one part")
+        # Under pipeline parallelism, the positions a slice's stage keys its
+        # per-layer objects by, one tuple per slice; the suffixes list the
+        # stages in order, each with the same slices. None at PP=1, where
+        # every slice holds _layer_indices.
+        self._suffix_layers: tuple[tuple[int, ...], ...] | None = None
+        if stage_layer_counts:
+            per_stage, rest = divmod(len(self._shard_suffixes), len(stage_layer_counts))
+            if rest:
+                raise ValueError(
+                    "shard_suffixes must list the same slices for every stage"
+                )
+            self._suffix_layers = tuple(
+                tuple(range(count))
+                for count in stage_layer_counts
+                for _ in range(per_stage)
+            )
 
         # Lazy-init MaruHandler for exists checks
         self._handler = None
@@ -3120,28 +3298,41 @@ class MaruSchedulerConnector:
         self._trace_budget_waits: set[str] = set()
         self._trace_step = 0
 
-    def take_worker_namespace(self, metadata: dict[int, Any]) -> None:
+    def take_worker_namespace(self, metadata: dict[Any, Any]) -> None:
         """Use the workers' namespace and group suffixes and check transfer modes.
 
-        TP and multi-group workers report at startup. A single-group TP=1
-        worker reports when its registered tensors add to the configured format.
+        TP, PP and multi-group workers report at startup. A single-group
+        TP=1, PP=1 worker reports when its registered tensors add to the
+        configured format.
 
         Args:
-            metadata: ``MaruHandshakeMetadata`` by TP rank, from vLLM.
+            metadata: ``MaruHandshakeMetadata`` by TP rank, or by
+                ``(pp_rank, tp_rank)`` from vLLM 0.32+.
 
         Raises:
-            ValueError: If ranks disagree on the namespace or group suffixes,
-                or a rank's transfer modes differ from the scheduler's.
+            ValueError: If workers disagree on the namespace or group suffixes,
+                or a worker's transfer modes differ from the scheduler's.
         """
+        metadata = {
+            (key if isinstance(key, tuple) else (0, key)): m
+            for key, m in metadata.items()
+        }
+
+        def worker(key: tuple[int, int]) -> str:
+            pp_rank, tp_rank = key
+            if self._handshake_stages > 1:
+                return f"PP stage {pp_rank}, TP rank {tp_rank}"
+            return f"TP rank {tp_rank}"
+
         ours = {"async_load": self._async_loading, "async_store": self._write_behind}
-        for rank, m in sorted(metadata.items()):
+        for key, m in sorted(metadata.items()):
             if not isinstance(m, MaruHandshakeMetadata):
                 continue
             for mode, expected in ours.items():
                 theirs = getattr(m, mode)
                 if theirs is not None and theirs != expected:
                     raise ValueError(
-                        f"Maru: TP rank {rank} runs with maru_{mode}={theirs} but "
+                        f"Maru: {worker(key)} runs with maru_{mode}={theirs} but "
                         f"the scheduler with {expected}; set maru_async_load and "
                         "maru_async_store in the config so every process "
                         "decides alike"
@@ -3157,11 +3348,17 @@ class MaruSchedulerConnector:
             return
         if len(namespaces) > 1:
             raise ValueError(
-                "Maru: the TP ranks store in different cache namespaces or group formats"
+                "Maru: the "
+                + ("workers" if self._handshake_stages > 1 else "TP ranks")
+                + " store in different cache namespaces or group formats"
             )
         worker_format_known = all(
             isinstance(m, MaruHandshakeMetadata) for m in metadata.values()
-        ) and all(rank in metadata for rank in range(self._handshake_ranks))
+        ) and all(
+            (pp_rank, tp_rank) in metadata
+            for pp_rank in range(self._handshake_stages)
+            for tp_rank in range(self._handshake_ranks)
+        )
         if not worker_format_known:
             if self._handshake_ranks:
                 logger.warning(
@@ -3455,6 +3652,13 @@ class MaruSchedulerConnector:
             )
             if not self._use_layerwise:
                 return [key for chunk in chunks for key in chunk]
+            if self._suffix_layers is not None:
+                return [
+                    _chunk_layer_key(key, layer)
+                    for chunk in chunks
+                    for key, layers in zip(chunk, self._suffix_layers, strict=True)
+                    for layer in layers
+                ]
             return [
                 _chunk_layer_key(key, layer)
                 for chunk in chunks
@@ -5016,6 +5220,8 @@ class MaruWorkerConnector:
             self._connect_eagerly(kv_caches, layers)
             return
         self._num_layers = len(kv_caches)
+        if self._kv_shard.splits_layers:
+            self._check_stage_layers(kv_caches)
         self._kv_layout = self._resolve_kv_layout(kv_caches)
         # Derive the CXL page size from the model's KV geometry so each
         # (chunk x layer) object fills exactly one page (no page-rounding waste).
@@ -5140,6 +5346,9 @@ class MaruWorkerConnector:
                 for cache in self._group_caches
             ]
         else:
+            if self._kv_shard.splits_layers:
+                # As the namespace digest: not this stage's layer names
+                formats = [stage_formats(formats[0], 2)]
             self.reports_registered_format = formats[0] is not None
             self._extra_config["maru_cache_namespace"] = (
                 format_digest((self._base_namespace, formats))
@@ -6343,7 +6552,11 @@ class MaruWorkerConnector:
                 )
                 if events is None and self._kept_if_stopped(refs):
                     return
-                if events is None and (self._state_shard.parts > 1 or self._node_mode):
+                if events is None and (
+                    self._state_shard.parts > 1
+                    or self._state_shard.splits_layers
+                    or self._node_mode
+                ):
                     # The resumed forward would issue the copies in the step
                     # that computes the request, where a rank whose copies
                     # failed is the only one that knows (xcena-dev/maru#135),
@@ -6351,12 +6564,15 @@ class MaruWorkerConnector:
                     # the request's next step. Under TP, and on maru_node, the
                     # load fails while waiting for KV instead, so vLLM merges the
                     # failure with the other ranks' results and recomputes the
-                    # request on all of them.
+                    # request on all of them. Under PP the other stages
+                    # likewise merge it before the next stage computes.
                     logger.warning(
                         "Maru: could not queue the layerwise-overlap copies of "
-                        "req %s (TP rank %d); failing its load for recompute",
+                        "req %s (TP rank %d, layers %r); failing its load for "
+                        "recompute",
                         req_meta.req_id,
                         self._state_shard.part,
+                        self._state_shard.suffix,
                     )
                     self._release_reads(infos)
                     self._handle_unavailable_kv(req_meta)
@@ -6699,11 +6915,15 @@ class MaruWorkerConnector:
         """``_trace_req`` with this worker's TP rank appended as ``rank``.
 
         Above TP=1 every rank loads its own slice of a request, so each writes
-        the worker-side events of the same request id.
+        the worker-side events of the same request id. Under PP each stage
+        does too, and ``pp_layers`` names the stage's layers.
         """
         fields.setdefault("attempt", self._trace_attempts.get(req_id, 0))
         fields.setdefault("tp_size", self._state_shard.parts)
         fields.setdefault("dp_rank", self._dp_rank)
+        shard = self._state_shard
+        if shard.splits_layers:
+            fields.setdefault("pp_layers", f"{shard.layer_start}-{shard.layer_end}")
         _trace_req(event, req_id, **fields, rank=self._state_shard.part)
 
     @_best_effort
@@ -10439,8 +10659,10 @@ class MaruWorkerConnector:
             return self._store_kernel_ctx
         if not self._kv_caches or self._num_layers <= 0:
             return None  # not registered yet; resolve on a later call
-        if self._node_mode and self._handler is None:
-            # Page-locking of staging or node pools unknown until connected
+        if self._node_mode and not self._lease_buffers_gpu_accessible():
+            # Page-locking of staging or node pools unknown until connected,
+            # and a node adds its first pool only when stores ask for room:
+            # decide once the pools are page-locked
             return None
         layers = [
             (name, kv_cache, self._get_layer_index(name))
@@ -11490,11 +11712,45 @@ class MaruWorkerConnector:
     # Helper methods
     # ==============================
 
+    def _check_stage_layers(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        """Check that a pipeline stage holds exactly the layers its keys name.
+
+        A stage's slab and per-layer keys count its layers from its first
+        (``_get_layer_index``), so every layer of the range must have a KV
+        cache here and none outside it.
+
+        Raises:
+            ValueError: If the stage's layers are not its key's range.
+        """
+        shard = self._kv_shard
+        indices = [model_layer_index(name) for name in kv_caches]
+        named = sorted(index for index in indices if index is not None)
+        if None in indices or named != list(range(shard.layer_start, shard.layer_end)):
+            unnamed = [n for n, i in zip(kv_caches, indices, strict=True) if i is None]
+            raise ValueError(
+                f"Maru: this pipeline stage's keys name layers "
+                f"[{shard.layer_start}, {shard.layer_end}) of "
+                f"{shard.total_layers}, but it registered KV caches for "
+                f"{len(kv_caches)} layers numbered {named[:1]}..{named[-1:]}"
+                + (f" and {unnamed[:3]} without a layer number" if unnamed else "")
+                + "; Maru supports pipeline parallelism only when every layer "
+                "of a stage keeps one KV cache"
+            )
+
     def _get_layer_index(self, layer_name: str) -> int:
-        """Extract numeric layer index from layer name."""
-        index = layer_index_in_name(layer_name)
+        """The layer's position in this worker's slab and per-layer keys.
+
+        Its index in the model, counted from the first layer of the worker's
+        pipeline stage (0 without pipeline parallelism), whose range the
+        worker's keys name.
+        """
+        if self._kv_shard.splits_layers:
+            # Registration checked that every name numbers its layer
+            index = model_layer_index(layer_name)
+        else:
+            index = layer_index_in_name(layer_name)
         if index is not None:
-            return index
+            return index - self._kv_shard.layer_start
         for idx, name in enumerate(self._kv_caches):
             if name == layer_name:
                 return idx

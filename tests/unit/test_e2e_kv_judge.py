@@ -146,3 +146,28 @@ def test_judge_missing_rank_fails():
     v = judge(case, [_run()], {"ok": True, "reasons": [], "ranks": [0]}, None, None)
     assert v.status == "FAIL"
     assert any("rank" in r for r in v.reasons)
+
+
+def test_judge_expects_every_stage_s_ranks():
+    # a TP=2, PP=2 engine runs four workers, ranks 0..3 stage by stage
+    case = dataclasses.replace(CASE, tp=2, pp=2)
+    loads = [{"rank": r, "req": "r3", "lo": 0, "hi": 3840} for r in range(4)]
+    full = {**KV_OK, "ranks": [0, 1, 2, 3], "loads": loads}
+    assert judge(case, [_run()], full, None, None).status == "PASS"
+    stage0 = {**full, "ranks": [0, 1], "loads": loads[:2]}
+    v = judge(case, [_run()], stage0, None, None)
+    assert v.status == "FAIL"
+    assert any("expected 0..3" in r for r in v.reasons)
+
+
+def test_judge_wants_every_rank_to_load_the_same_requests():
+    # equal-length prompts: stage 1 loading another request still sums alike
+    case = dataclasses.replace(CASE, tp=1, pp=2)
+    loads = [
+        {"rank": 0, "req": "a", "lo": 0, "hi": 3840},
+        {"rank": 1, "req": "b", "lo": 0, "hi": 3840},
+    ]
+    kv = {**KV_OK, "ranks": [0, 1], "loads": loads}
+    v = judge(case, [_run()], kv, None, None)
+    assert v.status == "FAIL"
+    assert any("rank 0 of" in r for r in v.reasons)

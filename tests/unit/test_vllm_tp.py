@@ -771,12 +771,11 @@ def test_worker_scopes_its_instance_id_to_its_data_parallel_replica(
 @pytest.mark.parametrize(
     "parallel",
     [
-        {"pipeline_parallel_size": 2},
         {"decode_context_parallel_size": 2},
         {"prefill_context_parallel_size": 2},
     ],
 )
-def test_pipeline_and_context_parallelism_are_refused(parallel):
+def test_context_parallelism_is_refused(parallel):
     (name,) = parallel
     with pytest.raises(ValueError, match=name):
         MaruKVConnector(fake_vllm_config(2, 8, **parallel), KVConnectorRole.SCHEDULER)

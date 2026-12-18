@@ -145,7 +145,10 @@ def _run_case(
     run_dir.mkdir(parents=True)
     vllm_bin = args.vllm or str(Path(args.python).parent / "vllm")
     vllm_port, server_port = free_port(), free_port()
-    print(f"=== {case.name} (store {case.store}, tp {case.tp})", flush=True)
+    print(
+        f"=== {case.name} (store {case.store}, tp {case.tp}, pp {case.pp})",
+        flush=True,
+    )
 
     runs = kv = setup_error = None
     probe_error = None
