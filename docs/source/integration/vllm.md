@@ -60,13 +60,13 @@ MaruKVConnector implements vLLM's `KVConnectorBase_V1` interface with a dual-rol
 | Role | Component | Responsibility |
 |------|-----------|----------------|
 | **SCHEDULER** | `MaruSchedulerConnector` | Checks chunk-by-chunk which prefix is cached; builds metadata for worker |
-| **WORKER** | `MaruWorkerConnector` | Performs actual GPU ↔ CXL data transfers per chunk per layer |
+| **WORKER** | `MaruWorkerConnector` | Moves each chunk's stored objects between GPU memory and the selected backend |
 
 The scheduler uses a metadata-only Handler; the worker's Handler owns the payload path for the selected backend.
 
 ## Data Path
 
-The following store/load sequences illustrate the default `cxl` backend with MaruServer (`maru-server --backend cxl`). See the node setup below and {doc}`../design_doc/node_storage_service` for local node stores and remote worker staging.
+The following store/load sequences illustrate the default `cxl` backend with MaruServer (`maru-server --backend cxl`), for a model with one KV cache group at TP=1, full chunks, CXL regions registered with CUDA and the `maru_kv_ops` kernel. The text after each diagram covers other chunks, registration and the kernel; {ref}`vllm-tensor-parallelism` and {ref}`vllm-hybrid-models` cover TP and several groups. See the node setup below and {doc}`../design_doc/node_storage_service` for local node stores and remote worker staging.
 
 ### Store Path (GPU → CXL)
 
@@ -80,17 +80,18 @@ sequenceDiagram
     participant MS as MaruServer
     participant CXL as CXL Memory
 
-    vLLM->>MKV: save_kv_layer(layer, kv_tensor, attn_metadata)
-    loop For each chunk (256 tokens)
+    vLLM->>MKV: save_kv_layer(layer, kv_tensor, attn_metadata), once per layer
+    Note over MKV: Once the step has run every layer
+    loop For each chunk the step completed (256 tokens)
         MKV->>MH: alloc(nbytes)
         MH-->>MKV: handle (CXL page)
-        MKV->>CXL: GPU to mapped CXL copy
-        MKV->>MH: store(key, handle=handle) — register only, no memcpy
-        MH->>MS: register_kv(key, region_id, offset, length)
+        MKV->>CXL: every layer of the chunk, GPU to mapped CXL
     end
+    MKV->>MH: batch_store(keys, handles) — register only, no memcpy
+    MH->>MS: batch_exists_kv(keys), batch_register_kv(entries)
 ```
 
-The save path uses `handler.alloc()` to get a pre-mapped CXL buffer, then copies GPU tensor data directly into it via `torch.Tensor.copy_()`. The subsequent `store(handle=)` call only registers the key with MaruServer — no additional data copy occurs.
+The save path uses `handler.alloc()` to get a pre-mapped CXL page for each chunk. A `maru_kv_ops` kernel copies every layer of the chunk from vLLM's paged cache into that page in one transfer. Without the kernel, each layer's hook copies that layer's KV into the page with `torch.Tensor.copy_()`. The `batch_store()` call that follows only registers the keys with MaruServer, so no additional data copy occurs.
 
 ### Load Path (CXL → GPU)
 
@@ -106,19 +107,19 @@ sequenceDiagram
     participant GPU as GPU Memory
 
     Sched->>MKV: get_num_new_matched_tokens()
-    MKV->>MH: exists(chunk_key) per chunk
-    MH->>MS: lookup_kv(key)
-    MH-->>MKV: hit count (e.g., 3 of 4 chunks)
+    MKV->>MH: batch_exists(chunk keys)
+    MH->>MS: batch_exists_kv(keys)
+    MH-->>MKV: one bool per key
+    Note over MKV: Counts the leading stored chunks (e.g., 3 of 4)
 
     Note over MKV: Worker phase
-    MKV->>MH: retrieve(key) per chunk per layer
-    MH-->>MKV: MemoryInfo (CXL mmap memoryview)
-    MKV->>MKV: torch.frombuffer(info.view, dtype)
-    MKV->>GPU: .to(device) — CXL→GPU DMA (pinned via cudaHostRegister)
-    MKV->>MKV: Inject into KV cache layer via slot mapping
+    MKV->>MH: batch_retrieve(keys), one key per chunk
+    MH->>MS: batch_lookup_kv(keys)
+    MH-->>MKV: MemoryInfo (CXL mmap memoryview) or None, per key
+    MKV->>GPU: maru_kv_ops kernel reads each chunk from CXL and writes every layer into the paged KV cache
 ```
 
-The CXL mmap region is pinned via `cudaHostRegister` by MaruHandler's DaxMapper, so `.to(device)` triggers a direct DMA transfer from CXL to GPU memory without any intermediate CPU copy.
+MaruHandler's DaxMapper tries to register each mapped CXL region with `cudaHostRegister`, so the kernel reads a chunk's page in a registered region directly, without an intermediate CPU or GPU copy. A partial chunk, or a setup without the kernel, is copied layer by layer. With `maru_use_layerwise`, `batch_retrieve` takes one key per (chunk, layer) and each layer's object is copied separately.
 
 If CUDA registration fails for a region, the packed connector checks each slab's actual pin status before passing a host pointer to the placement kernel. Sync loads copy an unpinned slab to the GPU and run the placement kernel on that copy, as async loads already do for every slab. Stores gather into one reusable GPU slab and copy it to CXL before publishing the keys. Pinned slabs keep the direct kernel path, including in batches that also contain unpinned slabs. This preserves caching when pinning fails, at reduced transfer performance.
 
@@ -318,7 +319,7 @@ Settings in `kv_connector_extra_config`:
 |-----------|------|---------|-------------|
 | `maru_server_url` | str | `tcp://localhost:5555` | `cxl` MaruServer address; node stores set `server` in service JSON |
 | `maru_pool_size` | str/int | `1G` | `cxl` allocation size; node stores set `size` in service JSON |
-| `maru_chunk_size` | str/int | `4M` | Maru page size (CXL allocation unit) |
+| `maru_chunk_size` | str/int | `4M` unless sized from the model | `cxl` page size (allocation unit). Unset, it is the size of the largest KV object the connector stores when it knows that size, and `4M` otherwise. Node stores ignore it: a node pool's pages take the service JSON `page_size`, or, for a pool that grows on demand, the worker's largest object |
 | `maru_instance_id` | str | auto | Unique instance ID (default: auto-generated UUID) |
 | `maru_cache_namespace` | str | model name | `cxl`: names the weights in the namespace that keys carry; required for weights loaded from a local path outside the Hugging Face cache (see {ref}`vllm-chunk-keys`); required on node stores |
 | `maru_eager_map` | bool | `true` | Pre-map other instances' CXL regions on connect |
@@ -417,10 +418,11 @@ v2 gives upgraded engines a separate namespace from engines that predate
 layout-specific keys. On `cxl`, upgraded engines include `_m<namespace>` in
 every key and miss all keys stored by engines that omit it.
 
-Other speculative decoding methods store only from the per-layer hooks, as
-without speculative decoding. A method whose draft layers call none, as DFlash's
-likely do since vLLM runs its draft step the way it runs DSpark's, is not
-covered and was not run.
+On a model with one KV cache group, other speculative decoding methods store
+only from the per-layer hooks, as without speculative decoding. A method whose
+draft layers call none, as DFlash's likely do when vLLM replays its draft step
+as a full CUDA graph the way it does DSpark's, is not covered. For models with
+several KV cache groups, see {ref}`vllm-hybrid-models`.
 
 `maru_load_admission_window` bounds how many asynchronous loads may be in
 flight at once. The default `0` submits every load immediately. Set a
@@ -487,7 +489,7 @@ The count is read only by the overlap path, so `maru_overlap_load_with_compute` 
 
 Controls how many tokens per chunk when storing KV cache:
 
-- **Smaller** (64, 128): Finer prefix reuse granularity, more maru keys
+- **Smaller** (64, 128): Finer prefix reuse granularity, more Maru keys
 - **Larger** (512, 1024): Fewer keys, but coarser reuse granularity
 - **Default 256**: Good balance for most use cases
 - **Auto-aligned**: Automatically adjusted to a multiple of vLLM `block_size`
@@ -531,7 +533,7 @@ The scheduler reports a chunk as cached only when every slice that the hit needs
 
 The ranks do not talk to each other. vLLM sends every worker the same metadata and treats a load or store as finished only once every worker reports it. A load that fails on any rank is handled for the whole request by `kv_load_failure_policy`: under vLLM's default `"fail"` the request fails; under `"recompute"` vLLM recomputes it from the first block any worker reports as failed, or from its first token for a model with several KV cache groups (see {ref}`vllm-load-failures`).
 
-Above TP=1 every load is async (`maru_async_load=true`, which needs vLLM 0.16+). The connector turns it on unless it is set, and refuses `maru_async_load=false`. An async load finishes on every rank, and vLLM merges every rank's result, before the request computes. A sync load runs in the step that computes its request, and a rank whose load fails is the only one that knows: the all-reduce in every layer would spread its unfilled KV to every rank, and the other ranks would store what they computed from it ([#135](https://github.com/xcena-dev/maru/issues/135)). For the same reason, a layerwise-overlap load (`maru_overlap_load_with_compute`) whose per-layer copies the loader thread cannot queue fails while the request waits for KV, instead of having the forward issue them as it does at TP=1.
+Above TP=1 every load is async (`maru_async_load=true`, which needs vLLM 0.16+). The connector turns it on unless it is set, and refuses `maru_async_load=false`. An async load reports its result on every rank, and vLLM merges every rank's result, before the request computes; with `maru_overlap_load_with_compute` a rank reports once its first `maru_overlap_release_after_layers` layers have landed, and the forward waits for each later layer before using it (see [Storage granularity and overlap](#storage-granularity-and-overlap)). A sync load runs in the step that computes its request, and a rank whose load fails is the only one that knows: the all-reduce in every layer would spread its unfilled KV to every rank, and the other ranks would store what they computed from it. For the same reason, a layerwise-overlap load whose per-layer copies the loader thread cannot queue fails while the request waits for KV. A `maru_node` worker fails it the same way at TP=1; only a TP=1 `cxl` worker leaves those copies for the forward to issue.
 
 Each worker process connects its own MaruHandler:
 
@@ -668,7 +670,7 @@ vLLM's `kv_load_failure_policy` decides what happens to a request whose KV load 
 - `fail` (vLLM's default) ends the request with an error.
 - `recompute` computes the request again; with several groups vLLM restarts it from the first token.
 
-With several groups every load is async, and Maru reports a failed async load by its request. A sync load could be reported only by its blocks: vLLM 0.31 and later stop the engine on a block-level failure of a model with several groups, whatever the policy, since block ids are unique only within a group ([#126](https://github.com/xcena-dev/maru/issues/126)), and under `recompute` vLLM 0.30's V2 model runner resumes the recomputed request from the wrong position and can return wrong output ([vllm-project/vllm#49250](https://github.com/vllm-project/vllm/issues/49250)). The connector therefore turns `maru_async_load` on for such a model and refuses `maru_async_load=false`.
+With several groups every load is async, and Maru reports a failed async load by its request. A sync load could be reported only by its blocks: vLLM 0.31 and later stop the engine on a block-level failure of a model with several groups, whatever the policy, since block ids are unique only within a group, and under `recompute` vLLM 0.30's V2 model runner resumes the recomputed request from the wrong position and can return wrong output ([vllm-project/vllm#49250](https://github.com/vllm-project/vllm/issues/49250)). The connector therefore turns `maru_async_load` on for such a model and refuses `maru_async_load=false`.
 
 After a failure is reported, the scheduler checks keys with MaruServer again instead of trusting earlier lookups. When vLLM asks again about a request whose load failed, the request is computed without Maru, with every backend.
 
@@ -694,13 +696,11 @@ A model whose extra groups are sliding-window or chunked-local attention can run
 | Aspect | Via LMCache | Direct (this connector) |
 |--------|-------------|------------------------|
 | Dependencies | vLLM + LMCache + maru | vLLM + maru |
-| Middleware | LMCache Engine, StorageManager, RemoteBackend | None |
-| Serialization | LMCache MemoryObj conversion | torch tensor ↔ bytes direct |
+| Middleware | LMCache Engine, StorageManager, MaruBackend | None |
+| Data copies | With the [LMCache configuration](lmcache.md) (`max_local_cpu_size: 0`), MaruBackend is LMCache's allocator: its `MemoryObj`s are mapped CXL pages, and a store or load copies KV between GPU memory and the mapping with no extra host copy. A local CPU cache makes LMCache allocate from CPU memory and adds a CPU → CXL copy on store | GPU ↔ mapped memory on `cxl` and node `dram`/`local_cxl`, staging and RDMA on node `remote`; CUDA registration, cache layout and the available placement kernels determine the copy path |
 | Prefix matching | LMCache CacheEngineKey hashing | vLLM token prefix hashing |
 | Configuration | LMCACHE_CONFIG_FILE YAML | kv_connector_extra_config JSON |
 | Storage backends | `cxl` | `cxl`, `maru_node` (`dram`, `local_cxl`, `remote`) |
-| Save path (`cxl` backend) | GPU → CPU → bytes → alloc + memcpy → CXL | GPU → CXL (single DMA via alloc) |
-| Load path (`cxl` backend) | CXL → clone → CPU → GPU | CXL → GPU (single DMA, pinned) |
 
 ## Troubleshooting
 
@@ -715,10 +715,11 @@ Verify MaruServer is running and accessible.
 ### CXL Memory Exhausted
 
 ```
-ERROR: Cannot allocate page for key ...
+Cannot allocate page: pool exhausted after expansion attempt
+Cannot allocate page: pool exhausted and auto_expand is disabled
 ```
 
-Increase `maru_pool_size` or restart MaruServer to free memory.
+The instance has used its regions and could not add another. With `maru_auto_expand` off (the second message), it stays within its first region, `maru_pool_size` rounded up to the device alignment: raise that or turn expansion back on. Otherwise the line logged just before says why no region was added: `Region expansion refused: ...` when the request came back without a region, with `Allocation failed` when MaruServer could not allocate one and `timeout` when MaruServer did not answer in time; `RPC request_alloc failed during expand` when the request raised an error; or `Failed to init expanded region` when the new region could not be set up. `sudo maru-rm-ctl status` shows the pools the Resource Manager serves and `sudo maru-rm-ctl allocations` the live allocations; see [`maru-rm-ctl`](../api_reference/maru_rm_ctl.md).
 
 ### chunk_tokens Alignment Warning
 

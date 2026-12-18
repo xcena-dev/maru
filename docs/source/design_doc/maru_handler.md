@@ -47,7 +47,7 @@ graph TB
 
     ORM_box -->|"map region"| DM_box
     RW -->|"get buffer view"| DM_box
-    RPC_box <-->|"ZMQ REQ/REP"| Server["MaruServer"]
+    RPC_box <-->|"ZMQ DEALER (async) or REQ to REP"| Server["MaruServer"]
     SHM -->|"mmap/munmap"| CXL["CXL Memory"]
 
     style RW fill:#fff3e0,stroke:#e65100
