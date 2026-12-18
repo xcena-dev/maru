@@ -2834,6 +2834,40 @@ def test_growing_dram_maps_each_extent_before_grant(sockdir, handlers, monkeypat
         )
 
 
+def test_a_refill_override_below_the_stride_still_gives_a_page(sockdir, handlers):
+    from maru_storage_service.config import parse_node_config
+    from tests.unit.ms_node_helpers import MetadataServer
+
+    catalog = MetadataServer()
+    try:
+        config = parse_node_config(
+            {
+                "node_id": "override",
+                "socket": f"{sockdir}/node.sock",
+                "state_dir": sockdir,
+                "server": catalog.address,
+                "page_size": PAGE // 2,
+                "tiers": [{"store": "dram", "size": 8 * PAGE, "hugepage": False}],
+                "budgets": {
+                    "credit_refill_high": PAGE // 2,
+                    "credit_max_bytes": 4 * PAGE,
+                    "credit_total_max_bytes": 4 * PAGE,
+                },
+            }
+        )
+        node = start_node(config)
+        try:
+            h = handlers(node)  # PAGE objects: twice the configured page
+            wait_until(
+                lambda: h.get_stats()["maru_node"]["unused_credit_bytes"] == PAGE
+            )
+            h.close()
+        finally:
+            node.stop()
+    finally:
+        catalog.close()
+
+
 def test_local_steps_refill_and_lend_only_unused_pages(sockdir, handlers, monkeypatch):
     from contextlib import ExitStack
 

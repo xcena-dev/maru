@@ -737,7 +737,7 @@ class LocalServer:
         if local_credit:
             goal = max(req.step_objects, 1) * page_size
             if "credit_refill_high" in self.refill_overrides:
-                goal = budgets.credit_refill_high
+                goal = max(budgets.credit_refill_high, page_size)
             elif "credit_refill_low" in self.refill_overrides:
                 goal = max(goal, budgets.credit_refill_low)
             target = manager.workers.while_attached(

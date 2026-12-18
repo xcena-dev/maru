@@ -38,6 +38,7 @@ from maru_common.node_protocol import AttachResponse, TransferDefaults
 from maru_common.protocol import MessageType
 from maru_common.storage_types import (
     LOCAL_CREDIT_CAPABILITY,
+    POOL_GROWTH_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     Key,
     Status,
@@ -1172,10 +1173,14 @@ def credit_worker(capability=LOCAL_CREDIT_CAPABILITY, **extra):
     return worker
 
 
+@pytest.mark.parametrize(
+    "capability", [LOCAL_CREDIT_CAPABILITY, POOL_GROWTH_CAPABILITY]
+)
 @pytest.mark.parametrize("start, layerwise", [(0, False), (CHUNK, False), (0, True)])
-def test_a_step_asks_for_its_stores_credit(start, layerwise):
-    """Each distinct completed chunk takes one page or its layers plus a marker."""
-    worker = credit_worker(maru_use_layerwise=layerwise)
+def test_a_step_asks_for_its_stores_credit(start, layerwise, capability):
+    """Each distinct completed chunk takes one page or its layers plus a marker,
+    also on a node that predates local credit."""
+    worker = credit_worker(capability, maru_use_layerwise=layerwise)
     meta = MaruReqMeta(
         req_id="r1",
         token_ids=list(range(PROMPT)),
