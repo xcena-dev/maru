@@ -17,7 +17,7 @@ pytest.importorskip("vllm")
 import torch
 
 import maru_vllm.connector as connector_module
-from maru_common.storage_types import StorageUnavailableError
+from maru_common.storage_types import LOCAL_CREDIT_CAPABILITY, StorageUnavailableError
 from maru_handler.client import CreditUnavailableError
 from maru_handler.storage.cpu import CpuReadLease
 from maru_vllm.connector import MaruConnectorMetadata, MaruReqMeta
@@ -447,6 +447,8 @@ def test_deepseek_step_credit_counts_only_stored_layers_and_markers(bounded, lay
         groups = describe_kv_groups(_unbounded_config())
     worker._node_mode = True
     worker._handler = MagicMock()
+    worker._handler._cpu.attach_info.capabilities = [LOCAL_CREDIT_CAPABILITY]
+    worker._handler.has_local.return_value = False
     expected = (18 if bounded else 106) if layerwise else (2 if bounded else 10)
     assert worker._kv_groups == groups
     assert worker._step_objects() == expected

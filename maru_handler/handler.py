@@ -565,7 +565,7 @@ class MaruHandler:
         self,
         size: int,
         route_key: str | None = None,
-        wait_s: float = 0.0,
+        wait_s: float | None = 0.0,
         retry_later: bool = False,
     ) -> AllocHandle | CreditHandle:
         """Allocate a page and return a handle with a writable memoryview.
@@ -653,11 +653,10 @@ class MaruHandler:
         self._record_stats("alloc", size, (time.monotonic() - t0) * 1e6)
         return handle
 
-    def want_credit(self, pages: int) -> None:
-        """maru_node: this engine step will store ``pages`` pages; the node is
-        asked for them now. Other backends ignore it."""
+    def want_credit(self, pages: int, *, idle: bool = False) -> None:
+        """Report step demand on maru_node and release unused local credit when idle."""
         if self._cpu is not None and self._config.maru_node:
-            self._cpu.want_credit(pages)
+            self._cpu.want_credit(pages, idle=idle)
 
     def free(self, handle: AllocHandle | CreditHandle) -> None:
         """Free a page previously obtained via alloc().
