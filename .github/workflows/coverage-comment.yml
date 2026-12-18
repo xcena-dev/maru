@@ -14,10 +14,15 @@ jobs:
     # own runners are not under that restriction.
     runs-on: [self-hosted, maru_action]
     steps:
+      # The Test workflow runs in root containers on these same runners and leaves
+      # root-owned coverage.xml and pytest.xml in the workspace. This job runs on the
+      # host as a non-root user and cannot overwrite them, so the artifact goes to the
+      # per-job temp directory instead.
       - name: Download coverage artifacts
         uses: actions/download-artifact@v4
         with:
           name: coverage-report
+          path: ${{ runner.temp }}/coverage-report
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
@@ -57,7 +62,7 @@ jobs:
         if: steps.pr.outputs.number
         uses: MishaKav/pytest-coverage-comment@main
         with:
-          pytest-xml-coverage-path: coverage.xml
-          junitxml-path: pytest.xml
+          pytest-xml-coverage-path: ${{ runner.temp }}/coverage-report/coverage.xml
+          junitxml-path: ${{ runner.temp }}/coverage-report/pytest.xml
           unique-id-for-comment: coverage-report
           issue-number: ${{ steps.pr.outputs.number }}
