@@ -66,7 +66,7 @@ The scheduler uses a metadata-only Handler; the worker's Handler owns the payloa
 
 ## Data Path
 
-The following store/load sequences illustrate the default `cxl` backend with MaruServer (`maru-server --backend cxl`), for a model with one KV cache group at TP=1, full chunks, CXL regions registered with CUDA and the `maru_kv_ops` kernel; the text below says what changes otherwise. See the node setup below and {doc}`../design_doc/node_storage_service` for local node stores and remote worker staging.
+The following store/load sequences illustrate the default `cxl` backend with MaruServer (`maru-server --backend cxl`), for a model with one KV cache group at TP=1, full chunks, CXL regions registered with CUDA and the `maru_kv_ops` kernel. The text after each diagram covers other chunks, registration and the kernel; {ref}`vllm-tensor-parallelism` and {ref}`vllm-hybrid-models` cover TP and several groups. See the node setup below and {doc}`../design_doc/node_storage_service` for local node stores and remote worker staging.
 
 ### Store Path (GPU → CXL)
 
