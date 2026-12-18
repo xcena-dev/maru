@@ -246,6 +246,10 @@ class DramTier(RegionTier):
         pool.capacity = pool.capacity // stride * stride
         super().assign(pool, stride)
 
+    def unassign(self, pool):
+        pool.capacity = self.extent
+        super().unassign(pool)
+
     @property
     def pool(self) -> DramPool | None:
         return self.pools[0] if self.pools else None

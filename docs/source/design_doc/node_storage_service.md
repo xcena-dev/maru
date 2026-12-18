@@ -168,6 +168,8 @@ When a store needs space for its object size, the node assigns a prepared region
 
 The Catalog accepts OPEN inputs and returns registrations in pages of up to 1,024 rows. It adopts or removes previous pools once it has the complete manifest. A recovered region keeps its original capacity and stride. A live run registers an additional pool with `NODE_POOL_ADD`.
 
+When a GPU node has no prepared region or capacity left for a page size, it takes back a region of another page size whose pages are all free and whose page size no attached writer uses: workers unmap it, MaruServer removes it with `NODE_POOL_REMOVE` (negotiated as `pool_reclaim_v1` and refused while the pool has Catalog entries), and the node registers it for the new page size. A region that a worker has not unmapped is not reused until it is.
+
 For allocator plugin FD regions, leave `local_cxl.dax_path` unset. If the allocator rounds up the region size, the full region counts against `local_cxl.size`. Workers use the RM Unix address from StorageService and map the fd from `NODE_HOLD` at offset 0. They use the default `cudaHostRegister` flags. If registration fails, GPU copies use the existing staging path for pageable buffers.
 
 A memory node with `remote_server` maps its `local_cxl` FD regions and registers the mappings with NIXL before advertising the pools. The allocator must provide mappings the NIC can register. If a registration fails during startup, the node stops before publishing pools or answering HELLO as ready. It revokes earlier registrations and unmaps them before dropping their RM holds. If revocation fails, it keeps the mappings and holds.

@@ -501,6 +501,11 @@ class CxlTier(RegionTier, Leased):
         with self._lock:
             super().assign(pool, stride)
 
+    def unassign(self, pool):
+        with self._lock:
+            super().unassign(pool)
+            pool.released_pool = ""  # MaruServer took it with the first add
+
     def _pool(self, region: NodeRegion, claimed: bool) -> CxlRegionPool:
         assert self.rm_domain is not None and self.tier.visibility is not None
         return CxlRegionPool(

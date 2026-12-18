@@ -38,6 +38,7 @@ from maru_common.storage_types import (
     NODE_OPEN_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
     POOL_KINDS,
+    POOL_RECLAIM_CAPABILITY,
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     AccessHints,
@@ -72,6 +73,7 @@ NODE_CAPABILITIES = frozenset(
         MEMORY_CAPABILITY,
         WORKER_RDMA_CAPABILITY,
         POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
     }
 )
 # ended node_epochs kept per node, so a late old process cannot come back

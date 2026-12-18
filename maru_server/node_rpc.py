@@ -48,6 +48,7 @@ def ms_handlers(ms: "MsService") -> dict[int, Callable[[Any, dict], Any]]:
         MessageType.NODE_OPEN_PART.value: ms.node_open_part,
         MessageType.NODE_POOL_LIST.value: ms.node_pool_list,
         MessageType.NODE_POOL_ADD.value: ms.node_pool_add,
+        MessageType.NODE_POOL_REMOVE.value: ms.node_pool_remove,
         MessageType.NODE_OPEN.value: ms.node_open,
         MessageType.NODE_ORPHANS.value: ms.node_orphans,
         MessageType.NODE_HEARTBEAT.value: ms.node_heartbeat,
