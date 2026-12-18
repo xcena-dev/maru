@@ -331,7 +331,7 @@ class TestLookupTimeout:
             client = handler._cpu
             assert client.wait_connected(5)
             assert client.rpc_timeout_s == client.server_conn._rpc.timeout_s == 2
-            assert client.server_conn._lookup_timeout_s == (lookup_ms or 100) / 1000
+            assert client.server_conn._lookup_timeout_s == (lookup_ms or 2000) / 1000
         finally:
             handler.close()
 
@@ -343,7 +343,7 @@ class TestLookupTimeout:
     def test_positional_arguments_keep_their_places(self):
         # lookup_timeout_ms is keyword-only; the 7th argument is use_async_rpc
         config = MaruConfig("tcp://h:5555", None, 1 << 20, 1 << 20, False, 2000, False)
-        assert config.use_async_rpc is False and config.lookup_timeout_ms == 100
+        assert config.use_async_rpc is False and config.lookup_timeout_ms == 2000
 
 
 class TestRankIdentity:

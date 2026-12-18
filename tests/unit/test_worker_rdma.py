@@ -24,7 +24,7 @@ from maru_common.storage_types import (
     WriteAgent,
     WriteDomain,
 )
-from maru_handler.client.worker_rdma import _GATE_WAIT_S, _KEPT_UNTIL_EXIT, WorkerRdma
+from maru_handler.client.worker_rdma import _KEPT_UNTIL_EXIT, WorkerRdma
 from maru_remote.transport import NixlTransport, buffer_address
 from tests.unit.remote_fakes import FakeNixlAgent
 from tests.unit.remote_transport_fakes import FakeTransport
@@ -226,13 +226,14 @@ def test_peer_withdrawal_waits_for_a_read_post_during_reconnect(
     assert take(env) is None
     loading, posting = threading.Event(), threading.Event()
     withdrawing, resume_post = threading.Event(), threading.Event()
-    add_peer, post = reader.transport.add_peer, reader.transport.post_nowait
+    add_peer, post = reader.transport.add_peer, reader.transport.post_locked
     order = []
 
     def reload_peer(*args, **kwargs):
+        loaded = add_peer(*args, **kwargs)
         loading.set()
         assert withdrawing.wait(2)
-        return add_peer(*args, **kwargs)
+        return loaded
 
     def pause_post(op, peer, pairs):
         posting.set()
@@ -254,7 +255,7 @@ def test_peer_withdrawal_waits_for_a_read_post_during_reconnect(
         order.append("withdrawn")
 
     monkeypatch.setattr(reader.transport, "add_peer", reload_peer)
-    monkeypatch.setattr(reader.transport, "post_nowait", pause_post)
+    monkeypatch.setattr(reader.transport, "post_locked", pause_post)
     peer = reader._peers[env.pool.pool_id]
     with ThreadPoolExecutor(max_workers=3) as threads:
         keeper = threads.submit(reader.refresh_peers)
@@ -264,8 +265,7 @@ def test_peer_withdrawal_waits_for_a_read_post_during_reconnect(
             assert posting.wait(2)
             notice = threads.submit(withdraw)
             keeper.result(2)
-            with pytest.raises(TimeoutError):
-                notice.result(0.1)
+            assert not notice.done()
             assert reader._peers[env.pool.pool_id] is peer
         finally:
             resume_post.set()
@@ -354,7 +354,7 @@ def test_batched_reads_share_a_transfer_and_keep_each_gpu_slot(env, monkeypatch)
     env.agent.stall = True
     requests = [env.start(env.outcome(offset), batch=batch) for offset in (0, PAGE)]
     assert all(r.flight.pending is None for r in requests)
-    post = env.reader.transport.post_nowait
+    post = env.reader.transport.post_locked
     poll = env.reader.transport.poll_nowait
 
     def posted(op, peer, pairs):
@@ -368,7 +368,7 @@ def test_batched_reads_share_a_transfer_and_keep_each_gpu_slot(env, monkeypatch)
         polls.append(pending)
         return poll(pending)
 
-    monkeypatch.setattr(env.reader.transport, "post_nowait", posted)
+    monkeypatch.setattr(env.reader.transport, "post_locked", posted)
     monkeypatch.setattr(env.reader.transport, "poll_nowait", polled)
     env.reader.post_reads(batch)
     assert len(posts) == 1 and len(posts[0]) == 2
@@ -395,13 +395,13 @@ def test_expired_reserved_reads_are_not_posted(env, monkeypatch, with_live):
     expired = env.start(deadline=101, batch=batch)
     if with_live:
         live = env.start(env.outcome(PAGE), deadline=105, batch=batch)
-    post = env.reader.transport.post_nowait
+    post = env.reader.transport.post_locked
 
     def record(op, peer, pairs):
         posts.append((op, len(pairs)))
         return post(op, peer, pairs)
 
-    monkeypatch.setattr(env.reader.transport, "post_nowait", record)
+    monkeypatch.setattr(env.reader.transport, "post_locked", record)
     now = 102
     env.reader.post_reads(batch)
     assert posts == ([("READ", 1)] if with_live else [])
@@ -444,13 +444,13 @@ def test_batched_reads_recheck_lifetimes_before_post(env, monkeypatch, change):
         env.reader.notify_peers([dataclasses.replace(env.peer, conn_gen=2)])
     else:
         current[0] = False
-    post = env.reader.transport.post_nowait
+    post = env.reader.transport.post_locked
 
     def posted(op, peer, pairs):
         posts.append(pairs)
         return post(op, peer, pairs)
 
-    monkeypatch.setattr(env.reader.transport, "post_nowait", posted)
+    monkeypatch.setattr(env.reader.transport, "post_locked", posted)
     env.reader.post_reads(batch)
     env.reader.progress()
     assert first.result() is None and first.reason == "generation"
@@ -470,7 +470,7 @@ def test_uncertain_batch_keeps_every_slot_until_completion(env, monkeypatch, com
     batch = []
     env.agent.stall = True
     requests = [env.start(env.outcome(offset), batch=batch) for offset in (0, PAGE)]
-    post = env.reader.transport.post_nowait
+    post = env.reader.transport.post_locked
 
     def uncertain(*args):
         pending = post(*args)
@@ -478,7 +478,7 @@ def test_uncertain_batch_keeps_every_slot_until_completion(env, monkeypatch, com
         error.pending_transfer = pending
         raise error
 
-    monkeypatch.setattr(env.reader.transport, "post_nowait", uncertain)
+    monkeypatch.setattr(env.reader.transport, "post_locked", uncertain)
     env.reader.post_reads(batch)
     assert all(r.result() is None and r.reason == "io_error" for r in requests)
     assert env.reader.snapshot()["free_slots"] == 2
@@ -500,6 +500,8 @@ def test_uncertain_batch_keeps_every_slot_until_completion(env, monkeypatch, com
 def test_busy_batch_post_misses_without_posting_or_leaking_slots(env):
     batch = []
     requests = [env.start(env.outcome(offset), batch=batch) for offset in (0, PAGE)]
+    for request in requests:
+        request.deadline = time.monotonic()
     with env.reader.gate:
         env.reader.post_reads(batch)
     assert all(r.flight.pending is None for r in requests)
@@ -572,47 +574,93 @@ def test_busy_post_is_a_terminal_miss(env, which):
         assert env.reader.capacity() == 4
 
 
-@pytest.mark.parametrize("which", ["read", "write"])
-def test_post_waits_out_a_brief_transport_hold(env, which, monkeypatch):
-    """A poll or post holding the transport lock briefly delays a post; it does
-    not fail it (a failed READ was a recomputed load, a failed WRITE a lost
-    store)."""
-    # Ample on a loaded runner; main's transport fails the post at once
-    monkeypatch.setattr("maru_remote.transport._POST_LOCK_WAIT_S", 10.0)
-    lock = env.reader.transport._lock
-    held = threading.Event()
+@pytest.mark.parametrize("which", ["gate", "transport"])
+@pytest.mark.parametrize("operation", ["read", "write"])
+@pytest.mark.parametrize("hold", [0.050, 2.0], ids=["released", "expired"])
+def test_transfer_waits_for_the_lock_until_its_deadline(
+    env, writer, monkeypatch, which, operation, hold
+):
+    reader = env.reader
+    buffer = reader.alloc_write(writer[3], PAGE)
+    buffer.view[:] = b"w" * PAGE
+    contended = threading.Event()
+    lock = threading.RLock()
+    now = 100.0
+    expired_write = (
+        which == "gate"
+        and operation == "write"
+        and hold >= reader.config.rdma_timeout_s
+    )
+    expire, cleanup = threading.Event(), threading.Event()
 
-    def hold():
-        with lock:
-            held.set()
-            time.sleep(0.001)
+    class ContendedLock:
+        def acquire(self, blocking=True, timeout=-1):
+            if lock.acquire(False):
+                return True
+            if not blocking:
+                return False
+            start = now
+            contended.set()
+            if expired_write:
+                if timeout >= 0:
+                    assert expire.wait(5)
+                    return False
+                cleanup.set()
+            assert lock.acquire(timeout=5)
+            if timeout >= 0 and now - start >= timeout:
+                lock.release()
+                return False
+            return True
 
-    holder = threading.Thread(target=hold)
-    holder.start()
-    held.wait(1)
-    try:
-        if which == "read":
-            request = env.start()
-            assert request.reason == ""
-            assert bytes(take(env, request).view) == b"a" * PAGE
+        __enter__ = acquire
+        release = lock.release
+
+        def __exit__(self, *args):
+            lock.release()
+
+    def transfer():
+        if operation == "write":
+            return reader.write(buffer)
+        return env.start()
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(1) as threads:
+        patch.setattr(time, "monotonic", lambda: now)
+        if which == "gate":
+            patch.setattr(reader, "gate", ContendedLock())
         else:
-            transport = env.reader.transport
-            pending = transport.post_nowait(
-                "WRITE",
-                env.remote._agent.name,
-                [(env.reader.staging.addr(0), buffer_address(env.memory), PAGE)],
-            )
-            assert pending is not None
-            while not transport.poll_nowait(pending):
-                time.sleep(0.0002)
-            assert pending.completed
-    finally:
-        holder.join(1)
+            patch.setattr(reader.transport, "_lock", ContendedLock())
+        with lock:
+            result = threads.submit(transfer)
+            assert contended.wait(5)
+            now += hold
+            if expired_write:
+                result.add_done_callback(lambda _: cleanup.set())
+                expire.set()
+                assert cleanup.wait(5)
+                assert reader.owns_credit(buffer.location)
+                assert not buffer.released
+        answer = result.result(5)
+        if operation == "read":
+            read = take(env, answer)
+            if hold < reader.config.rdma_timeout_s:
+                assert bytes(read.view) == b"a" * PAGE
+                read.release()
+            else:
+                assert read is None
+            assert env.unpins == [answer.outcome.pin_id]
+        elif hold < reader.config.rdma_timeout_s:
+            assert answer == TransferEnd.DONE and env.memory[:PAGE] == b"w" * PAGE
+        else:
+            assert answer == TransferEnd.NOT_POSTED and env.memory[:PAGE] == b"a" * PAGE
+            assert not reader.owns_credit(buffer.location) and buffer.released
+    reader.release_write(buffer)
+    assert reader.capacity() == reader.slot_count
 
 
 def test_hit_decision_obeys_the_same_gate(env):
     request = env.start()
     env.reader.progress()
+    request.deadline = time.monotonic()
     with env.reader.gate:
         assert request.result() is None
     assert request.reason == "gate_busy"
@@ -662,132 +710,29 @@ def test_repeated_starts_with_progress_have_no_gate_busy_misses(env, monkeypatch
 
 @pytest.mark.parametrize("operation", ["start", "finish", "capacity", "capture"])
 def test_gate_wait_expires_while_the_owner_keeps_the_gate(env, operation):
-    request = env.start(deadline=time.monotonic() + 2)
+    env.reader.config.rdma_timeout_s = 0.01
+    request = env.start()
     env.reader.progress()
-    results, errors = [], []
-    entered = threading.Event()
 
     def call():
-        try:
-            entered.set()
-            if operation == "start":
-                result = env.reader.start(env.outcome(), 0, env.unpins.extend)
-            elif operation == "finish":
-                result = request.result()
-            else:
-                result = getattr(env.reader, operation)()
-            results.append(result)
-        except BaseException as exc:
-            errors.append(exc)
+        if operation == "start":
+            return env.reader.start(env.outcome(), 0, env.unpins.extend)
+        if operation == "finish":
+            return request.result()
+        return getattr(env.reader, operation)()
 
-    caller = threading.Thread(target=call)
-    with env.reader.gate:
-        caller.start()
-        assert entered.wait(1)
-        caller.join(1)
-        returned_while_held = not caller.is_alive()
-    caller.join(1)
-    assert not caller.is_alive() and not errors
-    assert returned_while_held
+    with ThreadPoolExecutor(1) as threads, env.reader.gate:
+        result = threads.submit(call).result(5)
     if operation == "start":
-        busy = results[0]
-        assert busy.done() and busy.flight is None
-        assert busy.reason == "gate_busy" and busy.result() is None
+        assert result.result() is None and result.reason == "gate_busy"
     elif operation == "finish":
-        assert results == [None] and request.reason == "gate_busy"
-        assert not request.flight.consumers
+        assert result is None and request.reason == "gate_busy"
     else:
-        assert results == [0 if operation == "capacity" else None]
-    if not request.decided:
-        request.result().release()
+        assert result == (0 if operation == "capacity" else None)
+    request.cancel()
+    request.result()
     env.reader.progress()
-    assert env.reader.capacity() == 4
-
-
-@pytest.mark.parametrize("operation", ["start", "finish", "capacity", "capture"])
-def test_ttft_gate_uses_one_bounded_acquire(env, monkeypatch, operation):
-    request = env.start()
-    env.reader.progress()
-    timeouts = []
-
-    class BusyGate:
-        def acquire(self, *, timeout):
-            timeouts.append(timeout)
-            return False
-
-    with monkeypatch.context() as patch:
-        patch.setattr(env.reader, "gate", BusyGate())
-        if operation == "start":
-            busy = env.reader.start(env.outcome(), 0, env.unpins.extend)
-            assert busy.reason == "gate_busy"
-        elif operation == "finish":
-            assert request.result() is None
-        else:
-            getattr(env.reader, operation)()
-    assert timeouts == [_GATE_WAIT_S]
-    if operation == "start":
-        assert busy.result() is None
-    if not request.decided:
-        request.result().release()
-    env.reader.progress()
-
-
-@pytest.mark.parametrize("operation", ["start", "finish"])
-@pytest.mark.parametrize("remaining", [0.0005, 0, -1])
-def test_gate_wait_respects_the_request_deadline(
-    env, monkeypatch, operation, remaining
-):
-    request = env.start()
-    env.reader.progress()
-    timeouts = []
-
-    class BusyGate:
-        def acquire(self, *, timeout):
-            timeouts.append(timeout)
-            return False
-
-    with monkeypatch.context() as patch:
-        patch.setattr(time, "monotonic", lambda: 100)
-        patch.setattr(env.reader, "gate", BusyGate())
-        if operation == "start":
-            busy = env.reader.start(
-                env.outcome(), 0, env.unpins.extend, deadline=100 + remaining
-            )
-            assert busy.reason == "gate_busy"
-        else:
-            request.deadline = 100 + remaining
-            assert env.reader.finish(request) is None
-            assert request.reason == "gate_busy"
-    assert timeouts == [pytest.approx(max(0, remaining))]
-    if operation == "start":
-        assert busy.result() is None
-        request.result().release()
-    env.reader.progress()
-
-
-@pytest.mark.parametrize("remaining", [0.0005, 0, -1])
-def test_batch_post_gate_wait_respects_the_earliest_deadline(
-    env, monkeypatch, remaining
-):
-    batch = []
-    requests = [env.start(env.outcome(offset), batch=batch) for offset in (0, PAGE)]
-    requests[0].deadline = 100 + remaining
-    requests[1].deadline = 100 + remaining + 1
-    timeouts = []
-
-    class BusyGate:
-        def acquire(self, *, timeout):
-            timeouts.append(timeout)
-            return False
-
-    with monkeypatch.context() as patch:
-        patch.setattr(time, "monotonic", lambda: 100)
-        patch.setattr(env.reader, "gate", BusyGate())
-        env.reader.post_reads(batch)
-    assert timeouts == [pytest.approx(max(0, remaining))]
-    assert [r.reason for r in requests] == ["gate_busy", "gate_busy"]
-    assert [r.result() for r in requests] == [None, None]
-    env.reader.progress()
+    assert env.reader.capacity() == env.reader.slot_count
 
 
 def test_idle_progress_does_not_acquire_the_gate(env, monkeypatch):
@@ -889,7 +834,9 @@ def test_post_holds_the_gate_lock_from_check_to_post(env, monkeypatch):
     assert not env.reader.gate.acquire(False)
     buffer = env.reader.alloc_write(None, PAGE)
     assert buffer is not None
-    busy = env.reader.start(env.outcome(), 0, env.unpins.extend)
+    busy = env.reader.start(
+        env.outcome(), 0, env.unpins.extend, deadline=time.monotonic()
+    )
     assert busy.done() and busy.result() is None
     advancing = threading.Thread(target=env.reader.advance)
     advancing.start()
@@ -1289,6 +1236,7 @@ def test_busy_finish_and_late_done_keep_existing_consumer(env):
     a, b = env.start(), env.start()
     env.agent.finish_stalled()
     read = take(env, a)
+    b.deadline = time.monotonic()
     with env.reader.gate:
         assert b.result() is None
     env.reader.progress()
@@ -1299,9 +1247,11 @@ def test_busy_finish_and_late_done_keep_existing_consumer(env):
 
 
 def test_two_domains_cannot_share_a_write_agent(env, writer):
-    _, _, agent, credit = writer
+    _, _, agent, _ = writer
     new = dataclasses.replace(agent, domain=dataclasses.replace(agent.domain, number=2))
-    assert not env.reader.bind_credits([credit], new, "gpu", "gpu-run")
+    assert not env.reader.bind_credits(
+        [env.outcome(PAGE).location], new, "gpu", "gpu-run"
+    )
 
 
 def test_old_credit_keeps_its_own_write_registration(env, writer):
@@ -1369,6 +1319,30 @@ def test_client_start_retrieve_and_release_preserve_gpu_ownership(env, client):
     assert env.reader.capacity() == 3
     client.release_retrieved(reads)
     assert env.reader.capacity() == 4
+
+
+def test_a_failed_reservation_returns_the_batch_slots_and_pins(
+    env, client, monkeypatch
+):
+    client._server.lookup_and_pin = lambda keys: (
+        [env.outcome(0 if k.key == "a" else PAGE, pin=k.key) for k in keys],
+        "server",
+        client.node_epoch,
+    )
+    reserve, calls = env.reader._reserve, []
+
+    def fail_second(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise RuntimeError("injected")
+        return reserve(*args)
+
+    monkeypatch.setattr(env.reader, "_reserve", fail_second)
+    with pytest.raises(RuntimeError, match="injected"):
+        client.start_retrieve(["a", "b"])
+    env.reader.progress()
+    assert env.reader.capacity() == 4
+    assert sorted(env.unpins) == ["a", "b"]
 
 
 @pytest.mark.parametrize("end", ["success", "cancel", "late"])
@@ -1653,67 +1627,131 @@ def run_sender(client):
     task()
 
 
-def test_client_write_done_waits_for_memory_node_commit(env, client, writer):
+@pytest.mark.parametrize(
+    ("end", "mixed_domains"),
+    [
+        (TransferEnd.DONE, False),
+        (TransferEnd.NOT_POSTED, False),
+        (TransferEnd.UNKNOWN, False),
+        pytest.param(TransferEnd.UNKNOWN, True, id="unknown-mixed-domains"),
+    ],
+)
+def test_client_reports_every_range_of_a_batched_write(
+    env, client, writer, monkeypatch, end, mixed_domains
+):
+    from maru_common.node_protocol import NodeMessageType
     from maru_common.storage_types import Key
 
+    control = client._storage
+    credits = [writer[3], env.outcome(PAGE).location]
+    control.credit_response.credits = credits
     assert client._refill_once()
-    handle = client.alloc(PAGE)
-    handle.buf[:] = b"w" * PAGE
-    stored = client.store_async(["written"], [handle])
-    run_sender(client)
-    assert not stored.done()
-    assert env.memory[:PAGE] == b"w" * PAGE
-    assert not client._storage.published
-    report = client._storage.writes[0][0].items[0]
-    assert report.end == TransferEnd.DONE and report.domain == writer[2].domain
-    client._storage.commit()
-    assert stored.result() == [True]
-    assert client._storage.published == {Key("ns", "written")}
-    assert not env.reader._credit_agents
-    assert env.reader.capacity() == 4
-
-
-def test_client_unknown_write_reports_without_returning_the_credit(env, client):
-    from maru_common.node_protocol import NodeMessageType
-
-    assert client._refill_once()
-    handle = client.alloc(PAGE)
-    handle.buf[:] = b"w" * PAGE
-    env.agent.stall = True
-    stored = client.store_async(["unknown"], [handle])
-    run_sender(client)
-    report = client._storage.writes[0][0].items[0]
-    assert report.end == TransferEnd.UNKNOWN
-    client._storage.commit()
-    assert stored.result() == [False]
-    assert not client._storage.published
-    assert client.credits.unused_bytes == 0
-    assert not client._sends
-    assert [code for code, _ in client._storage.requests] == [
-        NodeMessageType.CREDIT,
-        NodeMessageType.WRITE_DONE,
+    domains = [writer[2].domain, writer[2].domain]
+    if mixed_domains:
+        # Model a peer name shared by two domains at the WRITE boundary.
+        binding = env.reader.bind_credits(
+            credits[1:], writer[2], "gpu", "gpu-run", control
+        )
+        domains[1] = dataclasses.replace(domains[0], number=2)
+        binding.domain = domains[1]
+    handles = [client.alloc(PAGE), client.alloc(PAGE // 2)]
+    keys = ["first", "second"]
+    for handle, value in zip(handles, (b"x", b"y"), strict=True):
+        handle.buf[:] = value * handle.size
+    old_bytes = bytes(env.memory)
+    expected = [
+        (
+            env.reader.staging.addr(h.remote.slot),
+            buffer_address(env.memory) + h.location.offset,
+            h.size,
+        )
+        for h in handles
     ]
-    env.agent.finish_stalled()
-    env.reader.progress()
+    post = env.reader.transport.post_locked
+    submitted = []
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    def post_write(op, peer, pairs):
+        nonlocal now
+        submitted.append((op, peer, pairs))
+        if end == TransferEnd.NOT_POSTED:
+            raise RuntimeError("cannot prepare WRITE")
+        pending = post(op, peer, pairs)
+        if end == TransferEnd.UNKNOWN:
+            now += env.reader.config.rdma_timeout_s
+        return pending
+
+    env.reader.transport.stall(end == TransferEnd.UNKNOWN)
+    monkeypatch.setattr(env.reader.transport, "post_locked", post_write)
+    stored = client.store_async(keys, handles)
+    run_sender(client)
+    assert submitted == [("WRITE", writer[2].agent_name, expected)]
+    assert not control.published
+    if end == TransferEnd.NOT_POSTED:
+        assert stored.result(1) == [False, False]
+        run_sender(client)
+        assert control.requests[-1][0] == NodeMessageType.ABORT
+        assert control.requests[-1][1].credits == [h.location for h in handles]
+        assert not control.writes
+    else:
+        assert not stored.done()
+        items = control.writes[0][0].items
+        assert [(i.key, i.credit, i.domain, i.end) for i in items] == [
+            (Key("ns", k), h.location, domain, end)
+            for k, h, domain in zip(keys, handles, domains, strict=True)
+        ]
+        control.commit()
+        assert stored.result(1) == [end == TransferEnd.DONE] * 2
+    if end == TransferEnd.DONE:
+        assert env.memory == b"x" * PAGE + b"y" * (PAGE // 2) + b"b" * (PAGE // 2)
+        assert control.published == {Key("ns", k) for k in keys}
+    else:
+        assert bytes(env.memory) == old_bytes
+        assert not control.published
+    for domain in domains:
+        assert env.reader.domain_retired(domain) == (end == TransferEnd.UNKNOWN)
+    if end == TransferEnd.UNKNOWN:
+        assert env.reader.capacity() == env.reader.slot_count - 2
+        env.reader.transport.finish_stalled()
+        env.reader.progress()
+    assert env.reader.capacity() == env.reader.slot_count
+    assert client.credits.unused_bytes == 0
 
 
-def test_client_keeps_credit_when_staging_is_temporarily_full(env, client):
+def test_client_keeps_credit_when_staging_is_temporarily_full(env, client, monkeypatch):
     from maru_handler.client.maru_client import CreditUnavailableError
 
     assert client._refill_once()
-    with env.reader.gate:
-        slots = list(env.reader._free)
-        env.reader._free.clear()
-    try:
-        with pytest.raises(CreditUnavailableError, match="no remote staging slot"):
-            client.alloc(PAGE)
-        assert client.credits.unused_bytes == PAGE
-    finally:
-        with env.reader.gate:
-            env.reader._free.extend(slots)
-    handle = client.alloc(PAGE)
+    entered, resume = threading.Event(), threading.Event()
+    transfer = env.agent.transfer
+
+    def post(handle):
+        entered.set()
+        resume.wait()
+        return transfer(handle)
+
+    monkeypatch.setattr(env.agent, "transfer", post)
+    staging = [
+        env.reader.alloc_write(None, PAGE) for _ in range(env.reader.slot_count - 1)
+    ]
+    with ThreadPoolExecutor(max_workers=2) as threads:
+        read = threads.submit(env.start)
+        try:
+            assert entered.wait(5)
+            with pytest.raises(CreditUnavailableError, match="no remote staging slot"):
+                threads.submit(client.alloc, PAGE).result(5)
+            env.reader.release_write(staging.pop())
+            handle = threads.submit(client.alloc, PAGE).result(5)
+        finally:
+            resume.set()
+        take(env, read.result(5)).release()
+    for buffer in staging:
+        env.reader.release_write(buffer)
     client.free(handle)
-    assert env.reader.owns_credit(handle.location)
+    again = client.alloc(PAGE)
+    assert again.location == handle.location
+    client.free(again)
     assert env.reader.capacity() == env.reader.slot_count
 
 
@@ -1735,21 +1773,56 @@ def test_client_discards_remaining_credit_of_a_retired_domain(env, client, write
     assert len(client._storage.requests) == 1
 
 
-def test_client_stop_returns_no_reads_slots_or_credit(env, client):
-    assert client._refill_once()
-    handle = client.alloc(PAGE)
+@pytest.mark.parametrize("boundary", ["allocated", "credit_view", "staged_register"])
+def test_client_stop_returns_no_reads_slots_or_credit(
+    env, client, monkeypatch, boundary
+):
+    from maru_common.storage_types import (
+        STAGED_STORE_CAPABILITY,
+        StorageUnavailableError,
+    )
+
+    if boundary == "staged_register":
+        client.attach_info.capabilities.append(STAGED_STORE_CAPABILITY)
+    else:
+        assert client._refill_once()
     reads = client.start_retrieve(["key"])
     env.reader.progress()
     read = reads.result()[0]
     before = list(client._storage.requests)
-    client.stop()
+    if boundary == "credit_view":
+        view = env.reader.staging.view
+
+        def stop_at_view(slot):
+            client.stop()
+            return view(slot)
+
+        monkeypatch.setattr(env.reader.staging, "view", stop_at_view)
+    elif boundary == "staged_register":
+
+        class StopAtEpochCheck(str):
+            def __eq__(self, other):
+                matches = super().__eq__(other)
+                client.stop()
+                return matches
+
+        client.node_epoch = StopAtEpochCheck(client.node_epoch)
+
+    if boundary == "allocated":
+        handle = client.alloc(PAGE)
+        client.stop()
+        client.free(handle)
+        assert handle.state == "writing"
+    else:
+        with pytest.raises(StorageUnavailableError):
+            client.alloc(PAGE)
+        assert client.local_stats()["allocations"] == 0
     client.release_retrieved([read])
-    client.free(handle)
     client.close()
-    assert not read._released and handle.state == "writing"
+    assert not read._released
     assert list(client._storage.requests) == before
-    assert env.reader.stopped.is_set()
-    assert env.reader._writing and env.reader._flights
+    assert client.credits.unused_bytes == 0
+    assert env.reader.snapshot()["free_slots"] == env.reader.slot_count - 2
 
 
 def test_peers_notification_uses_the_uds_sequence_zero(env):

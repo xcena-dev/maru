@@ -350,6 +350,7 @@ class MaruClient:
         # The run whose pools an ATTACH is installing, not current yet
         self._attaching_epoch: str | None = None
         self._handles: set[CreditHandle] = set()
+        self._write_handoff = threading.Lock()
         self._staged = collections.deque()
         self._reads: set[PinnedRead] = set()
         self._staging_id = uuid.uuid4().hex
@@ -395,7 +396,8 @@ class MaruClient:
 
     def stop(self):
         """Freeze ownership after a CUDA error."""
-        self._stopped.set()
+        with self._write_handoff:
+            self._stopped.set()
         self._closing.set()
         self._refill_wake.set()
         self._lost.set()
@@ -1113,12 +1115,14 @@ class MaruClient:
                 raise CreditUnavailableError("no remote staging slot")
             handle = CreditHandle(remote.view, None, epoch, size, remote=remote)
             with self._lock:
+                if self._stopped.is_set():
+                    raise StorageUnavailableError("worker stopped")
                 if (
                     self.off is None
                     and not self._closing.is_set()
                     and epoch == self.node_epoch
                 ):
-                    self._handles.add(handle)
+                    self._register_handle(handle)
                     return handle
             self._rdma.release_write(remote)
             raise StorageUnavailableError("remote worker unavailable")
@@ -1179,7 +1183,7 @@ class MaruClient:
             # session once no handle is writing
             off = self.off is not None
             if not off:
-                self._handles.add(handle)
+                self._register_handle(handle)
             info = self.attach_info
         if off:
             if remote is not None:
@@ -1193,7 +1197,16 @@ class MaruClient:
             and self.credits.unused_bytes < info.budgets.credit_refill_low
         ):
             self._refill_wake.set()
+        if self._stopped.is_set():
+            raise StorageUnavailableError("worker stopped")
         return handle
+
+    def _register_handle(self, handle: CreditHandle) -> None:
+        """Caller holds the client lock. Order registration with CUDA stop."""
+        with self._write_handoff:
+            if self._stopped.is_set():
+                raise StorageUnavailableError("worker stopped")
+            self._handles.add(handle)
 
     def _own(self, handle) -> CreditHandle:
         with self._lock:
@@ -1400,19 +1413,21 @@ class MaruClient:
         if not live:
             future.set_result(results)
             return
+        remote = {i: handles[i].remote for i in live if handles[i].remote is not None}
         ends = {}
-        for i in list(live):
+        if remote:
+            written = self._rdma.write_batch(list(remote.values()))
             if self._stopped.is_set():
                 future.set_result(results)
                 return
-            handle = handles[i]
-            if handle.remote is not None:
-                ends[i] = self._rdma.write(handle.remote)
-                if ends[i] == TransferEnd.NOT_POSTED:
-                    live.remove(i)
-                    self._abort([handle.location])
-                    with self._lock:
-                        self._finish_handle(handle, "freed")
+            ends = {i: written[buffer] for i, buffer in remote.items()}
+            unposted = [i for i, end in ends.items() if end == TransferEnd.NOT_POSTED]
+            if unposted:
+                self._abort([handles[i].location for i in unposted])
+                with self._lock:
+                    for i in unposted:
+                        self._finish_handle(handles[i], "freed")
+                live = [i for i in live if ends.get(i) != TransferEnd.NOT_POSTED]
         if self._stopped.is_set() or not live:
             future.set_result(results)
             return
@@ -2103,6 +2118,18 @@ class MaruClient:
         outcomes, epoch, node_epoch = answered
         chunk = _ChunkRead([], server, keys, outcomes, epoch, node_epoch)
         batch = []
+        remote = []  # (position, outcome, generation): reserved together below
+        # The captured lifetime precedes the LOOKUP.
+        stale = node_epoch != self.node_epoch or epoch in self._ended_epochs
+
+        def current():
+            return (
+                server.server_epoch == epoch
+                and self.node_epoch == node_epoch
+                and not self._closing.is_set()
+                and self.off is None
+            )
+
         try:
             for key, outcome in zip(keys, outcomes, strict=True):
                 if (
@@ -2111,28 +2138,30 @@ class MaruClient:
                     and outcome.location is not None
                     and self.pools.get(outcome.location.pool_id) is None
                 ):
-                    # The captured lifetime precedes the LOOKUP.
-                    if node_epoch != self.node_epoch or epoch in self._ended_epochs:
-                        outcome_generation = -1
-                    else:
-                        outcome_generation = generation
-                    chunk.remote[len(chunk.out)] = self._rdma.start(
-                        outcome,
-                        outcome_generation,
-                        server.unpin,
-                        batch=batch,
-                        current=lambda: (
-                            server.server_epoch == epoch
-                            and self.node_epoch == node_epoch
-                            and not self._closing.is_set()
-                            and self.off is None
-                        ),
+                    remote.append(
+                        (len(chunk.out), outcome, -1 if stale else generation)
                     )
                     chunk.out.append(None)
                 else:
                     chunk.out.append(
                         self._take_outcome(server, key, outcome, epoch, node_epoch)
                     )
+            if remote:
+                requests = []
+                try:
+                    self._rdma.start_many(
+                        [(outcome, gen, current) for _, outcome, gen in remote],
+                        server.unpin,
+                        batch=batch,
+                        out=requests,
+                    )
+                finally:
+                    # _drop_chunks finishes every created request, reserved or not.
+                    if requests:
+                        for (position, _, _), request in zip(
+                            remote, requests, strict=True
+                        ):
+                            chunk.remote[position] = request
             if batch:
                 if batch_hint_id:
                     self._hint_batch(batch_hint_id, batch)
@@ -2140,7 +2169,16 @@ class MaruClient:
         except BaseException:
             self._drop_chunks([chunk])
             if not self._stopped.is_set():
-                server.unpin([o.pin_id for o in outcomes[len(chunk.out) :] if o.pin_id])
+                # Remote hits without a request, and outcomes not reached.
+                unreserved = [
+                    o.pin_id
+                    for position, o, _ in remote
+                    if position not in chunk.remote and o.pin_id
+                ]
+                server.unpin(
+                    unreserved
+                    + [o.pin_id for o in outcomes[len(chunk.out) :] if o.pin_id]
+                )
             raise
         return chunk
 
