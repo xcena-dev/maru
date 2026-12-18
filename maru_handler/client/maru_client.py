@@ -2147,13 +2147,21 @@ class MaruClient:
                         self._take_outcome(server, key, outcome, epoch, node_epoch)
                     )
             if remote:
-                requests = self._rdma.start_many(
-                    [(outcome, gen, current) for _, outcome, gen in remote],
-                    server.unpin,
-                    batch=batch,
-                )
-                for (position, _, _), request in zip(remote, requests, strict=True):
-                    chunk.remote[position] = request
+                requests = []
+                try:
+                    self._rdma.start_many(
+                        [(outcome, gen, current) for _, outcome, gen in remote],
+                        server.unpin,
+                        batch=batch,
+                        out=requests,
+                    )
+                finally:
+                    # _drop_chunks finishes every created request, reserved or not.
+                    if requests:
+                        for (position, _, _), request in zip(
+                            remote, requests, strict=True
+                        ):
+                            chunk.remote[position] = request
             if batch:
                 if batch_hint_id:
                     self._hint_batch(batch_hint_id, batch)
@@ -2161,7 +2169,7 @@ class MaruClient:
         except BaseException:
             self._drop_chunks([chunk])
             if not self._stopped.is_set():
-                # Remote hits not reserved yet, and outcomes not reached.
+                # Remote hits without a request, and outcomes not reached.
                 unreserved = [
                     o.pin_id
                     for position, o, _ in remote

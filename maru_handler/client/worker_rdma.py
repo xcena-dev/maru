@@ -485,12 +485,16 @@ class WorkerRdma:
             self.post_reads(own)
         return request
 
-    def start_many(self, items, unpin, *, deadline=None, batch):
+    def start_many(self, items, unpin, *, deadline=None, batch, out=None):
         """Reserve reads for ``items`` ``(outcome, generation, current)`` under
-        one gate hold; new flights join ``batch`` for ``post_reads``."""
+        one gate hold; new flights join ``batch`` for ``post_reads``. The
+        requests go to ``out`` before any is reserved, so a caller that sees
+        an exception can still finish each one."""
         if deadline is None:
             deadline = time.monotonic() + self.config.rdma_timeout_s
         requests = [ReadRequest(self, o, g, unpin, deadline) for o, g, _ in items]
+        if out is not None:
+            out.extend(requests)
         if self.stopped.is_set() or not self._acquire_gate(deadline):
             reason = "generation" if self.stopped.is_set() else "gate_busy"
             for request in requests:
@@ -1068,6 +1072,8 @@ class WorkerRdma:
         deadline = time.monotonic() + self.config.rdma_timeout_s
         with self._post_gate(deadline) as busy:
             if busy:
+                # The deadline bounds the post only; returning the owned slots
+                # and credit bindings waits for the gate.
                 if not self.stopped.is_set():
                     with self.gate:
                         self._prepare_writes(buffers, busy)
