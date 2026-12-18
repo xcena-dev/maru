@@ -11,7 +11,11 @@ Address encoding uses bit-packing: (region_id << 32) | page_index.
 import threading
 
 import torch
-from lmcache.logging import init_logger
+
+try:
+    from lmcache.v1.common.logging import init_logger
+except ImportError:  # LMCache 0.5.8 and earlier
+    from lmcache.logging import init_logger
 from lmcache.v1.memory_management import (
     MemoryAllocatorInterface,
     MemoryFormat,

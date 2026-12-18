@@ -9,7 +9,7 @@ Disaggregated prefill separates the compute-intensive **prefill** phase from the
 ## Prerequisites
 
 - At least **2 GPUs**
-- [LMCache](https://github.com/LMCache/LMCache) **>= v0.3.14** installed (`uv pip install lmcache`)
+- [LMCache](https://github.com/LMCache/LMCache) and [LMCache_inprocess](https://github.com/LMCache/LMCache_inprocess) installed (`uv pip install lmcache lmcache_inprocess`). Since LMCache 0.5.8, `MaruBackend` and the PD backend ship in LMCache_inprocess.
 - [vLLM](https://docs.vllm.ai/) installed
 - Maru installed (see {doc}`../../installation`)
 
