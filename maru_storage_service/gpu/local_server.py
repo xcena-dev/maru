@@ -139,9 +139,15 @@ class Connection:
             return not self.closed
         return self.send(self.server.serializer.encode_response(header, response), fds)
 
-    def post_response(self, header: MessageHeader, response) -> None:
-        """Send from the writer thread."""
-        self._post(self.server.serializer.encode_response(header, response))
+    def post_response(self, header: MessageHeader, response, fds=()) -> None:
+        """Send from the writer thread, after every frame posted before."""
+        frame = self.server.serializer.encode_response(header, response)
+        if not fds:
+            self._post(frame)
+            return
+        with self._outbox_cv:
+            self._outbox.append((frame, fds))
+            self._outbox_cv.notify()
 
     def post_notify(self, notify: Notify) -> None:
         self._post(
@@ -975,8 +981,11 @@ class LocalServer:
                     self._ssd_readers.append(conn)
                     self._resize_ssd_frames(response.remote_stage, attaching=conn)
                     response.ssd_frame_items = conn.ssd_frame_items
-                    if not conn.respond(header, response, fds):
-                        return
+                    # Queued ahead of any later SSD_READ_FRAME to this
+                    # connection; the writer sends it outside the lock
+                    conn.post_response(header, response, fds)
+                if conn.closed:
+                    return
             elif not conn.respond(header, response, fds):
                 return
         finally:
