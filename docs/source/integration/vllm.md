@@ -418,10 +418,11 @@ v2 gives upgraded engines a separate namespace from engines that predate
 layout-specific keys. On `cxl`, upgraded engines include `_m<namespace>` in
 every key and miss all keys stored by engines that omit it.
 
-Other speculative decoding methods store only from the per-layer hooks, as
-without speculative decoding. A method whose draft layers call none, as DFlash's
-likely do since vLLM runs its draft step the way it runs DSpark's, is not
-covered.
+On a model with one KV cache group, other speculative decoding methods store
+only from the per-layer hooks, as without speculative decoding. A method whose
+draft layers call none, as DFlash's likely do when vLLM replays its draft step
+as a full CUDA graph the way it does DSpark's, is not covered. For models with
+several KV cache groups, see {ref}`vllm-hybrid-models`.
 
 `maru_load_admission_window` bounds how many asynchronous loads may be in
 flight at once. The default `0` submits every load immediately. Set a
