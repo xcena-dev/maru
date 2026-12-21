@@ -23,7 +23,7 @@ from maru_common.node_protocol import (
     Notify,
     recv_frame,
 )
-from maru_common.protocol import LookupAndPinRequest, MessageType
+from maru_common.protocol import LookupAndPinRequest, LookupAndPinResponse, MessageType
 from maru_common.storage_types import (
     BlockRequest,
     CloseMode,
@@ -414,13 +414,9 @@ class TestRepliesAndResults:
         assert put(h, "b")
 
         def same_pin(response):
-            first = response.items[0].pin_id
-            return dataclasses.replace(
-                response,
-                items=[
-                    response.items[0],
-                    dataclasses.replace(response.items[1], pin_id=first),
-                ],
+            items = response.items
+            return LookupAndPinResponse.of(
+                [items[0], dataclasses.replace(items[1], pin_id=items[0].pin_id)]
             )
 
         fake.rewrite_responses(MessageType.LOOKUP_AND_PIN, same_pin)
@@ -786,7 +782,8 @@ class TestClientLifecycle:
                 session=conn.session,
                 server_epoch=conn.server_epoch,
                 op=PLACEHOLDER_OP,
-                items=[Key(NS, "k")],
+                namespace=NS,
+                keys=["k"],
             )
         )
         old = conn.session
@@ -795,7 +792,7 @@ class TestClientLifecycle:
         answered = conn._send_lookup(
             origin, request, conn.session_node_epoch, background=True
         )
-        assert answered is not None and answered[0][0].result == ItemResult.HIT
+        assert answered is not None and answered[0].outcome(0).result == ItemResult.HIT
         assert conn.session != old
         sent = [
             r
@@ -803,7 +800,7 @@ class TestClientLifecycle:
             if r.op.seq == request.op.seq
         ]
         assert len(sent) == 2 and sent[1].op.digest == request.op.digest
-        conn.unpin([answered[0][0].pin_id])
+        conn.unpin(answered[0].pins())
         wait_until(lambda: fake.pin_count() == 0, what="unpinned")
 
     def test_a_probe_on_an_expired_session_misses_and_is_not_resent(

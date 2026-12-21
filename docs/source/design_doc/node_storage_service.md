@@ -22,6 +22,8 @@ At ATTACH the GPU service recommends async loads for `remote`. It also recommend
 
 Engines on the same GPU node can share local keys when their namespace and KV geometry match. To store a key, the worker obtains credit, fills its page and reports write completion. The service publishes the key through Catalog COMMIT after the payload write completes. A local read pins the Catalog location and uses the mapped page until its GPU copy completes.
 
+A LOOKUP_AND_PIN names its namespace once and lists the keys. MaruServer answers by column: the pools of the HITs once, then one entry per key for the result, pool, offset, length, generation, allocation and pin. A worker refuses an answer whose columns do not fit together and treats its result as unknown. Worker and probe sessions open with protocol `ms4`, and MaruServer refuses any other version.
+
 ```mermaid
 sequenceDiagram
     participant W as worker

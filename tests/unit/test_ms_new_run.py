@@ -659,7 +659,8 @@ def test_a_lookup_of_the_ended_server_is_not_sent_to_the_new_one(fake, runs, han
             session=server.session,
             server_epoch=server.server_epoch,
             op=PLACEHOLDER_OP,
-            items=[Key(NS, "k")],
+            namespace=NS,
+            keys=["k"],
         )
     )
     fake.restart()

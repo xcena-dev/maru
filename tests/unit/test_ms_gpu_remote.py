@@ -1533,7 +1533,7 @@ def test_inflight_read_keeps_its_orphan_pin_while_the_gpu_ss_restarts(pair):
     )
     try:
         server.open()
-        hit = server.lookup_and_pin([Key("ns", "kv")])[0][0]
+        hit = server.lookup_and_pin(["kv"])[0].outcome(0)
         rdma.notify_peers(info.peers)
         agent.stall()
         pending = rdma.start(hit, rdma.capture(), server.unpin)
@@ -1575,7 +1575,7 @@ def test_control_disconnect_invalidates_peers_and_ends_the_gpu_run(pair, monkeyp
         assert stopping.wait(5)
         wait_until(lambda: not reader._rdma._peers)
         assert scheduler._server.probe(keys)[0].result == ItemResult.MISS
-        miss = reader._server.lookup_and_pin(keys)[0][0]
+        miss = reader._server.lookup_and_pin(["kv"])[0].outcome(0)
         assert miss.result == ItemResult.MISS and miss.pin_id is None
     finally:
         resume.set()
@@ -1903,7 +1903,7 @@ s = ServerConn(a.server, WorkerIdentity("raw", 0, 0, w.incarnation, "ns"), node_
 s.open()
 credit = w.credit(PAGE, s.session)
 assert credit.status.value == "OK" and credit.credits
-hit = s.lookup_and_pin([Key("ns", "kv")])[0][0]
+hit = s.lookup_and_pin(["kv"])[0].outcome(0)
 assert hit.result.value == "HIT"
 print(json.dumps({"pin": hit.pin_id, "incarnation": w.incarnation}), flush=True)
 command = sys.stdin.readline().strip()

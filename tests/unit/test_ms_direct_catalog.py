@@ -8,7 +8,6 @@ from types import SimpleNamespace
 import pytest
 
 from maru_common.protocol import (
-    LookupAndPinRequest,
     MessageType,
     NodeOrphansRequest,
     WorkerExitRequest,
@@ -447,9 +446,7 @@ def test_memory_node_give_up_drops_its_pool_pins(env):
 
 
 def test_replayed_lookup_keeps_the_original_pool_registration(env):
-    request = env.worker.build(
-        LookupAndPinRequest, **env.worker.envelope(), items=[key("remote_cxl")]
-    )
+    request = env.worker.lookup_request(key("remote_cxl"))
     first = env.wire.call(MessageType.LOOKUP_AND_PIN, request)
     env.memory.restart()
     env.memory.open(pools=[env.memory.dram(), env.memory.cxl(region_id=8)])

@@ -16,7 +16,7 @@ import pytest
 from maru_common.ms_rpc import PLACEHOLDER_OP, MsRpcClient, OpOrigin, RpcUnknownError
 from maru_common.protocol import LookupAndPinRequest, MessageType, NodeOpenRequest
 from maru_common.serializer import op_digest
-from maru_common.storage_types import NODE_OPEN_PROTOCOL, KeptCause, Key, OpRef
+from maru_common.storage_types import NODE_OPEN_PROTOCOL, KeptCause, OpRef
 from maru_storage_service.drivers import dram
 from maru_storage_service.gpu.local_pin import LocalPins
 from maru_storage_service.op_ledger import OpLedger, Verdict
@@ -320,7 +320,7 @@ class TestOpOrigin:
     def test_seq_digest_and_ack(self):
         origin = OpOrigin("inc")
         req = LookupAndPinRequest(
-            session="s", server_epoch="e", op=PLACEHOLDER_OP, items=[Key("ns", "k")]
+            session="s", server_epoch="e", op=PLACEHOLDER_OP, namespace="ns", keys=["k"]
         )
         a = origin.stamp(req)
         b = origin.stamp(req)

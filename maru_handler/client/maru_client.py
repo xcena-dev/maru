@@ -44,6 +44,7 @@ from maru_common.node_protocol import (
     WriteDoneRequest,
     process_start_time,
 )
+from maru_common.protocol import LookupAnswer
 from maru_common.remote_protocol import WRITE_DOMAIN_CLOSED, TransferEnd
 from maru_common.storage_types import (
     GRANT_PROGRESS_CAPABILITY,
@@ -230,7 +231,7 @@ class _ChunkRead:
     out: list[PinnedRead | None]
     server: ServerConn | None = None
     keys: list[str] = field(default_factory=list)
-    outcomes: list[ItemOutcome] = field(default_factory=list)
+    answer: LookupAnswer | None = None
     epoch: str = ""
     node_epoch: str | None = None
     remote: dict = field(default_factory=dict)
@@ -2500,15 +2501,13 @@ class MaruClient:
         if not keys or server is None or not self.storage_connected:
             self._count("retrieve_unavailable", len(keys))
             return _ChunkRead([None] * len(keys))
-        answered = server.lookup_and_pin(
-            [Key(self.identity.namespace, k) for k in keys]
-        )
+        answered = server.lookup_and_pin(keys)
         if answered is None:
             self._count("retrieve_unavailable", len(keys))
             self._note_miss("lookup:unavailable", len(keys))
             return _ChunkRead([None] * len(keys))
-        outcomes, epoch, node_epoch = answered
-        chunk = _ChunkRead([], server, keys, outcomes, epoch, node_epoch)
+        answer, epoch, node_epoch = answered
+        chunk = _ChunkRead([], server, keys, answer, epoch, node_epoch)
         batch = []
         remote = []  # (position, outcome, generation): reserved together below
         # The captured lifetime precedes the LOOKUP.
@@ -2523,7 +2522,8 @@ class MaruClient:
             )
 
         try:
-            for key, outcome in zip(keys, outcomes, strict=True):
+            for i, key in enumerate(keys):
+                outcome = answer.outcome(i)
                 if (
                     self._rdma is not None
                     and outcome.result == ItemResult.HIT
@@ -2568,8 +2568,7 @@ class MaruClient:
                     if position not in chunk.remote and o.pin_id
                 ]
                 server.unpin(
-                    unreserved
-                    + [o.pin_id for o in outcomes[len(chunk.out) :] if o.pin_id]
+                    unreserved + [p for p in answer.pin_ids[len(chunk.out) :] if p]
                 )
             raise
         return chunk
