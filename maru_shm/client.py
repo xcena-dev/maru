@@ -17,7 +17,12 @@ import threading
 import time
 from dataclasses import replace
 
-from .constants import DEFAULT_ADDRESS, FD_ALLOC_ATTEMPTS, RM_RPC_TIMEOUT_S
+from .constants import (
+    DEFAULT_ADDRESS,
+    DEFAULT_STATE_DIR,
+    FD_ALLOC_ATTEMPTS,
+    RM_RPC_TIMEOUT_S,
+)
 from .device_scanner import read_device_uuid, scan_dax_devices
 from .ipc import (
     FD_REQUIRED,
@@ -1537,3 +1542,38 @@ class MaruShmClient:
             self.close()
         except BufferError:
             pass  # Exported buffers outlive the client; nothing to report to.
+
+
+def select_local_rm(
+    tcp_address: str = DEFAULT_ADDRESS,
+    socket_path: str = f"{DEFAULT_STATE_DIR}/rm.sock",
+) -> tuple[str, MaruShmClient]:
+    """When no address was given, return the selected address and its open client."""
+    tcp = MaruShmClient(address=tcp_address)
+    if tcp.allocation_mode() != AccessType.FD:
+        return tcp_address, tcp
+    tcp.close()
+
+    address = f"unix:{socket_path}"
+    client = MaruShmClient(address=address, fd_required=True)
+    try:
+        mode = client.allocation_mode()
+    except OSError as exc:
+        reason = errno.errorcode.get(exc.errno, str(exc))
+        raise RuntimeError(
+            f"Cannot use {address} ({reason}) for FD regions reported by "
+            f"{tcp_address}. For EACCES, run as the RM user or add the "
+            "service account to the socket group set by --socket-group. "
+            "For a different --state-dir or --socket, set --rm-address unix:/path "
+            "or local_cxl.rm to unix:/path."
+        ) from exc
+    if mode != AccessType.FD:
+        client.close()
+        raise RuntimeError(
+            f"RM at {tcp_address} uses allocator-plugin regions but {address} "
+            "does not report FD mode. Check --rm-address or local_cxl.rm."
+        )
+    logger.info(
+        "RM at %s uses allocator-plugin regions. Using %s", tcp_address, address
+    )
+    return address, client

@@ -17,7 +17,7 @@ import platform
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
 from maru_common.node_protocol import process_identity, process_start_time
@@ -32,7 +32,9 @@ from maru_common.storage_types import (
     Visibility,
     run_holder,
 )
+from maru_shm import client as shm
 from maru_shm.client import MaruShmClient
+from maru_shm.constants import DEFAULT_ADDRESS
 from maru_shm.ipc import GetAccessResp
 from maru_shm.region_map import map_node_region
 from maru_shm.types import (
@@ -71,7 +73,7 @@ HOLDS_POLL_S = 1.0
 HOLDS_LOG_S = 30.0
 # Holder name of the StorageService's own holds (run_holder)
 OWN_HOLDER = "ss"
-DEFAULT_RM = "127.0.0.1:9850"
+DEFAULT_RM = DEFAULT_ADDRESS
 DEFAULT_REGION_SIZE = 1 << 30
 RM_PATH_MAX = 4096  # The RM refuses a longer DAX path (PATH_MAX)
 
@@ -233,8 +235,9 @@ class CxlTier(L1Tier, Leased):
     """The node's regions in one RM: claimed at start, renewed while the run
     lasts, given back on leave. ``on_lost`` is called once, from the renew
     thread, when the run must let go of them. ``source`` None: a client of
-    the RM at ``tier.rm``, closed by close(). The node maps a region for its
-    own copies held by ``own_holder``, or with ``mapper``."""
+    the configured RM or one selected during claim(), closed by close().
+    The node maps a region for its own copies held by ``own_holder``, or with
+    ``mapper``."""
 
     name = "local_cxl"
 
@@ -256,9 +259,11 @@ class CxlTier(L1Tier, Leased):
         if tier.size is None or tier.region_size is None:
             raise CxlTierError("the local_cxl tier needs size and region_size")
         self._client: MaruShmClient | None = None
-        if source is None:
+        if tier.rm is None and (source is not None or "dax_path" in tier.options):
+            tier = replace(tier, rm=DEFAULT_RM)
+        if source is None and tier.rm is not None:
             source = self._client = MaruShmClient(address=tier.rm)
-        self.source = source
+        self._source = source
         self.tier = tier
         self.node_id = node_id
         self.node_epoch = node_epoch
@@ -290,6 +295,11 @@ class CxlTier(L1Tier, Leased):
         self._lock = threading.Lock()
         self._earlier: dict[str, set[str]] = {}
 
+    @property
+    def source(self) -> RegionSource:
+        assert self._source is not None
+        return self._source
+
     def claim(
         self, stopped: threading.Event | None = None, retry_s: float = 1.0
     ) -> None:
@@ -303,16 +313,24 @@ class CxlTier(L1Tier, Leased):
             stopped = self._interrupted
         claim = None
         while claim is None and not stopped.is_set():
-            sent = self._clock()  # the RM's lease restarts no earlier than this
             try:
+                if self._source is None:
+                    address, self._client = shm.select_local_rm()
+                    self._source = self._client
+                    self.tier = replace(self.tier, rm=address)
+                    if stopped.is_set():
+                        return
+                sent = self._clock()  # the RM's lease restarts no earlier than this
                 claim = self.source.node_claim(self.node_id, self.node_epoch)
             except (OSError, ConnectionError, TimeoutError, RetryableNodeError) as e:
                 logger.warning(
-                    "RM %s not answering NODE_CLAIM (%s); retrying", self.tier.rm, e
+                    "RM %s not answering NODE_CLAIM (%s); retrying",
+                    self.tier.rm or DEFAULT_RM,
+                    e,
                 )
                 stopped.wait(retry_s)
-            except RuntimeError as e:  # another host's node, an old RM
-                raise CxlTierError(f"RM {self.tier.rm}: {e}") from e
+            except RuntimeError as e:
+                raise CxlTierError(f"RM {self.tier.rm or DEFAULT_RM}: {e}") from e
         if claim is None:
             return
         self._renewed_at = sent
@@ -751,6 +769,8 @@ class CxlTier(L1Tier, Leased):
         """Give every region back (leave). One still mapped stays out of reuse
         in the RM until its last hold goes; one the RM does not take back now
         is freed when the lease ends."""
+        if self._source is None:
+            return
         try:
             freed = self.source.node_release(self.node_id, self.node_epoch)
             logger.info("local_cxl tier: %d regions given back to the RM", freed)
@@ -833,7 +853,8 @@ def _parse(raw: dict, ctx: TierContext) -> dict:
             f"{what}.size: {size} is smaller than region_size {region}"
         )
     tier = {"region_size": region}
-    tier["rm"] = _str(raw, "rm", what, DEFAULT_RM)
+    if "rm" in raw:
+        tier["rm"] = _str(raw, "rm", what)
     visibility = raw.get("visibility", Visibility.COHERENT.value)
     try:
         tier["visibility"] = Visibility(visibility)

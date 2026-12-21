@@ -58,7 +58,7 @@ class TestMain:
             mock_setup.assert_called_once_with("INFO")
 
             # Verify server created
-            mock_server_cls.assert_called_once()
+            mock_server_cls.assert_called_once_with(rm_address=None, dax_paths=None)
 
             # Verify RPC server created with defaults
             mock_rpc_server_cls.assert_called_once_with(
