@@ -48,6 +48,7 @@ from maru_common.storage_types import (
     WriteDomain,
 )
 
+from .grant_turns import GrantTurns
 from .node_store import NodeStore
 from .pool_manager import PageRef
 
@@ -107,7 +108,7 @@ def _page_key(location: Location) -> tuple[str, int, int]:
 
 
 class PeerOps:
-    """WRITE_DONE admission and fence run under one lock."""
+    """Serialize WRITE_DONE admission with closure of its write domain."""
 
     def __init__(
         self,
@@ -122,6 +123,7 @@ class PeerOps:
     ):
         self.manager, self.registrations = manager, registrations
         self.pools = manager.pools
+        self.pools.grant_changes.enabled = True
         self.page_size = self.pools.page_size
         self.reserve_ttl_s = reserve_ttl_s
         self.peer_quarantine_max, self.quarantine_max = (
@@ -130,9 +132,15 @@ class PeerOps:
         )
         self._clock = clock
         self.check_memory = check_memory
-        self._lock = threading.Lock()
+        self._lock = threading.Condition(threading.Lock())
+        self._cleanup = ThreadPoolExecutor(thread_name_prefix="maru-peer-cleanup")
         self.quarantined: collections.Counter[str] = collections.Counter()
         self._tags = itertools.count()
+        self._sending = {}
+        self._turns = GrantTurns.for_budget(
+            self.page_size, self.pools.budgets.credit_total_max_bytes, clock=clock
+        )
+        self.grant_bytes = collections.defaultdict(collections.Counter)
         self._setup = ThreadPoolExecutor(thread_name_prefix="maru-writer-setup")
         self._setup_jobs: dict[Future, float] = {}
         self._wait_pool = ThreadPoolExecutor(
@@ -157,10 +165,13 @@ class PeerOps:
     def stop(self) -> None:
         with self._lock:
             self._stop.set()
-            for domain, entry in self._domains.items():
+            self._turns.clear()
+            for domain, entry in list(self._domains.items()):
                 if entry.state == "preparing":
                     self._fence(domain, entry)
             jobs = self._setup_jobs.copy()
+        self._cleanup.shutdown(wait=True)
+        logger.info("remote grant bytes by GPU run: %s", dict(self.grant_bytes))
         self._setup.shutdown(wait=False)
         self._wait_pool.shutdown(wait=True)
         while jobs:
@@ -210,6 +221,8 @@ class PeerOps:
         done: Callable[[ReserveResponse], None],
         *,
         write_wait: Callable[[list[Location]], None] | None = None,
+        progress=None,
+        is_closed=None,
     ) -> None:
         if not self.check_memory():
             done(
@@ -218,12 +231,160 @@ class PeerOps:
                 )
             )
             return
+        stride = request.stride or self.page_size
+        turn = None
         with self._lock:
-            answer = self._reserve(origin, request, write_wait, done)
+            if is_closed and is_closed():
+                done(ReserveResponse(Status.REJECTED, error="connection closed"))
+                return
+            entry = self._domains.get(request.domain)
+            if (
+                progress
+                and request.worker
+                and stride > 0
+                and 0 < request.pages <= MAX_BATCH
+                and self._valid(origin, request.domain)
+                and (entry is None or entry.state in ("open", "preparing"))
+            ):
+                turn, pages = self._turns.request(
+                    origin,
+                    request.worker,
+                    stride,
+                    request.pages,
+                    request.progress_seq,
+                    progress,
+                    domain=request.domain,
+                )
+                if not pages:
+                    self.grant_bytes[origin]["requested"] += request.pages * stride
+                    done(ReserveResponse(Status.OK, short_reason="turn", waiting=True))
+                    return
+            version = self.pools.grant_changes.version
+            try:
+                ask = replace(request, pages=pages) if turn else request
+                answer = self._reserve(origin, ask, write_wait, done)
+                if turn:
+                    self._settle_turn(
+                        turn, ask.pages, origin, request, answer, version, progress
+                    )
+            except BaseException:
+                if turn:
+                    self._turns.finish(turn, 0)
+                raise
             if self._start_write_wait(origin, request, write_wait, done, answer):
                 return
         if answer is not None:
             done(answer)
+
+    def _settle_turn(self, demand, pages, origin, request, answer, version, progress):
+        issued = len(answer.credits)
+        counts = self.grant_bytes[origin]
+        counts["requested"] += request.pages * demand.stride
+        counts["granted"] += issued * demand.stride
+        if issued == pages < request.pages:
+            answer.short_reason = "turn"
+            answer.waiting = True
+            self._turns.finish(demand, issued, more=True, ready=progress)
+            return
+        key = self._wait_key(origin, request, answer, version)
+        if key is None:
+            self._turns.finish(demand, issued)
+            if issued < request.pages and answer.short_reason != "mapping":
+                counts["refused"] += (request.pages - issued) * demand.stride
+            return
+
+        answer.waiting = True
+        self._turns.finish(demand, issued, more=True)
+
+        def resume(error=None):
+            if error:
+                self._turns.cancel(origin, request.worker, seq=request.progress_seq)
+                progress(error)
+            else:
+                self._turns.resume(demand, progress)
+
+        self.pools.grant_changes.watch(
+            (origin, request.worker, request.progress_seq, request.domain),
+            key,
+            version,
+            resume,
+        )
+
+    def _wait_key(self, origin, request, answer, version):
+        if answer.status != Status.OK or len(answer.credits) >= request.pages:
+            return None
+        reason = answer.short_reason
+        stride = request.stride or self.page_size
+        if reason == "writer":
+            return ("writer", request.domain)
+        if reason == "preparing":
+            return ("growth", stride)
+        fencing = [
+            (domain, entry)
+            for domain, entry in self._domains.items()
+            if entry.state in ("closing", "fencing", "closing_private")
+            and entry.credits
+        ]
+        if reason == "quarantine":
+            node = peer_node(origin)
+            releasing = collections.Counter()
+            for domain, entry in fencing:
+                releasing[domain.node_id] += entry.quarantined_bytes
+            if (
+                self.quarantined[node] - releasing[node] < self.peer_quarantine_max
+                and sum(self.quarantined.values()) - sum(releasing.values())
+                < self.quarantine_max
+            ):
+                return "quarantine"
+            return None
+        if reason not in ("pending", "worker_cap", "node_cap", "space", "ineligible"):
+            return None
+        excluded = set(request.unmapped_pools)
+        space_key = ("space", stride)
+        if reason in ("space", "ineligible") or not self.pools.available_pool(
+            self.manager.credit_tiers, stride, excluded
+        ):
+            # Evict only strides that cannot grow, as the background evictor does.
+            growth = self.pools.growth
+            if (
+                (
+                    not (growth and growth.can_grow(stride))
+                    and self.manager.request_remote_retire(stride, excluded)
+                )
+                or self.pools.settling_for(stride, excluded)
+                or any(
+                    c.length == stride
+                    and c.pool_id not in excluded
+                    and self.pools.creditable(c.pool_id)
+                    for _, entry in fencing
+                    for c in entry.credits.values()
+                )
+                or any(
+                    c.length == stride and c.pool_id not in excluded
+                    for c in self._sending
+                )
+                or self.pools.grant_changes.advanced(space_key, version)
+            ):
+                return space_key
+            if (
+                self.pools.growth
+                and not self.pools.grade_room(self.manager.credit_tiers, stride)
+                and self.pools.growth.request(stride, 1)
+            ):
+                return ("growth", stride)
+            if reason in ("space", "ineligible") or not self.pools.available_pool(
+                self.manager.credit_tiers, stride, excluded
+            ):
+                return None
+        if reason == "pending":
+            key, working = "pending", self.pools.write_pending_bytes() > 0
+        elif reason == "worker_cap":
+            key, working = ("credit", origin), origin in self._sending.values()
+        else:
+            key, working = "credit", bool(self._sending)
+        return (
+            key if working or self.pools.grant_changes.advanced(key, version) else None
+        )
 
     def _start_write_wait(self, origin, request, write_wait, done, answer) -> bool:
         if (
@@ -260,6 +421,8 @@ class PeerOps:
                     logger.exception("write wait failed")
             with self._lock:
                 if entry.state != "open":
+                    if answer.waiting:
+                        self._cancel_wait(origin, request.worker)
                     answer = self._closed_reply(entry)
                 else:
                     answer.credits = [c for c in answer.credits if self._owns(entry, c)]
@@ -268,6 +431,8 @@ class PeerOps:
         except Exception:
             logger.exception("validating write wait grant failed")
             with self._lock:
+                if answer.waiting:
+                    self._cancel_wait(origin, request.worker)
                 entry = self._domains.get(request.domain)
                 answer = (
                     self._registration_failed(request.domain, entry)
@@ -308,10 +473,14 @@ class PeerOps:
             return ReserveResponse(Status.REJECTED, error="worker and stride required")
         room, limit = self._room(origin)
         if limit is not None:
-            return ReserveResponse(Status.OK, room=room, limit=limit)
+            return ReserveResponse(
+                Status.OK, room=room, limit=limit, short_reason=limit.value
+            )
         entry = self._domains.get(domain)
         if entry is not None and entry.state == "preparing":
-            return ReserveResponse(Status.OK, space_limited=dynamic)
+            return ReserveResponse(
+                Status.OK, space_limited=dynamic, short_reason="writer"
+            )
         if entry is not None and entry.state != "open":
             return self._closed_reply(entry)
         if dynamic and entry is not None:
@@ -319,17 +488,21 @@ class PeerOps:
                 origin, request, entry, self.registrations.writer(domain)
             )
         credits = []
+        probe = bool(request.progress_seq and entry is None)
         if not dynamic:
             credits, cause = self.pools.grant(
                 origin,
                 request.pages * self.page_size,
                 unmapped_pools=set(request.unmapped_pools),
+                remote=bool(request.progress_seq),
+                probe=probe,
             )
             if cause == "space":
                 self.manager.wake_eviction()
-            if not credits:
+            if not credits and (not probe or cause is not None):
                 return ReserveResponse(
                     Status.OK,
+                    short_reason=cause,
                     space_limited=cause
                     in ("space", "worker_cap", "node_cap", "pending"),
                 )
@@ -349,16 +522,22 @@ class PeerOps:
                 credits,
                 deadline,
                 write_wait,
-                None if dynamic else done,
+                None if dynamic or probe else done,
             )
             self._setup_jobs = {
                 f: d for f, d in self._setup_jobs.items() if not f.done()
             }
             self._setup_jobs[job] = deadline
-            return ReserveResponse(Status.OK, space_limited=True) if dynamic else None
+            return (
+                ReserveResponse(Status.OK, space_limited=True, short_reason="writer")
+                if dynamic or probe
+                else None
+            )
         try:
             agent = self.registrations.writer(domain)
-            return self._grant(origin, request, entry, credits, agent)
+            answer = self._grant(origin, request, entry, credits, agent)
+            answer.short_reason = cause
+            return answer
         except Exception:
             logger.exception("write registration failed")
             return self._registration_failed(domain, entry)
@@ -378,12 +557,15 @@ class PeerOps:
             page_size=stride,
             allowed=install.pools,
             demand=True,
+            remote=bool(request.progress_seq),
             unmapped_pools=set(request.unmapped_pools),
         )
         if credits:
             for credit in credits:
                 entry.credits[_page_key(credit)] = credit
-            return self._grant(origin, request, entry, credits, agent)
+            answer = self._grant(origin, request, entry, credits, agent)
+            answer.short_reason = cause
+            return answer
         if cause in (
             "mapping",
             "ineligible",
@@ -402,11 +584,13 @@ class PeerOps:
                     Status.OK,
                     space_limited=True,
                     write_agent=replace(agent, pools=[pool]),
+                    short_reason="mapping",
                 )
         if cause == "space":
             self.manager.wake_eviction()
         return ReserveResponse(
             Status.OK,
+            short_reason=cause,
             space_limited=cause
             in ("space", "worker_cap", "node_cap", "pending", "preparing", "mapping"),
         )
@@ -434,6 +618,16 @@ class PeerOps:
                     answer = self._registration_failed(request.domain, entry)
                 if origin in self._last_received and not self._stop.is_set():
                     self._last_received[origin] = self._clock()
+                self.pools.grant_changes.changed(
+                    ("writer", request.domain),
+                    error=(
+                        None
+                        if entry.state == "open"
+                        else "fenced"
+                        if entry.state == "fenced"
+                        else answer.short_reason or "domain"
+                    ),
+                )
                 if done is not None and self._start_write_wait(
                     origin, request, write_wait, done, answer
                 ):
@@ -468,8 +662,8 @@ class PeerOps:
             for credit in credits:
                 self.pools.abort(origin, credit)
             del self._domains[domain]
-            return ReserveResponse(Status.OK)
-        if self.pools.growth is not None:
+            return ReserveResponse(Status.OK, short_reason="domain_cap")
+        if self.pools.growth is not None or request.progress_seq:
             entry.state = "open"
             return ReserveResponse(Status.OK, space_limited=True)
         return self._grant(origin, request, entry, credits, agent)
@@ -479,6 +673,7 @@ class PeerOps:
         return ReserveResponse(
             Status.REJECTED,
             error="write registration failed",
+            short_reason="domain",
             domain_fenced=result == FenceResult.SUCCESS,
         )
 
@@ -491,6 +686,8 @@ class PeerOps:
                     self.pools.abort(origin, credit)
                     del entry.credits[_page_key(credit)]
                 return ReserveResponse(Status.OK, limit=limit)
+            if request.progress_seq:
+                self._sending.update((credit, origin) for credit in credits)
             self._reserves[origin, request.op.seq] = request.domain, list(credits)
             return ReserveResponse(
                 Status.OK, credits=credits, room=room, limit=limit, write_agent=agent
@@ -550,6 +747,7 @@ class PeerOps:
                         )
                         if ref is not None and location is not None:
                             del entry.credits[_page_key(item.location)]
+                            self._sending.pop(item.location, None)
                             outcomes[i] = None
                             pages[i] = (
                                 ref,
@@ -583,7 +781,10 @@ class PeerOps:
     ) -> None:
         with self._lock:
             domain = request.domain
-            if not self._valid(origin, domain):
+            if request.worker and not request.locations and request.reserve_seq is None:
+                self._cancel_wait(origin, request.worker)
+                answer = CancelResponse(Status.OK)
+            elif not self._valid(origin, domain):
                 answer = CancelResponse(Status.REJECTED, error="invalid cancel/domain")
             else:
                 assert domain is not None
@@ -605,9 +806,18 @@ class PeerOps:
                             and self.pools.abort(origin, location)[0]
                         ):
                             del entry.credits[_page_key(location)]
+                            self._sending.pop(location, None)
                             freed += 1
                 answer = CancelResponse(Status.OK, freed=freed)
         done(answer)
+
+    def forget_grant_waits(self, origin):
+        with self._lock:
+            self._cancel_wait(origin)
+
+    def _cancel_wait(self, origin, worker=None):
+        self._turns.cancel(origin, worker)
+        self.pools.grant_changes.cancel(origin, worker)
 
     def _acked(self, origin: str, ack: int) -> None:
         for table in (self._reserves, self._tombstones):
@@ -615,39 +825,64 @@ class PeerOps:
                 del table[key]
 
     def _fence(self, domain: WriteDomain, entry: _Domain) -> FenceResult | None:
+        if entry.state == "fencing":
+            self._lock.wait_for(lambda: entry.state != "fencing")
+            if entry.state == "failed":
+                return FenceResult.FAILURE
         if entry.state == "fenced":
             return FenceResult.SUCCESS
         origin = peer_origin(domain.node_id, domain.node_epoch)
         private = entry.state in ("preparing", "closing_private")
         entry.state = "fencing"
+        waiters = self._turns.cancel(origin, domain=domain)
+        self.pools.grant_changes.forget_domain(domain)
         if not private:
             self._quarantine(domain, entry)
+        self._lock.release()
         try:
-            if self.registrations.fence(domain) is False:
-                entry.state = "closing_private"
-                return None
-        except Exception:
-            logger.exception("write domain revocation failed")
+            try:
+                revoked = self.registrations.fence(domain)
+            except Exception:
+                logger.exception("write domain revocation failed")
+                result = FenceResult.FAILURE
+            else:
+                result = None if revoked is False else FenceResult.SUCCESS
+        finally:
+            self._lock.acquire()
+            self._lock.notify_all()
+        space_keys = {("space", c.length) for c in entry.credits.values()}
+        if self._domains.get(domain) is not entry:
+            result = FenceResult.FAILURE
+            entry.state = "failed"
+        elif result is None:
+            entry.state = "closing_private"
+        elif result == FenceResult.FAILURE:
             if private:
                 self._quarantine(domain, entry)
             entry.state = "failed"
-            return FenceResult.FAILURE
-        if private:
-            for credit in entry.credits.values():
-                self.pools.abort(origin, credit)
-        self.pools.release_quarantine(entry.tag)
-        self.quarantined[domain.node_id] -= entry.quarantined_bytes
-        entry.quarantined_bytes = 0
-        entry.credits.clear()
-        entry.state = "fenced"
-        return FenceResult.SUCCESS
+        else:
+            if private:
+                for credit in entry.credits.values():
+                    self.pools.abort(origin, credit)
+            self.pools.release_quarantine(entry.tag)
+            self.quarantined[domain.node_id] -= entry.quarantined_bytes
+            entry.quarantined_bytes = 0
+            entry.credits.clear()
+            entry.state = "fenced"
+        if result is not None:
+            self.pools.grant_changes.changed("quarantine", *space_keys)
+        for notify in waiters:
+            notify("fenced" if result == FenceResult.SUCCESS else "domain")
+        return result
 
     def _quarantine(self, domain: WriteDomain, entry: _Domain) -> None:
         origin = peer_origin(domain.node_id, domain.node_epoch)
         for location in entry.credits.values():
+            self._sending.pop(location, None)
             if self.pools.quarantine_credit(origin, location, entry.tag) is not None:
                 self.quarantined[domain.node_id] += location.length
                 entry.quarantined_bytes += location.length
+        self.pools.grant_changes.changed("credit", ("credit", origin))
 
     def extension_finished(self, domain):
         with self._lock:
@@ -712,29 +947,54 @@ class PeerOps:
                 self._last_received[origin] = self._clock()
 
     def peer_lost(self, origin: str) -> None:
-        with self._lock:
-            self._last_received.pop(origin, None)
-            for domain, entry in self._domains.items():
-                if peer_origin(
-                    domain.node_id, domain.node_epoch
-                ) == origin and entry.state in ("open", "preparing"):
-                    self._fence(domain, entry)
+        self.end_peer(origin, retired=False)
 
     def peer_retired(self, origin: str) -> None:
+        self.end_peer(origin, retired=True)
+
+    def end_peer(self, origin, *, retired, background=False):
         with self._lock:
-            self._retired.add(origin)
-            for domain, entry in self._domains.items():
-                if peer_origin(
-                    domain.node_id, domain.node_epoch
-                ) == origin and entry.state in ("open", "preparing"):
-                    self._fence(domain, entry)
-            self._acked(origin, float("inf"))
+            if retired:
+                self._retired.add(origin)
+                self._acked(origin, float("inf"))
             self._last_received.pop(origin, None)
+            self._cancel_wait(origin)
+            closing = []
+            for domain, entry in self._domains.items():
+                if peer_origin(domain.node_id, domain.node_epoch) != origin:
+                    continue
+                if entry.state == "open":
+                    entry.state = "closing"
+                    self._quarantine(domain, entry)
+                elif entry.state == "preparing":
+                    entry.state = "closing_private"
+                else:
+                    continue
+                closing.append((domain, entry))
+            if background and not self._stop.is_set():
+                self._cleanup.submit(self._finish_peer, origin, closing, retired)
+                return
+        self._finish_peer(origin, closing, retired)
+
+    def _finish_peer(self, origin, closing, retired):
+        for domain, entry in closing:
+            with self._lock:
+                self._fence(domain, entry)
+        if retired:
             self.registrations.forget_agents(origin)
-        self.pools.forget_holder(origin)
+            self.pools.forget_holder(origin)
 
     def sweep(self) -> int:
         if not self.check_memory():
+            return 0
+        with self._lock:
+            setup_expired = any(
+                not f.done() and due <= time.monotonic()
+                for f, due in self._setup_jobs.items()
+            )
+        self._turns.release_unclaimed(self.reserve_ttl_s)
+        if setup_expired:
+            self.manager.end_run("writer registration timed out")
             return 0
         with self._lock:
             now = self._clock()

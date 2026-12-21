@@ -28,6 +28,7 @@ from maru_common.remote_protocol import (
     CancelRequest,
     CancelResponse,
     GoodbyeResponse,
+    GrantReady,
     HelloRefusal,
     HelloRequest,
     HelloResponse,
@@ -50,6 +51,7 @@ from maru_common.serializer import (
     op_digest,
 )
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     MAX_BATCH,
     MAX_POOLS_PER_NODE,
     POOL_GROWTH_CAPABILITY,
@@ -95,6 +97,8 @@ class RemoteOps(Protocol):
         done: Callable[[ReserveResponse], None],
         *,
         write_wait: Callable[[list[Location]], None] | None = None,
+        progress: Callable[..., None] | None = None,
+        is_closed: Callable[[], bool] | None = None,
     ) -> None:
         """Credit pages to this peer run."""
         ...
@@ -128,6 +132,8 @@ class RemoteOps(Protocol):
     def peer_received(self, origin: str) -> None:
         """An authenticated peer sent a control request."""
         ...
+
+    def forget_grant_waits(self, origin: str) -> None: ...
 
     def peer_lost(self, origin: str) -> None:
         """The peer run has no live connection; outstanding pages need fencing."""
@@ -553,6 +559,11 @@ class TcpRemoteServer(RemoteServer):
             if old is not None and old.epoch == req.node_epoch:
                 if old.connection is not None:
                     old.connection.close()
+                    if (
+                        old.connection.hello.grant_progress
+                        and GRANT_PROGRESS_CAPABILITY in self.capabilities
+                    ):
+                        self.ops.forget_grant_waits(origin)
             self._ack(origin, req.ack)
             self.ops.peer_received(origin)
             if not dynamic:
@@ -565,7 +576,11 @@ class TcpRemoteServer(RemoteServer):
                     node_id=self.node_id,
                     node_epoch=self.node_epoch,
                     server_epoch=self._server_epoch,
-                    capabilities=self.capabilities,
+                    capabilities=[
+                        c
+                        for c in self.capabilities
+                        if c != GRANT_PROGRESS_CAPABILITY or req.grant_progress
+                    ],
                     agent_name=self.agent_name,
                     agent_metadata=self.agent_metadata(),
                     pools=[] if dynamic else self._pools,
@@ -612,6 +627,9 @@ class TcpRemoteServer(RemoteServer):
 
     def _dispatch(self, conn: _Connection, decoded: DecodedRequest) -> None:
         code, header = decoded.header.msg_type, decoded.header
+        if code == RemoteMessageType.GRANT_READY:
+            conn.close()
+            return
         response_cls = REMOTE_MESSAGE_CLASSES[RemoteMessageType(code)][1]
         invoke = None
         with self._cv:
@@ -732,11 +750,19 @@ class TcpRemoteServer(RemoteServer):
             )
             return
         assert entry is not None
-        waiting, displaced = self.ledger.attach(
-            entry, lambda response: conn.post_response(header, response), conn
-        )
+
+        def reply(response):
+            if (
+                entry.grant_connection is not None
+                and entry.grant_connection != conn.extension_id
+                and response.waiting
+            ):
+                response = replace(response, waiting=False, short_reason="connection")
+            conn.post_response(header, response)
+
+        waiting, displaced = self.ledger.attach(entry, reply, conn)
         if not waiting:
-            conn.post_response(header, entry.response)
+            reply(entry.response)
         if displaced is not None:
             displaced(
                 response_cls(status=Status.BUSY, error="too many resends of this op")
@@ -745,6 +771,27 @@ class TcpRemoteServer(RemoteServer):
             return
         done = self._completion(origin, entry)
         method = getattr(self.ops, RemoteMessageType(code).name.lower())
+        if (
+            code == RemoteMessageType.RESERVE
+            and req.progress_seq
+            and conn.hello.grant_progress
+            and GRANT_PROGRESS_CAPABILITY in self.capabilities
+        ):
+            notice = replace(header, sequence=0, msg_type=RemoteMessageType.GRANT_READY)
+
+            def progress(error=None):
+                conn.post_response(
+                    notice,
+                    GrantReady(
+                        req.worker,
+                        req.progress_seq,
+                        error,
+                        req.domain if error == "fenced" else None,
+                    ),
+                )
+
+            entry.grant_connection = conn.extension_id
+            method = partial(method, progress=progress, is_closed=conn.closed.is_set)
         if (
             code == RemoteMessageType.RESERVE
             and req.hint in self.hint_actions

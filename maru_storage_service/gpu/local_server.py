@@ -17,6 +17,7 @@ import socket
 import stat
 import threading
 import uuid
+from dataclasses import replace
 
 from maru_common.node_protocol import (
     NODE_MESSAGE_CLASSES,
@@ -39,7 +40,9 @@ from maru_common.node_protocol import (
 from maru_common.protocol import MessageHeader
 from maru_common.serializer import DecodedRequest, MessageDecodeError, Serializer
 from maru_common.storage_types import (
+    GRANT_PROGRESS_CAPABILITY,
     HINT_CAPABILITY,
+    LOCAL_CREDIT_CAPABILITY,
     MS_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
     STAGED_STORE_CAPABILITY,
@@ -301,6 +304,7 @@ class LocalServer:
         self.path = path
         # ATTACH capabilities this endpoint serves
         self.capabilities = capabilities
+        self.refill_overrides = frozenset()
         self.socket_group = socket_group
         self.manager = manager
         self.node_id = node_id
@@ -315,6 +319,8 @@ class LocalServer:
         self._lock = threading.Lock()
         self._conns: set[Connection] = set()
         self._registered = []
+        # Positions of _registered whose pool went back to an extent
+        self._retired = set()
         self._sock: socket.socket | None = None
         self._ownership = ownership or FileLock(f"{path}.lock")
         self._owns_ownership = ownership is None
@@ -418,14 +424,24 @@ class LocalServer:
             for conn in self._conns:
                 self._send_pool(conn)
 
+    def retire_pool(self, pool_id):
+        """No worker gets the pool's registrations any more, nor counts as
+        mapping them."""
+        with self._lock:
+            for i, (descriptor, _, _) in enumerate(self._registered):
+                if descriptor.pool.pool_id == pool_id:
+                    self._retired.add(i)
+            for conn in self._conns:
+                conn.mapped.discard(pool_id)
+                conn.failed_mappings.pop(pool_id, None)
+
     def _send_pool(self, conn):
         pos = conn.pool_cursor
-        if (
-            pos is None
-            or pos >= len(self._registered)
-            or conn.map_pending
-            or conn.closed
-        ):
+        if pos is None or conn.map_pending or conn.closed:
+            return
+        while pos in self._retired:
+            pos += 1
+        if pos >= len(self._registered):
             return
         descriptor, fd, registration = self._registered[pos]
         conn.map_pending = (descriptor.pool.pool_id, registration, pos + 1)
@@ -535,7 +551,9 @@ class LocalServer:
                         and descriptor.pool.pool_id == request.pool_id
                     )
                 if ok:
-                    if request.installed and request.pool_id in conn.failed_mappings:
+                    if request.cursor - 1 in self._retired:
+                        pass  # its pool went back to an extent since
+                    elif request.installed and request.pool_id in conn.failed_mappings:
                         ok = False
                     elif request.installed:
                         conn.mapped.add(request.pool_id)
@@ -619,7 +637,7 @@ class LocalServer:
             return reject(f"protocol {req.protocol!r}; this node speaks {MS_PROTOCOL}")
         if not req.incarnation:
             return reject("incarnation is empty")
-        if req.staging_load_slots < 0:
+        if min(req.staging_load_slots, req.staging_slots, req.registered_staging) < 0:
             return reject("negative staging load slots")
         if req.step_objects < 0:
             return reject(f"step_objects {req.step_objects} is negative")
@@ -690,14 +708,36 @@ class LocalServer:
                 if req.step_objects and STAGED_STORE_CAPABILITY in agreed
                 else 0
             )
+            resize = GRANT_PROGRESS_CAPABILITY in agreed
+            if req.staging_slots and resize:
+                slots = req.staging_slots
             staging = worker_staging(
-                manager.remote.options, page_size, slots, dynamic=dynamic
+                manager.remote.options, page_size, slots, dynamic=dynamic, resize=resize
             )
-            if dynamic and staging.size < 2 * page_size:
+            if staging.size < 2 * page_size:
                 return reject("worker staging does not fit the object stride")
             if staging.size > (1 << 63) - 1:
                 return reject("worker staging too large")
-            rec = manager.workers.attach(conn, ident, staging.size)
+            if resize and req.registered_staging:
+                if (
+                    req.registered_staging > staging.size
+                    or req.registered_staging < 2 * page_size
+                    or req.registered_staging % page_size
+                ):
+                    return reject("registered staging does not fit the worker budget")
+                staging.size = req.registered_staging
+            rec = manager.workers.attach(
+                conn, ident, staging.size, resize=resize and not req.registered_staging
+            )
+            if resize and not isinstance(rec, AttachRefusal):
+                if rec.staging_bytes < staging.size:
+                    logger.warning(
+                        "worker staging admission reduced from %d to %d bytes",
+                        staging.size,
+                        rec.staging_bytes,
+                    )
+                staging.size = rec.staging_bytes
+                staging.quarantine_max = min(staging.quarantine_max, staging.size)
         else:
             rec = manager.workers.attach(conn, ident)
         if isinstance(rec, AttachRefusal):
@@ -705,6 +745,42 @@ class LocalServer:
         rec.capabilities = frozenset(agreed)
         conn.worker = rec
         budgets = None if probe else self.budgets
+        local_credit = not probe and LOCAL_CREDIT_CAPABILITY in agreed
+        initial_cursor = 0
+        low_override = None
+        if local_credit:
+            goal = max(req.step_objects, 1) * page_size
+            if "credit_refill_high" in self.refill_overrides:
+                goal = max(budgets.credit_refill_high, page_size)
+            elif "credit_refill_low" in self.refill_overrides:
+                goal = max(goal, budgets.credit_refill_low)
+            target = manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.admit_local(rec.incarnation, page_size, goal),
+                conn=conn,
+            )
+            if target is None:
+                return reject("worker connection ended", Status.BUSY)
+            if "credit_refill_low" in self.refill_overrides:
+                low_override = budgets.credit_refill_low
+            low = target if low_override is None else min(low_override, target)
+            budgets = replace(budgets, credit_refill_low=low, credit_refill_high=target)
+            manager.pools.growth.assign_ready(page_size, target // page_size)
+            with self._lock:
+                initial_cursor = max(
+                    (
+                        i
+                        for i, (d, _, _) in enumerate(self._registered, 1)
+                        if d.pool.page_size == page_size and i - 1 not in self._retired
+                    ),
+                    default=0,
+                )
+        elif dynamic and not probe and not hasattr(manager, "remote"):
+            manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.attach_writer(rec.incarnation, page_size),
+                conn=conn,
+            )
         response = AttachResponse(
             status=Status.OK,
             node_id=self.node_id,
@@ -713,6 +789,8 @@ class LocalServer:
             page_size=page_size,
             pools=[] if probe else [descriptor for descriptor, _ in self.pools],
             budgets=budgets,
+            initial_pool_cursor=initial_cursor,
+            local_refill_low=low_override,
             transfer_defaults=self.transfer_defaults,
             local_pin=False,
             pid=node_pid,
@@ -726,6 +804,18 @@ class LocalServer:
         fds = [] if probe else [fd for _, fd in self.pools if fd is not None]
         if not conn.respond(header, response, fds):
             return
+        if local_credit:
+
+            def room_changed(amount):
+                conn.post_notify(Notify(NotifyKind.CREDIT_ROOM, bytes=amount))
+
+            manager.workers.while_attached(
+                rec,
+                lambda: manager.pools.subscribe_local(
+                    rec.incarnation, target, room_changed
+                ),
+                conn=conn,
+            )
         if dynamic and not probe and hasattr(manager, "remote"):
             with manager.remote.lock:
                 conn.peer_subscribed = True
@@ -749,6 +839,6 @@ class LocalServer:
             if budgets is None
             else f"; staging {staging.size} bytes"
             if staging
-            else f"; credit {budgets.credit_refill_high // self.page_size} pages "
-            f"at hand, up to {budgets.credit_max_bytes // self.page_size} pages",
+            else f"; credit {budgets.credit_refill_high // page_size} pages "
+            f"at hand, up to {budgets.credit_max_bytes // page_size} pages",
         )

@@ -72,6 +72,13 @@ def config_to_dict(config: NodeConfig) -> dict[str, Any]:
         )
         for t in config.tiers
     ]
+    out.pop("refill_overrides")
+    if config.role == "gpu" and config.top.store != "remote":
+        for key in {
+            "credit_refill_low",
+            "credit_refill_high",
+        } - config.refill_overrides:
+            del out["budgets"][key]
     out.pop("source", None)
     out.pop("role")
     if config.role == "memory":

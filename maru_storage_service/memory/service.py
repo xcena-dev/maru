@@ -133,6 +133,7 @@ class MemoryNode:
         # The extension takes write hint ends (region_extension.WRITE_HINT_END)
         self.write_ends = False
         self._regions = {}
+        self._mappings = []
         self._hint_requests = {}
         # Pages whose write hint awaits an end
         self._write_hinted = _WriteHinted()
@@ -218,8 +219,6 @@ class MemoryNode:
         )
 
     def prepare_pool(self, tier, pool):
-        if self.parts is None:
-            return
         if not self.check_generation():
             raise ServerStopped("memory generation changed before mapping")
         handle = None
@@ -240,7 +239,10 @@ class MemoryNode:
         mapping = tier.map_for_transfers(pool)
         if mapping is None:
             raise RuntimeError("pool mapping failed")
-        self.parts.attach(pool.info(), mapping)
+        if self.parts is None:
+            self._mappings.append(mapping)
+        else:
+            self.parts.attach(pool.pool_id, mapping)
         if handle is not None:
             try:
                 self.extension.mapped(handle, pool.region, fresh=not pool.claimed)
@@ -268,15 +270,14 @@ class MemoryNode:
             info.capacity
             for info in (run.pools.pool_info(p) for p in run.pools.pool_ids())
         )
-        self.parts.pool_registrations = run.pool_registrations
         if run.dynamic:
             self.parts.dynamic = True
             self.parts.server.capabilities.append(POOL_GROWTH_CAPABILITY)
             self.parts.server.agent_metadata = lambda: self.parts.identity
-            for pool_id in run.pools.pool_ids():
-                self.parts.publish(
-                    run.pools.pool_info(pool_id), run.pool_registrations[pool_id]
-                )
+        for pool_id in run.pools.pool_ids():
+            self.parts.publish(
+                run.pools.pool_info(pool_id), run.pool_registrations[pool_id]
+            )
         self.ops = PeerOps(
             run.store,
             self.parts,
@@ -361,6 +362,9 @@ class MemoryNode:
             self.extension = None
         if self.parts is not None:
             self.parts.close()
+        for mapping in self._mappings:
+            mapping.close()
+        self._mappings.clear()
 
     def sweep_regions(self) -> bool:
         """Ask about fenced regions; False keeps mappings and RM holds alive."""

@@ -59,7 +59,7 @@ from ..config_fields import (
     _str,
     parse_size,
 )
-from ..tiers import L1Pool, L1Tier, Leased, Level, TierEnv
+from ..tiers import L1Pool, Leased, Level, RegionTier, TierEnv
 from . import PoolAccess
 
 logger = logging.getLogger(__name__)
@@ -139,12 +139,12 @@ def _ceil_div(value: int, divisor: int) -> int:
 
 @dataclass
 class CxlRegionPool:
-    """One usable RM region is one pool in the run's NODE_OPEN list."""
+    """An owned RM region and its pool layout, once assigned."""
 
     node_id: str
     rm_domain: str
     region: NodeRegion
-    page_size: int
+    page_size: int | None
     visibility: Visibility
     rm_address: str = ""
     # This run: a worker's hold names it, so the RM refuses an older run's
@@ -164,9 +164,12 @@ class CxlRegionPool:
 
     @property
     def capacity(self) -> int:
+        if self.page_size is None:
+            return self.region.handle.length
         return self.region.handle.length // self.page_size * self.page_size
 
     def info(self) -> PoolInfo:
+        assert self.page_size is not None
         return PoolInfo(
             pool_id=self.pool_id,
             kind=PoolKind.CXL,
@@ -231,7 +234,7 @@ def map_region(source: RegionSource, pool: CxlRegionPool, holder: str) -> mmap.m
         raise
 
 
-class CxlTier(L1Tier, Leased):
+class CxlTier(RegionTier, Leased):
     """The node's regions in one RM: claimed at start, renewed while the run
     lasts, given back on leave. ``on_lost`` is called once, from the renew
     thread, when the run must let go of them. ``source`` None: a client of
@@ -276,7 +279,7 @@ class CxlTier(L1Tier, Leased):
         self._mapper = mapper
         self.rm_domain: str | None = None
         self.lease_s = 0.0
-        self.pools: list[CxlRegionPool] = []
+        super().__init__()
         self.previous: dict[str, PoolInfo] | None = None
         self.owned_bytes = 0
         self.owned_count = 0
@@ -439,8 +442,9 @@ class CxlTier(L1Tier, Leased):
     def extent(self):
         return self.tier.region_size
 
-    def allocate(self, stride: int):
-        """Grow by one region, retaining its budget if the RM does not answer."""
+    def allocate(self):
+        """One aligned region from an eligible device or the plugin; an
+        unanswered alloc is retained."""
         devices = {d.dax_path: d for d in self.source.stats()}
         for path in self.tier.options.get("dax_path") or devices or ("",):
             size = self.extent
@@ -506,10 +510,19 @@ class CxlTier(L1Tier, Leased):
                     pool.released_pool = pool.pool_id
                 elif self._returned:
                     pool.released_pool = self._returned.pop()
-            pool.page_size = stride
-            self.pools.append(pool)
+                pool.page_size = None
+                self.unassigned[pool.pool_id] = pool
             return pool
         return None
+
+    def assign(self, pool, stride):
+        with self._lock:
+            super().assign(pool, stride)
+
+    def unassign(self, pool):
+        with self._lock:
+            super().unassign(pool)
+            pool.released_pool = ""  # MaruServer took it with the first add
 
     def _pool(self, region: NodeRegion, claimed: bool) -> CxlRegionPool:
         assert self.rm_domain is not None and self.tier.visibility is not None
@@ -635,12 +648,13 @@ class CxlTier(L1Tier, Leased):
             self.source.node_free(self.node_id, self.node_epoch, handle)
         except (OSError, RuntimeError) as exc:
             logger.warning("could not return quarantined pool %s: %s", pool_id, exc)
-            return
+            return False
         with self._lock:
             del self.quarantined[pool_id]
             self._returned.add(pool_id)
             self.owned_bytes -= handle.length
             self.owned_count -= 1
+        return True
 
     def earlier_holds(self) -> dict[str, set[str]]:
         """Claimed pools an earlier run still holds, with those holders."""
@@ -714,9 +728,7 @@ class CxlTier(L1Tier, Leased):
             for pool_id in cleared:
                 if self._stop.is_set():
                     return
-                if pool_id in self.quarantined:
-                    self._return_quarantined(pool_id)
-                else:
+                if pool_id not in self.quarantined or self._return_quarantined(pool_id):
                     on_clear(pool_id)
             if done:
                 return
@@ -738,7 +750,7 @@ class CxlTier(L1Tier, Leased):
         """Drop ``holder``'s hold on every region; one that fails is sent
         again in the background. Dropping one that is gone does nothing."""
         with self._lock:
-            pools = [*self.pools, *self.quarantined.values()]
+            pools = [*self.pools, *self.quarantined.values(), *self.unassigned.values()]
         for pool in pools:
             self._drop(pool, holder)
 

@@ -290,7 +290,9 @@ class WorkerRegistry:
     def begin_op(self, rec, op, digest):
         return self._ledger.begin(rec.incarnation, op, digest)
 
-    def while_attached(self, rec: WorkerRecord, fn: Callable[[], R]) -> R | None:
+    def while_attached(
+        self, rec: WorkerRecord, fn: Callable[[], R], *, conn=None
+    ) -> R | None:
         """``fn()`` under the lock, or None if ``rec`` ended or detached. An
         exit sets ``exited`` under the lock before it quarantines, so credit
         given in ``fn`` never goes to a holder that ended; a detached record
@@ -298,7 +300,11 @@ class WorkerRegistry:
         manager and this registry: taking the manager lock or doing I/O in it
         would invert the lock order."""
         with self._lock:
-            if rec.exited or rec.detached:
+            if (
+                rec.exited
+                or rec.detached
+                or (conn is not None and rec.conn is not conn)
+            ):
                 return None
             return fn()
 
