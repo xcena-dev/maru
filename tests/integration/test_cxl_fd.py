@@ -10,6 +10,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -276,6 +277,59 @@ def test_handler_shares_initial_and_expanded_regions(start_rm, server_port, eage
             process.join(recovery.STOP_S)
     rm.wait_for_status("live_chunks=0")
     assert "holds=0 draining=0" in rm.ctl("status")[1]
+
+
+@pytest.fixture
+def local_fd_rm(start_rm, monkeypatch):
+    from maru_shm import client
+
+    rm, address = start_rm("capacity=2")
+    tcp = f"127.0.0.1:{int((rm.root / 'port').read_text())}"
+    monkeypatch.setattr(
+        client,
+        "select_local_rm",
+        partial(client.select_local_rm, tcp, str(rm.state / "rm.sock")),
+    )
+    return rm, address
+
+
+def test_server_selects_local_fd_rm(local_fd_rm, server_port):
+    rm, address = local_fd_rm
+    with _server(None, server_port) as url, RpcClient(url) as rpc:
+        handshake = rpc.handshake()
+        assert handshake["rm_address"] == address
+        assert "cxl_fd" in handshake["capabilities"]
+        grant = rpc.request_alloc("owner", PAGE)
+        assert grant.success, grant.error
+        assert rpc.return_alloc("owner", grant.handle.region_id)
+    rm.wait_for_status("live_chunks=0")
+
+
+def test_storage_selects_local_fd_rm(local_fd_rm):
+    from tests.unit.ms_node_helpers import (
+        MetadataServer,
+        RawWorker,
+        node_config,
+        start_node,
+    )
+
+    rm, address = local_fd_rm
+    directory = rm.root / "node"
+    directory.mkdir()
+    with closing(MetadataServer(fixed_pools=True)) as metadata:
+        options = node_config(
+            metadata.address,
+            str(directory / "worker.sock"),
+            cxl_pages=16,
+            region_pages=16,
+        )
+        node = start_node(options)
+        try:
+            with closing(RawWorker(options.socket)) as worker:
+                (pool,) = worker.attach().pools
+                assert pool.dax.rm_address == address
+        finally:
+            node.stop()
 
 
 def test_mode_over_tcp_and_unix(start_rm):

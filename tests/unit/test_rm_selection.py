@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 XCENA Inc.
+"""Address selection without any connection to a host RM."""
+
+import errno
+import threading
+from contextlib import closing
+from functools import partial
+from unittest.mock import Mock, call, patch
+
+import pytest
+
+from maru_server import MaruServer
+from maru_shm import DEFAULT_ADDRESS, AccessType
+from maru_shm import client as shm
+from maru_storage_service.cli import config_to_dict
+from maru_storage_service.config import parse_node_config
+from maru_storage_service.drivers import cxl
+from tests.unit.ms_node_helpers import FakeRm
+
+
+@pytest.mark.parametrize("mode", [AccessType.LOCAL, None])
+def test_dax_and_legacy_keep_the_tcp_connection(mode, refused_address, tmp_path):
+    with (
+        patch.object(shm, "MaruShmClient") as factory,
+        patch.object(shm.logger, "info") as log,
+    ):
+        tcp = factory.return_value
+        tcp.allocation_mode.return_value = mode
+        selected = shm.select_local_rm(refused_address, str(tmp_path / "unused"))
+        assert selected == (refused_address, tcp)
+        factory.assert_called_once_with(address=refused_address)
+        tcp.allocation_mode.assert_called_once_with()
+        tcp.close.assert_not_called()
+        log.assert_not_called()
+
+
+def test_fd_switches_once_and_logs_both_addresses(refused_address, tmp_path):
+    path = str(tmp_path / "rm.sock")
+    address = f"unix:{path}"
+    tcp, unix = Mock(), Mock()
+    tcp.allocation_mode.return_value = unix.allocation_mode.return_value = AccessType.FD
+    with (
+        patch.object(shm, "MaruShmClient", side_effect=[tcp, unix]) as factory,
+        patch.object(shm.logger, "info") as log,
+    ):
+        assert shm.select_local_rm(refused_address, path) == (address, unix)
+        assert factory.call_args_list == [
+            call(address=refused_address),
+            call(address=address, fd_required=True),
+        ]
+        tcp.close.assert_called_once_with()
+        unix.allocation_mode.assert_called_once_with()
+        log.assert_called_once()
+        message, *args = log.call_args.args
+        line = message % tuple(args)
+        assert refused_address in line and address in line and "allocator" in line
+
+
+@pytest.mark.parametrize("code", [errno.ENOENT, errno.EACCES])
+def test_fd_socket_error_stops_node_with_remedy(code, tmp_path, refused_address):
+    path = str(tmp_path / "rm.sock")
+    tcp, unix = Mock(), Mock()
+    tcp.allocation_mode.return_value = AccessType.FD
+    unix.allocation_mode.side_effect = ConnectionError(code, "connect failed")
+    select = partial(shm.select_local_rm, refused_address, path)
+    with (
+        patch.object(shm, "select_local_rm", select),
+        patch.object(shm, "MaruShmClient", side_effect=[tcp, unix]),
+        closing(_tier()) as tier,
+        pytest.raises(cxl.CxlTierError) as caught,
+    ):
+        tier.claim(retry_s=0)
+    for text in (
+        path,
+        errno.errorcode[code],
+        "group",
+        "--rm-address unix:",
+        "local_cxl.rm",
+        "--state-dir",
+        "--socket",
+    ):
+        assert text in str(caught.value)
+    unix.node_claim.assert_not_called()
+
+
+def test_fd_socket_must_also_report_fd(refused_address, tmp_path):
+    tcp, unix = Mock(), Mock()
+    tcp.allocation_mode.return_value = AccessType.FD
+    unix.allocation_mode.return_value = AccessType.LOCAL
+    with (
+        patch.object(shm, "MaruShmClient", side_effect=[tcp, unix]),
+        pytest.raises(RuntimeError, match="FD mode"),
+    ):
+        shm.select_local_rm(refused_address, str(tmp_path / "rm.sock"))
+    unix.close.assert_called_once_with()
+
+
+def test_tcp_failure_preserves_server_error_and_node_retry():
+    down = ConnectionError("RM unavailable")
+    tcp = Mock(wraps=FakeRm(), close=Mock())
+    tcp.allocation_mode = Mock(side_effect=[down, down, AccessType.LOCAL])
+    with patch.object(shm, "MaruShmClient", return_value=tcp) as factory:
+        with pytest.raises(ConnectionError) as caught:
+            MaruServer()
+        assert caught.value is down
+        with closing(_tier()) as tier:
+            tier.claim(retry_s=0)
+            assert tier.tier.rm == DEFAULT_ADDRESS
+            tcp.node_claim.assert_called_once()
+    assert factory.call_args_list == [call(address=DEFAULT_ADDRESS)] * 3
+
+
+def test_stop_during_discovery_does_not_claim_a_node():
+    stopped = threading.Event()
+    tcp = Mock(wraps=FakeRm(), close=Mock())
+    tcp.allocation_mode = Mock(side_effect=stopped.set)
+    with patch.object(shm, "MaruShmClient", return_value=tcp), closing(_tier()) as tier:
+        tier.claim(stopped)
+        assert stopped.is_set()
+        tcp.node_claim.assert_not_called()
+    tcp.close.assert_called_once_with()
+
+
+def _tier(**options):
+    config = parse_node_config(
+        {
+            "node_id": "node",
+            "page_size": "32MiB",
+            "server": "tcp://catalog:5556",
+            "tiers": [{"store": "local_cxl", "size": "1GiB", **options}],
+        },
+        role="memory",
+    )
+    assert config_to_dict(config)["tiers"][0].get("rm") == options.get("rm")
+    return cxl.CxlTier(
+        None,
+        config.top,
+        node_id=config.node_id,
+        node_epoch="run",
+        page_size=config.page_size,
+        on_lost=pytest.fail,
+    )
+
+
+@pytest.mark.parametrize(
+    "address", [DEFAULT_ADDRESS, "remote.example:9850", "unix:/custom/rm.sock"]
+)
+def test_explicit_addresses_bypass_selection(address):
+    with (
+        patch.object(
+            shm, "select_local_rm", side_effect=AssertionError("unexpected discovery")
+        ),
+        patch.object(
+            cxl, "MaruShmClient", return_value=Mock(wraps=FakeRm(), close=Mock())
+        ) as factory,
+        closing(MaruServer(rm_address=address)) as server,
+        closing(_tier(rm=address)) as tier,
+    ):
+        tier.claim()
+        assert server.rm_address == tier.pools[0].rm_address == address
+        factory.assert_called_once_with(address=address)
+
+
+def test_node_dax_path_bypasses_selection():
+    with (
+        patch.object(
+            shm, "select_local_rm", side_effect=AssertionError("unexpected discovery")
+        ),
+        patch.object(
+            cxl, "MaruShmClient", return_value=Mock(wraps=FakeRm(), close=Mock())
+        ) as factory,
+        closing(_tier(dax_path="/dev/dax9.0")) as tier,
+    ):
+        tier.claim()
+        factory.assert_called_once_with(address=DEFAULT_ADDRESS)
+        assert tier.pools[0].rm_address == DEFAULT_ADDRESS
