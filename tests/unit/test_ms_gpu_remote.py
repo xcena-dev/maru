@@ -1954,13 +1954,13 @@ def test_closed_snapshot_cannot_post_before_loss_callback(pair, monkeypatch, pau
     rdma = reader._rdma
     endpoint = pair.gpu.store.workers.endpoint(reader.identity.incarnation)
     posts = []
-    post_nowait = rdma.transport.post_nowait
+    post_locked = rdma.transport.post_locked
 
     def record(op, *args):
         posts.append(op)
-        return post_nowait(op, *args)
+        return post_locked(op, *args)
 
-    monkeypatch.setattr(rdma.transport, "post_nowait", record)
+    monkeypatch.setattr(rdma.transport, "post_locked", record)
     with (
         ThreadPoolExecutor(max_workers=1) as pool,
         pause_call(monkeypatch, rdma, "post_reads") as (reserved, post, _),
@@ -2131,13 +2131,13 @@ def test_disconnect_waits_for_the_batch_post(pair, monkeypatch):
         0
     ].location
     posts = []
-    post = rdma.transport.post_nowait
+    post = rdma.transport.post_locked
 
     def record(op, peer, pairs):
         posts.append((op, len(pairs)))
         return post(op, peer, pairs)
 
-    monkeypatch.setattr(rdma.transport, "post_nowait", record)
+    monkeypatch.setattr(rdma.transport, "post_locked", record)
     with (
         ThreadPoolExecutor(max_workers=1) as pool,
         pause_call(
@@ -2194,7 +2194,7 @@ def test_disconnect_before_batch_post_discards_the_snapshot(pair, monkeypatch):
     rdma = reader._rdma
     endpoint = pair.gpu.store.workers.endpoint(reader.identity.incarnation)
     posts = []
-    monkeypatch.setattr(rdma.transport, "post_nowait", lambda *args: posts.append(args))
+    monkeypatch.setattr(rdma.transport, "post_locked", lambda *args: posts.append(args))
     with (
         ThreadPoolExecutor(max_workers=1) as pool,
         pause_call(monkeypatch, rdma, "post_reads") as (reserved, resume, _),

@@ -240,14 +240,14 @@ def test_foreground_timeouts_recover_before_the_next_heartbeat():
 
     def call(code, request, timeout_s=None):
         if code in slow:
-            assert timeout_s == 0.1
+            assert timeout_s == 2.0
             slow.remove(code)
             raise RpcUnknownError("late reply")
         if code == MessageType.PROBE:
-            assert timeout_s == 0.1
+            assert timeout_s == 2.0
             return ProbeResponse(status=Status.OK, items=[ItemOutcome(ItemResult.HIT)])
         if code == MessageType.LOOKUP_AND_PIN:
-            assert timeout_s == (None if replay else 0.1)
+            assert timeout_s == (None if replay else 2.0)
             return LookupAndPinResponse(
                 status=Status.OK,
                 items=[ItemOutcome(ItemResult.HIT, pin_id=str(request.op.seq))],

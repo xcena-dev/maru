@@ -93,7 +93,7 @@ def test_sync_remote_load_reads_on_the_engine_thread_and_reuses_no_copy(
     meta, kv, context, values = request(sync_load, chunks=6)
     engine = threading.get_ident()
     posts, releases = [], []
-    original_post = reader._rdma.transport.post_nowait
+    original_post = reader._rdma.transport.post_locked
     original_release = reader._rdma.release
 
     def post(operation, peer, pairs):
@@ -107,7 +107,7 @@ def test_sync_remote_load_reads_on_the_engine_thread_and_reuses_no_copy(
         releases.append(chunk)
         return original_release(ref)
 
-    monkeypatch.setattr(reader._rdma.transport, "post_nowait", post)
+    monkeypatch.setattr(reader._rdma.transport, "post_locked", post)
     monkeypatch.setattr(reader._rdma, "release", release)
     for _ in range(2):
         kv.zero_()

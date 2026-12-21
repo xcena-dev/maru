@@ -64,7 +64,7 @@ class MaruConfig:
     timeout_ms: int = 2000  # Socket timeout in milliseconds
     # Foreground PROBE and LOOKUP_AND_PIN timeout; keyword-only, so the
     # positions of the fields after it stay as they were
-    lookup_timeout_ms: int = field(default=100, kw_only=True)
+    lookup_timeout_ms: int = field(default=2000, kw_only=True)
     use_async_rpc: bool = True  # Use async DEALER-ROUTER RPC (RpcAsyncClient)
     max_inflight: int = 64  # Max concurrent in-flight async requests (backpressure)
     eager_map: bool = True  # Pre-map all shared regions on connect
