@@ -358,6 +358,7 @@ class PoolManager:
             if entry.target != target:
                 entry.target = target
                 if entry.notify:
+                    entry.waiting = False
                     entry.notify(target)
 
     def attach_writer(self, holder, stride):
@@ -366,9 +367,12 @@ class PoolManager:
             self._writers[holder] = stride
 
     def _forget_local(self, holder):
-        self._writers.pop(holder, None)
+        left = self._writers.pop(holder, None) is not None
         if self._local.pop(holder, None) is not None:
             self._share_local()
+            left = True
+        if left:
+            self.notify_room()  # its stride's idle pools may be taken back now
 
     def notify_room(self):
         with self._lock:
