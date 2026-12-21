@@ -3,6 +3,7 @@
 """Address selection without any connection to a host RM."""
 
 import errno
+import socket
 import threading
 from contextlib import closing
 from functools import partial
@@ -13,6 +14,8 @@ import pytest
 from maru_server import MaruServer
 from maru_shm import DEFAULT_ADDRESS, AccessType
 from maru_shm import client as shm
+from maru_shm.client import MaruShmClient as RealShmClient
+from maru_shm.ipc import MsgHeader, MsgType
 from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import parse_node_config
 from maru_storage_service.drivers import cxl
@@ -136,6 +139,31 @@ def test_node_retries_a_lost_unix_stats_reply_at_the_default_addresses():
         assert tier.pools[0].rm_address == address
         ready.node_claim.assert_called_once()
         busy.node_claim.assert_not_called()
+
+
+@pytest.mark.parametrize("invalid", [{"magic": 0}, {"version": 0}])
+def test_node_stops_on_invalid_unix_stats_header(invalid, tmp_path, refused_address):
+    path = str(tmp_path / "rm.sock")
+    select = partial(shm.select_local_rm, refused_address, path)
+    tcp = Mock()
+    tcp.allocation_mode.return_value = AccessType.FD
+    unix = RealShmClient(address=f"unix:{path}", fd_required=True)
+    sock, peer = socket.socketpair()
+    with (
+        sock,
+        peer,
+        patch.object(shm, "select_local_rm", select),
+        patch.object(shm, "_connect_unix", return_value=sock),
+        patch.object(
+            shm, "MaruShmClient", side_effect=[tcp, unix, AssertionError("retried")]
+        ),
+        closing(_tier()) as tier,
+    ):
+        peer.sendall(MsgHeader(msg_type=MsgType.STATS_RESP, **invalid).pack())
+        with pytest.raises(cxl.CxlTierError, match="Invalid STATS") as caught:
+            tier.claim(retry_s=0)
+        assert path in str(caught.value)
+        assert sock.fileno() == -1
 
 
 def test_stop_during_discovery_does_not_claim_a_node():
