@@ -60,13 +60,13 @@ public:
     AllocResult handleAlloc(const AllocReq &req, const RequestContext &ctx);
     FreeResult handleFree(const FreeReq &req, const RequestContext &ctx);
     GetAccessResult handleGetAccess(const GetAccessReq &req, const RequestContext &ctx);
-    StatsResult handleStats();
+    StatsResult handleStats(bool includeAccessType);
     /// Region holds of a remote agent: holder = node ID, instance = epoch.
     GetAccessResult handleHold(const HoldReq &req, const std::string &holder,
                                const std::string &instance);
-    /// A process's hold of a region it maps; its host is client_id's.
     GetAccessResult handleMapHold(const MapHoldReq &req, const std::string &holder,
-                                  const std::string &bootId, const std::string &clientId);
+                                  const std::string &bootId, const std::string &clientId,
+                                  bool fdTransport);
     UnholdResp handleUnhold(const UnholdReq &req, const std::string &holder,
                             const std::string &instance);
     ResetHoldsResp handleResetHolds(const std::string &holder, const std::string &instance);

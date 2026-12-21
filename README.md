@@ -114,6 +114,8 @@ sudo maru-resource-manager --host <ip> --port <port> --log-level debug
 
 The RM listens on TCP by default. Use `--socket PATH` with an absolute path to open a client Unix socket. When an allocator plugin is selected, the RM also opens `<state-dir>/rm.sock` unless a path was given. Configure clients that map plugin regions to use the socket's `unix:/path` address.
 
+The [RM protocol for FD regions](docs/source/design_doc/maru_resource_manager.md#region-fds) requires an FD-aware client on the same host. In plugin mode, ordinary `ALLOC` requests over TCP or without the FD flag now return `-EOPNOTSUPP` instead of `-ENODEV`. Keep multi-host Shared CXL deployments in DAX mode.
+
 > If you change the RM port, pass the same address to MaruServer: `maru-server --rm-address 127.0.0.1:9851`
 
 <a id="2-start-the-metadata-server"></a>

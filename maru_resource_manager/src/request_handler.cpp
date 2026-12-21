@@ -16,15 +16,17 @@ AllocResult RequestHandler::handleAlloc(const AllocReq &req,
     std::string devPath;
     std::string deviceUuid;
     uint64_t requestedSize = 0;
-    int32_t status =
-        pm_.alloc(req.size, ctx.client_id, handle, devPath, deviceUuid, ctx.dax_path, requestedSize);
+    const bool fdRequired = req.reserved == kFdRequired;
+    const int32_t status = pm_.alloc(req.size, ctx.client_id, handle, devPath, deviceUuid,
+                                     ctx.dax_path, requestedSize, fdRequired);
 
     result.resp.status = status;
     result.resp.handle = handle;
-    result.resp.accessType = static_cast<uint32_t>(AccessType::LOCAL);
     result.resp.requestedSize = requestedSize;
 
     if (status == 0) {
+        result.resp.accessType =
+            static_cast<uint32_t>(fdRequired ? AccessType::FD : AccessType::LOCAL);
         result.devicePath = devPath;
         result.deviceUuid = deviceUuid;
 
@@ -265,19 +267,27 @@ GetAccessResult RequestHandler::handleNodeHold(const NodeHoldReq &req, const std
 
 GetAccessResult RequestHandler::handleMapHold(const MapHoldReq &req, const std::string &holder,
                                               const std::string &bootId,
-                                              const std::string &clientId) {
+                                              const std::string &clientId, bool fdTransport) {
     GetAccessResult result;
+    if (req.reserved != 0 && req.reserved != kFdRequired) {
+        result.status = -EINVAL;
+        return result;
+    }
+    if (req.reserved == kFdRequired && !fdTransport) {
+        result.status = -EOPNOTSUPP;
+        return result;
+    }
     HoldRecord who;
     who.host = hostOf(clientId);
     who.bootId = bootId;
     who.pid = req.pid;
     who.pidStart = req.pidStart;
     who.pidNs = req.pidNs;
-    std::string path;
-    result.status = pm_.mapHold(req.handle, holder, who, path);
+    result.status = pm_.mapHold(req.handle, holder, who, result.devicePath,
+                                req.reserved == kFdRequired ? &result.fd : nullptr);
     if (result.status == 0) {
-        result.devicePath = path;
-        result.deviceUuid = pm_.getDeviceUuidForRegion(req.handle.regionId);
+        if (!result.fd.valid())
+            result.deviceUuid = pm_.getDeviceUuidForRegion(req.handle.regionId);
         result.offset = req.handle.offset;
         result.length = req.handle.length;
     } else {
@@ -345,7 +355,7 @@ NodeReleaseResp RequestHandler::handleNodeRelease(const std::string &nodeId,
     return resp;
 }
 
-StatsResult RequestHandler::handleStats() {
+StatsResult RequestHandler::handleStats(bool includeAccessType) {
     StatsResult result;
 
     std::vector<PoolState> pools;
@@ -368,10 +378,13 @@ StatsResult RequestHandler::handleStats() {
         size_t old = result.payload.size();
         result.payload.resize(old + sizeof(pi));
         std::memcpy(result.payload.data() + old, &pi, sizeof(pi));
-        // Append device path bytes immediately after the fixed struct
         result.payload.insert(result.payload.end(), p.devPath.begin(), p.devPath.end());
     }
 
+    if (includeAccessType) {
+        const auto access = pm_.usesChunks() ? AccessType::FD : AccessType::LOCAL;
+        appendBytes(result.payload, &access, sizeof(access));
+    }
     return result;
 }
 
