@@ -71,7 +71,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_kv_chunk_tokens` | `256` | Tokens per stored chunk, aligned to vLLM blocks |
 | `maru_async_load` | `true` for `remote`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
 | `maru_async_store` | `true` for `remote` when the memory node supports staged stores, `false` otherwise | Asynchronous store completion |
-| `maru_lookup_timeout_ms` | `100` | Foreground Catalog lookup timeout |
+| `maru_lookup_timeout_ms` | `2000` | Foreground Catalog lookup timeout |
 | `maru_credit_wait_ms` | `0` | Engine-thread credit wait per step for directly mapped stores |
 | `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across async loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
@@ -115,7 +115,7 @@ config = MaruConfig(
 | `auto_connect` | `True` | Connect on context-manager entry |
 | `auto_expand` | `True` | Expand `cxl` allocation when full |
 | `timeout_ms` | `2000` | Metadata socket timeout in ms. Only FD initial and expansion `REQUEST_ALLOC` replies wait `max(timeout_ms, 25000)`. This allows 10 seconds each for the RM request and its retry, plus 5 seconds for overhead. This limit applies per attempt. An FD server advertising `alloc_replay` allows one automatic retry after timeout, so the default total reply wait can reach 50 seconds. |
-| `lookup_timeout_ms` | `100` | Node foreground lookup timeout |
+| `lookup_timeout_ms` | `2000` | Node foreground lookup timeout |
 | `use_async_rpc` | `True` | Async DEALER/ROUTER RPC |
 | `max_inflight` | `64` | Maximum in-flight async RPCs |
 | `eager_map` | `True` | Premap shared `cxl` regions |
