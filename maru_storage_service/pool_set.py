@@ -41,6 +41,8 @@ class PoolSet:
         self._reclaims = set()
         # Pools taken back that a worker may still map, or MaruServer still lists
         self._parked = []
+        # When writers waiting on a failed attempt ask again (its backoff ends)
+        self._retry_at = None
         self._busy = None
         self._stopped = False
         self._prepare_backoff = _Backoff()
@@ -186,14 +188,25 @@ class PoolSet:
     def _work(self):
         while True:
             with self._cv:
-                self._cv.wait_for(lambda: self._stopped or self._next() is not None)
+                timeout = None
+                if self._retry_at is not None:
+                    timeout = max(0.0, self._retry_at - time.monotonic())
+                served = self._cv.wait_for(
+                    lambda: self._stopped or self._next() is not None, timeout
+                )
                 if self._stopped:
                     return
-                stride = self._next()
-                need = self._requests.pop(stride)
-                reclaim = stride in self._reclaims and not self._ready
-                self._reclaims.discard(stride)
-                self._busy = stride
+                if served:
+                    stride = self._next()
+                    need = self._requests.pop(stride)
+                    reclaim = stride in self._reclaims and not self._ready
+                    self._reclaims.discard(stride)
+                    self._busy = stride
+                self._retry_at = None
+            if not served:
+                # Their next CREDIT tries again; a parked pool's unmap is checked first
+                self.run.pools.notify_room()
+                continue
             try:
                 if self.run.pools.grade_room(self.tier.name, stride) < need:
                     if reclaim:
@@ -210,6 +223,7 @@ class PoolSet:
                     waiting = list(self._requests)
                     self._requests.clear()
                     self._reclaims.clear()
+                    self._retry_at = self._assign_backoff.until
                 self.run.pools.grant_changes.changed(*(("growth", s) for s in waiting))
                 self.run.store.wake_eviction()
             finally:
