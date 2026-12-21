@@ -55,6 +55,7 @@ from maru_common.storage_types import (
     MAX_BATCH,
     MAX_POOLS_PER_NODE,
     POOL_GROWTH_CAPABILITY,
+    POOL_RECLAIM_CAPABILITY,
     REMOTE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
@@ -429,6 +430,11 @@ class TcpRemoteServer(RemoteServer):
             if not self._stopped.is_set():
                 self._pools.append(pool)
 
+    def row_count(self) -> int:
+        """Peer rows of this run. Not under the lock: only the pool thread
+        adds rows once the server is ready."""
+        return len(self._pools)
+
     def ready(self, server_epoch: str, pools: list[RemotePool]) -> None:
         with self._cv:
             if not self._stopped.is_set():
@@ -535,7 +541,10 @@ class TcpRemoteServer(RemoteServer):
             status, refusal = Status.BUSY, HelloRefusal.NOT_READY
         elif req.server_epoch != self._server_epoch:
             status, refusal = Status.BUSY, HelloRefusal.SERVER_EPOCH
-        elif dynamic != (POOL_GROWTH_CAPABILITY in req.capabilities):
+        elif dynamic != (POOL_GROWTH_CAPABILITY in req.capabilities) or (
+            POOL_RECLAIM_CAPABILITY in self.capabilities
+            and POOL_RECLAIM_CAPABILITY not in req.capabilities
+        ):
             error = "incompatible pool protocol"
         elif not dynamic and req.page_size != self.page_size:
             refusal = HelloRefusal.PAGE_SIZE
@@ -547,6 +556,7 @@ class TcpRemoteServer(RemoteServer):
             REMOTE_CAPABILITY,
             WORKER_RDMA_CAPABILITY,
             POOL_GROWTH_CAPABILITY,
+            POOL_RECLAIM_CAPABILITY,
         }:
             error = "incompatible capabilities"
         else:

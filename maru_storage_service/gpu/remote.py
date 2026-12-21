@@ -55,6 +55,7 @@ from maru_common.storage_types import (
     MAX_POOLS_PER_NODE,
     MEMORY_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
+    POOL_RECLAIM_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -116,6 +117,8 @@ class RemoteControl:
         self.peers = []
         self.grant_progress = False
         self.staged_store = False
+        # The memory node registers a pool again for another page size
+        self.pool_reclaim = False
         self.hint_actions = []
         self._wait_retry_at = 0.0
         self.connection = None
@@ -136,7 +139,7 @@ class RemoteControl:
             b"",
             run.config.page_size,
             1,
-            run.capabilities(),
+            run.capabilities() + ([POOL_RECLAIM_CAPABILITY] if run.dynamic else []),
             grant_progress=True,
         )
         conn, hello = RemoteConnection.open(
@@ -176,6 +179,7 @@ class RemoteControl:
         # Full agent metadata includes every registered pool.
         self.staged_store = STAGED_STORE_CAPABILITY in hello.capabilities
         self.grant_progress = GRANT_PROGRESS_CAPABILITY in hello.capabilities
+        self.pool_reclaim = POOL_RECLAIM_CAPABILITY in hello.capabilities
         conn.on_grant_ready = self.notify
         self.hint_actions = hello.hint_actions
         self.peers = [

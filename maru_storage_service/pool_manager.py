@@ -195,6 +195,11 @@ class PoolManager:
         with self._lock:
             return self._tier.get(pool_id)
 
+    def registration(self, pool_id: str) -> int | None:
+        """The pool's registration; None for a pool this node does not have."""
+        with self._lock:
+            return self._registrations.get(pool_id)
+
     def creditable(self, pool_id: str) -> bool:
         with self._lock:
             return pool_id in self._creditable
@@ -259,6 +264,59 @@ class PoolManager:
                 self._creditable.discard(pool_id)
                 retire(pool_id)
             return pool_id
+
+    def donors(self, tier: str, stride: int, excluded: Set[str]) -> list[str]:
+        """The pools close_donor may close to hand them to ``stride``."""
+        with self._lock:
+            return self._donors(tier, stride, excluded)
+
+    def close_donor(
+        self,
+        tier: str,
+        stride: int,
+        excluded: Set[str],
+        pick: Callable[[list[str]], str | None],
+    ) -> tuple[str, int] | None:
+        """Stop credit from the pool ``pick`` chooses among the donors to
+        ``stride``, to hand it over. Chosen and closed under one lock, so no
+        grant comes between. Its (pool_id, registration), or None."""
+        with self._lock:
+            pool_id = pick(self._donors(tier, stride, excluded))
+            if pool_id is None:
+                return None
+            self._creditable.discard(pool_id)
+            return pool_id, self._registrations[pool_id]
+
+    def _donors(self, tier: str, stride: int, excluded: Set[str]) -> list[str]:
+        """Caller holds the lock. Pools of ``tier`` of another page size,
+        creditable, not quarantined or ``excluded``, with FREE and READY
+        pages only."""
+        return [
+            pool_id
+            for pool_id, table in self._tables.items()
+            if self._tier[pool_id] == tier
+            and table.page_size != stride
+            and pool_id in self._creditable
+            and pool_id not in self._quarantined
+            and pool_id not in excluded
+            and table.bytes[PageState.FREE] + table.bytes[PageState.READY]
+            == table.info.capacity
+        ]
+
+    def reopen(self, pool_id: str, registration: int) -> int | None:
+        """Credit again from a pool closed by close_donor, if it is still at
+        ``registration`` and not quarantined; its page size, or None."""
+        with self._lock:
+            table = self._tables.get(pool_id)
+            if (
+                table is None
+                or self._registrations[pool_id] != registration
+                or pool_id in self._quarantined
+            ):
+                return None
+            self._creditable.add(pool_id)
+            self.notify_room()
+            return table.page_size
 
     def remove_pool(self, pool_id: str) -> None:
         """Forget a disabled pool whose pages are all FREE."""
@@ -567,6 +625,20 @@ class PoolManager:
         with self._lock:
             return sum(
                 room for _, room in self._credit_tiers(tier, frozenset(), stride)
+            )
+
+    def budget_fits(self, holder: str, stride: int) -> bool:
+        """Credit is on and one page of ``stride`` fits the pending, the
+        holder's and the node's credit budgets."""
+        with self._lock:
+            return (
+                self._credit_stopped is None
+                and self._epoch_seq is not None
+                and self._write_pending() < self.budgets.commit_pending_max_bytes
+                and self.budgets.credit_max_bytes - self._held[holder] >= stride
+                and self.budgets.credit_total_max_bytes
+                - self._bytes(PageState.CREDITED)
+                >= stride
             )
 
     def credit_room(self, holder: str, tiers: str | Sequence[str] | None = None) -> int:
@@ -1016,6 +1088,15 @@ class PoolManager:
                     continue
             out.append(PageRef(pool_id, page.index, generation))
         return out
+
+    def page_states(self, pool_id: str) -> dict[PageState, int]:
+        """The pool's page count by state, for states it has; empty for a
+        pool this node does not have."""
+        with self._lock:
+            table = self._tables.get(pool_id)
+            if table is None:
+                return {}
+            return {s: n // table.page_size for s, n in table.bytes.items() if n}
 
     def pages_in(self, pool_id: str, state: PageState) -> list[PageRef]:
         with self._lock:

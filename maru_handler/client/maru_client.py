@@ -52,6 +52,7 @@ from maru_common.storage_types import (
     MAX_BATCH,
     MS_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
+    POOL_RECLAIM_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
@@ -663,6 +664,7 @@ class MaruClient:
                 POOL_GROWTH_CAPABILITY,
                 STAGED_STORE_CAPABILITY,
                 GRANT_PROGRESS_CAPABILITY,
+                POOL_RECLAIM_CAPABILITY,
             ]
             + ([LOCAL_CREDIT_CAPABILITY] if self._writes else []),
             instance=self.config.instance_id,

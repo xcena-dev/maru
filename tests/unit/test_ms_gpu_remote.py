@@ -121,6 +121,19 @@ def pair(monkeypatch, request):
             memory_config,
             tiers=(dataclasses.replace(memory_config.top, region_size=2 * PAGE),),
         )
+    if profile in ("growth_handover", "growth_two_regions"):
+        # Extents of four pages (one, or two); a KEPT page may be retired
+        # again at once
+        extents = 2 if profile == "growth_two_regions" else 1
+        memory_config = dataclasses.replace(
+            memory_config,
+            tiers=(
+                dataclasses.replace(
+                    memory_config.top, size=4 * extents * PAGE, region_size=4 * PAGE
+                ),
+            ),
+        )
+        options = {"kept_backoff_s": 0}
     if profile in ("local_cxl", "growth_cxl", "growth_recovery", "growth_reset"):
         memory_config = dataclasses.replace(
             memory_config,
@@ -731,6 +744,189 @@ def test_writers_register_assigned_pools_only(pair, monkeypatch):
     assert writer.batch_store(["small"], [handle]) == [True]
     assert checked and all(checked)
     wait_until(lambda: read_value(writer, "small") == b"b" * stride)
+
+
+@pytest.mark.parametrize("pair", ["growth_handover"], indirect=True)
+def test_a_starved_stride_takes_over_a_drained_region_of_another(pair):
+    """A store of a page size with no region is refused and asks for one: the
+    memory node drains another size's region and registers the same pool
+    again, never under a pinned read, and gives it back the same way."""
+    assert pair.prepared.wait(5)
+    memory = pair.memory
+    catalog = pair.catalog.server.ms_service.catalog
+    pins = pair.catalog.server.ms_service.pins
+    small = PAGE // 2
+
+    def entry(key):
+        [found] = catalog.locations(Key("ns", key))
+        return found
+
+    def put(client, key, size, fill):
+        handle = client.alloc(size)
+        handle.buf[:] = fill * size
+        return client.batch_store([key], [handle]) == [True]
+
+    def unpinned(key):
+        location = entry(key).location
+        return lambda: not pins.count(Key("ns", key), location)
+
+    def assigned(stride):
+        info = memory.pools.pool_info(region)
+        return info is not None and info.page_size == stride
+
+    writer_a = pair.client("a")
+    writer_b = pair.client("b", chunk_size_bytes=small)
+    reader = pair.client("reader", load_only=True)
+    assert put(writer_a, "a0", PAGE, b"0") and put(writer_a, "a1", PAGE, b"1")
+    region, first = entry("a0").location.pool_id, entry("a0").pool.registration
+
+    # A READ pins a0: the region stays with A and B's store is refused
+    reader._rdma.transport.stall()
+    pending = reader.start_retrieve(["a0"])
+    assert not put(writer_b, "b0", small, b"x")
+    wait_until(lambda: memory.store.retire_results["KEPT:PINNED"])
+    wait_until(lambda: memory.pools.creditable(region))
+    assert put(writer_a, "a2", PAGE, b"2")
+    assert entry("a2").location.pool_id == region
+    assert entry("a2").pool.registration == first
+
+    # The READ ends; its staging copy stays with the reader
+    reader._rdma.transport.finish_stalled()
+    reader._rdma.transport.stall(False)
+    [held] = pending.result()
+    wait_until(unpinned("a0"))
+    assert not put(writer_b, "b1", small, b"x")
+    wait_until(lambda: assigned(small))
+    assert put(writer_b, "b2", small, b"b")
+    moved = entry("b2")
+    assert moved.location.pool_id == region and moved.pool.registration > first
+    other = pair.client("other", load_only=True)
+    wait_until(lambda: read_value(other, "b2") == b"b" * small)
+    assert read_value(other, "a0") is None
+    assert bytes(held.view) == b"0" * PAGE
+    reader.release_retrieved([held])
+
+    # Back to A: its writer stores once it installed the newest registration
+    wait_until(unpinned("b2"))
+    assert not put(writer_a, "a3", PAGE, b"3")
+    wait_until(lambda: assigned(PAGE))
+    assert put(writer_a, "a4", PAGE, b"4")
+    back = entry("a4")
+    assert back.location.pool_id == region
+    assert back.pool.registration > moved.pool.registration
+    wait_until(lambda: read_value(other, "a4") == b"4" * PAGE)
+    assert read_value(other, "b2") is None
+
+
+@pytest.mark.parametrize(
+    ("trigger", "block"),
+    [("request", None), ("watermark", None), ("request", "pin"), ("watermark", "rows")],
+)
+@pytest.mark.parametrize("pair", ["growth_two_regions"], indirect=True)
+def test_a_stride_under_pressure_takes_a_colder_region_of_another(
+    pair, monkeypatch, trigger, block
+):
+    """B would retire its own pages for its stores, but every READY page of
+    A's region is older: the region goes to B instead, by the store that came
+    up short or by the eviction pass after a store filled B. A pin there or
+    no peer row left keeps the region, and B retires its own pages."""
+    assert pair.prepared.wait(5)
+    memory = pair.memory
+    catalog = pair.catalog.server.ms_service.catalog
+    pins = pair.catalog.server.ms_service.pins
+    # Eviction passes run where the test calls them; hand-overs go on
+    evict = memory.store._evict_once
+    monkeypatch.setattr(memory.store, "_evict_once", lambda: None)
+    small = PAGE // 2
+
+    def entry(key):
+        [found] = catalog.locations(Key("ns", key))
+        return found
+
+    def put(client, keys, size, fill):
+        handles = [client.alloc(size) for _ in keys]
+        for handle in handles:
+            handle.buf[:] = fill * size
+        return client.batch_store(keys, handles)
+
+    def assigned(stride):
+        info = memory.pools.pool_info(region)
+        return info is not None and info.page_size == stride
+
+    writer_a = pair.client("a")
+    writer_b = pair.client("b", chunk_size_bytes=small)
+    reader = pair.client("reader", load_only=True)
+    other = pair.client("other", load_only=True)
+    assert put(writer_a, ["a0"], PAGE, b"a") == [True]
+    assert put(writer_a, ["a1"], PAGE, b"a") == [True]
+    region, first = entry("a0").location.pool_id, entry("a0").pool.registration
+    # B's region: six of its eight pages, all newer than A's
+    for i in range(6):
+        assert put(writer_b, [f"b{i}"], small, b"b") == [True]
+    own = entry("b0").location.pool_id
+    if block == "rows":
+        # Both regions have their peer row: none is left
+        monkeypatch.setattr("maru_storage_service.pool_set.MAX_POOLS_PER_NODE", 2)
+
+    a0 = Key("ns", "a0")
+    # A RETIRE of a0 waits until the pin row has pinned it
+    with pause_call(
+        monkeypatch,
+        memory.store.metadata,
+        "retire",
+        when=lambda items: any(i.key == a0 for i in items),
+    ) as (retiring, resume, _):
+        if trigger == "request":
+            # Two pages are left for three: two are stored, the third refused
+            assert put(writer_b, ["n0", "n1", "n2"], small, b"n") == [
+                True,
+                True,
+                False,
+            ]
+        else:
+            # Both fit; the pass after them finds B over its high watermark
+            assert put(writer_b, ["n0", "n1"], small, b"n") == [True, True]
+            evict()
+            if block is None:
+                # A pass while A's region drains retires none of B's pages
+                assert retiring.wait(5)
+                evict()
+        if block == "pin":
+            # A READ pins a0 after the region closed, before its RETIRE
+            assert retiring.wait(5)
+            reader._rdma.transport.stall()
+            pending = reader.start_retrieve(["a0"])
+            wait_until(lambda: pins.count(a0, entry("a0").location))
+            resume.set()
+            wait_until(lambda: memory.store.retire_results["KEPT:PINNED"])
+            wait_until(lambda: memory.pools.creditable(region))
+    assert entry("n0").location.pool_id == own
+
+    if block is None:
+        # A's region comes to B at a new registration; B's oldest page stays
+        wait_until(lambda: assigned(small))
+        assert put(writer_b, ["n3"], small, b"m") == [True]
+        moved = entry("n3")
+        assert moved.location.pool_id == region
+        assert moved.pool.registration > first
+        wait_until(lambda: read_value(other, "n3") == b"m" * small)
+        assert read_value(other, "b0") == b"b" * small
+        assert read_value(other, "a0") is None
+    else:
+        # B's next stores retire its own pages; A keeps its region, which is
+        # not compared again while it is not used
+        for key in ("n3", "n4", "n5", "n6"):
+            assert put(writer_b, [key], small, b"m") == [True]
+            assert entry(key).location.pool_id == own
+        assert read_value(other, "b0") is None
+        assert assigned(PAGE) and entry("a0").pool.registration == first
+        assert read_value(other, "a0") == b"a" * PAGE
+    if block == "pin":
+        reader._rdma.transport.finish_stalled()
+        reader._rdma.transport.stall(False)
+        [held] = pending.result()
+        assert bytes(held.view) == b"a" * PAGE
+        reader.release_retrieved([held])
 
 
 @pytest.mark.parametrize(

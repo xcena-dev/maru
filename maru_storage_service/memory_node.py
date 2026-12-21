@@ -179,6 +179,8 @@ class RemoteParts:
 
     def _descriptor(self, info, registration, exporter):
         export = exporter.export(info.pool_id)
+        if info.capacity > export.nbytes:
+            raise ValueError(f"{info.pool_id} exceeds its registered range")
         return RemotePool(
             info.pool_id,
             info.kind,
@@ -191,15 +193,18 @@ class RemoteParts:
         )
 
     def publish(self, info, registration):
-        """Return once every open writer can write the range."""
+        """Return once every open writer can write the range. A pool
+        published before keeps its ranges and their place in ``_writable``:
+        only the descriptors change."""
         with self._registration(read=False):
             with self._lock:
                 if self._closed:
                     raise WriterClosedError("registration closed")
                 remote = self._descriptor(info, registration, self.exporter)
                 memory = self._maps[info.pool_id]
+                if info.pool_id not in self._published:
+                    self._writable.append((info.pool_id, memory))
                 self._published[info.pool_id] = remote
-                self._writable.append((info.pool_id, memory))
                 writers = list(self._writers.items())
             for domain, entry in writers:
                 with self._lock:
@@ -207,15 +212,18 @@ class RemoteParts:
                         raise WriterClosedError("registration closed")
                     if domain in self._closed_domains:
                         continue
-                    self._extending = domain
-                try:
-                    self._attach_range(entry.exporter, info.pool_id, memory)
-                finally:
-                    with self._lock:
-                        self._extending = None
-                        fenced = domain in self._closed_domains
-                    if fenced:
-                        self.extension_finished(domain)
+                    registered = entry.exporter.export(info.pool_id) is not None
+                    if not registered:
+                        self._extending = domain
+                if not registered:
+                    try:
+                        self._attach_range(entry.exporter, info.pool_id, memory)
+                    finally:
+                        with self._lock:
+                            self._extending = None
+                            fenced = domain in self._closed_domains
+                        if fenced:
+                            self.extension_finished(domain)
                 with self._lock:
                     if self._closed:
                         raise WriterClosedError("registration closed")
