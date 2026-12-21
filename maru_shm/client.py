@@ -1559,7 +1559,9 @@ def select_local_rm(
     try:
         mode = client.allocation_mode()
     except OSError as exc:
-        reason = errno.errorcode.get(exc.errno, str(exc))
+        if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOTDIR):
+            raise
+        reason = errno.errorcode[exc.errno]
         raise RuntimeError(
             f"Cannot use {address} ({reason}) for FD regions reported by "
             f"{tcp_address}. For EACCES, run as the RM user or add the "

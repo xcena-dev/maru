@@ -111,6 +111,33 @@ def test_tcp_failure_preserves_server_error_and_node_retry():
     assert factory.call_args_list == [call(address=DEFAULT_ADDRESS)] * 3
 
 
+def test_node_retries_a_lost_unix_stats_reply_at_the_default_addresses():
+    tcp, busy = Mock(), Mock()
+    ready = Mock(wraps=FakeRm(), close=Mock())
+    tcp.allocation_mode.return_value = AccessType.FD
+    busy.allocation_mode.side_effect = TimeoutError("lost STATS reply")
+    ready.allocation_mode = Mock(return_value=AccessType.FD)
+    with (
+        patch.object(
+            shm, "MaruShmClient", side_effect=[tcp, busy, tcp, ready]
+        ) as factory,
+        closing(_tier()) as tier,
+    ):
+        tier.claim(retry_s=0)
+        address = "unix:/var/lib/maru-resourced/rm.sock"
+        assert (
+            factory.call_args_list
+            == [
+                call(address="127.0.0.1:9850"),
+                call(address=address, fd_required=True),
+            ]
+            * 2
+        )
+        assert tier.pools[0].rm_address == address
+        ready.node_claim.assert_called_once()
+        busy.node_claim.assert_not_called()
+
+
 def test_stop_during_discovery_does_not_claim_a_node():
     stopped = threading.Event()
     tcp = Mock(wraps=FakeRm(), close=Mock())
