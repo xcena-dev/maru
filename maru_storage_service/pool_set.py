@@ -246,7 +246,7 @@ class PoolSet:
             return
         self.run.pool_registrations[pool.pool_id] = reg
         self.run.role.publish_pool(pool, reg)
-        self.run.pools.add_pool(info, tier=self.tier.name)
+        self.run.pools.add_pool(info, tier=self.tier.name, registration=reg)
 
     def _take_back(self, stride):
         """Return an idle pool of another stride to _ready: no worker maps it

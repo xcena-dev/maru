@@ -340,7 +340,11 @@ class NodeRun:
             if name is None:
                 raise RuntimeError(f"MaruServer adopted {info.pool_id}, not opened")
             self.pools.add_pool(
-                info, creditable=False, state=PageState.QUARANTINED, tier=name
+                info,
+                creditable=False,
+                state=PageState.QUARANTINED,
+                tier=name,
+                registration=self.pool_registrations.get(info.pool_id, 0),
             )
             self.pools.quarantine_pool(info.pool_id)
             items = self.server.recover_list(info.pool_id)
@@ -365,12 +369,16 @@ class NodeRun:
                         creditable=False,
                         state=PageState.QUARANTINED,
                         tier=t.store,
+                        registration=self.pool_registrations.get(info.pool_id, 0),
                     )
                     self.pools.quarantine_pool(info.pool_id)
                     self.adopted.append(info.pool_id)
                 else:
                     self.pools.add_pool(
-                        info, creditable=t.store in self._credit_tiers, tier=t.store
+                        info,
+                        creditable=t.store in self._credit_tiers,
+                        tier=t.store,
+                        registration=self.pool_registrations.get(info.pool_id, 0),
                     )
         self.store.start()
         # Quarantined while an earlier run holds the region in the RM

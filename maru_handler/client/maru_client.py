@@ -801,6 +801,7 @@ class MaruClient:
                                 quarantine_max=response.staging.quarantine_max
                                 if response.staging
                                 else None,
+                                on_lost=self._on_lost,
                             )
                             break
                         except StagingAllocationError:

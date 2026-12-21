@@ -87,7 +87,8 @@ class WriteRegistrations(Protocol):
 @dataclass
 class _Installation:
     stride: int
-    pools: set[str] = field(default_factory=set)
+    # The registration of each pool the worker installed (acknowledged)
+    pools: dict[str, int] = field(default_factory=dict)
     offered: RemotePool | None = None
 
 
@@ -547,8 +548,11 @@ class PeerOps:
         install = entry.workers.setdefault(request.worker, _Installation(stride))
         if install.stride != stride:
             return ReserveResponse(Status.REJECTED, error="worker stride changed")
-        if install.offered and request.installed == install.offered.pool_registration:
-            install.pools.add(install.offered.pool_id)
+        offered = install.offered
+        if offered and request.installed == offered.pool_registration:
+            # A lower registration never replaces a higher one
+            if offered.pool_registration > install.pools.get(offered.pool_id, 0):
+                install.pools[offered.pool_id] = offered.pool_registration
             install.offered = None
         credits, cause = self.pools.grant(
             origin,
@@ -575,7 +579,8 @@ class PeerOps:
             pool_id = self.pools.available_pool(
                 self.manager.credit_tiers,
                 stride,
-                install.pools.union(request.unmapped_pools),
+                set(request.unmapped_pools),
+                installed=install.pools,
             )
             if pool_id is not None:
                 pool = self.registrations.writer_pool(request.domain, pool_id)
