@@ -27,7 +27,7 @@ maru-server --backend cxl
 
 Without `--rm-address`, MaruServer asks the RM at `127.0.0.1:9850` for its mode with `STATS`. It keeps TCP for DAX or an older RM that omits the mode. For FD regions it checks `unix:/var/lib/maru-resourced/rm.sock` and logs the switch. Omit `--dax-path`.
 
-If the RM uses another state directory, `--socket` path or TCP endpoint, pass `--rm-address unix:/absolute/path/to/rm.sock` for FD regions. An explicit address disables automatic selection, even `127.0.0.1:9850`.
+Both endpoints must belong to the same RM and report `FD`. If multiple RMs share the host or the RM uses another state directory, `--socket` path or TCP endpoint, pass `--rm-address unix:/absolute/path/to/rm.sock` for FD regions. An explicit address disables automatic selection, even `127.0.0.1:9850`.
 
 Only connect to a trusted MaruServer. It advertises `cxl_fd` and the socket address for FD regions. Each data worker receives its own fd over that socket. Leave engine settings unchanged and continue to {ref}`the Python check <quickstart-clients>`.
 

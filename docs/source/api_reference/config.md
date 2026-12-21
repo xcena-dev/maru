@@ -36,7 +36,7 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
 
-With `local_cxl.rm` omitted, StorageService selects the RM at startup as described under [Direct CXL configuration](#direct-cxl-configuration). A tier with `dax_path` skips selection and uses `127.0.0.1:9850` unless you specify `rm`. For a custom FD socket, set `"rm": "unix:/absolute/path/to/rm.sock"` and omit `dax_path`. Workers receive the selected address with each pool. `--check` leaves an omitted `rm` out of its output.
+With `local_cxl.rm` omitted, StorageService selects the RM at startup as described under [Direct CXL configuration](#direct-cxl-configuration). A tier with `dax_path` skips selection and uses `127.0.0.1:9850` unless you specify `rm`. Automatic FD selection needs a StorageService that supports it and the same RM reporting `FD` at both default endpoints. For earlier FD-aware releases, multiple RMs or a different TCP or socket address, set `"rm": "unix:/absolute/path/to/rm.sock"` and omit `dax_path`. Workers receive the selected address with each pool. `--check` leaves an omitted `rm` out of its output.
 
 GPU-local and memory-node DRAM and CXL allocate pools on store demand. Workers with the same object-size class can share a pool. The tier byte limit covers all its classes. A node owns at most 4,096 pools. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
 
@@ -139,7 +139,7 @@ Running `maru-server` without `--backend` selects `cxl`. MaruServer accepts thes
 | `--rm-address` | Automatic | Resource Manager address as `host:port` or `unix:/path` |
 | `--dax-path` | Any pool | Repeat for multiple DAX pools |
 
-With no address, MaruServer queries `127.0.0.1:9850` and keeps TCP for DAX or an RM that omits the mode. For {ref}`single-host FD regions <cxl-fd-setup>`, it switches to `unix:/var/lib/maru-resourced/rm.sock`. Omit `--dax-path` for FD regions. For a custom socket, pass `--rm-address unix:/absolute/path/to/rm.sock`. Explicit addresses always disable selection, even `127.0.0.1:9850`. A malformed mode reply or a failed startup query stops MaruServer.
+With no address, MaruServer queries `127.0.0.1:9850` and keeps TCP for DAX or an RM that omits the mode. For {ref}`single-host FD regions <cxl-fd-setup>`, it switches to `unix:/var/lib/maru-resourced/rm.sock`. Omit `--dax-path` for FD regions. If either endpoint differs or multiple RMs share the host, pass `--rm-address unix:/absolute/path/to/rm.sock`. Explicit addresses always disable selection, even `127.0.0.1:9850`. A malformed mode reply or a failed startup query stops MaruServer.
 
 Before scanning devices or requesting memory, a data Handler needs a successful handshake. On timeout, transport error or an invalid or failed reply, it tries once more immediately. Each attempt uses `timeout_ms`. If both fail, `connect()` returns `False` without allocating.
 

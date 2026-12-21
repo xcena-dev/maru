@@ -12,7 +12,7 @@ Maru integrates with SGLang's **Hierarchical Cache (HiCache)** as an L3 storage 
 
 When GPU memory pressure triggers eviction, KV pages flow down: L1 → L2 → L3. On cache hit, pages flow back up. In this guide the Maru adapter uses the directly mapped `cxl` backend, so SGLang instances on the same node can reuse the shared L3 without a P2P network payload transfer. Cache hits still copy bytes from CXL to host DRAM and then to GPU memory. See the {doc}`vLLM guide <vllm>` for the node backend (selected by `maru_node`) and its remote stores.
 
-For {ref}`single-host FD regions <cxl-fd-setup>`, run `maru-server` to select the default RM socket automatically. For a different socket, pass `--rm-address unix:/absolute/path/to/rm.sock`. Keep `maru_server_url` and the HiCache settings unchanged. For a socket permission error, check the RM's `--socket-group`. Multi-host CXL switches require DAX.
+For {ref}`single-host FD regions <cxl-fd-setup>`, run `maru-server` to select the default RM socket automatically. For multiple RMs or a different TCP or socket address, pass `--rm-address unix:/absolute/path/to/rm.sock`. Keep `maru_server_url` and the HiCache settings unchanged. For a socket permission error, check the RM's `--socket-group`. Multi-host CXL switches require DAX.
 
 ## Prerequisites
 

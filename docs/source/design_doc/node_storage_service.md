@@ -168,6 +168,8 @@ The Catalog accepts OPEN inputs and returns registrations in pages of up to 1,02
 
 When `rm` is absent, StorageService queries `127.0.0.1:9850` before claiming regions. It keeps TCP for DAX or an older RM with no mode and switches to `unix:/var/lib/maru-resourced/rm.sock` for FD regions. A configured `dax_path` skips this query and keeps the default TCP address. An explicit `rm` always wins.
 
+Automatic FD selection requires a StorageService with this feature and the same RM reporting `FD` at both default endpoints. On earlier FD-aware releases, with multiple RMs or with a different TCP or socket address, set `rm` to the actual Unix address, for example `"rm": "unix:/var/lib/maru-resourced/rm.sock"`.
+
 For allocator plugin FD regions, leave `local_cxl.dax_path` unset. If the allocator rounds up the region size, the full region counts against `local_cxl.size`. Workers use the RM Unix address from StorageService and map the fd from `NODE_HOLD` at offset 0. They use the default `cudaHostRegister` flags. If registration fails, GPU copies use the existing staging path for pageable buffers.
 
 A memory node with `remote_server` maps its `local_cxl` FD regions and registers the mappings with NIXL before advertising the pools. The allocator must provide mappings the NIC can register. If a registration fails during startup, the node stops before publishing pools or answering HELLO as ready. It revokes earlier registrations and unmaps them before dropping their RM holds. If revocation fails, it keeps the mappings and holds.
