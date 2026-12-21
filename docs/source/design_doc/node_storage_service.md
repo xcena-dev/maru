@@ -157,7 +157,7 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 | `dram.hugepage` | `false` | Uses ordinary memfd pages by default. Set to `true` with huge pages reserved for the pool. |
 | `local_cxl.size` | Required to serve | Maximum owned backing bytes across all page sizes, including alignment and quarantine. |
 | `local_cxl.region_size` | 1 GiB rounded down to whole configured pages, at least one page | Fixed request size. Only whole pages fit in the aligned region. |
-| `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address as `host:port` or `unix:/path`. Use `unix:/absolute/path/to/rm.sock` for FD regions. |
+| `local_cxl.rm` | Automatic | Set `host:port` or `unix:/path` to use only that address. For a custom FD socket, use `unix:/absolute/path/to/rm.sock`. |
 | `local_cxl.visibility` | `coherent` | `coherent` or `flush` |
 | `local_cxl.dax_path` | Any device the RM serves | A DAX device path, or a list of them. New regions come from the listed devices in order: the next one is used once a device has no room. Regions taken over from the previous run keep their device. |
 | `high_watermark`, `low_watermark` | `0.9`, `0.8` | Memory nodes only; `0 < low < high <= 1` |
@@ -165,6 +165,8 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 New GPU-local and memory stores start empty. A memory node accepts HELLO before its first allocation. It registers each new range in the background for READ, then for active WRITE domains, then for the spare writer. A failed spare registration leaves the active domains usable and schedules a replacement. GPUs receive versioned READ updates and relay them to their workers. A read with an incomplete mapping returns a miss. A store request can schedule one backing extent for its tier and object size. The tier shares its byte limit across page sizes. The node counts up to 4,096 owned pools, including unconfirmed allocations. Each worker maps new extents in the background and acknowledges each registration before receiving credit from it.
 
 The Catalog accepts OPEN inputs and returns registrations in pages of up to 1,024 rows. It adopts or removes previous pools once it has the complete manifest. A recovered region keeps its original capacity and stride. A live run registers an additional pool with `NODE_POOL_ADD`.
+
+When `rm` is absent, StorageService queries `127.0.0.1:9850` before claiming regions. It keeps TCP for DAX or an older RM with no mode and switches to `unix:/var/lib/maru-resourced/rm.sock` for FD regions. A configured `dax_path` skips this query and keeps the default TCP address. An explicit `rm` always wins.
 
 For allocator plugin FD regions, leave `local_cxl.dax_path` unset. If the allocator rounds up the region size, the full region counts against `local_cxl.size`. Workers use the RM Unix address from StorageService and map the fd from `NODE_HOLD` at offset 0. They use the default `cudaHostRegister` flags. If registration fails, GPU copies use the existing staging path for pageable buffers.
 
@@ -227,7 +229,7 @@ Validation requires `credit_refill_low <= credit_refill_high <= credit_max_bytes
   "node_id": "gpu-1",
   "server": "tcp://127.0.0.1:5556",
   "page_size": "32MiB",
-  "tiers": [{"store": "local_cxl", "size": "16GiB", "region_size": "1GiB", "rm": "127.0.0.1:9850", "visibility": "coherent"}]
+  "tiers": [{"store": "local_cxl", "size": "16GiB", "region_size": "1GiB", "visibility": "coherent"}]
 }
 ```
 
@@ -251,7 +253,7 @@ Memory-node configuration:
   "node_id": "memory-1",
   "server": "tcp://192.0.2.1:5556",
   "page_size": "32MiB",
-  "tiers": [{"store": "local_cxl", "size": "16GiB", "region_size": "1GiB", "rm": "127.0.0.1:9850"}],
+  "tiers": [{"store": "local_cxl", "size": "16GiB", "region_size": "1GiB"}],
   "remote_server": {"listen": "192.0.2.10:9871", "key_file": "/etc/maru/maru.key"}
 }
 ```

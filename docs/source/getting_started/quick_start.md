@@ -196,7 +196,7 @@ For a path-backed `local_cxl` pool, clients open a DAX file such as `/dev/dax0.0
 
 For an allocator-backed `local_cxl` pool, follow {ref}`allocator-plugin-deployment` to open the Resource Manager's client socket. When using the packaged root service with unprivileged clients, set `--socket-group GROUP` on the RM for a trusted group that includes the StorageService and worker accounts. Those accounts also need search (execute) permission on every directory leading to the socket.
 
-Use `{"store": "local_cxl", "size": "16GiB", "rm": "unix:/absolute/path/to/rm.sock"}` as the tier. Replace the socket path with the Resource Manager's client socket and leave `dax_path` unset.
+Use `{"store": "local_cxl", "size": "16GiB"}` and leave `dax_path` unset. StorageService queries `127.0.0.1:9850` and switches to `unix:/var/lib/maru-resourced/rm.sock` for FD regions. For a different socket, add `"rm": "unix:/absolute/path/to/rm.sock"`. Remove any explicit TCP address to enable automatic selection.
 
 ## Next steps
 
