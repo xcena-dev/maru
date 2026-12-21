@@ -195,6 +195,7 @@ class RemoteConnection:
         self._lock = threading.Lock()
         self._pending: dict[int, tuple[int, Reply]] = {}
         self._closed = threading.Event()
+        self.on_grant_ready = None
         self._on_close: list[Callable[[], None]] = []
         self._reader = threading.Thread(
             target=self._read_loop, name="maru-remote-client", daemon=True
@@ -347,6 +348,13 @@ class RemoteConnection:
                 if got is None:
                     raise ConnectionError("remote connection ended")
                 header, response = self._serializer.decode_response(got[0])
+                if (
+                    header.sequence == 0
+                    and header.msg_type == RemoteMessageType.GRANT_READY | RESPONSE_BIT
+                ):
+                    if self.on_grant_ready:
+                        self.on_grant_ready(response)
+                    continue
                 with self._lock:
                     pending = self._pending.get(header.sequence)
                     if pending is not None:

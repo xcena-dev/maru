@@ -471,7 +471,7 @@ def test_a_write_behind_job_after_a_stop_publishes_nothing():
     handle, slab = page(), torch.zeros(4)
     wait_on(worker, "r", "k", "d")
     stop(worker)
-    credit_waiting = [("d", slab, {})]
+    credit_waiting = [("d", slab, True)]
     worker._finish_write_behind_store(Done(), ["k"], [handle], [], credit_waiting)
     worker._handler.store_async.assert_not_called()
     worker._handler.free.assert_not_called()
@@ -485,11 +485,11 @@ def test_a_credit_wait_after_a_stop_allocates_nothing():
     slab = torch.zeros(4)
     worker._credit_wait_bytes = 16
     stop(worker)
-    credit_waiting = [("d", slab, {})]
+    credit_waiting = [("d", slab, True)]
     worker._store_after_credit(worker._handler, credit_waiting)
     worker._handler.alloc.assert_not_called()
     worker._handler.store_async.assert_not_called()
-    assert credit_waiting == [("d", slab, {})] and holds(worker, slab)
+    assert credit_waiting == [("d", slab, True)] and holds(worker, slab)
     assert worker._credit_wait_bytes == 16
 
 

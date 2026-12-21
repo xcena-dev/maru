@@ -12,6 +12,7 @@ from collections.abc import Callable
 from maru_common.storage_types import (
     POOL_GROWTH_CAPABILITY,
     POOL_KINDS,
+    POOL_RECLAIM_CAPABILITY,
     CloseMode,
     PoolInfo,
     run_holder,
@@ -130,6 +131,8 @@ class NodeRun:
         self._lifecycle = threading.Lock()
         self.dynamic = False
         self.pool_set = None
+        # MaruServer accepts NODE_POOL_REMOVE: idle pools go to other strides
+        self.pool_reclaim = False
         self.pools: PoolManager | None = None
         self.server: ServerClient | None = None
         self.store: NodeStore | None = None
@@ -307,10 +310,15 @@ class NodeRun:
         announced = [(n, i) for n, t in tiers.items() for i in self._listed(t)]
         pool_tiers = {info.pool_id: name for name, info in announced}
         rm_domains = [d for t in leases for d in t.rm_domains()]
+        reclaim = (
+            [POOL_RECLAIM_CAPABILITY]
+            if self.pool_set is not None and config.role == "gpu"
+            else []
+        )
         opened = self.server.open(
             [info for _, info in announced],
             rm_domains=rm_domains,
-            capabilities=self.capabilities(),
+            capabilities=self.capabilities() + reclaim,
             observed=observed,
             quarantined=[p for t in leases for p in getattr(t, "quarantined", ())],
         )
@@ -322,6 +330,7 @@ class NodeRun:
                 f"it cannot serve a {config.role} node"
             )
         self.opened = opened
+        self.pool_reclaim = bool(reclaim) and reclaim[0] in opened.capabilities
         self.pool_registrations = dict(opened.pool_registrations)
         self.pools.set_epoch_seq(opened.epoch_seq)
         adopted_ids = {info.pool_id for info in opened.adopted}
@@ -432,7 +441,9 @@ class NodeRun:
             if self._stopped.is_set():
                 return
             tier = self.pools.tier_of(pool_id)
-            if tier is None:  # left out of the run
+            if tier is None:  # returned to the RM
+                if self.pool_set is not None:
+                    self.pool_set.capacity_changed()
                 return
             creditable = tier in self._credit_tiers and not self.store.is_invalid(
                 pool_id

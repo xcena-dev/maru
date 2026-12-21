@@ -629,6 +629,7 @@ def test_transfer_waits_for_the_lock_until_its_deadline(
             patch.setattr(reader, "gate", ContendedLock())
         else:
             patch.setattr(reader.transport, "_lock", ContendedLock())
+            patch.setattr(reader.transport, "_released", threading.Condition(lock))
         with lock:
             result = threads.submit(transfer)
             assert contended.wait(5)
@@ -1118,6 +1119,7 @@ def test_concurrent_reads_and_writes_share_staging(env, writer, reads_first):
             assert buffer is not None
             writes.append(buffer)
         assert reader.alloc_write(credits[available], PAGE) is None
+        assert reader.alloc_write(None, PAGE, wait_s=None) is None
         if reads_first > 2:
             reads.pop().release()
             buffer = reader.alloc_write(credits[available], PAGE)
@@ -1687,6 +1689,12 @@ def test_client_reports_every_range_of_a_batched_write(
     stored = client.store_async(keys, handles)
     run_sender(client)
     assert submitted == [("WRITE", writer[2].agent_name, expected)]
+    assert client.stats["store_skipped_write_not_posted"] == (
+        len(handles) if end == TransferEnd.NOT_POSTED else 0
+    )
+    assert client.stats["store_skipped_write_unknown"] == (
+        len(handles) if end == TransferEnd.UNKNOWN else 0
+    )
     assert not control.published
     if end == TransferEnd.NOT_POSTED:
         assert stored.result(1) == [False, False]
