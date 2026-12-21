@@ -2,7 +2,14 @@
 # Copyright 2026 XCENA Inc.
 """Tests for AllocationManager."""
 
+import struct
+
+import pytest
+
 from maru_server.allocation_manager import AllocationManager
+from maru_shm.client import MaruShmClient as RealShmClient
+from maru_shm.ipc import MsgHeader, MsgType, StatsResp
+from maru_shm.types import AccessType, MaruPoolInfo
 
 
 class TestAllocationManager:
@@ -367,3 +374,39 @@ class TestAllocationManagerStatsEdgeCases:
         # Final decrement triggers free
         manager.decrement_kv_ref(h.region_id)
         assert manager.get_handle(h.region_id) is None
+
+
+@pytest.mark.parametrize("mode", [None, AccessType.LOCAL, AccessType.FD])
+def test_extended_stats_selects_mode_after_pools(tmp_path, monkeypatch, mode):
+    requests = []
+    pools = [MaruPoolInfo(dax_path="/unused")] if mode != AccessType.FD else []
+
+    def exchange(sock, kind, body):
+        requests.append((kind, body))
+        payload = StatsResp(pools=pools).pack()
+        if mode is not None:
+            payload += struct.pack("<I", mode)
+        return MsgHeader(msg_type=MsgType.STATS_RESP), payload, []
+
+    monkeypatch.setattr(RealShmClient, "_ensure_conn", lambda self: object())
+    monkeypatch.setattr(RealShmClient, "_exchange", staticmethod(exchange))
+    monkeypatch.setattr("maru_server.allocation_manager.MaruShmClient", RealShmClient)
+    manager = AllocationManager(f"unix:{tmp_path}/rm.sock")
+    assert requests == [(MsgType.STATS_REQ, struct.pack("<I", 1))]
+    assert manager.cxl_fd == (mode == AccessType.FD)
+    assert manager._client._fd_required == manager.cxl_fd
+    manager.close()
+
+
+@pytest.mark.parametrize(
+    "tail", [b"\x02", b"\x02\0\0\0\0", struct.pack("<I", 1), struct.pack("<I", 99)]
+)
+def test_malformed_stats_stops_startup(tmp_path, monkeypatch, tail):
+    def malformed(sock, kind, body):
+        return MsgHeader(msg_type=MsgType.STATS_RESP), struct.pack("<I", 0) + tail, []
+
+    monkeypatch.setattr(RealShmClient, "_ensure_conn", lambda self: object())
+    monkeypatch.setattr(RealShmClient, "_exchange", staticmethod(malformed))
+    monkeypatch.setattr("maru_server.allocation_manager.MaruShmClient", RealShmClient)
+    with pytest.raises(ValueError, match="STATS"):
+        AllocationManager(f"unix:{tmp_path}/rm.sock")

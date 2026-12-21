@@ -15,10 +15,12 @@ import socket
 import struct
 import threading
 import time
+from dataclasses import replace
 
-from .constants import DEFAULT_ADDRESS
+from .constants import DEFAULT_ADDRESS, FD_ALLOC_ATTEMPTS, RM_RPC_TIMEOUT_S
 from .device_scanner import read_device_uuid, scan_dax_devices
 from .ipc import (
+    FD_REQUIRED,
     HEADER_SIZE,
     AllocReq,
     AllocResp,
@@ -45,7 +47,9 @@ from .ipc import (
     StatsResp,
     UnholdReq,
 )
+from .region_map import map_fd_region
 from .types import (
+    AccessType,
     MaruHandle,
     MaruPoolInfo,
     NodeClaim,
@@ -59,6 +63,27 @@ from .types import (
 from .uds_helpers import close_fds, read_full, read_full_with_fds, write_full
 
 logger = logging.getLogger(__name__)
+
+
+class _AllocNotSentError(ConnectionError):
+    """The connection failed before a complete FD ALLOC reached the socket."""
+
+    def __init__(self, cause: OSError):
+        code = errno.ETIMEDOUT if isinstance(cause, TimeoutError) else cause.errno
+        super().__init__(code or errno.EIO, str(cause))
+
+
+class RegionError(RuntimeError):
+    """An RM failure safe to include in the allocation RPC response."""
+
+    def __init__(self, operation: str, status: int, *, unknown: bool = False):
+        self.operation = operation
+        self.status = status
+        name = errno.errorcode.get(-status, str(-status))
+        if status == -errno.EOPNOTSUPP:
+            name = "EOPNOTSUPP"
+        suffix = " (outcome unknown)" if unknown else ""
+        super().__init__(f"{operation} -{name}{suffix}")
 
 
 class HoldRefusedError(RuntimeError):
@@ -111,13 +136,20 @@ def _unix_path(address: str) -> str | None:
         raise ValueError(
             f"Resource manager Unix socket path must be absolute: {address!r}"
         )
-    return path
-
-
-def _connect_unix(path: str) -> socket.socket:
     # Linux sockaddr_un.sun_path holds 108 bytes including the terminator.
     if "\0" in path or len(os.fsencode(path)) >= 108:
         raise ValueError(f"Invalid resource manager Unix socket path: {path!r}")
+    return path
+
+
+def validate_fd_address(address: str | None) -> None:
+    if not isinstance(address, str) or _unix_path(address) is None:
+        raise ValueError(
+            "FD regions require --rm-address unix:/absolute/path/to/rm.sock"
+        )
+
+
+def _connect_unix(path: str) -> socket.socket:
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
         # A blocking connect waits for room in a full accept queue, up to
@@ -131,13 +163,16 @@ def _connect_unix(path: str) -> socket.socket:
             raise
         if isinstance(e, PermissionError):
             raise ConnectionError(
-                f"No permission to connect to the resource manager socket {path}: run "
-                f"as the RM's user, or in the group its --socket-group names."
+                e.errno,
+                f"EACCES: No permission to connect to the resource manager socket {path}: run "
+                f"as the RM's user, or in the group its --socket-group names.",
             ) from e
         if isinstance(e, (BlockingIOError, TimeoutError)):
-            raise ConnectionError(f"Resource manager socket is busy: {path}") from e
+            raise ConnectionError(
+                e.errno or errno.ETIMEDOUT, f"Resource manager socket is busy: {path}"
+            ) from e
         raise ConnectionError(
-            f"Cannot connect to the resource manager socket {path}: {e}"
+            e.errno, f"Cannot connect to the resource manager socket {path}: {e}"
         ) from e
     return sock
 
@@ -202,8 +237,8 @@ class MaruShmClient:
     Multiple RPC calls reuse the same connection. If the connection
     drops, it is transparently re-established on the next call.
 
-    Device paths received from alloc/get_access are cached by region_id.
-    mmap() opens the device path directly to create Python mmap objects.
+    By default mmap() opens a DAX device. With fd_required=True it uses
+    only an fd from MAP_HOLD on the local RM's Unix socket.
 
     Each region this client maps is held with the resource manager until it is
     unmapped: the region's owner may free it, or be reclaimed, while this
@@ -211,21 +246,23 @@ class MaruShmClient:
     hands the range to nobody else before the hold is dropped. A hold that is
     not dropped here (the mapping could not be closed, or the resource manager
     could not be reached) is dropped by the resource manager once it sees this
-    process gone, which it can for a process on its own host, in its pid
-    namespace; otherwise an operator drops it (``maru-rm-ctl drop-holds``).
+    process gone. This requires the same hostname and PID namespace as the
+    resource manager. Otherwise an operator drops it (``maru-rm-ctl drop-holds``).
     """
 
     def __init__(
         self,
         address: str | None = None,
         device_table: dict[str, str] | None = None,
+        *,
+        fd_required: bool = False,
     ):
         self._address = address or DEFAULT_ADDRESS
         self._device_table = dict(device_table or {})  # uuid -> local_dax_path
         # A client given a table (even an empty one) resolves devices by UUID.
         self._resolve_by_uuid = device_table is not None
-        self._path_cache: dict[int, str] = {}  # region_id -> device path
-        self._mmap_cache: dict[int, mmap_module.mmap] = {}  # region_id -> mmap
+        self._path_cache: dict[int, tuple[MaruHandle, str]] = {}
+        self._mmap_cache: dict[int, tuple[MaruHandle, mmap_module.mmap]] = {}
         self._lock = threading.Lock()
         self._client_id = _make_client_id()
         # This client's holds of the regions it maps: one name per client, so
@@ -261,6 +298,10 @@ class MaruShmClient:
         self._unheld: dict[int, MaruHandle] = {}  # region_id -> mapped, not held
         self._sock: socket.socket | None = None
         self._conn_lock = threading.Lock()
+        self._fd_required = fd_required
+        self._fd_confirmed = False
+        if fd_required:
+            validate_fd_address(address)
 
     @staticmethod
     def _parse_address(address: str) -> tuple[str, int]:
@@ -310,10 +351,11 @@ class MaruShmClient:
                 sock = _connect_unix(path)
             except (FileNotFoundError, ConnectionRefusedError) as e:
                 raise ConnectionError(
-                    f"Resource manager is not running (socket: {path})."
+                    e.errno,
+                    f"Resource manager is not running (socket: {path}, {errno.errorcode.get(e.errno, e.errno)}).",
                 ) from e
             try:
-                sock.settimeout(10.0)
+                sock.settimeout(RM_RPC_TIMEOUT_S)
             except OSError:
                 sock.close()
                 raise
@@ -325,9 +367,7 @@ class MaruShmClient:
         try:
             sock.settimeout(5.0)  # 5s connect timeout
             sock.connect((host, port))
-            sock.settimeout(
-                10.0
-            )  # 10s RPC timeout (prevents infinite block on server hang)
+            sock.settimeout(RM_RPC_TIMEOUT_S)
         except OSError as e:
             sock.close()
             raise ConnectionError(
@@ -359,6 +399,7 @@ class MaruShmClient:
             except OSError:
                 pass
             self._sock = None
+            self._fd_confirmed = False
 
     def _rpc(self, msg_type: MsgType, payload: bytes) -> tuple[MsgHeader, bytes]:
         hdr, resp, fds = self._rpc_with_fds(msg_type, payload)
@@ -372,7 +413,8 @@ class MaruShmClient:
 
         Thread-safe: the entire send+recv cycle is serialized by _conn_lock.
         On connection error, closes and retries once with a fresh connection
-        except for NODE_ALLOC. The server deduplicates alloc/free by request_id.
+        except for NODE_ALLOC and ordinary FD requests. FD ALLOC handles
+        replay explicitly so a reclaimed region never reaches the caller.
 
         Returns:
             Response header, payload, and any received fds, owned by the caller.
@@ -397,41 +439,88 @@ class MaruShmClient:
     ) -> tuple[MsgHeader, bytes, list[int]]:
         for attempt in range(2):
             with self._conn_lock:
-                sock = self._ensure_conn()
-                fds: list[int] = []
+                fd_alloc = self._fd_required and msg_type == MsgType.ALLOC_REQ
                 try:
-                    # Send
-                    hdr = MsgHeader(msg_type=msg_type, payload_len=len(payload))
-                    write_full(sock, hdr.pack())
-                    if payload:
-                        write_full(sock, payload)
-
-                    # Receive
-                    if sock.family == socket.AF_UNIX:
-                        resp_data, fds = read_full_with_fds(sock, HEADER_SIZE)
-                    else:
-                        resp_data = read_full(sock, HEADER_SIZE)
-                    resp_hdr = MsgHeader.unpack(resp_data)
-                    if not resp_hdr.validate():
-                        raise ConnectionError(
-                            f"Invalid response header: magic=0x{resp_hdr.magic:08X}"
-                        )
-
-                    resp_payload = b""
-                    if resp_hdr.payload_len > 0:
-                        resp_payload = read_full(sock, resp_hdr.payload_len)
-
-                    return resp_hdr, resp_payload, fds
-
+                    sock = self._ensure_conn()
+                    if fd_alloc and not self._fd_confirmed:
+                        try:
+                            mode = self._read_mode(sock)
+                        except ValueError as exc:
+                            raise RegionError("STATS", -errno.EPROTO) from exc
+                        if mode != AccessType.FD:
+                            raise RegionError("STATS", -errno.EOPNOTSUPP)
+                        self._fd_confirmed = True
                 except BaseException as error:
-                    close_fds(fds)
+                    self._close_conn()
+                    if fd_alloc and isinstance(error, OSError):
+                        raise _AllocNotSentError(error) from error
+                    raise
+                try:
+                    return self._exchange(sock, msg_type, payload)
+                except BaseException as error:
                     self._close_conn()
                     if (
                         attempt == 1
                         or msg_type == MsgType.NODE_ALLOC_REQ
+                        or fd_alloc
+                        or (self._fd_required and msg_type == MsgType.MAP_HOLD_REQ)
                         or not isinstance(error, OSError)
                     ):
                         raise
+
+    def _exchange(
+        self, sock: socket.socket, msg_type: MsgType, payload: bytes
+    ) -> tuple[MsgHeader, bytes, list[int]]:
+        hdr = MsgHeader(msg_type=msg_type, payload_len=len(payload))
+        try:
+            write_full(sock, hdr.pack())
+            if payload:
+                write_full(sock, payload)
+        except OSError as exc:
+            if self._fd_required and msg_type == MsgType.ALLOC_REQ:
+                raise _AllocNotSentError(exc) from exc
+            raise
+
+        fds: list[int] = []
+        try:
+            if sock.family == socket.AF_UNIX:
+                data, fds = read_full_with_fds(sock, HEADER_SIZE)
+            else:
+                data = read_full(sock, HEADER_SIZE)
+            reply = MsgHeader.unpack(data)
+            if not reply.validate():
+                raise ConnectionError(
+                    f"Invalid response header: magic=0x{reply.magic:08X}"
+                )
+            if sock.family == socket.AF_UNIX and msg_type == MsgType.MAP_HOLD_REQ:
+                body, extra = read_full_with_fds(sock, reply.payload_len)
+                fds.extend(extra)
+            else:
+                body = read_full(sock, reply.payload_len)
+            return reply, body, fds
+        except BaseException:
+            close_fds(fds)
+            raise
+
+    def _read_mode(self, sock: socket.socket) -> AccessType | None:
+        hdr, body, fds = self._exchange(
+            sock, MsgType.STATS_REQ, StatsReq(include_access_type=True).pack()
+        )
+        close_fds(fds)
+        if hdr.msg_type == MsgType.ERROR_RESP:
+            raise RegionError("STATS", ErrorResp.unpack(body).status)
+        if hdr.msg_type != MsgType.STATS_RESP or fds:
+            raise ValueError("Invalid STATS reply")
+        return StatsResp.unpack(body).access_type
+
+    def allocation_mode(self) -> AccessType | None:
+        """Query the allocation mode. A legacy RM reports no mode."""
+        with self._conn_lock:
+            try:
+                return self._read_mode(self._ensure_conn())
+            except BaseException:
+                self._close_conn()
+                raise
 
     def _check_error(self, hdr: MsgHeader, payload: bytes, context: str) -> None:
         """Raise RuntimeError if response is an ERROR_RESP."""
@@ -469,6 +558,11 @@ class MaruShmClient:
             client_id=self._client_id,
             request_id=_next_request_id(),
         )
+        if self._fd_required:
+            if dax_path:
+                raise ValueError("FD allocation requires an empty dax_path")
+            req.reserved = FD_REQUIRED
+            return self._alloc_fd(req)
         hdr, payload = self._rpc(MsgType.ALLOC_REQ, req.pack())
         self._check_error(hdr, payload, "Alloc failed")
 
@@ -487,6 +581,97 @@ class MaruShmClient:
             resp.dax_path,
         )
         return handle
+
+    def _alloc_fd(self, req: AllocReq) -> MaruHandle:
+        for fresh in (False, True):
+            try:
+                handle, replay = self._request_fd_grant(req)
+            except ValueError as exc:
+                raise RegionError("ALLOC", -errno.EPROTO) from exc
+            if not replay:
+                return handle
+
+            # A cached success can outlive the allocation after a disconnect.
+            # Check it before publishing the handle to any Handler.
+            try:
+                with self._hold_lock:
+                    access = self._hold_mapping(handle)
+                    try:
+                        os.close(access.map_fd)
+                    finally:
+                        self._unhold_mapping(handle)
+                return handle
+            except Exception as exc:
+                if isinstance(exc, RegionError) and exc.status == -errno.ENOENT:
+                    if fresh:
+                        raise
+                    req.request_id = _next_request_id()
+                    continue
+                self._discard_grant(handle)
+                if isinstance(exc, OSError):
+                    code = (
+                        errno.ETIMEDOUT if isinstance(exc, TimeoutError) else exc.errno
+                    )
+                    raise RegionError("MAP_HOLD", -(code or errno.EIO)) from exc
+                raise
+
+    def _discard_grant(self, handle: MaruHandle) -> None:
+        try:
+            self.free(handle)
+        except Exception:
+            logger.warning(
+                "Failed to FREE rejected region %d", handle.region_id, exc_info=True
+            )
+
+    def _request_fd_grant(self, req: AllocReq) -> tuple[MaruHandle, bool]:
+        payload = req.pack()
+        sent = False
+        for attempt in range(FD_ALLOC_ATTEMPTS):
+            try:
+                hdr, body, fds = self._rpc_with_fds(MsgType.ALLOC_REQ, payload)
+                break
+            except RegionError as exc:
+                if sent:
+                    raise RegionError(exc.operation, exc.status, unknown=True) from exc
+                raise
+            except OSError as exc:
+                sent |= not isinstance(exc, _AllocNotSentError)
+                if attempt + 1 == FD_ALLOC_ATTEMPTS:
+                    code = (
+                        errno.ETIMEDOUT if isinstance(exc, TimeoutError) else exc.errno
+                    )
+                    raise RegionError(
+                        "ALLOC", -(code or errno.EIO), unknown=sent
+                    ) from exc
+        close_fds(fds)
+        if hdr.msg_type == MsgType.ERROR_RESP:
+            raise RegionError("ALLOC", ErrorResp.unpack(body).status)
+        if hdr.msg_type != MsgType.ALLOC_RESP:
+            raise RegionError("ALLOC", -errno.EPROTO)
+        resp = AllocResp.unpack(body)
+        if resp.status:
+            raise RegionError("ALLOC", resp.status)
+        handle = resp.handle
+        if handle is None:
+            raise RegionError("ALLOC", -errno.EPROTO)
+        if resp.access_type != AccessType.FD:
+            logger.error(
+                "ALLOC expected an FD region. Check the RM allocator and socket."
+            )
+            self._discard_grant(handle)
+            raise RegionError("ALLOC", -errno.EOPNOTSUPP)
+        expected = AllocResp(
+            handle=handle, requested_size=req.size, access_type=AccessType.FD
+        )
+        if (
+            fds
+            or handle.offset
+            or not 0 < req.size <= handle.length <= 1 << 48
+            or body != expected.pack()
+        ):
+            self._discard_grant(handle)
+            raise RegionError("ALLOC", -errno.EPROTO)
+        return handle, sent
 
     def free(self, handle: MaruHandle) -> None:
         """Free a previously allocated handle.
@@ -655,6 +840,9 @@ class MaruShmClient:
         )
         # The hold asked for here is the one a pending unhold would drop.
         stale = self._unhold_pending.pop(handle.region_id, None)
+        if self._fd_required:
+            req.reserved = FD_REQUIRED
+            return self._hold_fd(req, handle, stale)
         try:
             hdr, payload = self._rpc(MsgType.MAP_HOLD_REQ, req.pack())
         except BaseException:
@@ -693,6 +881,38 @@ class MaruShmClient:
                 self._unhold_mapping(handle)
             raise RuntimeError(f"Map hold failed with status {resp.status}")
         return resp
+
+    def _hold_fd(
+        self, req: MapHoldReq, handle: MaruHandle, stale: MaruHandle | None
+    ) -> GetAccessResp:
+        fds: list[int] = []
+        try:
+            hdr, body, fds = self._rpc_with_fds(MsgType.MAP_HOLD_REQ, req.pack())
+            if hdr.msg_type == MsgType.ERROR_RESP and not fds and len(body) >= 8:
+                raise RegionError("MAP_HOLD", ErrorResp.unpack(body).status)
+            if hdr.msg_type != MsgType.MAP_HOLD_RESP or len(body) != 26:
+                raise RegionError("MAP_HOLD", -errno.EPROTO)
+            (status,) = struct.unpack_from("<i", body)
+            if status and not fds:
+                raise RegionError("MAP_HOLD", status)
+            expected = GetAccessResp(length=handle.length)
+            if (
+                len(fds) != 1
+                or handle.offset
+                or not 0 < handle.length <= 1 << 48
+                or body != expected.pack()
+            ):
+                raise RegionError("MAP_HOLD", -errno.EPROTO)
+            expected.map_fd = fds[0]
+            return expected
+        except BaseException as exc:
+            close_fds(fds)
+            if isinstance(exc, RegionError) and exc.status in _NOT_RETRYABLE:
+                if stale is not None:
+                    self._unhold_pending[handle.region_id] = stale
+            else:
+                self._unhold_mapping(handle)
+            raise
 
     def _unhold_mapping(self, handle: MaruHandle, flush: bool = True) -> None:
         """Drop this client's hold of a region it no longer maps (best effort).
@@ -795,7 +1015,7 @@ class MaruShmClient:
             logger.warning("%s(region_id=%d): %s", context, handle.region_id, exc)
         else:
             with self._lock:
-                self._path_cache[handle.region_id] = path
+                self._path_cache[handle.region_id] = (replace(handle), path)
 
     # =========================================================================
     # Node ownership: a StorageService owns regions as its node. Each run has
@@ -1086,10 +1306,21 @@ class MaruShmClient:
             raise RuntimeError(f"GetAccess failed with status {resp.status}")
         return resp
 
+    def _cached_mapping_locked(
+        self, handle: MaruHandle, operation: str = "mmap"
+    ) -> mmap_module.mmap | None:
+        entry = self._mmap_cache.get(handle.region_id)
+        if entry is None:
+            return None
+        original, mapping = entry
+        if original != handle:
+            raise RegionError(operation, -errno.EACCES)
+        return mapping
+
     def mmap(self, handle: MaruHandle, prot: int) -> mmap_module.mmap:
         """Memory-map a handle into the calling process.
 
-        Opens the device path directly and creates an mmap.
+        Map a device path or an fd obtained from the local RM.
 
         Args:
             handle: Handle from alloc() or lookup.
@@ -1100,9 +1331,12 @@ class MaruShmClient:
         """
         # Fast path: check cache
         with self._lock:
-            if handle.region_id in self._mmap_cache:
-                return self._mmap_cache[handle.region_id]
-            path = self._path_cache.get(handle.region_id)
+            cached = self._cached_mapping_locked(handle)
+            if cached is not None:
+                return cached
+            handle = replace(handle)
+            entry = self._path_cache.get(handle.region_id)
+            path = entry[1] if entry is not None and entry[0] == handle else None
 
         # Slow path: network RPC outside _lock. The hold comes before the
         # mapping, so that the range is never mapped without one.
@@ -1124,39 +1358,40 @@ class MaruShmClient:
     ) -> mmap_module.mmap:
         """Hold and map a region that is not mapped yet (``_hold_lock`` held)."""
         with self._lock:
-            if handle.region_id in self._mmap_cache:  # Mapped meanwhile.
-                return self._mmap_cache[handle.region_id]
+            cached = self._cached_mapping_locked(handle)
+            if cached is not None:
+                return cached
         if not self._map_holds and time.monotonic() >= self._map_holds_retry_at:
             self._map_holds = True  # Ask again: the RM may be a newer one now.
         access_resp = self._hold_mapping(handle) if self._map_holds else None
         held = access_resp is not None
         try:
-            if access_resp is None and path is None:
-                access_resp = self._request_access(handle)
-            if access_resp is not None:
-                path = self._resolve_device_path(
-                    access_resp.dax_path, access_resp.device_uuid
+            if self._fd_required:
+                mm = map_fd_region(access_resp, handle, prot)
+            else:
+                if access_resp is None and path is None:
+                    access_resp = self._request_access(handle)
+                if access_resp is not None:
+                    path = self._resolve_device_path(
+                        access_resp.dax_path, access_resp.device_uuid
+                    )
+                access = (
+                    mmap_module.ACCESS_WRITE
+                    if prot & mmap_module.PROT_WRITE
+                    else mmap_module.ACCESS_READ
                 )
-
-            # Create mmap and update cache
-            with self._lock:
-                access = mmap_module.ACCESS_READ
-                if prot & 0x2:  # PROT_WRITE
-                    access = mmap_module.ACCESS_WRITE
-
                 fd = os.open(path, os.O_RDWR)
                 try:
                     mm = mmap_module.mmap(
-                        fd,
-                        handle.length,
-                        access=access,
-                        offset=handle.offset,
+                        fd, handle.length, access=access, offset=handle.offset
                     )
                 finally:
                     os.close(fd)
 
-                self._path_cache[handle.region_id] = path
-                self._mmap_cache[handle.region_id] = mm
+            with self._lock:
+                if path is not None:
+                    self._path_cache[handle.region_id] = (handle, path)
+                self._mmap_cache[handle.region_id] = (handle, mm)
                 if held:
                     self._held[handle.region_id] = handle
                 else:
@@ -1211,6 +1446,7 @@ class MaruShmClient:
         """
         with self._hold_lock:
             with self._lock:
+                self._cached_mapping_locked(handle, "munmap")
                 held = self._close_region_locked(handle.region_id, keep_path=True)
             if held is not None:
                 self._unhold_mapping(held)
@@ -1220,11 +1456,12 @@ class MaruShmClient:
         """Return the DAX device path backing ``region_id``, or ``None``.
 
         Served from the local cache populated by ``alloc()`` / ``mmap()`` — every
-        region this client allocated is present. A cache miss returns ``None``;
+        DAX region this client allocated is present. A cache miss returns ``None``;
         callers treat that as an unresolved device, not an error.
         """
         with self._lock:
-            return self._path_cache.get(region_id)
+            entry = self._path_cache.get(region_id)
+            return entry[1] if entry is not None else None
 
     def _close_region_locked(
         self, region_id: int, keep_path: bool = False
@@ -1239,10 +1476,11 @@ class MaruShmClient:
             BufferError: if the mapping cannot be closed yet. Its hold then
                 stays for good, also if the region is mapped again later.
         """
-        mm = self._mmap_cache.pop(region_id, None)
+        entry = self._mmap_cache.pop(region_id, None)
         held = self._held.pop(region_id, None)
         self._unheld.pop(region_id, None)
-        if mm is not None:
+        if entry is not None:
+            _, mm = entry
             try:
                 mm.close()
             except BufferError:

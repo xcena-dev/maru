@@ -192,6 +192,7 @@ def _make_mock_handler():
     # Mock RPC client
     mock_rpc = MagicMock()
     mock_rpc.connect = MagicMock()
+    mock_rpc.handshake.return_value = {"success": True}
 
     # request_alloc returns a handle
     alloc_response = MagicMock()

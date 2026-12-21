@@ -741,3 +741,37 @@ class TestRpcClientThreadSafety:
 
         assert not errors
         assert max_in_flight == 1, "send->recv exchanges overlapped on the socket"
+
+
+@pytest.mark.parametrize(
+    ("timeout", "expected"), [(2000, 25000), (20000, 25000), (30000, 30000)]
+)
+def test_only_fd_alloc_extends_poll(timeout, expected):
+    client = RpcClient(timeout_ms=timeout)
+    client._socket = MagicMock()
+    client._serializer = MagicMock()
+    client._serializer.decode.side_effect = [
+        (None, reply)
+        for reply in ({}, {}, {"capabilities": ["cxl_fd"]}, {}, {}, {}, {}, {})
+    ]
+    with patch("zmq.Poller") as poller:
+        poll = poller.return_value.poll
+        poll.return_value = [(client._socket, zmq.POLLIN)]
+        client.handshake()
+        client.request_alloc("dax", 4096)
+        client.handshake()
+        client.request_alloc("initial", 4096)
+        client.request_alloc("expand", 4096)
+        client.lookup_kv("key")
+        client.handshake()
+        client.request_alloc("legacy", 4096)
+        assert [call.args[0] for call in poll.call_args_list] == [
+            timeout,
+            timeout,
+            timeout,
+            expected,
+            expected,
+            timeout,
+            timeout,
+            timeout,
+        ]
