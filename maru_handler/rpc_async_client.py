@@ -264,7 +264,9 @@ class RpcAsyncClient(RpcClientBase):
             self._send_async(msg_type, data), self._loop
         )
         try:
-            return cf_future.result(timeout=self._timeout_ms / 1000.0)
+            return cf_future.result(
+                timeout=self._response_timeout_ms(msg_type) / 1000.0
+            )
         except TimeoutError:
             cf_future.cancel()
             logger.error(
@@ -293,13 +295,15 @@ class RpcAsyncClient(RpcClientBase):
     # Non-blocking Async API (*_async methods)
     # =========================================================================
 
-    def request_alloc_async(self, instance_id: str, size: int) -> Future:
+    def request_alloc_async(
+        self, instance_id: str, size: int, *, request_id: str | None = None
+    ) -> Future:
         """Non-blocking request_alloc. Returns Future[RequestAllocResponse]."""
 
         async def _coro():
             response = await self._send_async(
                 MessageType.REQUEST_ALLOC,
-                {"instance_id": instance_id, "size": size},
+                self._alloc_payload(instance_id, size, request_id),
             )
             return self._parse_request_alloc(response)
 

@@ -138,8 +138,7 @@ int PoolManager::hold(const Handle &handle, const std::string &holder,
         return -EINVAL;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    // The caller proves it was given the handle, as for GET_ACCESS.
-    const int rc = verifyAndGetPathLocked(handle, outPath);
+    const int rc = verifyMappingLocked(handle, outPath, nullptr);
     if (rc != 0)
     {
         return rc;
@@ -188,7 +187,7 @@ int PoolManager::recordHoldLocked(uint64_t regionId, const std::string &holder,
 }
 
 int PoolManager::mapHold(const Handle &handle, const std::string &holder, const HoldRecord &who,
-                         std::string &outPath)
+                         std::string &outPath, UniqueFd *outFd)
 {
     if (!validHoldName(holder) || !validHoldName(who.host) || !who.nodeEpoch.empty() ||
         (!who.bootId.empty() && (!validHoldName(who.bootId) || who.bootId == "-")))
@@ -196,9 +195,9 @@ int PoolManager::mapHold(const Handle &handle, const std::string &holder, const 
         return -EINVAL;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    // The caller proves it was given the handle, as for GET_ACCESS.
     std::string path;
-    int rc = verifyAndGetPathLocked(handle, path);
+    UniqueFd fd;
+    int rc = verifyMappingLocked(handle, path, outFd ? &fd : nullptr);
     if (rc != 0)
     {
         return rc;
@@ -206,9 +205,10 @@ int PoolManager::mapHold(const Handle &handle, const std::string &holder, const 
     HoldRecord hold = who;
     hold.instance = holder;
     rc = recordHoldLocked(handle.regionId, holder, hold);
-    // The path only with a durable hold: the process must not map before.
-    if (rc == 0) outPath = path;
-    return rc;
+    if (rc != 0) return rc;
+    if (outFd) *outFd = std::move(fd);
+    outPath = std::move(path);
+    return 0;
 }
 
 int PoolManager::unhold(const Handle &handle, const std::string &holder,

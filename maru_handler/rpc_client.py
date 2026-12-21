@@ -86,7 +86,7 @@ class RpcClient(RpcClientBase):
                 # Poll for response instead of relying on RCVTIMEO exception
                 poller = zmq.Poller()
                 poller.register(self._socket, zmq.POLLIN)
-                events = dict(poller.poll(self._timeout_ms))
+                events = dict(poller.poll(self._response_timeout_ms(msg_type)))
 
                 if self._socket not in events:
                     # Timeout: no response within deadline

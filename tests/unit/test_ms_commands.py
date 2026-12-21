@@ -269,7 +269,9 @@ def test_invalid_role(capsys):
 
 def test_cxl_server_refuses_node_service(role, setup):
     raw, path, _ = setup
-    rpc = RpcServer(SimpleNamespace(rm_address="127.0.0.1:1"), port=free_port())
+    rpc = RpcServer(
+        SimpleNamespace(rm_address="127.0.0.1:1", cxl_fd=False), port=free_port()
+    )
     raw["server"] = rpc.address
     path.write_text(json.dumps(raw))
     thread = threading.Thread(target=rpc.start)

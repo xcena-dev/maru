@@ -24,10 +24,16 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from typing import cast
+from uuid import uuid4
 
-from maru_common import BatchLookupKVResponse, LookupResult, MaruConfig
+from maru_common import (
+    BatchLookupKVResponse,
+    LookupResult,
+    MaruConfig,
+    RequestAllocResponse,
+)
 from maru_shm import MaruHandle
-from maru_shm.client import is_unix_rm_address
+from maru_shm.client import is_unix_rm_address, validate_fd_address
 
 from .client.maru_client import CreditHandle
 from .memory import (
@@ -39,6 +45,7 @@ from .memory import (
 )
 from .plugin import load_handler_plugins
 from .rpc_client import RpcClient
+from .rpc_client_base import uses_cxl_fd
 from .storage.lease import ReadLease
 
 logger = logging.getLogger(__name__)
@@ -121,6 +128,8 @@ class MaruHandler:
         # Expansion policy
         self._auto_expand = self._config.auto_expand
         self._expand_size = self._config.expand_size or self._config.pool_size
+        self._pending_alloc_id: str | None = None
+        self._retry_alloc = False
 
         # Out-of-tree extension plugins (see maru_handler/plugin.py). Empty
         # unless a package registers a `maru.handler_plugins` entry point;
@@ -294,6 +303,58 @@ class MaruHandler:
     # Connection Management
     # =========================================================================
 
+    def _handshake(self) -> dict:
+        reply = self._rpc.handshake()
+        if reply.get("success") is not True or reply.get("error") is not None:
+            raise ConnectionError(f"MaruServer handshake failed: {reply.get('error')}")
+        capabilities = reply.get("capabilities", [])
+        if not isinstance(capabilities, list) or not all(
+            isinstance(name, str) for name in capabilities
+        ):
+            raise ConnectionError("Invalid MaruServer handshake capabilities")
+        if uses_cxl_fd(reply):
+            validate_fd_address(reply.get("rm_address"))
+        return reply
+
+    def _connect_mapper(self) -> DaxMapper:
+        from maru_shm.device_scanner import scan_dax_devices
+
+        rm_address = self._config.rm_address
+        try:
+            handshake = self._handshake()
+        except Exception as exc:
+            logger.warning("Retrying MaruServer handshake: %s", exc)
+            handshake = self._handshake()
+        advertised = handshake.get("rm_address")
+        self._retry_alloc = "alloc_replay" in handshake.get("capabilities", [])
+        if uses_cxl_fd(handshake):
+            return DaxMapper(rm_address=advertised, fd_required=True)
+
+        if (
+            not is_unix_rm_address(rm_address)
+            and isinstance(advertised, str)
+            and advertised
+        ):
+            if is_unix_rm_address(advertised):
+                logger.warning(
+                    "The server's resource manager is at %s, which is "
+                    "used only when set as rm_address locally; using %s",
+                    advertised,
+                    rm_address,
+                )
+            else:
+                rm_address = advertised
+
+        device_table = dict(scan_dax_devices())
+        if device_table:
+            logger.info("Scanned %d local DAX devices", len(device_table))
+        else:
+            logger.warning(
+                "No local DAX devices with UUID headers found. "
+                "Multi-node UUID resolution will not work."
+            )
+        return DaxMapper(rm_address=rm_address, device_table=device_table)
+
     def connect(self, wait: bool = True) -> bool:
         """Connect to the server and request a memory allocation.
 
@@ -324,38 +385,7 @@ class MaruHandler:
             # 1. Connect RPC client
             self._rpc.connect()
 
-            # 1b. Scan local devices and handshake with server
-            from maru_shm.device_scanner import scan_dax_devices
-
-            local_devices = scan_dax_devices()
-            device_table = dict(local_devices)
-            if device_table:
-                logger.info("Scanned %d local DAX devices", len(device_table))
-            else:
-                logger.warning(
-                    "No local DAX devices with UUID headers found. "
-                    "Multi-node UUID resolution will not work."
-                )
-
-            rm_address = self._config.rm_address
-            if not is_unix_rm_address(rm_address):
-                try:
-                    advertised = self._rpc.handshake().get("rm_address")
-                    if advertised:
-                        if is_unix_rm_address(advertised):
-                            logger.warning(
-                                "The server's resource manager is at %s, which is "
-                                "used only when set as rm_address locally; using %s",
-                                advertised,
-                                rm_address,
-                            )
-                        else:
-                            rm_address = advertised
-                except Exception:
-                    logger.debug(
-                        "Handshake failed, using config rm_address", exc_info=True
-                    )
-            self._mapper = DaxMapper(rm_address=rm_address, device_table=device_table)
+            self._mapper = self._connect_mapper()
 
             # 2. Initialize managers
             self._owned = OwnedRegionManager(
@@ -365,15 +395,13 @@ class MaruHandler:
 
             # 3. Request initial owned region via RPC
             try:
-                response = self._rpc.request_alloc(
-                    instance_id=self._config.instance_id,
-                    size=self._config.pool_size,
-                )
+                response = self._request_region(self._config.pool_size)
             except Exception:
                 logger.error(
                     "RPC request_alloc failed during connect",
                     exc_info=True,
                 )
+                self._rpc.close()
                 return False
 
             if not response.success or response.handle is None:
@@ -393,6 +421,7 @@ class MaruHandler:
                 self._owned.add_region(handle)
             except Exception:
                 logger.error("Failed to init region", exc_info=True)
+                self._mapper.close()
                 try:
                     self._rpc.return_alloc(self._config.instance_id, handle.region_id)
                 except Exception:
@@ -434,6 +463,8 @@ class MaruHandler:
 
         except Exception:
             logger.error("Failed to connect", exc_info=True)
+            if not self._connected:
+                self._rpc.close()
             return False
 
     # =========================================================================
@@ -555,6 +586,7 @@ class MaruHandler:
         finally:
             self._connected = False
             self._owned = None
+            self._pending_alloc_id = None
             self._key_to_location.clear()
 
     # =========================================================================
@@ -736,12 +768,25 @@ class MaruHandler:
 
             # Duplicate skip. The server decides whether the key exists: the
             # local map does not learn of a delete by another client.
-            if self._rpc.exists_kv(key):
-                self._owned.free(handle._region_id, handle._page_index)
+            location = (handle._region_id, handle._page_index)
+            same_page = self._key_to_location.get(key) == location
+            try:
+                exists = self._rpc.exists_kv(key, require_reply=True)
+            except Exception:
+                if not same_page:
+                    self._owned.free(*location)
+                logger.error("store: cannot check key=%s", key, exc_info=True)
+                return False
+            if exists:
+                if not same_page:
+                    self._owned.free(*location)
                 logger.debug("store: key=%s already exists on server, skipping", key)
                 store_ok = True
             else:
-                self._drop_deleted_key_locked(key)
+                if same_page:
+                    del self._key_to_location[key]
+                else:
+                    self._drop_deleted_key_locked(key)
                 region_id = handle._region_id
                 page_index = handle._page_index
                 offset = page_index * self._owned.get_chunk_size()
@@ -804,6 +849,23 @@ class MaruHandler:
             page_index,
         )
 
+    def _lookup_view(
+        self, handle: MaruHandle, offset: int, size: int
+    ) -> memoryview | None:
+        try:
+            region = self._mapper.get_region_for_handle(handle)
+            if region is None:
+                if self._owned.is_owned(handle.region_id):
+                    return None
+                region = self._mapper.map_region(handle)
+        except Exception:
+            logger.error("Failed to map region %d", handle.region_id, exc_info=True)
+            return None
+        view = region.get_buffer_view(offset, size)
+        if view is None:
+            logger.error("Region %d: get_buffer_view returned None", handle.region_id)
+        return view
+
     def retrieve(self, key: str) -> MemoryInfo | ReadLease | None:
         """Retrieve a mapped view or a backend-specific read lease.
 
@@ -841,22 +903,8 @@ class MaruHandler:
         handle = result.handle
         region_id = handle.region_id
 
-        # Shared region: on-demand mapping
-        if not self._owned.is_owned(region_id):
-            if self._mapper.get_region(region_id) is None:
-                try:
-                    self._mapper.map_region(handle)
-                except Exception:
-                    logger.error(
-                        "Failed to map shared region %d", region_id, exc_info=True
-                    )
-                    return None
-
-        buf = self._mapper.get_buffer_view(
-            region_id, result.kv_offset, result.kv_length
-        )
+        buf = self._lookup_view(handle, result.kv_offset, result.kv_length)
         if buf is None:
-            logger.error("Region %d: get_buffer_view returned None", region_id)
             return None
 
         logger.debug(
@@ -1096,25 +1144,8 @@ class MaruHandler:
             handle = entry.handle
             region_id = handle.region_id
 
-            # Ensure region is mapped
-            if not self._owned.is_owned(region_id):
-                if self._mapper.get_region(region_id) is None:
-                    try:
-                        self._mapper.map_region(handle)
-                    except Exception:
-                        logger.error(
-                            "Failed to map shared region %d",
-                            region_id,
-                            exc_info=True,
-                        )
-                        results.append(None)
-                        continue
-
-            buf = self._mapper.get_buffer_view(
-                region_id, entry.kv_offset, entry.kv_length
-            )
+            buf = self._lookup_view(handle, entry.kv_offset, entry.kv_length)
             if buf is None:
-                logger.error("Region %d: get_buffer_view returned None", region_id)
                 results.append(None)
                 continue
 
@@ -1553,8 +1584,8 @@ class MaruHandler:
             if not self._range_in_region(handle, entry.kv_offset, entry.kv_length):
                 # batch_retrieve gives the load no view of this key either.
                 logger.warning(
-                    "read hint: key=%s names offset=%d length=%d outside "
-                    "region %d; hinting the keys before it only",
+                    "read hint: key=%s offset=%d length=%d does not match "
+                    "region %d or its bounds; hinting the keys before it only",
                     key,
                     entry.kv_offset,
                     entry.kv_length,
@@ -1581,7 +1612,10 @@ class MaruHandler:
         makes; a metadata-only handler maps no region)."""
         size = handle.length
         if self._mapper is not None:
-            region = self._mapper.get_region(handle.region_id)
+            try:
+                region = self._mapper.get_region_for_handle(handle)
+            except RuntimeError:
+                return False
             if region is not None:
                 size = min(size, region.size)
         return offset >= 0 and length >= 0 and offset + length <= size
@@ -1692,6 +1726,27 @@ class MaruHandler:
     # Helpers
     # =========================================================================
 
+    def _request_region(self, size: int) -> RequestAllocResponse:
+        if self._pending_alloc_id is None:
+            self._pending_alloc_id = uuid4().hex
+        for attempt in range(2 if self._retry_alloc else 1):
+            if attempt:
+                logger.warning("Retrying timed out REQUEST_ALLOC with the same ID")
+            response = self._rpc.request_alloc(
+                instance_id=self._config.instance_id,
+                size=size,
+                request_id=self._pending_alloc_id,
+            )
+            if response.success or response.error not in (
+                "timeout",
+                "Allocation queue full",
+            ):
+                self._pending_alloc_id = None
+                break
+            if response.error != "timeout":
+                break
+        return response
+
     def _expand_region(self) -> bool:
         """Request a new store region from the server and add it.
 
@@ -1708,10 +1763,7 @@ class MaruHandler:
             return False
 
         try:
-            response = self._rpc.request_alloc(
-                instance_id=self._config.instance_id,
-                size=self._expand_size,
-            )
+            response = self._request_region(self._expand_size)
         except Exception:
             logger.error("RPC request_alloc failed during expand", exc_info=True)
             return False
@@ -1774,9 +1826,9 @@ class MaruHandler:
         # fallback in retrieve() handles it.
         mapped_count = 0
         for handle in response.allocations:
-            if self._mapper.get_region(handle.region_id) is not None:
-                continue  # already mapped (own region)
             try:
+                if self._mapper.get_region_for_handle(handle) is not None:
+                    continue
                 self._mapper.map_region(handle, prefault=False)
                 mapped_count += 1
             except Exception as e:

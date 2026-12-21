@@ -134,8 +134,9 @@ def test_a_read_hint_is_checked_against_the_mapping_when_there_is_one(monkeypatc
     names."""
 
     class Mapper:
-        def get_region(self, region_id):
-            return type("Region", (), {"size": 4 << 21})() if region_id == 7 else None
+        def get_region_for_handle(self, handle):
+            assert handle == MaruHandle(region_id=7, offset=4 * GIB, length=GIB)
+            return type("Region", (), {"size": 4 << 21})()
 
     plugin = HintPlugin()
     handler = _handler(monkeypatch, [plugin], read_hints=True)

@@ -112,7 +112,9 @@ sudo maru-resource-manager --log-level debug
 sudo maru-resource-manager --host <ip> --port <port> --log-level debug
 ```
 
-The RM listens on TCP by default. Use `--socket PATH` with an absolute path to open a client Unix socket. When an allocator plugin is selected, the RM also opens `<state-dir>/rm.sock` unless a path was given. Configure clients that map plugin regions to use the socket's `unix:/path` address.
+The RM listens on TCP by default. Use `--socket PATH` with an absolute path to open a client Unix socket. When an allocator plugin is selected, the RM also opens `<state-dir>/rm.sock` unless a path was given. For the `cxl` backend, configure this socket on MaruServer only.
+
+The [RM protocol for FD regions](docs/source/design_doc/maru_resource_manager.md#region-fds) requires an FD-aware client on the same host. In plugin mode, ordinary `ALLOC` requests over TCP or without the FD flag now return `-EOPNOTSUPP` instead of `-ENODEV`. Keep multi-host Shared CXL deployments in DAX mode.
 
 > If you change the RM port, pass the same address to MaruServer: `maru-server --rm-address 127.0.0.1:9851`
 
@@ -132,6 +134,14 @@ maru-server --host <ip> --port <port>
 # With custom resource manager address (default: 127.0.0.1:9850)
 maru-server --rm-address <rm-ip>:<rm-port>
 ```
+
+For a local allocator plugin, start MaruServer with the RM's absolute socket path and omit `--dax-path`.
+
+```bash
+maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock
+```
+
+Use FD-aware versions of the RM, MaruServer and MaruHandler on the same host and in the same PID namespace. Workers must also share the RM's hostname for automatic hold cleanup after a crash. LMCache, the native vLLM connector and SGLang keep their existing engine settings. See [Single-host FD setup and errors](docs/source/getting_started/deployments/shared_cxl.md#allocator-plugin-on-one-host).
 
 #### 3. Store and retrieve
 
