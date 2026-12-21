@@ -44,7 +44,7 @@ from maru_common.node_protocol import (
     WriteDoneRequest,
     process_start_time,
 )
-from maru_common.protocol import LookupAnswer
+from maru_common.protocol import LOOKUP_HIT, LookupAnswer
 from maru_common.remote_protocol import WRITE_DOMAIN_CLOSED, TransferEnd
 from maru_common.storage_types import (
     GRANT_PROGRESS_CAPABILITY,
@@ -73,7 +73,7 @@ from maru_common.storage_types import (
 from ..storage.cpu import CpuReadLease
 from ..storage.lease import RELEASED_VIEW
 from .credit_cache import CreditCache
-from .pin_table import PinTable
+from .pin_table import PinEntry, PinTable
 from .pool_maps import (
     LocationError,
     MappedPool,
@@ -175,6 +175,22 @@ def _deadlines():
             _deadline_pid = os.getpid()
             _deadline_queue = _DeadlineQueue()
         return _deadline_queue
+
+
+def _miss_counters(prefix: str, outcome: ItemOutcome) -> tuple[str, ...]:
+    """Counters of a miss: fetch failures apart from absent and offline keys."""
+    result, reason = outcome.result, outcome.reason
+    if result == ItemResult.MISS and reason in (
+        MissReason.BUSY,
+        MissReason.TIMEOUT,
+        MissReason.IO_ERROR,
+    ):
+        return (f"{prefix}_{reason.value}",)
+    if result == ItemResult.MISS and reason == MissReason.ABSENT:
+        return (f"{prefix}_not_found",)
+    if result == ItemResult.MISS and reason == MissReason.OFFLINE:
+        return (f"{prefix}_unavailable", f"{prefix}_unavailable_offline")
+    return (f"{prefix}_{result.value.lower()}",)
 
 
 def _miss_label(source: str, outcome: ItemOutcome) -> str:
@@ -1130,6 +1146,10 @@ class MaruClient:
     def _count(self, name: str, n: int = 1) -> None:
         with self._stats_lock:
             self.stats[name] += n
+
+    def _count_all(self, counts: collections.Counter[str]) -> None:
+        with self._stats_lock:
+            self.stats.update(counts)
 
     def local_stats(self) -> dict:
         """This client's counters and holdings (no MaruServer call)."""
@@ -2507,9 +2527,11 @@ class MaruClient:
             self._note_miss("lookup:unavailable", len(keys))
             return _ChunkRead([None] * len(keys))
         answer, epoch, node_epoch = answered
-        chunk = _ChunkRead([], server, keys, answer, epoch, node_epoch)
+        chunk = _ChunkRead([None] * len(keys), server, keys, answer, epoch, node_epoch)
         batch = []
         remote = []  # (position, outcome, generation): reserved together below
+        local = []  # positions taken through this process's pool mappings
+        taken = False
         # The captured lifetime precedes the LOOKUP.
         stale = node_epoch != self.node_epoch or epoch in self._ended_epochs
 
@@ -2522,22 +2544,19 @@ class MaruClient:
             )
 
         try:
-            for i, key in enumerate(keys):
-                outcome = answer.outcome(i)
-                if (
-                    self._rdma is not None
-                    and outcome.result == ItemResult.HIT
-                    and outcome.location is not None
-                    and self.pools.get(outcome.location.pool_id) is None
-                ):
-                    remote.append(
-                        (len(chunk.out), outcome, -1 if stale else generation)
-                    )
-                    chunk.out.append(None)
+            mapped = [
+                self._rdma is None or self.pools.get(pool.pool_id) is not None
+                for pool in answer.pools
+            ]
+            for i, code in enumerate(answer.codes):
+                if code == LOOKUP_HIT and not mapped[answer.pool_indexes[i]]:
+                    remote.append((i, answer.outcome(i), -1 if stale else generation))
                 else:
-                    chunk.out.append(
-                        self._take_outcome(server, key, outcome, epoch, node_epoch)
-                    )
+                    local.append(i)
+            reads = self._take_reads(server, keys, answer, local, epoch, node_epoch)
+            for i, read in zip(local, reads, strict=True):
+                chunk.out[i] = read
+            taken = True
             if remote:
                 requests = []
                 try:
@@ -2561,14 +2580,16 @@ class MaruClient:
         except BaseException:
             self._drop_chunks([chunk])
             if not self._stopped.is_set():
-                # Remote hits without a request, and outcomes not reached.
+                # Remote hits without a request, and local items not taken.
                 unreserved = [
                     o.pin_id
                     for position, o, _ in remote
                     if position not in chunk.remote and o.pin_id
                 ]
+                # A pin held by a read stays with that read
+                untaken = [] if taken else [answer.pin_ids[i] for i in local]
                 server.unpin(
-                    unreserved + [p for p in answer.pin_ids[len(chunk.out) :] if p]
+                    unreserved + [p for p in untaken if p and not self.pins.holds(p)]
                 )
             raise
         return chunk
@@ -2647,107 +2668,150 @@ class MaruClient:
         if misses is not None:
             misses[what] += n
 
-    def _take_outcome(
+    def _take_reads(
         self,
         server: ServerConn,
-        key: str,
-        outcome: ItemOutcome,
+        keys: list[str],
+        answer: LookupAnswer,
+        positions: list[int],
         server_epoch: str,
         node_epoch: str | None = None,
-        prefix: str = "retrieve",
-    ) -> PinnedRead | None:
-        """Take a directly mapped HIT."""
-        source = "lookup"
-        if outcome.result != ItemResult.HIT:
-            self._count_miss(prefix, outcome)
-            self._note_miss(_miss_label(source, outcome))
-            pins = []
-            if outcome.pin_id is not None:
-                pins.append(outcome.pin_id)
-            if pins:
-                server.unpin(pins)
-            return None
-        if outcome.location is None or outcome.pin_id is None:
-            logger.error("a HIT without location or pin for %s", key)
-            self._note_miss(f"{source}:bad_hit")
-            if outcome.pin_id is not None:
-                server.unpin([outcome.pin_id])
-            return None
-        if self.pins.holds(outcome.pin_id):
-            # Never unpin it: it belongs to a read already handed out
-            logger.error("MaruServer gave pin %s twice", outcome.pin_id)
-            self._note_miss(f"{source}:bad_hit")
-            return None
-        try:
+    ) -> list[PinnedRead | None]:
+        """Take the directly mapped HITs of ``answer`` at ``positions``, one
+        result each. Each lock is taken once for the batch. On an exception
+        none of their pins is held or queued for UNPIN."""
+        out: list[PinnedRead | None] = [None] * len(positions)
+        counts: collections.Counter[str] = collections.Counter()
+        unpins: list[str] = []
+        hits = []  # (slot, position)
+        for slot, i in enumerate(positions):
+            pin_id = answer.pin_ids[i]
+            if answer.codes[i] != LOOKUP_HIT:
+                outcome = answer.outcome(i)
+                counts.update(_miss_counters("retrieve", outcome))
+                self._note_miss(_miss_label("lookup", outcome))
+                if pin_id:
+                    unpins.append(pin_id)
+            elif not pin_id:
+                logger.error("a HIT without a pin for %s", keys[i])
+                self._note_miss("lookup:bad_hit")
+            else:
+                hits.append((slot, i))
+        if hits:
             # Only through the mapping of the run the lookup was answered
             # under: a new run released that run's pins
             info = self.attach_info
-            reg = (
-                outcome.pool_registration
-                if info and POOL_GROWTH_CAPABILITY in info.capabilities
-                else None
+            growth = info is not None and POOL_GROWTH_CAPABILITY in info.capabilities
+            pools = [answer.pools[answer.pool_indexes[i]] for _, i in hits]
+            views = self.pools.read_views(
+                [
+                    (
+                        pool.pool_id,
+                        pool.kind,
+                        answer.offsets[i],
+                        answer.lengths[i],
+                        pool.registration if growth else None,
+                    )
+                    for pool, (_, i) in zip(pools, hits, strict=True)
+                ],
+                node_epoch,
             )
-            view = self.pools.view(
-                outcome.location, node_epoch=node_epoch, read=True, registration=reg
-            )
-        except StaleRunError as e:
-            logger.debug("a lookup of %s from another node run: %s", key, e)
-            self._count(f"{prefix}_unavailable")
-            self._note_miss("unavailable")
-            server.unpin([outcome.pin_id])
-            return None
-        except LocationError as e:
-            if not self.storage_connected:  # unmapped with the connection
-                self._count(f"{prefix}_unavailable")
-                self._note_miss("unavailable")
-                server.unpin([outcome.pin_id])
-                return None
-            # #59: never touch bytes outside a mapped pool
-            logger.error("MaruServer gave %s for %s: %s", outcome.location, key, e)
-            self._count(f"{prefix}_bad_location")
-            self._note_miss(f"{source}:bad_location")
-            server.unpin([outcome.pin_id])
-            return None
-        self.pins.add(
-            outcome.pin_id,
-            Key(self.identity.namespace, key),
-            outcome.location,
-            server_epoch,
-        )
-        loc = outcome.location
-        read = PinnedRead(
-            view=view,
-            location=StorageLocation(
-                loc.pool_id,
-                loc.allocation_id,
-                loc.generation,
-                loc.offset,
-                loc.length,
-                medium=loc.kind.value,
-            ),
-            _release=None,
-            key=key,
-            pin_id=outcome.pin_id,
-            server_epoch=server_epoch,
-            owner=self,
-        )
-        with self._lock:
-            # Against a MaruServer restart, whose pins are gone, and against
-            # Maru turning off, whose WORKER_CLOSE may have released the pin
-            # already (both under this lock)
-            off = self.off is not None
-            ended = off or server_epoch in self._ended_epochs
-            if not ended:
-                self._reads.add(read)
-        if ended:
-            # never read, and never unpinned (an ended epoch or the session's
-            # end releases the pin)
-            self.pins.release([outcome.pin_id], None)
-            self._count(f"{prefix}_off" if off else f"{prefix}_unavailable")
-            self._note_miss("off" if off else "unavailable")
-            return None
-        self._count(f"{prefix}_hit")
-        return read
+            pins = [
+                (
+                    answer.pin_ids[i],
+                    None
+                    if isinstance(view, LocationError)
+                    else PinEntry(
+                        answer.pin_ids[i],
+                        keys[i],
+                        StorageLocation(
+                            pool.pool_id,
+                            answer.allocation_ids[i],
+                            answer.generations[i],
+                            answer.offsets[i],
+                            answer.lengths[i],
+                            medium=pool.kind.value,
+                        ),
+                        server_epoch,
+                    ),
+                )
+                for pool, (_, i), view in zip(pools, hits, views, strict=True)
+            ]
+            free = self.pins.hold_new(pins)
+            held = [
+                p for (p, entry), new in zip(pins, free, strict=True) if new and entry
+            ]
+            try:
+                taken = []
+                for (slot, i), view, (pin_id, entry), new in zip(
+                    hits, views, pins, free, strict=True
+                ):
+                    if not new:
+                        # Never unpin it: it belongs to a read already handed out
+                        logger.error("MaruServer gave pin %s twice", pin_id)
+                        self._note_miss("lookup:bad_hit")
+                    elif entry is None:
+                        unpins.append(pin_id)
+                        if isinstance(view, StaleRunError):
+                            logger.debug(
+                                "a lookup of %s from another node run: %s",
+                                keys[i],
+                                view,
+                            )
+                            counts["retrieve_unavailable"] += 1
+                            self._note_miss("unavailable")
+                        elif not self.storage_connected:
+                            # unmapped with the connection
+                            counts["retrieve_unavailable"] += 1
+                            self._note_miss("unavailable")
+                        else:
+                            # #59: never touch bytes outside a mapped pool
+                            logger.error(
+                                "MaruServer gave %s for %s: %s",
+                                answer.location(i),
+                                keys[i],
+                                view,
+                            )
+                            counts["retrieve_bad_location"] += 1
+                            self._note_miss("lookup:bad_location")
+                    else:
+                        read = PinnedRead(
+                            view=view,
+                            location=entry.location,
+                            _release=None,
+                            key=keys[i],
+                            pin_id=pin_id,
+                            server_epoch=server_epoch,
+                            owner=self,
+                        )
+                        taken.append((slot, read))
+                reads = [read for _, read in taken]
+                with self._lock:
+                    # Against a MaruServer restart, whose pins are gone, and
+                    # against Maru turning off, whose WORKER_CLOSE may have
+                    # released the pins already (both under this lock)
+                    off = self.off is not None
+                    ended = off or server_epoch in self._ended_epochs
+                    if not ended:
+                        self._reads.update(reads)
+            except BaseException:
+                self.pins.release(held, None)
+                raise
+            if ended:
+                # never read, and never unpinned (an ended epoch or the
+                # session's end releases the pins)
+                self.pins.release(held, None)
+                counts["retrieve_off" if off else "retrieve_unavailable"] += len(reads)
+                self._note_miss("off" if off else "unavailable", len(reads))
+            else:
+                counts["retrieve_hit"] += len(reads)
+                for slot, read in taken:
+                    out[slot] = read
+        if counts:
+            self._count_all(counts)
+        if unpins:
+            server.unpin(unpins)
+        return out
 
     def release_retrieved(self, infos: list) -> None:
         """Return reads after the caller finished every CPU read or GPU copy."""
@@ -2825,21 +2889,8 @@ class MaruClient:
         return out
 
     def _count_miss(self, prefix: str, outcome: ItemOutcome) -> None:
-        """Count fetch failures separately from absent and offline keys."""
-        result = outcome.result
-        if result == ItemResult.MISS and outcome.reason in (
-            MissReason.BUSY,
-            MissReason.TIMEOUT,
-            MissReason.IO_ERROR,
-        ):
-            self._count(f"{prefix}_{outcome.reason.value}")
-        elif result == ItemResult.MISS and outcome.reason == MissReason.ABSENT:
-            self._count(f"{prefix}_not_found")
-        elif result == ItemResult.MISS and outcome.reason == MissReason.OFFLINE:
-            self._count(f"{prefix}_unavailable")
-            self._count(f"{prefix}_unavailable_offline")
-        else:
-            self._count(f"{prefix}_{result.value.lower()}")
+        for name in _miss_counters(prefix, outcome):
+            self._count(name)
 
     def _server_epoch_changed(self, old: str, new: str) -> None:
         with self._lock:

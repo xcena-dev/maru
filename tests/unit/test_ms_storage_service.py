@@ -406,21 +406,33 @@ class TestRepliesAndResults:
         cache.put([loc], "e")
         assert len(cache) == 1
 
-    def test_duplicate_pin_from_maruserver(self, fake, nodes, handlers):
+    @pytest.mark.parametrize("first_readable", [True, False])
+    def test_duplicate_pin_from_maruserver(self, fake, nodes, handlers, first_readable):
         node = nodes()
         h = handlers(node)
         assert put(h, "a")
         wait_credit(h)
         assert put(h, "b")
+        shared = []
 
         def same_pin(response):
             items = response.items
+            first = items[0]
+            if not first_readable:
+                outside = dataclasses.replace(first.location, offset=PAGE << 30)
+                first = dataclasses.replace(first, location=outside)
+            shared.append(first.pin_id)
             return LookupAndPinResponse.of(
-                [items[0], dataclasses.replace(items[1], pin_id=items[0].pin_id)]
+                [first, dataclasses.replace(items[1], pin_id=first.pin_id)]
             )
 
         fake.rewrite_responses(MessageType.LOOKUP_AND_PIN, same_pin)
         reads = h.batch_retrieve(["a", "b"])
+        if not first_readable:
+            # The first is refused and unpinned: the duplicate is not read
+            assert reads == [None, None]
+            assert not h._cpu.pins.holds(shared[0])
+            return
         assert reads[0] is not None and reads[1] is None
         assert h._cpu.pins.holds(reads[0].pin_id)  # not unpinned by the duplicate
         assert bytes(reads[0].view) == b"a"
@@ -2045,14 +2057,18 @@ class TestHandlerFacade:
     def test_location_outside_the_pools_is_never_read(self, fake, nodes, handlers):
         node = nodes()
         h = handlers(node)
-        assert put(h, "k")
+        wait_credit(h, 2)
+        assert put(h, "ok") and put(h, "k")
         with fake._lock:
             (entry,) = fake.catalog[Key(NS, "k")]
             entry.location = dataclasses.replace(
                 entry.location, offset=node.tier("dram").pool.capacity
             )
-        assert h.retrieve("k") is None
+        # One lookup: the read beside it in the same pool is still taken
+        read, refused = h.batch_retrieve(["ok", "k"])
+        assert refused is None and bytes(read.view) == b"ok"
         assert h._cpu.stats["retrieve_bad_location"] == 1
+        h.release_retrieved([read])
         wait_until(lambda: fake.pin_count() == 0, what="pin released")
 
     def test_close_returns_credit_and_detaches(self, fake, nodes, handlers):
