@@ -150,6 +150,43 @@ def _handle(region_id=7):
     return MaruHandle(region_id=region_id, offset=0, length=4096, auth_token=42)
 
 
+@pytest.mark.parametrize("field", ["auth_token", "offset", "length"])
+@pytest.mark.parametrize("second_check", [False, True])
+def test_cached_mapping_checks_the_original_handle(rm, field, second_check):
+    client = MaruShmClient(address=rm.address)
+    try:
+        handle = _handle()
+        original = client.mmap(handle, _RW)
+        setattr(handle, field, getattr(handle, field) + 1)
+        with pytest.raises(RuntimeError, match="EACCES"):
+            if second_check:
+                with client._hold_lock:
+                    client._mmap_held(handle, _RW, None)
+            else:
+                client.mmap(handle, _RW)
+        with pytest.raises(RuntimeError, match="EACCES"):
+            client.munmap(handle)
+        assert client.mmap(_handle(), _RW) is original and not original.closed
+        assert rm.kinds() == ["map_hold"]
+    finally:
+        client.close()
+    assert rm.kinds() == ["map_hold", "unhold"]
+
+
+def test_legacy_path_cache_is_bound_to_the_handle(rm):
+    rm.supports_holds = False
+    client = MaruShmClient(address=rm.address)
+    try:
+        first = _handle()
+        client.mmap(first, _RW)
+        client.munmap(first)
+        first.auth_token += 1
+        client.mmap(first, _RW)
+        assert rm.kinds() == ["map_hold", "get_access", "get_access"]
+    finally:
+        client.close()
+
+
 def _pid_start():
     with open("/proc/self/stat") as f:
         return int(f.read().rsplit(")", 1)[1].split()[19])
@@ -469,3 +506,49 @@ def test_munmap_cannot_unhold_a_region_mapped_again(rm):
                 client.munmap(_handle())
     finally:
         client.close()
+
+
+def test_fd_mapping_never_falls_back_on_enosys(tmp_path, monkeypatch):
+    client = MaruShmClient(f"unix:{tmp_path}/rm.sock", fd_required=True)
+    requests = []
+
+    def unsupported(kind, body):
+        requests.append(kind)
+        return (
+            MsgHeader(msg_type=MsgType.ERROR_RESP),
+            ErrorResp(-errno.ENOSYS).pack(),
+            [],
+        )
+
+    monkeypatch.setattr(client, "_rpc_once", unsupported)
+    monkeypatch.setattr(os, "open", lambda *a: pytest.fail("opened a DAX path"))
+    for rid in (1, 2):
+        with pytest.raises(RuntimeError, match="MAP_HOLD -ENOSYS"):
+            client.mmap(_handle(rid), _RW)
+    assert requests == [MsgType.MAP_HOLD_REQ] * 2
+
+
+def test_fd_uncertain_hold_is_released_after_reconnect(tmp_path, monkeypatch):
+    client = MaruShmClient(f"unix:{tmp_path}/rm.sock", fd_required=True)
+    calls = []
+
+    def disconnected(kind, body):
+        calls.append(kind)
+        if len(calls) <= 2:
+            raise ConnectionError("reply lost")
+        if kind == MsgType.STATS_REQ:
+            return MsgHeader(msg_type=MsgType.STATS_RESP), struct.pack("<I", 0), []
+        return MsgHeader(msg_type=MsgType.UNHOLD_RESP), FreeResp().pack(), []
+
+    monkeypatch.setattr(client, "_rpc_once", disconnected)
+    with pytest.raises(ConnectionError, match="reply lost"):
+        client.mmap(_handle(), _RW)
+    assert client._unhold_pending == {7: _handle()}
+    assert client.stats() == []
+    assert not client._unhold_pending
+    assert calls == [
+        MsgType.MAP_HOLD_REQ,
+        MsgType.UNHOLD_REQ,
+        MsgType.STATS_REQ,
+        MsgType.UNHOLD_REQ,
+    ]

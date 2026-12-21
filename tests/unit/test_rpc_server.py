@@ -90,34 +90,15 @@ class TestRpcServerHandlerDispatch:
 class TestRpcServerStartLoop:
     """Test RpcServer.start() main loop error handling for 100% coverage."""
 
-    def test_start_socket_none_break(self):
-        """L56-57: start() breaks when _socket becomes None mid-loop."""
-        server = MaruServer()
-        rpc = RpcServer(server, host="127.0.0.1", port=5555)
-
-        mock_ctx = MagicMock()
-        mock_sock = MagicMock()
-        mock_ctx.socket.return_value = mock_sock
-
-        def recv_side_effect():
-            rpc._socket = None  # next iteration hits L56 break
-            raise zmq.ZMQError(errno=zmq.EAGAIN)
-
-        mock_sock.recv.side_effect = recv_side_effect
-
-        with patch.object(zmq, "Context", return_value=mock_ctx):
-            rpc.start()
-
-        assert rpc._socket is None
-
     def test_start_zmq_error_non_eagain(self):
         """L73-74: Non-EAGAIN ZMQ error is logged."""
         server = MaruServer()
         rpc = RpcServer(server, host="127.0.0.1", port=5555)
 
         mock_ctx = MagicMock()
-        mock_sock = MagicMock()
-        mock_ctx.socket.return_value = mock_sock
+        mock_sock = (
+            mock_ctx.__enter__.return_value.socket.return_value.__enter__.return_value
+        )
 
         calls = [0]
 
@@ -125,10 +106,10 @@ class TestRpcServerStartLoop:
             calls[0] += 1
             if calls[0] == 1:
                 raise zmq.ZMQError(zmq.ETERM)  # non-EAGAIN
-            rpc._running = False
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
-        mock_sock.recv.side_effect = recv_side_effect
+        mock_sock.recv_multipart.side_effect = recv_side_effect
 
         with (
             patch.object(zmq, "Context", return_value=mock_ctx),
@@ -147,19 +128,20 @@ class TestRpcServerStartLoop:
         rpc = RpcServer(server, host="127.0.0.1", port=5555)
 
         mock_ctx = MagicMock()
-        mock_sock = MagicMock()
-        mock_ctx.socket.return_value = mock_sock
+        mock_sock = (
+            mock_ctx.__enter__.return_value.socket.return_value.__enter__.return_value
+        )
 
         calls = [0]
 
         def recv_side_effect():
             calls[0] += 1
             if calls[0] == 1:
-                return b"garbage"  # decode_request will fail
-            rpc._running = False
+                return [b"client", b"", b"garbage"]  # decode_request will fail
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
-        mock_sock.recv.side_effect = recv_side_effect
+        mock_sock.recv_multipart.side_effect = recv_side_effect
 
         with (
             patch.object(zmq, "Context", return_value=mock_ctx),
@@ -172,7 +154,7 @@ class TestRpcServerStartLoop:
         assert mock_err.called
         assert "Error handling message" in mock_err.call_args[0][0]
         # Error response was sent via socket
-        assert mock_sock.send.called
+        assert mock_sock.send_multipart.called
 
     def test_start_general_exception_with_valid_header(self):
         """L75-87: General exception after decode preserves header in error response."""
@@ -180,19 +162,20 @@ class TestRpcServerStartLoop:
         rpc = RpcServer(server, host="127.0.0.1", port=5555)
 
         mock_ctx = MagicMock()
-        mock_sock = MagicMock()
-        mock_ctx.socket.return_value = mock_sock
+        mock_sock = (
+            mock_ctx.__enter__.return_value.socket.return_value.__enter__.return_value
+        )
 
         calls = [0]
 
         def recv_side_effect():
             calls[0] += 1
             if calls[0] == 1:
-                return b"dummy"
-            rpc._running = False
+                return [b"client", b"", b"dummy"]
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
-        mock_sock.recv.side_effect = recv_side_effect
+        mock_sock.recv_multipart.side_effect = recv_side_effect
 
         mock_header = MessageHeader(msg_type=MessageType.HEARTBEAT.value)
 
@@ -213,7 +196,7 @@ class TestRpcServerStartLoop:
             rpc.start()
 
         # Error response sent with the original header (not fallback)
-        assert mock_sock.send.called
+        assert mock_sock.send_multipart.called
 
     def test_start_general_exception_error_send_fails(self):
         """L88-89: Error response send failure is silently caught."""
@@ -221,20 +204,21 @@ class TestRpcServerStartLoop:
         rpc = RpcServer(server, host="127.0.0.1", port=5555)
 
         mock_ctx = MagicMock()
-        mock_sock = MagicMock()
-        mock_ctx.socket.return_value = mock_sock
+        mock_sock = (
+            mock_ctx.__enter__.return_value.socket.return_value.__enter__.return_value
+        )
 
         calls = [0]
 
         def recv_side_effect():
             calls[0] += 1
             if calls[0] == 1:
-                return b"garbage"
-            rpc._running = False
+                return [b"client", b"", b"garbage"]
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
-        mock_sock.recv.side_effect = recv_side_effect
-        mock_sock.send.side_effect = Exception("send failed")
+        mock_sock.recv_multipart.side_effect = recv_side_effect
+        mock_sock.send_multipart.side_effect = Exception("send failed")
 
         with patch.object(zmq, "Context", return_value=mock_ctx):
             rpc.start()  # should not raise
@@ -568,8 +552,9 @@ class TestRpcServerAdditionalCoverage:
         rpc = RpcServer(server, host="127.0.0.1", port=5555)
 
         mock_ctx = MagicMock()
-        mock_sock = MagicMock()
-        mock_ctx.socket.return_value = mock_sock
+        mock_sock = (
+            mock_ctx.__enter__.return_value.socket.return_value.__enter__.return_value
+        )
 
         # Build a valid serialized HEARTBEAT request
         serializer = Serializer()
@@ -580,47 +565,60 @@ class TestRpcServerAdditionalCoverage:
         def recv_side_effect():
             calls[0] += 1
             if calls[0] == 1:
-                return request_data  # Valid request
-            rpc._running = False
+                return [b"client", b"", request_data]  # Valid request
+            rpc.stop()
             raise zmq.ZMQError(errno=zmq.EAGAIN)
 
-        mock_sock.recv.side_effect = recv_side_effect
+        mock_sock.recv_multipart.side_effect = recv_side_effect
 
         with patch.object(zmq, "Context", return_value=mock_ctx):
             rpc.start()
 
         # Verify send was called with encoded response
-        assert mock_sock.send.called
+        assert mock_sock.send_multipart.called
 
-    def test_stop_cleans_up(self):
-        """L98-107: Test stop() cleans up socket and context."""
-        server = MaruServer()
-        rpc = RpcServer(server, host="127.0.0.1", port=5555)
-        rpc._running = True
-        rpc._stopped_event.set()  # Pre-set so wait returns immediately
-        mock_socket = MagicMock()
-        mock_context = MagicMock()
-        rpc._socket = mock_socket
-        rpc._context = mock_context
+    def test_stop_on_loop_thread_closes_socket_and_context(self):
+        rpc = RpcServer(MaruServer())
+        context = MagicMock()
+        socket = context.__enter__.return_value.socket.return_value
+        ready = []
 
+        def stop_on_poll(timeout):
+            ready.append(rpc._running)
+            rpc.stop()
+            ready.append(rpc._running)
+
+        socket.__enter__.return_value.poll.side_effect = stop_on_poll
+        with patch.object(zmq, "Context", return_value=context):
+            rpc.start()
+        assert ready == [True, False]
+        socket.__exit__.assert_called_once()
+        context.__exit__.assert_called_once()
+        assert not rpc._running
+        assert rpc._stopped_event.is_set()
+
+    def test_stop_before_start(self):
+        rpc = RpcServer(MaruServer())
         rpc.stop()
+        assert not rpc._running
 
-        assert rpc._running is False
-        mock_socket.close.assert_called_once()
-        assert rpc._socket is None
-        mock_context.term.assert_called_once()
-        assert rpc._context is None
+    def test_stop_during_bind_is_not_overwritten(self):
+        rpc = RpcServer(MaruServer())
+        context = MagicMock()
+        socket = (
+            context.__enter__.return_value.socket.return_value.__enter__.return_value
+        )
 
-    def test_stop_without_socket_context(self):
-        """L101-106: Test stop() when socket and context are None."""
-        server = MaruServer()
-        rpc = RpcServer(server, host="127.0.0.1", port=5555)
-        rpc._stopped_event.set()
-        rpc._socket = None
-        rpc._context = None
+        def stop_during_bind(address):
+            assert not rpc._running
+            rpc.stop()
 
-        rpc.stop()  # Should not raise
-        assert rpc._running is False
+        socket.bind.side_effect = stop_during_bind
+        socket.poll.side_effect = lambda timeout: rpc.stop()
+        with patch.object(zmq, "Context", return_value=context):
+            rpc.start()
+        socket.poll.assert_not_called()
+        assert rpc._stopped_event.is_set()
 
     def test_handle_lookup_kv_not_found(self):
         """L180-181: Test _handle_lookup_kv not-found path."""

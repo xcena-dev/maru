@@ -30,6 +30,9 @@ class MockShmClient:
     def is_running(self):
         return True
 
+    def allocation_mode(self):
+        return None
+
     def stats(self):
         return []
 

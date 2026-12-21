@@ -212,6 +212,7 @@ class RequestAllocRequest:
 
     instance_id: str
     size: int
+    request_id: str | None = None
 
 
 @dataclass

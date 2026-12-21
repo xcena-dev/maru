@@ -52,8 +52,13 @@ public:
         static const char *names[] = {"refused", "skipped", "busy"};
         return std::string(names[static_cast<int>(it->second.state)]) + ": " + it->second.reason;
     }
-    // The start time the RM recorded for a local owner's PID.
+    static uint64_t pidStartTime(PoolManager &pm, pid_t pid) {
+        std::lock_guard<std::mutex> lock(pm.mu_);
+        auto it = pm.pidStartTimes_.find(pid);
+        return it == pm.pidStartTimes_.end() ? 0 : it->second;
+    }
     static void setPidStartTime(PoolManager &pm, pid_t pid, uint64_t start) {
+        std::lock_guard<std::mutex> lock(pm.mu_);
         pm.pidStartTimes_[pid] = start;
     }
     static bool slotHeld(PoolManager &pm, const std::string &path) {
