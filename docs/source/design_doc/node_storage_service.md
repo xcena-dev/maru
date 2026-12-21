@@ -158,7 +158,7 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 | `local_cxl.size` | Required to serve | Maximum owned backing bytes across all page sizes, including alignment and quarantine. |
 | `local_cxl.region_size` | 1 GiB rounded down to whole configured pages, at least one page | Fixed request size. Only whole pages fit in the aligned region. |
 | `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address as `host:port` or `unix:/path`. Use `unix:/absolute/path/to/rm.sock` for FD regions. |
-| `local_cxl.visibility` | `coherent` | `coherent` or `flush` |
+| `local_cxl.visibility` | `coherent` | Only `coherent` is accepted. The node does not write back or invalidate host caches. Handing a CXL region between different hosts is not supported. |
 | `local_cxl.dax_path` | Any device the RM serves | A DAX device path, or a list of them. New regions come from the listed devices in order: the next one is used once a device has no room. Regions taken over from the previous run keep their device. |
 | `high_watermark`, `low_watermark` | `0.9`, `0.8` | Memory nodes only; `0 < low < high <= 1` |
 

@@ -846,13 +846,14 @@ def _parse(raw: dict, ctx: TierContext) -> dict:
         )
     tier = {"region_size": region}
     tier["rm"] = _str(raw, "rm", what, DEFAULT_RM)
+    # The node never writes back or invalidates host caches
     visibility = raw.get("visibility", Visibility.COHERENT.value)
-    try:
-        tier["visibility"] = Visibility(visibility)
-    except ValueError:
+    if visibility != Visibility.COHERENT.value:
         raise NodeConfigError(
-            f"{what}.visibility: one of {[v.value for v in Visibility]}, got {visibility!r}"
-        ) from None
+            f"{what}.visibility: only {Visibility.COHERENT.value!r} is supported,"
+            f" got {visibility!r}"
+        )
+    tier["visibility"] = Visibility.COHERENT
     if "dax_path" in raw:
         tier["options"] = {"dax_path": _dax_paths(raw["dax_path"], what)}
     return tier

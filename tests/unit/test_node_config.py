@@ -342,11 +342,12 @@ def test_sizes_and_visibility():
     )
     rejects(with_tier(LOCAL_CXL_NODE, 0, size="512M"), "smaller than region_size")
     rejects(with_tier(LOCAL_CXL_NODE, 0, visibility="fenced"), "visibility")
+    rejects(with_tier(LOCAL_CXL_NODE, 0, visibility="flush"), "visibility")
     assert (
         parse_node_config(
-            with_tier(LOCAL_CXL_NODE, 0, visibility="flush")
+            with_tier(LOCAL_CXL_NODE, 0, visibility="coherent")
         ).top.visibility
-        is Visibility.FLUSH
+        is Visibility.COHERENT
     )
 
 

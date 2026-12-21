@@ -112,6 +112,7 @@ class Visibility(StrEnum):
     """How writes on a CXL region become visible to other hosts."""
 
     COHERENT = "coherent"
+    # Not accepted in a config; kept so pool records that carry it decode
     FLUSH = "flush"
 
 
