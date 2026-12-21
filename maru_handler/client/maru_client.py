@@ -2781,6 +2781,22 @@ class MaruClient:
         if self.off is not None:
             self._end_session_when_off()
 
+    def residency_scope(self) -> str | None:
+        """While this stays the same, a key PROBE found stays in the Catalog
+        unless deleted centrally: the PROBE session, on a node whose store
+        keeps its keys. None for a store that evicts (memory nodes) or while
+        the node or MaruServer session is down."""
+        info, server = self.attach_info, self._server
+        if (
+            self.off is not None
+            or info is None
+            or server is None
+            or WORKER_RDMA_CAPABILITY in info.capabilities
+            or not self.storage_connected
+        ):
+            return None
+        return server.residency_scope()
+
     def batch_exists(self, keys: list[str], route_key: str | None = None) -> list[bool]:
         """PROBE each key (a hint, no pin)."""
         if self.off is not None or self._stopped.is_set():

@@ -1457,6 +1457,13 @@ class MaruHandler:
         )
         return batch_resp.results
 
+    def residency_scope(self) -> str | None:
+        """maru_node: positive ``batch_exists`` answers may be kept while
+        this stays the same (MaruClient.residency_scope); None when they last
+        one scheduling pass."""
+        scope = getattr(self._cpu, "residency_scope", None)
+        return scope() if scope is not None else None
+
     def store_async(self, keys: list[str], handles: list) -> Future:
         """maru_node: ``batch_store`` that never waits; a future of one bool
         per key, completed on a client thread.

@@ -260,6 +260,7 @@ class TestProbeHandler:
 
         assert put(worker, "k1")
         assert probe.batch_exists(["k1", "nothing"]) == [True, False]
+        assert probe.residency_scope() == session.token  # dram keeps its keys
         counters = probe.get_stats()["maru_node"]["counters"]
         assert counters["probe_hit"] == 1 and counters["probe_not_found"] == 1
         with pytest.raises(RuntimeError, match="metadata-only"):

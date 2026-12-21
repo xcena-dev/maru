@@ -1017,11 +1017,14 @@ def test_dspark_node_stores_and_loads_the_layer_without_a_save_hook(node, layerw
         worker.shutdown()
 
 
-def test_the_scheduler_probes_again_after_each_pass():
-    """Residency hints expire with the scheduling pass."""
+@pytest.mark.parametrize("keeps_keys", [False, True])
+def test_the_scheduler_probes_again_after_each_pass(keeps_keys):
+    """Residency hints expire with the scheduling pass on a store that may
+    evict; on one that keeps its keys, with the residency scope."""
     tokens = list(range(2 * CHUNK))
     scheduler = make_scheduler(BLOCK, CHUNK, node_extra())
     scheduler._handler = MagicMock()
+    scheduler._handler.residency_scope.return_value = "s1" if keeps_keys else None
     present = True
     scheduler._handler.batch_exists.side_effect = lambda keys: [present] * len(keys)
 
@@ -1033,7 +1036,10 @@ def test_the_scheduler_probes_again_after_each_pass():
     present = False
     assert match("same-pass") == len(tokens) - BLOCK
     scheduler.build_connector_meta(fake_scheduler_output([], None, {}))
-    assert match("next-pass") == 0
+    if keeps_keys:
+        assert match("next-pass") == len(tokens) - BLOCK
+        scheduler._handler.residency_scope.return_value = "s2"  # reopened
+    assert match("new-scope" if keeps_keys else "next-pass") == 0
 
 
 # =============================================================================

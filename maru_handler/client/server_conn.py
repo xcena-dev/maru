@@ -623,6 +623,20 @@ class ServerConn:
         with self._lock:
             return len(self._unresolved)
 
+    def residency_scope(self) -> str | None:
+        """The open session while PROBE can use it; every WORKER_OPEN opens
+        a new one. None while MaruServer is down or the session is to reopen
+        or refused."""
+        with self._lock:
+            if (
+                self._down
+                or self._refused
+                or self._reopen
+                or not self._on_attached_run(self.session_node_epoch)
+            ):
+                return None
+            return self.session
+
     def probe(
         self, keys: list[Key], *, with_locations: bool = False
     ) -> list[ItemOutcome] | None:

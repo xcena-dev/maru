@@ -1560,6 +1560,7 @@ def test_control_disconnect_invalidates_peers_and_ends_the_gpu_run(pair, monkeyp
     scheduler = pair.client("scheduler", metadata_only=True)
     keys = [Key("ns", "kv")]
     assert scheduler._server.probe(keys)[0].result == ItemResult.HIT
+    assert scheduler.residency_scope() is None  # memory nodes evict
     stopping, resume = threading.Event(), threading.Event()
     stop_workers = pair.gpu.role.stop_workers
 
