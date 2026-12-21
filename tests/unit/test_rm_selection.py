@@ -141,8 +141,10 @@ def test_node_retries_a_lost_unix_stats_reply_at_the_default_addresses():
         busy.node_claim.assert_not_called()
 
 
-@pytest.mark.parametrize("invalid", [{"magic": 0}, {"version": 0}])
-def test_node_stops_on_invalid_unix_stats_header(invalid, tmp_path, refused_address):
+@pytest.mark.parametrize(
+    "header", [{"magic": 0}, {"version": 0}, pytest.param({}, id="empty-payload")]
+)
+def test_node_stops_on_invalid_unix_stats(header, tmp_path, refused_address):
     path = str(tmp_path / "rm.sock")
     select = partial(shm.select_local_rm, refused_address, path)
     tcp = Mock()
@@ -159,7 +161,7 @@ def test_node_stops_on_invalid_unix_stats_header(invalid, tmp_path, refused_addr
         ),
         closing(_tier()) as tier,
     ):
-        peer.sendall(MsgHeader(msg_type=MsgType.STATS_RESP, **invalid).pack())
+        peer.sendall(MsgHeader(msg_type=MsgType.STATS_RESP, **header).pack())
         with pytest.raises(cxl.CxlTierError, match="Invalid STATS") as caught:
             tier.claim(retry_s=0)
         assert path in str(caught.value)
