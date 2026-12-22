@@ -2925,8 +2925,7 @@ class MaruSchedulerConnector:
         # bounded-replay sliding window (DeepSeek-V4.1); 0 for most models.
         self._replay_tokens = max((g.replay_tokens for g in self._kv_groups), default=0)
         _validate_storage_config(extra_config)
-        # maru_node: PROBE hints last one scheduling pass; loads fill only
-        # the externally allocated tokens.
+        # maru_node: loads fill only the externally allocated tokens.
         self._node_mode = _is_node(extra_config)
         self._num_gpu_blocks = num_gpu_blocks
         self._num_lookahead_tokens = num_lookahead_tokens
@@ -3084,8 +3083,11 @@ class MaruSchedulerConnector:
             str, tuple[list[int], tuple[list[int], ...] | None, int]
         ] = {}
 
-        # Positive scheduler hints. Node hints last one scheduling pass.
+        # Positive scheduler hints. maru_node keeps them while
+        # MaruHandler.residency_scope gives the scope they were found under,
+        # else for one scheduling pass.
         self._known_keys: set[str] = set()
+        self._known_scope: str | None = None
 
         # Requests given a load that vLLM has not asked about since, with
         # request.num_preemptions at that load. vLLM asks about such a
@@ -3167,6 +3169,7 @@ class MaruSchedulerConnector:
                     replace(g, node_format_suffix=suffix)
                     for g, suffix in zip(self._kv_groups, formats, strict=True)
                 ]
+                self._known_keys.clear()
                 self._clear_pass_lookups()
             if namespace == self._extra_config.get("maru_cache_namespace"):
                 return
@@ -3583,7 +3586,7 @@ class MaruSchedulerConnector:
         self._failed_load_req_ids.discard(request.request_id)
 
     def _stored_keys(self, keys: list[str]) -> set[str]:
-        """Check residency; node hints last one scheduling pass."""
+        """Check residency, asking only about keys not known to exist."""
         known = self._known_keys
         batch = tuple(keys) if self._node_mode else ()
         if batch in self._incomplete_probes:
@@ -3947,12 +3950,24 @@ class MaruSchedulerConnector:
     def _clear_pass_lookups(self) -> None:
         self._pass_hashes.clear()
         if self._node_mode:
+            self._incomplete_probes.clear()
+            if self._known_scope is None:
+                self._known_keys.clear()
+
+    def _check_known_scope(self) -> None:
+        """maru_node: forget hints found under another residency scope."""
+        handler = self._handler
+        scope = None if handler is None else handler.residency_scope()
+        if scope != self._known_scope:
             self._known_keys.clear()
             self._incomplete_probes.clear()
+            self._known_scope = scope
 
     def _count_request_chunks(
         self, req_id: str, token_ids: list[int], keys: list[str]
     ) -> int:
+        if self._node_mode:
+            self._check_known_scope()
         if self._multi_group:
             return self._count_matched_group_chunks(req_id, token_ids, keys)
         return self._count_matched_chunks(token_ids, keys)
@@ -4583,14 +4598,14 @@ class MaruWorkerConnector:
         self._async_load_refs: dict[str, list[Any]] = {}
         self._async_load_done: set[str] = set()
         # maru_node async loads whose batches are still copying: req_id ->
-        # (request, its (event, refs, range to recompute) batches oldest
-        # first, its chunk keys, batch count). Refs include reads and tensors.
+        # (request, its (event, reads, range to recompute[, tensors the
+        # copies use]) batches oldest first, its chunk keys, batch count).
         # Each batch's reads go back once
         # its event completed, and the request is reported after its last one
         # (_settle_copying_async_loads).
         self._copying_async_loads: dict[
             str,
-            tuple[MaruReqMeta, deque[tuple[Any, list[Any], Any]], list[str], int],
+            tuple[MaruReqMeta, deque[tuple[Any, ...]], list[str], int],
         ] = {}
         # maru_node loads whose last READ is in flight, oldest first (loader
         # thread only), and the loader jobs queued or running
@@ -5906,7 +5921,7 @@ class MaruWorkerConnector:
                 with self._async_load_lock:
                     self._copying_async_loads[req_meta.req_id] = (
                         req_meta,
-                        deque([(event, [infos, refs], req_meta)]),
+                        deque([(event, infos, req_meta, refs)]),
                         self._slice_chunk_keys(req_meta)[
                             req_meta.load_start_token // ct : hit
                         ],
@@ -7762,7 +7777,7 @@ class MaruWorkerConnector:
                 self._copying_async_load_failed(req_id, e, batch)
                 return False
             waited = True
-        released: list[Any] = []
+        reads: list[Any] = []
         finished = []
         failed = None
         with self._async_load_lock:
@@ -7770,7 +7785,7 @@ class MaruWorkerConnector:
                 pending = load[1]
                 try:
                     while pending and self._stopped is None and pending[0][0].query():
-                        released.append(pending.popleft()[1])
+                        reads.extend(pending.popleft()[1])
                 except Exception as e:
                     failed = (req_id, e, pending[0])
                     break
@@ -7778,7 +7793,13 @@ class MaruWorkerConnector:
                     break
                 if not pending:
                     finished.append(self._copying_async_loads.pop(req_id))
-        self._release_reads(released)
+        # Batches hold their reads apart from their copies' tensors: no walk
+        # through those tensors delays the report.
+        if reads:
+            try:
+                self._release(reads)
+            except Exception as e:
+                logger.warning("Maru: releasing %d reads failed: %s", len(reads), e)
         for req_meta, _, chunk_keys, batches in finished:
             self._leased_load_done(req_meta, chunk_keys, batches)
         if failed is not None:

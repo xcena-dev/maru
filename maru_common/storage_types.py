@@ -37,6 +37,8 @@ class StorageUnavailableError(ConnectionError):
 
 MS_PROTOCOL = "ms1"
 NODE_OPEN_PROTOCOL = "ms3"
+# WORKER_OPEN: the messages of worker and probe sessions
+WORKER_OPEN_PROTOCOL = "ms4"
 HINT_CAPABILITY = "hint_v1"
 # NODE_OPEN capabilities: the node reads and writes memory nodes' pools over
 # RDMA; it is a memory node
@@ -112,6 +114,7 @@ class Visibility(StrEnum):
     """How writes on a CXL region become visible to other hosts."""
 
     COHERENT = "coherent"
+    # Not accepted in a config; kept so pool records that carry it decode
     FLUSH = "flush"
 
 

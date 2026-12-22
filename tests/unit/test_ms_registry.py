@@ -1411,7 +1411,7 @@ class TestMaintenanceThread:
         from fractions import Fraction
 
         from maru_common.protocol import WorkerOpenRequest
-        from maru_common.storage_types import MS_PROTOCOL, KeyLocation
+        from maru_common.storage_types import WORKER_OPEN_PROTOCOL, KeyLocation
         from maru_server import node_registry as nr
         from maru_server.node_registry import (
             ACCESS_MAX_PER_NODE,
@@ -1446,7 +1446,7 @@ class TestMaintenanceThread:
                         incarnation=f"w{i}",
                         namespace="ns",
                         role=SessionRole.WORKER,
-                        protocol=MS_PROTOCOL,
+                        protocol=WORKER_OPEN_PROTOCOL,
                         capabilities=[],
                     ),
                     clock(),

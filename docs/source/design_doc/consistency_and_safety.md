@@ -129,7 +129,7 @@ Process exit, session expiry and network loss are different events. The RM usual
 | Resource Manager | Local liveness or remote disconnect/grace period | Ends allocation ownership; a held range remains draining until every NIC registration is confirmed gone and every process that maps it has unmapped it or ended |
 | Directly mapped `cxl` registry | Owner disconnect and KV ref counts | Defers return while registered keys still reference the region |
 | Node MaruServer | Worker/run identity and source pins | Keeps orphan pins while old workers can still read |
-| Memory node | Worker loss, uncertain write, lost connection or a silent GPU-node run | Revokes the instance's write registration within its GPU-node run before reclaiming that domain's pages; failed revocation quarantines them |
+| Memory node | Worker loss, uncertain write, lost connection or a silent GPU-node run | Revokes the instance's write registration within its GPU-node run before reclaiming that domain's pages; a failed revocation keeps them quarantined without background retries until a later explicit fence or clean shutdown confirms revocation, or the exit of the previous memory-node process is confirmed |
 
 The reaper defends against PID reuse by caching each client's process start time at allocation time. If the PID is recycled by the OS, the start-time mismatch triggers reclamation.
 
@@ -141,7 +141,7 @@ The reaper defends against PID reuse by caching each client's process start time
 
 | Failure | Impact | Recovery boundary |
 |---|---|---|
-| Worker exit | Node-owned committed keys can remain; in-flight writes need fencing | Recompute unavailable keys; restart affected vLLM instances after confirming old worker exit |
+| Worker exit | Node-owned committed keys can remain; in-flight writes need fencing. A GPU-local node reuses an ended worker's credited pages after a 5 s grace that does not confirm its D2H copies finished, an accepted residual risk (see {ref}`node-capacity-lifetimes`) | Recompute unavailable keys; restart affected vLLM instances after confirming old worker exit |
 | MaruServer restart | Volatile key metadata is lost | Node services and workers open new sessions; recompute and repopulate the cache |
 | Resource Manager restart | Allocation operations pause while the ledger and holds are recovered | Restore allocation metadata and revalidate devices; this does not establish payload durability |
 | Network partition or uncertain native transfer | Reads can miss and unknown NIC accesses can retain staging | Use recompute; recover a persistently affected worker by stopping its whole engine and confirming process exit |

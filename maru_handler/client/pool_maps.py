@@ -416,25 +416,43 @@ class PoolMaps:
 
     def check(self, location: Location) -> MappedPool:
         """The mapped pool ``location`` lies in; LocationError otherwise."""
-        mapped = self._pools.get(location.pool_id)
+        return self._check(
+            location.pool_id, location.kind, location.offset, location.length
+        )
+
+    def _check(
+        self, pool_id: str, kind: PoolKind, offset: int, length: int
+    ) -> MappedPool:
+        mapped = self._pools.get(pool_id)
         if mapped is None:
-            raise LocationError(f"pool {location.pool_id!r} is not mapped")
+            raise LocationError(f"pool {pool_id!r} is not mapped")
         info = mapped.info
-        if location.kind != info.kind:
-            raise LocationError(f"kind {location.kind} is not the pool's {info.kind}")
+        if kind != info.kind:
+            raise LocationError(f"kind {kind} is not the pool's {info.kind}")
         if (
-            location.offset < 0
-            or location.length <= 0
-            or location.offset % info.page_size
-            or location.length > info.page_size
-            or location.offset + location.length > info.capacity
+            offset < 0
+            or length <= 0
+            or offset % info.page_size
+            or length > info.page_size
+            or offset + length > info.capacity
         ):
             raise LocationError(
-                f"offset {location.offset} length {location.length} is not inside "
-                f"a page of {location.pool_id} ({info.capacity} bytes, pages of "
-                f"{info.page_size})"
+                f"offset {offset} length {length} is not inside a page of "
+                f"{pool_id} ({info.capacity} bytes, pages of {info.page_size})"
             )
         return mapped
+
+    @staticmethod
+    def _check_run(
+        mapped: MappedPool, node_epoch: str | None, registration: int | None
+    ) -> None:
+        if registration is not None and mapped.registration != registration:
+            raise StaleRunError("pool registration changed")
+        if node_epoch is not None and mapped.node_epoch != node_epoch:
+            raise StaleRunError(
+                f"pool {mapped.info.pool_id!r} is mapped for node run "
+                f"{mapped.node_epoch}, not {node_epoch}"
+            )
 
     def view(
         self,
@@ -452,14 +470,38 @@ class PoolMaps:
             raise LocationError(f"length {n} is not within the location")
         with self._lock:
             mapped = self.check(location)
-            if registration is not None and mapped.registration != registration:
-                raise StaleRunError("pool registration changed")
-            if node_epoch is not None and mapped.node_epoch != node_epoch:
-                raise StaleRunError(
-                    f"pool {location.pool_id!r} is mapped for node run "
-                    f"{mapped.node_epoch}, not {node_epoch}"
-                )
+            self._check_run(mapped, node_epoch, registration)
             return mapped.view(location.offset, n, read)
+
+    def read_views(
+        self,
+        places: list[tuple[str, PoolKind, int, int, int | None]],
+        node_epoch: str | None,
+    ) -> list[memoryview | LocationError]:
+        """``view(..., read=True)`` of each (pool_id, kind, offset, length,
+        registration) under one lock: its view, or the error refusing it. The
+        views in one pool are slices of one tracked view of the pages they
+        span."""
+        out: list = []
+        spans: dict[MappedPool, list[tuple[int, int, int]]] = {}
+        with self._lock:
+            for pool_id, kind, offset, length, registration in places:
+                try:
+                    mapped = self._check(pool_id, kind, offset, length)
+                    self._check_run(mapped, node_epoch, registration)
+                except LocationError as e:
+                    out.append(e)
+                    continue
+                spans.setdefault(mapped, []).append((len(out), offset, length))
+                out.append(None)
+            for mapped, parts in spans.items():
+                start = min(offset for _, offset, _ in parts)
+                end = max(offset + length for _, offset, length in parts)
+                page = mapped.info.page_size
+                span = mapped.view(start, -((start - end) // page) * page, True)
+                for i, offset, length in parts:
+                    out[i] = span[offset - start : offset - start + length]
+        return out
 
     def get(self, pool_id: str) -> MappedPool | None:
         with self._lock:

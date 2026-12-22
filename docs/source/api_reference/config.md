@@ -31,7 +31,7 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | GPU service | Store `dram`, `local_cxl` or `remote` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
 | Memory service | Store `dram` or `local_cxl` | `remote_server`, `region_extension` |
 | `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
-| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (`host:port` or `unix:/path`, default `127.0.0.1:9850`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
+| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (`host:port` or `unix:/path`, default `127.0.0.1:9850`), `visibility` (only `coherent`), `dax_path` (any device; one path or a list, used in order) |
 | `remote` | One `url`, `key_file` | `rdma_device` (empty), `timeout_s` (`30`), `staging_size`, `staging_max_bytes`, `quarantine_max`, `write_hints` (`false`), `write_wait_ms` (`50`) |
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |

@@ -55,6 +55,7 @@ from maru_common.storage_types import (
     MAX_POOLS_PER_NODE,
     MEMORY_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
+    POOL_RECLAIM_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -92,6 +93,19 @@ class MemoryNodeBusyError(ConnectionError):
     """The memory node cannot accept this run's HELLO yet."""
 
 
+def _same_or_later(old, new):
+    """Whether ``new`` may follow ``old``, a row of the same pool: the same
+    row again, a lower registration (never selected), or a higher one on the
+    same registered range."""
+    if new.pool_registration != old.pool_registration:
+        return new.pool_registration < old.pool_registration or (
+            new.kind,
+            new.base,
+            new.metadata,
+        ) == (old.kind, old.base, old.metadata)
+    return new == old
+
+
 class RemoteControl:
     def __init__(self, run, notify):
         self.run, self.notify = run, notify
@@ -103,6 +117,8 @@ class RemoteControl:
         self.peers = []
         self.grant_progress = False
         self.staged_store = False
+        # The memory node registers a pool again for another page size
+        self.pool_reclaim = False
         self.hint_actions = []
         self._wait_retry_at = 0.0
         self.connection = None
@@ -123,7 +139,7 @@ class RemoteControl:
             b"",
             run.config.page_size,
             1,
-            run.capabilities(),
+            run.capabilities() + ([POOL_RECLAIM_CAPABILITY] if run.dynamic else []),
             grant_progress=True,
         )
         conn, hello = RemoteConnection.open(
@@ -163,6 +179,7 @@ class RemoteControl:
         # Full agent metadata includes every registered pool.
         self.staged_store = STAGED_STORE_CAPABILITY in hello.capabilities
         self.grant_progress = GRANT_PROGRESS_CAPABILITY in hello.capabilities
+        self.pool_reclaim = POOL_RECLAIM_CAPABILITY in hello.capabilities
         conn.on_grant_ready = self.notify
         self.hint_actions = hello.hint_actions
         self.peers = [
@@ -291,16 +308,18 @@ class RemoteControl:
                     or len(peer.pools) != start
                 ):
                     return
-                ids = {p.pool_id for p in peer.pools}
-                for pool in rows:
+                latest = {}
+                for pool in (*peer.pools, *rows):
+                    old = latest.get(pool.pool_id)
                     if (
-                        pool.pool_id in ids
-                        or pool.pool_registration <= 0
+                        pool.pool_registration <= 0
                         or pool.page_size <= 0
+                        or (old is not None and not _same_or_later(old, pool))
                     ):
                         self.connection.close()
                         raise ConnectionError("invalid pool registration")
-                    ids.add(pool.pool_id)
+                    if old is None or pool.pool_registration > old.pool_registration:
+                        latest[pool.pool_id] = pool
                 peer.pools.extend(rows)
             self.notify(Peers([], version=version))
 
@@ -703,8 +722,9 @@ class RemoteWorkerOps(WorkerOps):
             answer.waiting = False
         return answer
 
-    def _pools_published(self, credits):
-        """Whether the peer list workers read covers every credited pool.
+    def _pools_published(self, credits, offer=None):
+        """Whether the peer list workers read covers every credited pool, and
+        the READ row of the ``offer``ed registration.
 
         A pool assigned during the run reaches workers only through that list,
         so its credit is granted after the list is synced; otherwise the first
@@ -716,9 +736,12 @@ class RemoteWorkerOps(WorkerOps):
         def known():
             with self.remote.lock:
                 peers = self.remote.peers
-                return bool(peers) and {c.pool_id for c in credits} <= {
-                    p.pool_id for p in peers[0].pools
-                }
+                if not peers:
+                    return False
+                rows = {(p.pool_id, p.pool_registration) for p in peers[0].pools}
+                return {c.pool_id for c in credits} <= {p for p, _ in rows} and (
+                    offer is None or (offer.pool_id, offer.pool_registration) in rows
+                )
 
         if known():
             return True
@@ -770,6 +793,15 @@ class RemoteWorkerOps(WorkerOps):
             return CreditResponse(
                 Status.REJECTED, error="write grant no longer eligible"
             )
+        write_agent = got.write_agent
+        if (
+            got.status == Status.OK
+            and write_agent is not None
+            and write_agent.pools
+            and not self._pools_published([], write_agent.pools[0])
+        ):
+            # Offered only once workers can read the registration it names
+            write_agent = None
         with self.remote.lock:
             self._reserves.pop(key, None)
             if got.waiting and (
@@ -789,7 +821,7 @@ class RemoteWorkerOps(WorkerOps):
             space_limited=got.space_limited,
             short_reason=got.short_reason or (got.limit.value if got.limit else None),
             waiting=got.waiting,
-            write_agent=got.write_agent,
+            write_agent=write_agent,
         )
 
     def _cancel(self, rec, credits):

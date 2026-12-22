@@ -637,7 +637,7 @@ def test_catalog_reads_use_the_callers_preconnected_socket(local_client, monkeyp
             assert id(sock) in preconnected
             assert sock not in [entry[0] for entry in rpc._direct_spares]
             assert server.probe([Key("ns", "key")]) is not None
-            assert server.lookup_and_pin([Key("ns", "key")]) is not None
+            assert server.lookup_and_pin(["key"]) is not None
             assert rpc._direct_local.entry[0] is sock
         except BaseException as e:
             errors.append(e)

@@ -4,6 +4,7 @@
 
 import dataclasses
 import itertools
+import struct
 
 import pytest
 
@@ -13,6 +14,7 @@ from maru_common.protocol import (
     CommitItem,
     CommitRequest,
     LookupAndPinRequest,
+    LookupAndPinResponse,
     MessageType,
     NodeOpenRequest,
     NodeOpenResponse,
@@ -27,6 +29,8 @@ from maru_common.serializer import (
 from maru_common.storage_types import (
     EPOCH_SEQ_MAX,
     GENERATION_COUNTER_MAX,
+    ItemOutcome,
+    ItemResult,
     Key,
     Location,
     OpRef,
@@ -97,6 +101,26 @@ def test_unknown_fields_are_ignored():
     payload["items"][0]["also_new"] = 2
     _, decoded = ser.decode_request(ser.encode(MessageType.COMMIT, payload))
     assert decoded == sample(CommitRequest)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"pin_ids": ["p"]},  # a column shorter than the others
+        {"codes": bytes([0, 99])},  # no such code
+        {"pool_indexes": struct.pack("<2H", 0, 1)},  # a HIT past the pool table
+    ],
+    ids=["length", "code", "pool"],
+)
+def test_a_lookup_answer_whose_columns_do_not_fit_is_refused(change):
+    ser = Serializer()
+    location = Location("dram:n:e", "a1", 1, 0, 4096, PoolKind.DRAM)
+    hit = ItemOutcome(ItemResult.HIT, location=location, pin_id="p")
+    payload = {**dataclasses.asdict(LookupAndPinResponse.of([hit, hit])), **change}
+    request = ser.encode(MessageType.LOOKUP_AND_PIN, sample(LookupAndPinRequest))
+    header, _ = ser.decode(request)
+    with pytest.raises(MessageDecodeError):
+        ser.decode_response(ser.encode_response(header, payload))
 
 
 def test_missing_required_field_is_an_error():

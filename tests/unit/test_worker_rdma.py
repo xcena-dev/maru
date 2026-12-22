@@ -11,6 +11,7 @@ from unittest.mock import Mock
 import pytest
 
 from maru_common.config import MaruConfig
+from maru_common.protocol import LookupAndPinResponse
 from maru_common.remote_protocol import TransferEnd
 from maru_common.storage_types import (
     HINT_CAPABILITY,
@@ -115,6 +116,11 @@ def env(request):
     yield e
     reader.close()
     remote.close()
+
+
+def answer(outcomes):
+    """A LOOKUP_AND_PIN answer of ``outcomes``, as ServerConn gives it."""
+    return LookupAndPinResponse.of(list(outcomes)).unpack()
 
 
 def take(env, request=None):
@@ -1299,7 +1305,7 @@ def client(env, writer):
         server_epoch="server",
         session_node_epoch=c.node_epoch,
         lookup_and_pin=lambda keys: (
-            [env.outcome() for k in keys],
+            answer(env.outcome() for k in keys),
             "server",
             c.node_epoch,
         ),
@@ -1327,7 +1333,7 @@ def test_a_failed_reservation_returns_the_batch_slots_and_pins(
     env, client, monkeypatch
 ):
     client._server.lookup_and_pin = lambda keys: (
-        [env.outcome(0 if k.key == "a" else PAGE, pin=k.key) for k in keys],
+        answer(env.outcome(0 if k == "a" else PAGE, pin=k) for k in keys),
         "server",
         client.node_epoch,
     )
@@ -1355,7 +1361,7 @@ def test_simultaneous_read_batches_keep_independent_slots_and_pins(
     monkeypatch.setattr(time, "monotonic", lambda: 100.0)
     transport = env.reader.transport
     client._server.lookup_and_pin = lambda keys: (
-        [env.outcome(0 if k.key.startswith("a") else PAGE, pin=k.key) for k in keys],
+        answer(env.outcome(0 if k.startswith("a") else PAGE, pin=k) for k in keys),
         "server",
         client.node_epoch,
     )
@@ -1404,12 +1410,12 @@ def test_simultaneous_read_batches_report_their_own_misses(
 ):
     monkeypatch.setattr(time, "monotonic", lambda: 100.0)
     client._server.lookup_and_pin = lambda keys: (
-        [
+        answer(
             ItemOutcome(ItemResult.MISS, reason=MissReason.ABSENT)
-            if k.key == "missing"
-            else env.outcome(0 if k.key == "a" else PAGE)
+            if k == "missing"
+            else env.outcome(0 if k == "a" else PAGE)
             for k in keys
-        ],
+        ),
         "server",
         client.node_epoch,
     )
@@ -1554,8 +1560,8 @@ def test_client_ends_read_hint_when_start_and_cleanup_fail(
     monkeypatch.setattr(client, "_hints", hints)
 
     def lookup(keys):
-        if keys[0].key == "a":
-            return [env.outcome(pin="a")], "server", client.node_epoch
+        if keys[0] == "a":
+            return answer([env.outcome(pin="a")]), "server", client.node_epoch
         env.reader.progress()
         raise RuntimeError("lookup failed")
 
@@ -1595,17 +1601,17 @@ def test_connector_window_miss_keeps_cancelled_read_pinned_until_done(
     monkeypatch.setattr(time, "monotonic", lambda: 100.0)
 
     def lookup(keys):
-        if [k.key for k in keys] == [missing, hit]:
+        if keys == [missing, hit]:
             outcomes = [
                 ItemOutcome(ItemResult.MISS, reason=MissReason.ABSENT),
                 env.outcome(pin=hit),
             ]
         else:
-            assert [k.key for k in keys] == [stalled]
+            assert keys == [stalled]
             env.reader.progress()
             transport.stall()
             outcomes = [env.outcome(PAGE, pin=stalled)]
-        return outcomes, "server", client.node_epoch
+        return answer(outcomes), "server", client.node_epoch
 
     client._server.lookup_and_pin = lookup
     run(worker, meta)

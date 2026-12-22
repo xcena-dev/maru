@@ -42,7 +42,7 @@ def direct_request(request):
     code = request.param
     if code == MessageType.PROBE:
         return code, ProbeRequest("session", "epoch", [])
-    return code, LookupAndPinRequest("session", "epoch", PLACEHOLDER_OP, [])
+    return code, LookupAndPinRequest("session", "epoch", PLACEHOLDER_OP, "ns", [])
 
 
 def test_disconnected_direct_send_fails_without_waiting(direct_request):

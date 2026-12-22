@@ -1479,11 +1479,15 @@ def _lookup_client():
     return client
 
 
-def _hit(pin_id: str):
+def _take(client, server, pin_id: str, node_epoch: str):
+    """Take a lookup's HIT of key "k", pinned by ``pin_id``."""
+    from maru_common.protocol import LookupAndPinResponse
     from maru_common.storage_types import ItemOutcome, ItemResult, Location
 
     location = Location(cxl_pool_id(DOMAIN, 5), "a", 1, 0, PAGE, PoolKind.CXL)
-    return ItemOutcome(ItemResult.HIT, location=location, pin_id=pin_id)
+    hit = ItemOutcome(ItemResult.HIT, location=location, pin_id=pin_id)
+    answer = LookupAndPinResponse.of([hit]).unpack()
+    return client._take_reads(server, ["k"], answer, [0], "srv", node_epoch)[0]
 
 
 def test_a_lookup_of_an_earlier_run_is_not_read_through_the_new_mapping(holding_rm):
@@ -1494,10 +1498,10 @@ def test_a_lookup_of_an_earlier_run_is_not_read_through_the_new_mapping(holding_
     client.pools.add_dax(_cxl_descriptor(epoch="e2"), "e2")  # re-attached
     client.node_epoch = "e2"
     server = _Unpins()
-    assert client._take_outcome(server, "k", _hit("p1"), "srv", "e1") is None
+    assert _take(client, server, "p1", "e1") is None
     assert server.pins == ["p1"] and not client._reads
     assert client.stats["retrieve_unavailable"] == 1
-    read = client._take_outcome(server, "k", _hit("p2"), "srv", "e2")
+    read = _take(client, server, "p2", "e2")
     assert read is not None
     client.release_retrieved([read])
 
@@ -1506,7 +1510,7 @@ def test_an_earlier_runs_mapping_keeps_its_hold_while_it_serves_a_read(holding_r
     client = _lookup_client()
     client.pools.add_dax(_cxl_descriptor(epoch="e1"), "e1")
     client.node_epoch = "e1"
-    read = client._take_outcome(_Unpins(), "k", _hit("p1"), "srv", "e1")
+    read = _take(client, _Unpins(), "p1", "e1")
     assert read is not None
     client.pools.add_dax(_cxl_descriptor(epoch="e2"), "e2")  # re-attached
     client.node_epoch = "e2"

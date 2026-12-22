@@ -310,11 +310,7 @@ class NodeRun:
         announced = [(n, i) for n, t in tiers.items() for i in self._listed(t)]
         pool_tiers = {info.pool_id: name for name, info in announced}
         rm_domains = [d for t in leases for d in t.rm_domains()]
-        reclaim = (
-            [POOL_RECLAIM_CAPABILITY]
-            if self.pool_set is not None and config.role == "gpu"
-            else []
-        )
+        reclaim = [POOL_RECLAIM_CAPABILITY] if self.pool_set is not None else []
         opened = self.server.open(
             [info for _, info in announced],
             rm_domains=rm_domains,
@@ -340,7 +336,11 @@ class NodeRun:
             if name is None:
                 raise RuntimeError(f"MaruServer adopted {info.pool_id}, not opened")
             self.pools.add_pool(
-                info, creditable=False, state=PageState.QUARANTINED, tier=name
+                info,
+                creditable=False,
+                state=PageState.QUARANTINED,
+                tier=name,
+                registration=self.pool_registrations.get(info.pool_id, 0),
             )
             self.pools.quarantine_pool(info.pool_id)
             items = self.server.recover_list(info.pool_id)
@@ -348,7 +348,7 @@ class NodeRun:
                 info.pool_id, [(i.key, i.location) for i in items]
             )
             for ref in refs:
-                placement.on_ready(ref)
+                placement.on_ready(ref, recovered=True)
             self.adopted.append(info.pool_id)
             logger.info("adopted pool %s: %d committed pages", info.pool_id, len(refs))
         # Claimed pools without Catalog entries start quarantined.
@@ -365,12 +365,16 @@ class NodeRun:
                         creditable=False,
                         state=PageState.QUARANTINED,
                         tier=t.store,
+                        registration=self.pool_registrations.get(info.pool_id, 0),
                     )
                     self.pools.quarantine_pool(info.pool_id)
                     self.adopted.append(info.pool_id)
                 else:
                     self.pools.add_pool(
-                        info, creditable=t.store in self._credit_tiers, tier=t.store
+                        info,
+                        creditable=t.store in self._credit_tiers,
+                        tier=t.store,
+                        registration=self.pool_registrations.get(info.pool_id, 0),
                     )
         self.store.start()
         # Quarantined while an earlier run holds the region in the RM

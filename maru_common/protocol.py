@@ -24,12 +24,15 @@ from .storage_types import (
     CloseMode,
     ExitCause,
     ItemOutcome,
+    ItemResult,
     Key,
     KeyLocation,
     Location,
+    MissReason,
     OpRef,
     OrphanWorker,
     PoolInfo,
+    PoolKind,
     PoolUsage,
     RmDomain,
     SessionRole,
@@ -927,19 +930,222 @@ class ProbeResponse:
 
 @dataclass
 class LookupAndPinRequest:
-    """LOOKUP_AND_PIN (0x51)."""
+    """LOOKUP_AND_PIN (0x51): ``keys`` of ``namespace``."""
 
     session: str
     server_epoch: str
     op: OpRef
-    items: list[Key]
+    namespace: str
+    keys: list[str]
+
+
+# LOOKUP_AND_PIN item results by code
+LOOKUP_HIT = 0
+LOOKUP_CODES: tuple[tuple[ItemResult, MissReason | None], ...] = (
+    (ItemResult.HIT, None),
+    (ItemResult.MISS, None),
+    (ItemResult.MISS, MissReason.ABSENT),
+    (ItemResult.MISS, MissReason.OFFLINE),
+    (ItemResult.MISS, MissReason.BUSY),
+    (ItemResult.MISS, MissReason.TIMEOUT),
+    (ItemResult.MISS, MissReason.IO_ERROR),
+    (ItemResult.REJECTED, None),
+    (ItemResult.STALE, None),
+)
+_LOOKUP_CODE = {outcome: code for code, outcome in enumerate(LOOKUP_CODES)}
+
+
+@dataclass(frozen=True)
+class LookupPool:
+    """The pool of LOOKUP_AND_PIN HITs, with its registration in its node run."""
+
+    pool_id: str
+    kind: PoolKind
+    registration: int
 
 
 @dataclass
 class LookupAndPinResponse:
+    """One entry per requested key in each column: ``codes`` (a byte, an
+    index of LOOKUP_CODES); for a HIT, ``pools[pool_indexes[i]]``,
+    ``offsets``, ``lengths``, ``generations``, ``allocation_ids`` and the
+    read pin ``pin_ids`` ("" for none). Pool indexes are little-endian
+    uint16, offsets, lengths and generations uint64; other entries hold 0
+    or "". Columns that do not fit together are refused."""
+
     status: Status
     error: str | None = None
-    items: list[ItemOutcome] = field(default_factory=list)
+    pools: list[LookupPool] = field(default_factory=list)
+    codes: bytes = b""
+    pool_indexes: bytes = b""
+    offsets: bytes = b""
+    lengths: bytes = b""
+    generations: bytes = b""
+    allocation_ids: list[str] = field(default_factory=list)
+    pin_ids: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        n = len(self.codes)
+        if (
+            len(self.pool_indexes) != 2 * n
+            or len(self.offsets) != 8 * n
+            or len(self.lengths) != 8 * n
+            or len(self.generations) != 8 * n
+            or len(self.allocation_ids) != n
+            or len(self.pin_ids) != n
+        ):
+            raise ValueError("LOOKUP_AND_PIN columns differ in length")
+        if n and max(self.codes) >= len(LOOKUP_CODES):
+            raise ValueError(f"LOOKUP_AND_PIN code {max(self.codes)} is unknown")
+        pools = len(self.pools)
+        indexes = struct.unpack(f"<{n}H", self.pool_indexes)
+        hits = zip(self.codes, indexes, strict=True)
+        if any(c == LOOKUP_HIT and i >= pools for c, i in hits):
+            raise ValueError("a LOOKUP_AND_PIN HIT names no pool")
+
+    @property
+    def items(self) -> list[ItemOutcome]:
+        """One ItemOutcome per key, built on each call."""
+        answer = self.unpack()
+        return [answer.outcome(i) for i in range(len(answer))]
+
+    @classmethod
+    def of(
+        cls,
+        items: list[ItemOutcome],
+        status: Status = Status.OK,
+        error: str | None = None,
+    ) -> "LookupAndPinResponse":
+        """The response carrying ``items`` (a HIT needs its location)."""
+        answer = LookupAnswer()
+        for item in items:
+            answer.add(item)
+        return answer.response(status, error)
+
+    def unpack(self) -> "LookupAnswer":
+        """The columns as Python values."""
+        n = len(self.codes)
+        answer = LookupAnswer()
+        answer.pools = self.pools
+        answer.codes = self.codes
+        answer.pool_indexes = struct.unpack(f"<{n}H", self.pool_indexes)
+        answer.offsets = struct.unpack(f"<{n}Q", self.offsets)
+        answer.lengths = struct.unpack(f"<{n}Q", self.lengths)
+        answer.generations = struct.unpack(f"<{n}Q", self.generations)
+        answer.allocation_ids = self.allocation_ids
+        answer.pin_ids = self.pin_ids
+        return answer
+
+
+class LookupAnswer:
+    """LOOKUP_AND_PIN items by column: built by MaruServer
+    (``add_hit``/``add``, then ``response``) or unpacked from a response."""
+
+    __slots__ = (
+        "pools",
+        "codes",
+        "pool_indexes",
+        "offsets",
+        "lengths",
+        "generations",
+        "allocation_ids",
+        "pin_ids",
+        "_pool_index",
+    )
+
+    def __init__(self):
+        self.pools: list[LookupPool] = []
+        self.codes = bytearray()
+        self.pool_indexes: list[int] | tuple[int, ...] = []
+        self.offsets: list[int] | tuple[int, ...] = []
+        self.lengths: list[int] | tuple[int, ...] = []
+        self.generations: list[int] | tuple[int, ...] = []
+        self.allocation_ids: list[str] = []
+        self.pin_ids: list[str] = []
+        self._pool_index: dict[tuple[str, PoolKind, int], int] = {}
+
+    def __len__(self) -> int:
+        return len(self.codes)
+
+    def add_hit(self, location: Location, registration: int, pin_id: str) -> None:
+        pool = (location.pool_id, location.kind, registration)
+        index = self._pool_index.get(pool)
+        if index is None:
+            index = self._pool_index[pool] = len(self.pools)
+            self.pools.append(LookupPool(*pool))
+        self.codes.append(LOOKUP_HIT)
+        self.pool_indexes.append(index)
+        self.offsets.append(location.offset)
+        self.lengths.append(location.length)
+        self.generations.append(location.generation)
+        self.allocation_ids.append(location.allocation_id)
+        self.pin_ids.append(pin_id)
+
+    def add(self, item: ItemOutcome) -> None:
+        if item.result == ItemResult.HIT:
+            if item.location is None:
+                raise ValueError("a LOOKUP_AND_PIN HIT needs its location")
+            self.add_hit(item.location, item.pool_registration, item.pin_id or "")
+        else:
+            self.add_result(item.result, item.reason, item.pin_id or "")
+
+    def add_result(
+        self, result: ItemResult, reason: MissReason | None = None, pin_id: str = ""
+    ) -> None:
+        """An item other than a HIT."""
+        self.codes.append(_LOOKUP_CODE[result, reason])
+        self.pool_indexes.append(0)
+        self.offsets.append(0)
+        self.lengths.append(0)
+        self.generations.append(0)
+        self.allocation_ids.append("")
+        self.pin_ids.append(pin_id)
+
+    def response(
+        self, status: Status = Status.OK, error: str | None = None
+    ) -> LookupAndPinResponse:
+        n = len(self.codes)
+        return LookupAndPinResponse(
+            status=status,
+            error=error,
+            pools=self.pools,
+            codes=bytes(self.codes),
+            pool_indexes=struct.pack(f"<{n}H", *self.pool_indexes),
+            offsets=struct.pack(f"<{n}Q", *self.offsets),
+            lengths=struct.pack(f"<{n}Q", *self.lengths),
+            generations=struct.pack(f"<{n}Q", *self.generations),
+            allocation_ids=self.allocation_ids,
+            pin_ids=self.pin_ids,
+        )
+
+    def location(self, i: int) -> Location:
+        pool = self.pools[self.pool_indexes[i]]
+        return Location(
+            pool.pool_id,
+            self.allocation_ids[i],
+            self.generations[i],
+            self.offsets[i],
+            self.lengths[i],
+            pool.kind,
+        )
+
+    def outcome(self, i: int) -> ItemOutcome:
+        result, reason = LOOKUP_CODES[self.codes[i]]
+        if result != ItemResult.HIT:
+            return ItemOutcome(result, reason=reason, pin_id=self.pin_ids[i] or None)
+        return ItemOutcome(
+            result,
+            location=self.location(i),
+            pin_id=self.pin_ids[i] or None,
+            pool_registration=self.pools[self.pool_indexes[i]].registration,
+        )
+
+    def pins(self, hits_only: bool = False) -> list[str]:
+        return [
+            pin
+            for code, pin in zip(self.codes, self.pin_ids, strict=True)
+            if pin and (code == LOOKUP_HIT or not hits_only)
+        ]
 
 
 @dataclass
