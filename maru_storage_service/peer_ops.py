@@ -780,6 +780,8 @@ class PeerOps:
                             self._sending.pop(item.location, None)
                 else:
                     answer = None
+                    # A credit named twice is neither consumed nor published.
+                    seen = collections.Counter(i.location for i in request.items)
                     for i, item in enumerate(request.items):
                         if not self._owns(entry, item.location):
                             continue
@@ -787,6 +789,7 @@ class PeerOps:
                             outcomes[i] = ItemOutcome(ItemResult.OK)
                         elif (
                             item.end == TransferEnd.DONE
+                            and seen[item.location] == 1
                             and _page_key(item.location) not in uncertain
                         ):
                             ref, location, _ = self.pools.write_done(

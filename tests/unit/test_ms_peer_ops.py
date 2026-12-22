@@ -1113,23 +1113,31 @@ def test_late_packets_cannot_write_a_reused_page_after_fence(memory):
     data.close()
 
 
-@pytest.mark.parametrize("unknown_first", [False, True])
-def test_conflicting_done_and_unknown_for_the_same_credit_never_publish(
-    memory, unknown_first
-):
-    (credit,) = memory.reserve().credits
+@pytest.mark.parametrize("memory", ["", "ssd"], indirect=True)
+@pytest.mark.parametrize("conflict", ["unknown_first", "done_first", "done_twice"])
+def test_conflicting_items_for_one_credit_never_publish(memory, conflict):
+    credit, other = memory.reserve(2).credits
     done = Written(Key("ns", "conflict"), credit, PAGE, TransferEnd.DONE)
-    unknown = dataclasses.replace(done, end=TransferEnd.UNKNOWN)
-    items = [unknown, done] if unknown_first else [done, unknown]
+    second = dataclasses.replace(
+        done, end=TransferEnd.DONE if conflict == "done_twice" else TransferEnd.UNKNOWN
+    )
+    items = [second, done] if conflict == "unknown_first" else [done, second]
+    items.append(Written(Key("ns", "other"), other, PAGE, TransferEnd.DONE))
     answer = call(
         memory.ops.write_done, A, RemoteWriteDoneRequest(memory.op(), items, DOMAIN)
     )
-    assert sorted(item.result for item in answer.items) == [
-        ItemResult.OK,
-        ItemResult.REJECTED,
-    ]
-    assert not memory.fake.keys()
-    assert state(memory, credit) == PageState.FREE
+    expected = {
+        "unknown_first": [ItemResult.OK, ItemResult.REJECTED],
+        "done_first": [ItemResult.REJECTED, ItemResult.OK],
+        "done_twice": [ItemResult.REJECTED, ItemResult.REJECTED],
+    }[conflict]
+    assert [item.result for item in answer.items] == [*expected, ItemResult.ADDED]
+    assert answer.consumed == [2]
+    if memory.config.top.store != "ssd":
+        assert set(memory.fake.keys()) == {Key("ns", "other")}
+        assert state(memory, credit) == (
+            PageState.CREDITED if conflict == "done_twice" else PageState.FREE
+        )
 
 
 @pytest.mark.parametrize("full", [False, True])
