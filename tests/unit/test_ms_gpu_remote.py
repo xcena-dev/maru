@@ -64,7 +64,7 @@ from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import RemoteServerConfig, parse_node_config
 from maru_storage_service.grant_turns import GrantTurns
 from maru_storage_service.pool_manager import PageState
-from maru_storage_service.ports import ServerStopped
+from maru_storage_service.ports import ReplyError, ServerStopped
 from maru_storage_service.service import Node, StorageService
 from tests.unit.ms_node_helpers import (
     DOMAIN,
@@ -2005,6 +2005,69 @@ def request_ending_run(pair, worker, code, request):
     finish.assert_called_once()
     _, _, response = finish.call_args.args
     return response
+
+
+def unknown_commit(items):
+    raise ReplyError("COMMIT result unknown")
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+@pytest.mark.parametrize("order", ["unknown", "eof_after_reply", "never_sent"])
+def test_write_done_result_is_settled_once_on_every_backend(pair, monkeypatch, order):
+    worker, _ = pair.raw()
+    grant = worker.credit(PAGE)
+    remote = pair.gpu.store.remote
+    if order == "unknown":
+        monkeypatch.setattr(pair.memory.store.metadata, "commit", unknown_commit)
+    else:
+        call = remote.call
+
+        def eof_after_reply(code, request, **kwargs):
+            answer = call(code, request, **kwargs)
+            if code == RemoteMessageType.WRITE_DONE:
+                remote.connection.close()
+            return answer
+
+        monkeypatch.setattr(remote, "call", eof_after_reply)
+    request = worker.stamp(
+        WriteDoneRequest(
+            PLACEHOLDER_OP,
+            [
+                WriteDoneItem(
+                    Key("ns", "kv"), grant.credits[0], 8, grant.write_agent.domain
+                )
+            ],
+        )
+    )
+    with pause_call(monkeypatch, pair.gpu, "_teardown") as (ending, _, _):
+        if order == "never_sent":
+            remote.connection.close()
+        first = worker.request(NodeMessageType.WRITE_DONE, request)
+        replay = worker.request(NodeMessageType.WRITE_DONE, request)
+        assert ending.wait(5)
+        assert not worker.lost
+    assert replay == first
+    if order == "unknown":
+        assert first.status == Status.UNKNOWN and not first.items
+    elif order == "never_sent":
+        # The lost memory node never saw it: refused, not unknown
+        assert first.status == Status.REJECTED and not first.items
+    else:
+        assert first.status == Status.OK
+        assert first.items[0].result == ItemResult.ADDED
+    assert pair.gpu.wait_finished(5)
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_worker_ends_an_unknown_store_without_resending(pair, monkeypatch):
+    writer = pair.client()
+    monkeypatch.setattr(pair.memory.store.metadata, "commit", unknown_commit)
+    with pause_call(monkeypatch, pair.gpu, "_teardown") as (ending, _, _):
+        assert writer.batch_store(["kv"], [writer.alloc(PAGE)]) == [False]
+        assert ending.wait(5)
+    assert writer.stats["write_done_unknown"] == 1
+    assert "store_timeout" not in writer.stats
+    assert pair.gpu.wait_finished(5)
 
 
 def test_reserve_reply_loss_cancels_by_sequence_and_keeps_the_gpu_run_closed(

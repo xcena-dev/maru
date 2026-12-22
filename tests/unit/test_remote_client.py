@@ -29,7 +29,7 @@ from maru_remote.framing import recv_frame as recv_proof
 from maru_remote.framing import send_frame as send_proof
 from maru_storage_service import remote_client
 from maru_storage_service.ports import ServerStopped
-from maru_storage_service.remote_client import RemoteConnection
+from maru_storage_service.remote_client import NotSentError, RemoteConnection
 from tests.unit.test_remote_server import (
     KEY,
     ORIGIN,
@@ -323,11 +323,17 @@ def test_call_timeout_discards_only_its_pending_response(make_server):
     assert len(h.ops.calls) == 1
 
 
-@pytest.mark.parametrize("block", ["send_buffer", "send_lock"])
+@pytest.mark.parametrize("block", ["send_buffer", "send_lock", "full_buffer"])
 def test_send_deadline_closes_the_stream(block):
     sock, peer = socket.socketpair()
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
     conn = RemoteConnection(sock, Serializer(REMOTE_MESSAGE_CLASSES))
+    queued = 0
+    while block == "full_buffer":  # no byte of the request fits from the start
+        try:
+            queued += sock.send(b"q" * 4096, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            break
     closed = threading.Event()
     conn.on_close(closed.set)
     payload = b"x" * (1 << 20)
@@ -347,12 +353,15 @@ def test_send_deadline_closes_the_stream(block):
         caller.start()
         caller.join(2)
         assert not caller.is_alive()
-        assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
+        # No byte of the request sent: not sent, not a lost answer
+        unsent = block != "send_buffer"
+        assert len(errors) == 1
+        assert isinstance(errors[0], NotSentError if unsent else TimeoutError)
         assert closed.wait(WAIT) and not conn._pending
         peer.settimeout(WAIT)
         received = b"".join(iter(lambda: peer.recv(65536), b""))
-        if block == "send_lock":
-            assert not received
+        if unsent:
+            assert len(received) == queued
         else:
             assert 0 < len(received) < len(payload)
     finally:

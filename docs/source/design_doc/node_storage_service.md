@@ -59,6 +59,8 @@ sequenceDiagram
     Note over M: worker exit, unknown write or lost link:<br/>revoke the domain registration, then reclaim
 ```
 
+The control rules between worker, GPU service and memory node are the same for DRAM, CXL and SSD memory nodes. The stores differ only in where the bytes rest. When the memory node cannot know a COMMIT result, or whether a persisted SSD write was published, it ends its run and closes the control connection without a reply. A reply the GPU service already received settles its operation. The GPU service ends a WRITE_DONE whose delivery or result is unknown with `UNKNOWN`, once. A WRITE_DONE of which no byte was sent, because the control connection had already closed or its send deadline passed first, is refused instead. A resend of that operation gets the same answer. The worker then fails the store without resending it or returning its credits. The worker connection stays open until the GPU run ends.
+
 The GPU service reports its connected memory node's ID and epoch to MaruServer on each heartbeat, starting before workers attach. For both PROBE and LOOKUP_AND_PIN, a remote HIT requires a committed copy in an active pool of that memory-node run and live sessions on both nodes. If a key has several copies, MaruServer selects a readable location from the Catalog.
 
 For a remote DRAM or CXL read, the worker performs LOOKUP_AND_PIN and validates the pool registration and generation. It issues RDMA READ directly into its staging, then copies the bytes to the GPU. Reads already in progress for the same location can be joined within one worker. Different workers use separate staging and READs. Read bytes are never published or retained as cached copies.

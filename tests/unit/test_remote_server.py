@@ -836,6 +836,84 @@ def test_close_drops_waiters_but_records_completion_for_reconnect(make_server):
     assert len(h.ops.calls) == 1
 
 
+def test_an_answer_the_reader_took_is_not_lost_to_a_timeout(make_server, monkeypatch):
+    from maru_storage_service import remote_client
+
+    h = make_server()
+    conn, _ = h.open()
+    taken = threading.Event()
+    reply = conn._reply
+
+    def reader_takes(callback, response):
+        taken.set()
+        reply(callback, response)
+
+    class TimesOutOnce(threading.Event):
+        expired = False
+
+        def wait(self, timeout=None):
+            if timeout is None or self.expired:
+                return super().wait(timeout)
+            # The wait ends after the reader took the answer
+            self.expired = True
+            assert taken.wait(WAIT)
+            return False
+
+    monkeypatch.setattr(conn, "_reply", reader_takes)
+    monkeypatch.setattr(
+        remote_client,
+        "threading",
+        types.SimpleNamespace(**{**vars(threading), "Event": TimesOutOnce}),
+    )
+    answer = conn.call(Code.RESERVE, request(Code.RESERVE), WAIT)
+    assert answer.status == Status.OK
+
+
+def test_a_call_the_close_took_does_not_wait_for_close_hooks(make_server, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from maru_storage_service import remote_client
+
+    h = make_server()
+    h.ops.hold.add(Code.RESERVE)
+    conn, _ = h.open()
+    closing, release = threading.Event(), threading.Event()
+
+    def slow_hook():
+        closing.set()
+        assert release.wait(WAIT)
+
+    conn.on_close(slow_hook)
+
+    class TimesOutOnce(threading.Event):
+        expired = False
+
+        def wait(self, timeout=None):
+            if timeout is None or self.expired:
+                return super().wait(timeout)
+            # The wait ends after the close took the pending call
+            self.expired = True
+            assert closing.wait(WAIT)
+            return False
+
+    monkeypatch.setattr(
+        remote_client,
+        "threading",
+        types.SimpleNamespace(**{**vars(threading), "Event": TimesOutOnce}),
+    )
+    closer = threading.Thread(target=conn.close)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        calling = pool.submit(conn.call, Code.RESERVE, request(Code.RESERVE), WAIT)
+        h.ops.wait_calls(Code.RESERVE)
+        closer.start()
+        try:
+            with pytest.raises(ConnectionError):
+                calling.result(WAIT)
+        finally:
+            release.set()
+            closer.join(WAIT)
+
+
 def test_address_in_use_raises_on_start(make_server):
     h = make_server()
     assert h.server.address is not None

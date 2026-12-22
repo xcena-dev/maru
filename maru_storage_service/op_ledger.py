@@ -78,8 +78,11 @@ class OpLedger:
     def finish(
         self, origin: str, entry: LedgerEntry, response, *, retryable=False
     ) -> list[Callable]:
-        """Record the result; returns the waiters to answer."""
+        """Record the first result; returns the waiters to answer (none once
+        it has one)."""
         with self._lock:
+            if entry.done.is_set():
+                return []
             entry.response = response
             entry.done.set()
             waiters = [w for ws in entry.waiters.values() for w in ws]

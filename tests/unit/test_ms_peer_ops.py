@@ -390,8 +390,8 @@ def test_write_done_answers_only_after_catalog_commit(memory, monkeypatch, stopp
         if stopping:
             assert committed.wait(5)
             store.stop()
-            response = future.result(5)
-            assert response.status == Status.BUSY and not response.items
+            # The run ends and the connection closes without a reply
+            assert future.result(5) is None
             assert state(memory, credit) == PageState.PENDING
         else:
             assert future.result(5).items[0].result == ItemResult.ADDED
@@ -1359,9 +1359,12 @@ def test_ssd_grant_reserves_persist_until_write_finishes(
             ).credits
 
 
-@pytest.mark.parametrize("memory", ["ssd"], indirect=True)
-@pytest.mark.parametrize("fault", ["write", "commit", "publish"])
-def test_ssd_persist_failure_reports_only_known_outcomes(memory, monkeypatch, fault):
+@pytest.mark.parametrize(
+    "memory,fault",
+    [("", "commit"), ("ssd", "write"), ("ssd", "commit"), ("ssd", "publish")],
+    indirect=["memory"],
+)
+def test_write_done_failure_reports_only_known_outcomes(memory, monkeypatch, fault):
     from maru_storage_service.drivers import ssd_extents
     from maru_storage_service.ports import ReplyError
 
@@ -1407,3 +1410,25 @@ def test_ssd_persist_failure_reports_only_known_outcomes(memory, monkeypatch, fa
                 memory.node.staging_regions.stats()["write_kept_bytes"][DOMAIN.node_id]
                 == PAGE
             )
+
+
+@pytest.mark.parametrize("memory", ["ssd"], indirect=True)
+def test_full_control_lane_leaves_write_done_unadmitted(memory, monkeypatch):
+    from maru_common.remote_protocol import OP_WINDOW_FULL
+    from maru_storage_service import remote_server
+
+    conn, _ = memory.connect()
+    grant = memory.send(
+        conn, RemoteMessageType.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
+    )
+    req = RemoteWriteDoneRequest(
+        memory.op(),
+        [Written(Key("ns", "k"), grant.credits[0], PAGE, TransferEnd.DONE)],
+        DOMAIN,
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(remote_server, "_MAX_PENDING_HINTS", 0)
+        full = memory.send(conn, RemoteMessageType.WRITE_DONE, req)
+    assert (full.status, full.error) == (Status.BUSY, OP_WINDOW_FULL)
+    done = memory.send(conn, RemoteMessageType.WRITE_DONE, req)
+    assert done.items[0].result == ItemResult.ADDED

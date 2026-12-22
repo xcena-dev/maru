@@ -1838,7 +1838,8 @@ class MaruClient:
             target.set_result(values)
 
         def on_result(response, _storage) -> None:
-            if response is None:
+            # UNKNOWN is terminal: no resend, ABORT or credit return
+            if response is None or response.status == Status.UNKNOWN:
                 complete()
                 return
             if response.status != Status.OK:

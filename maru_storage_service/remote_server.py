@@ -114,9 +114,10 @@ class RemoteOps(Protocol):
         self,
         origin: str,
         request: RemoteWriteDoneRequest,
-        done: Callable[[RemoteWriteDoneResponse], None],
+        done: Callable[[RemoteWriteDoneResponse | None], None],
     ) -> None:
-        """Commit completed writes and quarantine uncertain ones."""
+        """Commit completed writes and quarantine uncertain ones. ``done(None)``:
+        a COMMIT or persist result is unknown and the run ends unanswered."""
         ...
 
     def cancel(
@@ -840,7 +841,9 @@ class TcpRemoteServer(RemoteServer):
             and code not in (RemoteMessageType.HELLO, RemoteMessageType.PING)
         ):
             if not conn.enqueue_control(partial(self._ssd_control, conn, decoded)):
-                conn.post_response(header, response_cls(Status.BUSY))
+                # Not taken: the op never reached the ledger.
+                error = OP_WINDOW_FULL if code == RemoteMessageType.WRITE_DONE else ""
+                conn.post_response(header, response_cls(Status.BUSY, error=error))
             return
         if not self.check_memory():
             fields = {"boot": self.boot} if code == RemoteMessageType.HELLO else {}

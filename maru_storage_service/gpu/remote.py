@@ -72,7 +72,7 @@ from maru_remote.checked import require_checked_transport
 from ..grant_turns import GrantTurns
 from ..op_ledger import LedgerEntry
 from ..ports import ServerStopped
-from ..remote_client import RemoteConnection
+from ..remote_client import NotSentError, RemoteConnection
 from .remote_stage import StageRelay
 from .remote_workers import RemoteWorkers
 from .workers import WorkerOps
@@ -230,7 +230,7 @@ class RemoteControl:
 
     def call(self, code, request, *, op=False):
         if self.connection is None or self.stopping.is_set():
-            raise ConnectionError("memory node control unavailable")
+            raise NotSentError("memory node control unavailable")
         if op:
             request = self.origin.stamp(request)
         try:
@@ -917,6 +917,8 @@ class RemoteWorkerOps(WorkerOps):
         if not isinstance(entry, LedgerEntry):
             reply(entry)
             return
+        # The first result answers this request and every replay of it.
+        self.ledger.attach(entry, reply, waiter or reply)
         outcomes = [ItemOutcome(ItemResult.REJECTED)] * len(req.items)
         group = []
         try:
@@ -937,13 +939,17 @@ class RemoteWorkerOps(WorkerOps):
                 answer = WriteDoneResponse(Status.BUSY, error=OP_WINDOW_FULL)
             else:
                 answer = WriteDoneResponse(Status.OK, items=outcomes)
+        except NotSentError:
+            # Never sent: the lost memory node took none of it
+            answer = WriteDoneResponse(
+                Status.REJECTED, error="memory node control unavailable"
+            )
         except (ConnectionError, TimeoutError):
-            if self.remote.relay:
-                if waiter is not None:
-                    waiter.close()
-                return
-            answer = WriteDoneResponse(Status.BUSY, error="WRITE_DONE result unknown")
-        reply(self._finish_op(rec, entry, answer))
+            # Its delivery or result stays unknown: a terminal answer.
+            answer = WriteDoneResponse(
+                Status.UNKNOWN, error="WRITE_DONE result unknown"
+            )
+        self._finish_op(rec, entry, answer)
 
     def _write_group(self, domain, group, outcomes):
         got = self.remote.call(
@@ -1050,6 +1056,8 @@ class RemoteWorkerOps(WorkerOps):
             answer,
             retryable=answer.status == Status.BUSY and answer.error == OP_WINDOW_FULL,
         )
+        # A later result never replaces the first one
+        answer = entry.response
         for reply in waiting:
             reply(answer)
         self._forget_released(rec)

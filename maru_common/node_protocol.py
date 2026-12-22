@@ -641,7 +641,9 @@ def send_frame_until(
         writable.register(sock, selectors.EVENT_WRITE)
         while view:
             if time.monotonic() >= deadline:
-                raise TimeoutError("remote send timed out")
+                error = TimeoutError("remote send timed out")
+                error.sent = len(frame) - len(view)  # bytes of this frame sent
+                raise error
             try:
                 sent = sock.send(view, socket.MSG_DONTWAIT)
             except BlockingIOError:

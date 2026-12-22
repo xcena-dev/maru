@@ -817,9 +817,8 @@ class PeerOps:
                         Status.OK, items=items, consumed=list(pages)
                     )
                 ),
-                on_unknown=lambda: done(
-                    RemoteWriteDoneResponse(Status.BUSY, error="COMMIT result unknown")
-                ),
+                # The run ends; the connection closes without a reply.
+                on_unknown=lambda: done(None),
             )
 
     def cancel(
