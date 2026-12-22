@@ -4598,14 +4598,14 @@ class MaruWorkerConnector:
         self._async_load_refs: dict[str, list[Any]] = {}
         self._async_load_done: set[str] = set()
         # maru_node async loads whose batches are still copying: req_id ->
-        # (request, its (event, refs, range to recompute) batches oldest
-        # first, its chunk keys, batch count). Refs include reads and tensors.
+        # (request, its (event, reads, range to recompute[, tensors the
+        # copies use]) batches oldest first, its chunk keys, batch count).
         # Each batch's reads go back once
         # its event completed, and the request is reported after its last one
         # (_settle_copying_async_loads).
         self._copying_async_loads: dict[
             str,
-            tuple[MaruReqMeta, deque[tuple[Any, list[Any], Any]], list[str], int],
+            tuple[MaruReqMeta, deque[tuple[Any, ...]], list[str], int],
         ] = {}
         # maru_node loads whose last READ is in flight, oldest first (loader
         # thread only), and the loader jobs queued or running
@@ -5921,7 +5921,7 @@ class MaruWorkerConnector:
                 with self._async_load_lock:
                     self._copying_async_loads[req_meta.req_id] = (
                         req_meta,
-                        deque([(event, [infos, refs], req_meta)]),
+                        deque([(event, infos, req_meta, refs)]),
                         self._slice_chunk_keys(req_meta)[
                             req_meta.load_start_token // ct : hit
                         ],
@@ -7777,7 +7777,7 @@ class MaruWorkerConnector:
                 self._copying_async_load_failed(req_id, e, batch)
                 return False
             waited = True
-        released: list[Any] = []
+        reads: list[Any] = []
         finished = []
         failed = None
         with self._async_load_lock:
@@ -7785,7 +7785,7 @@ class MaruWorkerConnector:
                 pending = load[1]
                 try:
                     while pending and self._stopped is None and pending[0][0].query():
-                        released.append(pending.popleft()[1])
+                        reads.extend(pending.popleft()[1])
                 except Exception as e:
                     failed = (req_id, e, pending[0])
                     break
@@ -7793,7 +7793,13 @@ class MaruWorkerConnector:
                     break
                 if not pending:
                     finished.append(self._copying_async_loads.pop(req_id))
-        self._release_reads(released)
+        # Batches hold their reads apart from their copies' tensors: no walk
+        # through those tensors delays the report.
+        if reads:
+            try:
+                self._release(reads)
+            except Exception as e:
+                logger.warning("Maru: releasing %d reads failed: %s", len(reads), e)
         for req_meta, _, chunk_keys, batches in finished:
             self._leased_load_done(req_meta, chunk_keys, batches)
         if failed is not None:

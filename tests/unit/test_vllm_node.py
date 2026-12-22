@@ -3303,7 +3303,7 @@ def test_shutdown_gives_back_async_group_reads_only_once_drained(monkeypatch, dr
         handler.release_retrieved.assert_not_called()
         handler.close.assert_not_called()
         batches = worker._copying_async_loads["r1"][1]
-        assert [batch[0] for _, batch, _ in batches] == [reads]
+        assert [batch[1] for batch in batches] == [reads]
         assert is_kept(worker)
 
 
