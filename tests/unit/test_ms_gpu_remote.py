@@ -27,6 +27,7 @@ from maru_common.node_protocol import (
     AbortRequest,
     CreditRequest,
     CreditReturnRequest,
+    CreditReturnResponse,
     DetachRequest,
     NodeMessageType,
     Notify,
@@ -2675,19 +2676,15 @@ def test_dispatched_request_cannot_recreate_terminal_worker(pair, monkeypatch, c
         NodeMessageType.WRITE_DONE: "_write_done",
     }.get(code, code.name.lower())
     replies = []
-    send_name = (
-        "post_response"
-        if code in (NodeMessageType.CREDIT, NodeMessageType.WRITE_DONE)
-        else "respond"
-    )
+    # Every answer on a remote worker connection is posted
     endpoint = rec.conn
-    send = getattr(endpoint, send_name)
+    send = endpoint.post_response
 
     def record(header, response):
         replies.append(response)
         return send(header, response)
 
-    monkeypatch.setattr(endpoint, send_name, record)
+    monkeypatch.setattr(endpoint, "post_response", record)
     with pause_call(monkeypatch, service, method) as (entered, resume, finished):
         worker.conn.submit(code, request)
         assert entered.wait(3)
@@ -3463,6 +3460,155 @@ def test_stage_relay_accepts_reads_while_credit_is_blocked(pair, monkeypatch, ca
             assert busy.known and busy.status == Status.BUSY
             assert busy.items[0].end == StageEnd.CANCELLED
     assert credit.result(3).status == Status.OK
+
+
+def background_config():
+    config = MaruConfig(
+        maru_node=None,
+        engine_id="background",
+        cache_namespace="ns",
+        instance_id="instance",
+        chunk_size_bytes=PAGE,
+        pin_pools=False,
+        auto_connect=False,
+    )
+    return config
+
+
+def test_background_attach_retries_after_the_memory_link_ends_at_read_join(
+    pair, monkeypatch
+):
+    config = dataclasses.replace(background_config(), maru_node=pair.config.socket)
+    worker = MaruClient(config, rpc_timeout_s=1, reconnect_s=0.02)
+    setup = worker._install_attach
+    failures = []
+
+    def memory_link_ends(conn, *args):
+        if not failures:
+            # After the ATTACH answer, before READ_JOIN reaches the memory node
+            pair.gpu.store.remote.connection.close()
+        try:
+            return setup(conn, *args)
+        except Exception as e:
+            failures.append(e)
+            raise
+
+    monkeypatch.setattr(worker, "_install_attach", memory_link_ends)
+    try:
+        with pause_call(monkeypatch, pair.gpu, "_teardown") as (ending, resume, _):
+            worker.connect_background()
+            wait_until(lambda: failures)
+            assert ending.wait(5)
+            resume.set()
+        assert pair.gpu.wait_finished(5)
+        pair.gpu = pair.start_gpu()
+        wait_until(lambda: worker.connected)
+        assert worker.refused is None
+    finally:
+        worker.close()
+
+
+def test_a_local_staging_failure_stops_the_background_attach(pair, monkeypatch):
+    class NoStaging(FakeTransport):
+        def register(self, address, size, name):
+            raise OSError("the NIC refused the staging region")
+
+    monkeypatch.setattr(
+        "maru_handler.client.worker_rdma._transport",
+        lambda config, name: NoStaging(name),
+    )
+    config = dataclasses.replace(background_config(), maru_node=pair.config.socket)
+    worker = MaruClient(config, rpc_timeout_s=1, reconnect_s=0.02)
+    try:
+        worker.connect_background()
+        wait_until(lambda: worker.refused is not None)
+        assert worker.refused.permanent and not worker.connected
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+@pytest.mark.parametrize(
+    "failure", ["busy", "lost_after_attach", "eof_after_read_join"]
+)
+def test_background_attach_retries_a_refusal_for_now(pair, monkeypatch, failure):
+    config = MaruConfig(
+        maru_node=pair.config.socket,
+        engine_id="background",
+        cache_namespace="ns",
+        instance_id="instance",
+        chunk_size_bytes=PAGE,
+        pin_pools=False,
+        auto_connect=False,
+    )
+    worker = MaruClient(config, rpc_timeout_s=1, reconnect_s=0.02)
+    refused = []
+    if failure == "busy":
+        install = worker._install_connection
+
+        def busy_once(**kwargs):
+            if not refused:
+                refused.append(True)
+                raise AttachRefusedError("ATTACH refused: BUSY", permanent=False)
+            return install(**kwargs)
+
+        monkeypatch.setattr(worker, "_install_connection", busy_once)
+    else:
+        setup = worker._install_attach
+
+        def lost_once(conn, *args):
+            if not refused:
+                refused.append(True)
+                if failure == "lost_after_attach":
+                    # The connection ends between the ATTACH answer and READ_JOIN
+                    conn.close()
+                else:
+                    request = conn.request
+
+                    def joined_then_eof(code, req, timeout=None):
+                        reply = request(code, req, timeout)
+                        if code == NodeMessageType.READ_JOIN:
+                            conn.close()  # READ_JOIN OK, then EOF before install
+                        return reply
+
+                    conn.request = joined_then_eof
+            return setup(conn, *args)
+
+        monkeypatch.setattr(worker, "_install_attach", lost_once)
+    try:
+        worker.connect_background()
+        if failure != "busy":
+            # Its incarnation stays with that run: the next run takes it
+            wait_until(lambda: refused)
+            pair.gpu.stop()
+            pair.gpu = pair.start_gpu()
+        wait_until(lambda: worker.connected)
+        assert refused and worker.refused is None
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+@pytest.mark.parametrize("fault", ["unmatched_response", "outbox_full"])
+def test_remote_worker_stream_breaks_the_same_way_on_every_backend(
+    pair, monkeypatch, fault
+):
+    from maru_common.protocol import MessageHeader
+
+    raw, _ = pair.raw()
+    endpoint = pair.gpu.manager.workers.endpoint(raw.incarnation)
+    if fault == "unmatched_response":
+        endpoint.post_response(
+            MessageHeader(msg_type=NodeMessageType.CREDIT_RETURN, sequence=1 << 30),
+            CreditReturnResponse(Status.OK),
+        )
+    else:
+        monkeypatch.setattr(
+            "maru_storage_service.gpu.local_server.OUTBOX_MAX_FRAMES", 0
+        )
+        with pytest.raises(StorageUnavailableError):
+            raw.request(NodeMessageType.CREDIT_RETURN, CreditReturnRequest([]), 3)
+    wait_until(lambda: raw.lost and endpoint.closed)
 
 
 @pytest.mark.parametrize("pair", ["ssd"], indirect=True)

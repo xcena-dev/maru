@@ -103,6 +103,9 @@ class Connection:
         # The end of a frame a posting thread began: send_lock stays held for
         # the writer, which sends it before anything else
         self._rest: memoryview | None = None
+        # Notices wait for the ATTACH answer, the first frame
+        self._attach_answered = False
+        self._held_notices: list[bytes] = []
         self._reader = threading.Thread(
             target=self._read_loop, name="maru-local-conn", daemon=True
         )
@@ -132,9 +135,7 @@ class Connection:
             return False
 
     def respond(self, header: MessageHeader, response, fds=()) -> bool:
-        if (
-            self.server.ssd or self.server.relay
-        ) and header.msg_type != NodeMessageType.ATTACH:
+        if self.server.posted and header.msg_type != NodeMessageType.ATTACH:
             self.post_response(header, response)
             return not self.closed
         return self.send(self.server.serializer.encode_response(header, response), fds)
@@ -150,15 +151,37 @@ class Connection:
             self._outbox_cv.notify()
 
     def post_notify(self, notify: Notify) -> None:
-        self._post(
-            self.server.serializer.encode(
-                NodeMessageType.PEERS
-                if isinstance(notify, Peers)
-                else NodeMessageType.NOTIFY,
-                notify,
-                seq=NOTIFY_SEQUENCE,
-            )
+        frame = self.server.serializer.encode(
+            NodeMessageType.PEERS
+            if isinstance(notify, Peers)
+            else NodeMessageType.NOTIFY,
+            notify,
+            seq=NOTIFY_SEQUENCE,
         )
+        with self._outbox_cv:
+            if not self._attach_answered:
+                # Held ones count against the outbox bound too
+                queued = len(self._held_notices) + len(self._outbox)
+                if (
+                    self.server.posted
+                    and queued + int(self._sending or self._rest is not None)
+                    >= OUTBOX_MAX_FRAMES
+                ):
+                    if self.server.relay:
+                        self.server.relay.metrics["outbox_overflow"] += 1
+                    self.close()
+                    return
+                self._held_notices.append(frame)
+                return
+        self._post(frame)
+
+    def attach_answered(self) -> None:
+        """The ATTACH answer is sent or queued: held notices follow it."""
+        with self._outbox_cv:
+            self._attach_answered = True
+            held, self._held_notices = self._held_notices, []
+            for frame in held:
+                self._post(frame)
 
     def post_pool(self, notice, fd):
         frame = self.server.serializer.encode(
@@ -174,9 +197,11 @@ class Connection:
         with self._outbox_cv:
             if self.closed:
                 return
-            if (self.server.ssd or self.server.relay) and len(self._outbox) + int(
-                self._sending or self._rest is not None
-            ) >= OUTBOX_MAX_FRAMES:
+            if (
+                self.server.posted
+                and len(self._outbox) + int(self._sending or self._rest is not None)
+                >= OUTBOX_MAX_FRAMES
+            ):
                 if self.server.relay:
                     self.server.relay.metrics["outbox_overflow"] += 1
                 self.close()
@@ -238,6 +263,7 @@ class Connection:
         self._closed.set()
         with self._outbox_cv:
             self._outbox.clear()
+            self._held_notices.clear()
             if self._rest is not None:  # never sent: its send lock goes
                 self._rest = None
                 self.send_lock.release()
@@ -393,6 +419,11 @@ class LocalServer:
             sock.close()
             raise LocalServerError(f"cannot bind {self.path}: {e}") from e
         self._sock = sock
+
+    @property
+    def posted(self) -> bool:
+        """Answers and notices go out in order through a bounded outbox."""
+        return bool(self.ssd) or WORKER_RDMA_CAPABILITY in self.capabilities
 
     @property
     def started(self) -> bool:
@@ -569,7 +600,10 @@ class LocalServer:
             )
             return
         if code == NodeMessageType.ATTACH:
-            self._attach(conn, decoded)
+            try:
+                self._attach(conn, decoded)
+            finally:
+                conn.attach_answered()
             return
         if code in _DISABLED:
             conn.respond(
@@ -621,7 +655,7 @@ class LocalServer:
                 header, UnstageResponse(Status.OK if accepted else Status.BUSY)
             )
             return
-        if self.relay and code in (
+        if hasattr(manager, "queue_control") and code in (
             NodeMessageType.CREDIT_RETURN,
             NodeMessageType.ABORT,
         ):

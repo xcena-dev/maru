@@ -841,18 +841,16 @@ class TcpRemoteServer(RemoteServer):
                 reply = ReaderExitResponse(Status.OK)
             conn.post_response(header, reply)
             return
+        extension_hint = code == RemoteMessageType.HINT and self.extension_hint
         if (
             self.ssd
             and conn.hello
             and code not in (RemoteMessageType.HELLO, RemoteMessageType.PING)
+            and not extension_hint
         ):
             if not conn.enqueue_control(partial(self._ssd_control, conn, decoded)):
-                # Not taken: the op never reached the ledger.
-                error = (
-                    OP_WINDOW_FULL
-                    if code in (RemoteMessageType.WRITE_DONE, RemoteMessageType.CANCEL)
-                    else ""
-                )
+                # Not taken: a ledger op is sent again, AGENTS stays unapplied
+                error = OP_WINDOW_FULL if code in LEDGER_CODES else "control lane full"
                 conn.post_response(header, response_cls(Status.BUSY, error=error))
             elif code == RemoteMessageType.GOODBYE:
                 conn.goodbye = True

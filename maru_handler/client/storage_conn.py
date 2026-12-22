@@ -41,6 +41,7 @@ from maru_common.node_protocol import (
 from maru_common.protocol import HEADER_SIZE, MessageHeader
 from maru_common.serializer import RESPONSE_BIT, MessageDecodeError, Serializer
 from maru_common.storage_types import (
+    WORKER_RDMA_CAPABILITY,
     ItemResult,
     NotifyKind,
     Status,
@@ -463,8 +464,10 @@ class StorageConn:
                         "response to an unknown request (seq %d)", header.sequence
                     )
                     attach = self.attach_response
-                    if attach and (attach.ssd or attach.remote_stage):
-                        reason = f"unknown SSD response sequence {header.sequence}"
+                    if attach and (
+                        attach.ssd or WORKER_RDMA_CAPABILITY in attach.capabilities
+                    ):
+                        reason = f"unknown response sequence {header.sequence}"
                         break
                     continue
                 code, future = entry

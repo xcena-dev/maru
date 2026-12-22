@@ -581,11 +581,14 @@ class MaruClient:
                 conn, response = self._install_connection(first=True)
                 break
             except AttachRefusedError as e:
-                self.refused = e
-                logger.error("StorageService attach failed: %s", e)
-                self._attached.set()
-                self._ready.set()
-                return
+                if e.permanent:
+                    self.refused = e
+                    logger.error("StorageService attach failed: %s", e)
+                    self._attached.set()
+                    self._ready.set()
+                    return
+                # e.g. a run that is ending: the next one takes the ATTACH
+                warned("StorageService refused the ATTACH for now", e)
             except Exception as e:
                 if self._closing.is_set():
                     return
@@ -934,7 +937,16 @@ class MaruClient:
                         left = deadline - time.monotonic()
                         if left <= 0:
                             raise TimeoutError
-                        joined = conn.request(NodeMessageType.READ_JOIN, join, left)
+                        try:
+                            joined = conn.request(NodeMessageType.READ_JOIN, join, left)
+                        except StorageUnavailableError as e:
+                            if first and conn.closed:
+                                # A lost connection: the next attach may work
+                                raise AttachRefusedError(
+                                    f"connection lost at READ_JOIN: {e}",
+                                    permanent=False,
+                                ) from e
+                            raise
                         if joined.status != Status.BUSY:
                             break
                         if self._closing.wait(
@@ -1016,6 +1028,7 @@ class MaruClient:
             self._attaching_epoch = None
             # close() sets _closing under this lock: it sees what is installed
             closed = self._closing.is_set() or conn.closed
+            lost = conn.closed and not self._closing.is_set()
             if not closed:
                 if not same_run:
                     self._grant_notice = (0, None)
@@ -1064,6 +1077,11 @@ class MaruClient:
             self._discard_attach(conn, response)
             for pool_id in added:
                 self.pools.remove(pool_id)
+            if lost and first and remote_worker:
+                # The connection ended, not this setup: the next attach may work
+                raise AttachRefusedError(
+                    "connection lost during attach", permanent=False
+                )
             raise StorageUnavailableError("closed during attach")
         if self._rdma is not None:
             self._rdma.notify_peers(response.peers, conn)

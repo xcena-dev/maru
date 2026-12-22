@@ -567,6 +567,9 @@ class RemoteWorkerOps(WorkerOps):
                     write_slots=request.write_slots,
                 )
             except (ConnectionError, TimeoutError):
+                # The run ends with its memory node: the worker attaches again
+                if rec.conn is not None:
+                    rec.conn.close()
                 return ReadJoinResponse(
                     Status.REJECTED, error="memory node unavailable"
                 )
@@ -877,7 +880,11 @@ class RemoteWorkerOps(WorkerOps):
         return False
 
     def credit_return(self, rec, req):
-        if req.grant_seq and not self._cancel_wait(rec, req.grant_seq):
+        try:
+            confirmed = not req.grant_seq or self._cancel_wait(rec, req.grant_seq)
+        except (ConnectionError, TimeoutError):
+            confirmed = False
+        if not confirmed:
             return CreditReturnResponse(
                 Status.REJECTED,
                 error="grant wait cancel unconfirmed",

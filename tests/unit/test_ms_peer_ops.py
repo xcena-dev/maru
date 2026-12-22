@@ -1576,10 +1576,22 @@ def test_write_done_failure_reports_only_known_outcomes(memory, monkeypatch, fau
 
 @pytest.mark.parametrize("memory", ["ssd"], indirect=True)
 @pytest.mark.parametrize(
-    "code", [RemoteMessageType.WRITE_DONE, RemoteMessageType.CANCEL]
+    "code",
+    [
+        RemoteMessageType.RESERVE,
+        RemoteMessageType.WRITE_DONE,
+        RemoteMessageType.CANCEL,
+        RemoteMessageType.FENCE_DOMAIN,
+        RemoteMessageType.AGENTS,
+    ],
+    ids=lambda code: code.name,
 )
 def test_full_control_lane_leaves_the_op_unadmitted(memory, monkeypatch, code):
-    from maru_common.remote_protocol import OP_WINDOW_FULL
+    from maru_common.remote_protocol import (
+        OP_WINDOW_FULL,
+        AgentMetadata,
+        AgentsRequest,
+    )
     from maru_storage_service import remote_server
 
     conn, _ = memory.connect()
@@ -1587,6 +1599,7 @@ def test_full_control_lane_leaves_the_op_unadmitted(memory, monkeypatch, code):
         conn, RemoteMessageType.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
     )
     req = {
+        RemoteMessageType.RESERVE: ReserveRequest(memory.op(), 1, domain=DOMAIN),
         RemoteMessageType.WRITE_DONE: RemoteWriteDoneRequest(
             memory.op(),
             [Written(Key("ns", "k"), grant.credits[0], PAGE, TransferEnd.DONE)],
@@ -1595,13 +1608,33 @@ def test_full_control_lane_leaves_the_op_unadmitted(memory, monkeypatch, code):
         RemoteMessageType.CANCEL: CancelRequest(
             memory.op(), locations=grant.credits, domain=DOMAIN
         ),
+        RemoteMessageType.FENCE_DOMAIN: FenceDomainRequest(memory.op(), DOMAIN),
+        RemoteMessageType.AGENTS: AgentsRequest(
+            add=[AgentMetadata("reader", FakeTransport("reader").metadata())]
+        ),
     }[code]
     with monkeypatch.context() as patch:
         patch.setattr(remote_server, "_MAX_PENDING_HINTS", 0)
-        full = memory.send(conn, code, req)
-    assert (full.status, full.error) == (Status.BUSY, OP_WINDOW_FULL)
+        full = (
+            conn.call(code, req, 3)
+            if code == RemoteMessageType.AGENTS
+            else (memory.send(conn, code, req))
+        )
+    # Not admitted: a ledger op is sent again, AGENTS stays unapplied
+    assert full.status == Status.BUSY
+    assert (full.error == OP_WINDOW_FULL) == (code != RemoteMessageType.AGENTS)
+    if code == RemoteMessageType.AGENTS:
+        peers = memory.parts.transport.agent.peers
+        assert "reader" not in peers
+        assert conn.call(code, req, 3).status == Status.OK
+        assert "reader" in peers
+        return
     done = memory.send(conn, code, req)
     if code == RemoteMessageType.WRITE_DONE:
         assert done.items[0].result == ItemResult.ADDED
-    else:
+    elif code == RemoteMessageType.CANCEL:
         assert done.freed == 1
+    elif code == RemoteMessageType.FENCE_DOMAIN:
+        assert done.result == FenceResult.SUCCESS
+    else:
+        assert done.status == Status.OK

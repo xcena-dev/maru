@@ -391,6 +391,22 @@ def test_slow_hints_keep_a_bounded_ordered_queue(make_server, monkeypatch, fails
     assert seen == ["active", "queued"]
 
 
+@pytest.mark.parametrize("ssd", [False, True])
+def test_extension_hints_take_the_same_path_on_every_backend(make_server, ssd):
+    seen = []
+
+    def hint(conn_id, req, done, is_closed):
+        seen.append(req.request)
+        done(RemoteHintResponse(Status.OK))
+
+    h = make_server(extension_hint=hint)
+    if ssd:
+        h.server.ssd, h.server.reads = True, types.SimpleNamespace(peer=None)
+    conn, _ = h.open()
+    reply = submit(conn, Code.HINT, RemoteHintRequest(HintAction.READ_HINT, "r"))
+    assert reply.get().status == Status.OK and seen == ["r"]
+
+
 def test_connection_close_discards_queued_hints(make_server):
     entered, release = threading.Event(), threading.Event()
     seen = []
