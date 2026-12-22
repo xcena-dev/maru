@@ -60,16 +60,6 @@ class RunOps:
     def __init__(self) -> None:
         self.target: Any = None
 
-    def peer_lost(self, origin):
-        self.target.end_peer(
-            origin, retired=False, background=self.target.write_staging is None
-        )
-
-    def peer_retired(self, origin):
-        self.target.end_peer(
-            origin, retired=True, background=self.target.write_staging is None
-        )
-
     def __getattr__(self, name: str) -> Any:
         if self.target is None:
             raise RuntimeError("memory node not ready")
@@ -161,6 +151,7 @@ class RemoteParts:
             finally:
                 with self._lock:
                     self._registering = self._read_registering = False
+                    self._lock.notify_all()
                     if self._closed:
                         self._revoke()
                     else:
@@ -613,6 +604,8 @@ class RemoteParts:
 
     def forget_agents(self, origin: str) -> None:
         with self._lock:
+            # Removed now, not deferred behind a registration
+            self._lock.wait_for(lambda: not self._registering or self._closed)
             if self._closed:
                 return
             names = [n for n, (o, _) in self._agents.items() if o == origin]

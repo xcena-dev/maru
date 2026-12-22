@@ -81,6 +81,7 @@ class HelloRefusal(StrEnum):
     PAGE_SIZE = "page_size"
     RETIRED = "retired"  # a later run of the node said HELLO, or it said GOODBYE
     NOT_READY = "not_ready"
+    DUPLICATE = "duplicate"  # this GPU run is already connected
 
 
 @unique

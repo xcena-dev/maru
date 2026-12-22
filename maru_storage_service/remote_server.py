@@ -19,6 +19,7 @@ from typing import Any, Protocol
 from maru_common.node_protocol import FrameHeaderError, recv_frame, send_frame
 from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
 from maru_common.remote_protocol import (
+    DEFAULT_WRITER_SETUP_TIMEOUT_S,
     LEDGER_CODES,
     LEGACY_FRAME_VERSION,
     OP_WINDOW_FULL,
@@ -89,6 +90,8 @@ from .op_ledger import LedgerEntry, OpLedger, Verdict
 
 logger = logging.getLogger(__name__)
 _JOIN_TIMEOUT_S = 2.0
+# Cleanup lanes may wait for writer revocations already running
+_DRAIN_TIMEOUT_S = DEFAULT_WRITER_SETUP_TIMEOUT_S
 _ACCEPT_POLL_S = 0.05
 _MAX_PENDING_HINTS = 64
 _MAX_WRITE_WAIT_MS = 10_000
@@ -141,14 +144,13 @@ class RemoteOps(Protocol):
         """An authenticated peer sent a control request."""
         ...
 
-    def forget_grant_waits(self, origin: str) -> None: ...
-
     def peer_lost(self, origin: str) -> None:
         """The peer run has no live connection; outstanding pages need fencing."""
         ...
 
     def peer_retired(self, origin: str) -> None:
-        """A new epoch or GOODBYE ended this origin permanently."""
+        """A new epoch or GOODBYE ended this origin permanently; returns once
+        its cleanup, agent removal included, has finished."""
         ...
 
 
@@ -180,6 +182,8 @@ class _Connection:
         self.origin = ""
         self.closed = threading.Event()
         self.draining = False
+        # A GOODBYE was taken: later requests are not
+        self.goodbye = False
         self._outbox: collections.deque[tuple[bytes, bool]] = collections.deque()
         self._hints: collections.deque[DecodedRequest] = collections.deque()
         self._cv = threading.Condition()
@@ -318,7 +322,8 @@ class _Connection:
                 target=self._write_loop, name="maru-remote-write", daemon=True
             )
             self._writer.start()
-            while not self.closed.is_set() and not self.draining:
+            # After a GOODBYE is taken the writer closes, after its ACK
+            while not self.closed.is_set() and not self.draining and not self.goodbye:
                 try:
                     got = recv_frame(self.sock)
                 except FrameHeaderError as exc:
@@ -358,7 +363,7 @@ class _Connection:
         except Exception:
             logger.debug("remote connection ended", exc_info=True)
         finally:
-            if not self.draining:
+            if not self.draining and not self.goodbye:
                 self.close()
 
     def _write_loop(self) -> None:
@@ -526,10 +531,14 @@ class TcpRemoteServer(RemoteServer):
         for thread in threads:
             if thread is not None and thread is not threading.current_thread():
                 thread.join(max(0, deadline - time.monotonic()))
+        drain = time.monotonic() + _DRAIN_TIMEOUT_S
         for conn in connections:
             conn.join(deadline)
-            if conn._control_thread and conn._control_thread.is_alive():
-                raise TimeoutError("peer control failed to drain")
+            control = conn._control_thread
+            if control is not None and control.is_alive():
+                control.join(max(0, drain - time.monotonic()))
+                if control.is_alive():
+                    raise TimeoutError("peer control failed to drain")
 
     def _accept_loop(self) -> None:
         assert self._sock is not None
@@ -575,56 +584,64 @@ class TcpRemoteServer(RemoteServer):
 
     def _connection_closed(self, conn: _Connection) -> None:
         with self._cv:
-            if not self.ssd:
-                self._connections.discard(conn)
             if conn.hello is not None:
                 self.ledger.forget_waiter(conn.origin, conn)
-                peer = self._peers.get(conn.hello.node_id)
+                node = conn.hello.node_id
+                peer = self._peers.get(node)
                 if peer is not None and peer.connection is conn:
                     peer.connection = None
                     logger.info("remote peer lost: %s", peer.origin)
-                    if self.ssd:
-                        node = conn.hello.node_id
-                        self._cleaning.add(node)
-
-                        def lost():
-                            self.ops.peer_lost(peer.origin)
-                            with self._cv:
-                                if not peer.retire_after_loss:
-                                    self._cleaning.discard(node)
-                                    return
-                            self._retire_ssd(node, peer)
-
-                        conn.enqueue_control(lost, cleanup=True)
-                    else:
-                        self.ops.peer_lost(peer.origin)
-            if self.ssd:
-                if conn._control_thread:
-                    conn.enqueue_control(None, cleanup=True)
-                else:
-                    self._connections.discard(conn)
+                    # After this connection's earlier control ops
+                    self._cleaning.add(node)
+                    conn.enqueue_control(
+                        partial(self._lost, node, peer, conn), cleanup=True
+                    )
+            if conn._control_thread:
+                conn.enqueue_control(None, cleanup=True)
+            else:
+                self._connections.discard(conn)
         if conn.auth.proved and self.connection_closed is not None:
             self.connection_closed(conn.extension_id)
 
-    def _retire_ssd(self, node, peer):
+    def _lost(self, node, peer, conn):
+        # Control ops the reader took finish before the cleanup
+        if conn._reader is not threading.current_thread():
+            conn._reader.join()
+        with self._cv:
+            retire = peer.retire_after_loss
+        if not retire:
+            self.ops.peer_lost(peer.origin)
+            with self._cv:
+                if not peer.retire_after_loss:
+                    self._cleaning.discard(node)
+                    return
+        self._retire_origin(node, peer)
+
+    def _retire_origin(self, node, peer):
+        """End a run's origin; a later HELLO of the node waits for this."""
         self.ops.peer_retired(peer.origin)
         self.ledger.drop(peer.origin)
+        logger.info("remote peer retired: %s", peer.origin)
         with self._cv:
             self._retired.add((node, peer.epoch))
-            self._peers.pop(node, None)
+            if self._peers.get(node) is peer:
+                del self._peers[node]
             self._rooms.pop(peer.origin, None)
             self._cleaning.discard(node)
 
-    def _retire(self, node_id: str, peer: _Peer, *, goodbye: bool = False) -> None:
-        self._retired.add((node_id, peer.epoch))
-        self._peers.pop(node_id, None)
-        if peer.connection is not None:
-            self.ledger.forget_waiter(peer.origin, peer.connection)
-            if not goodbye:
-                peer.connection.close()
-        logger.info("remote peer retired: %s", peer.origin)
-        self.ops.peer_retired(peer.origin)
-        self.ledger.drop(peer.origin)
+    def _goodbye(self, conn, header):
+        """The ACK means no new op of this origin; its cleanup follows."""
+        node = conn.hello.node_id
+        with self._cv:
+            self._retired.add((node, conn.hello.node_epoch))
+            peer = self._peers.get(node)
+            if peer is not None and peer.connection is conn:
+                peer.connection = None
+                self._cleaning.add(node)
+                conn.enqueue_control(
+                    partial(self._retire_origin, node, peer), cleanup=True
+                )
+        conn.post_response(header, GoodbyeResponse(Status.OK), close=True)
 
     def _ack(self, origin: str, ack: int) -> None:
         # A seq at its own ack is STALE and applies the watermark without an entry.
@@ -667,15 +684,22 @@ class TcpRemoteServer(RemoteServer):
         else:
             origin = peer_origin(req.node_id, req.node_epoch)
             old = self._peers.get(req.node_id)
-            if (
-                self.ssd
-                and old
-                and (
-                    req.node_id in self._cleaning
-                    or old.connection is not None
-                    or old.epoch != req.node_epoch
+            if old and old.epoch == req.node_epoch and old.connection is not None:
+                # The live connection stays; this one is a duplicate
+                logger.info("remote HELLO refused: %s: duplicate", origin)
+                conn.post_response(
+                    decoded.header,
+                    HelloResponse(
+                        Status.REJECTED,
+                        error="this GPU run is already connected",
+                        refusal=HelloRefusal.DUPLICATE,
+                        node_id=self.node_id,
+                    ),
+                    close=True,
                 )
-            ):
+                return
+            if old and (req.node_id in self._cleaning or old.epoch != req.node_epoch):
+                # A new run waits until the old one's cleanup has finished
                 if old.epoch != req.node_epoch:
                     old.retire_after_loss = True
                 if old.connection is not None:
@@ -683,7 +707,7 @@ class TcpRemoteServer(RemoteServer):
                 elif req.node_id not in self._cleaning:
                     self._cleaning.add(req.node_id)
                     conn.enqueue_control(
-                        partial(self._retire_ssd, req.node_id, old), cleanup=True
+                        partial(self._retire_origin, req.node_id, old), cleanup=True
                     )
                 conn.post_response(
                     decoded.header,
@@ -691,18 +715,8 @@ class TcpRemoteServer(RemoteServer):
                     close=True,
                 )
                 return
-            if old is not None and old.epoch != req.node_epoch:
-                self._retire(req.node_id, old)
             conn.hello, conn.origin = req, origin
             self._peers[req.node_id] = _Peer(req.node_epoch, origin, conn)
-            if old is not None and old.epoch == req.node_epoch:
-                if old.connection is not None:
-                    old.connection.close()
-                    if (
-                        old.connection.hello.grant_progress
-                        and GRANT_PROGRESS_CAPABILITY in self.capabilities
-                    ):
-                        self.ops.forget_grant_waits(origin)
             self._ack(origin, req.ack)
             self.ops.peer_received(origin)
             room, limit = self._peer_room(origin)
@@ -760,15 +774,7 @@ class TcpRemoteServer(RemoteServer):
             if invoke:
                 self._invoke(*invoke)
         elif code == RemoteMessageType.GOODBYE:
-            with self._cv:
-                self._cleaning.add(conn.hello.node_id)
-                self._retired.add((conn.hello.node_id, conn.hello.node_epoch))
-            self.ops.peer_retired(conn.origin)
-            self.ledger.drop(conn.origin)
-            with self._cv:
-                self._peers.pop(conn.hello.node_id, None)
-                self._cleaning.discard(conn.hello.node_id)
-            conn.post_response(header, GoodbyeResponse(Status.OK), close=True)
+            self._goodbye(conn, header)
             return
         else:
             method = getattr(self.ops, RemoteMessageType(code).name.lower())
@@ -848,6 +854,8 @@ class TcpRemoteServer(RemoteServer):
                     else ""
                 )
                 conn.post_response(header, response_cls(Status.BUSY, error=error))
+            elif code == RemoteMessageType.GOODBYE:
+                conn.goodbye = True
             return
         if not self.check_memory():
             fields = {"boot": self.boot} if code == RemoteMessageType.HELLO else {}
@@ -893,9 +901,7 @@ class TcpRemoteServer(RemoteServer):
                     HelloResponse(status=Status.REJECTED, error="already greeted"),
                 )
             elif code == RemoteMessageType.GOODBYE:
-                conn.post_response(header, GoodbyeResponse(Status.OK), close=True)
-                node_id = conn.hello.node_id
-                self._retire(node_id, self._peers[node_id], goodbye=True)
+                self._goodbye(conn, header)
             elif code == RemoteMessageType.AGENTS:
                 self._invoke(
                     self.ops.agents,
@@ -990,6 +996,9 @@ class TcpRemoteServer(RemoteServer):
                 finish_entry(response)
 
         method = getattr(self.ops, RemoteMessageType(code).name.lower())
+        if code == RemoteMessageType.RESERVE:
+            # Run after its connection was lost, it grants nothing
+            method = partial(method, is_closed=conn.closed.is_set)
         if (
             code == RemoteMessageType.RESERVE
             and req.progress_seq
@@ -1010,7 +1019,7 @@ class TcpRemoteServer(RemoteServer):
                 )
 
             entry.grant_connection = conn.extension_id
-            method = partial(method, progress=progress, is_closed=conn.closed.is_set)
+            method = partial(method, progress=progress)
         if (
             code == RemoteMessageType.RESERVE
             and req.hint in self.hint_actions

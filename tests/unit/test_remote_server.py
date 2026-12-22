@@ -71,6 +71,7 @@ from maru_storage_service import remote_server
 from maru_storage_service.op_ledger import WAITERS_PER_CONNECTION
 from maru_storage_service.remote_client import RemoteConnection
 from maru_storage_service.remote_server import TcpRemoteServer
+from tests.unit.ms_node_helpers import wait_until
 from tests.unit.remote_transport_fakes import FakeTransport
 
 KEY = b"test key with at least sixteen bytes"
@@ -148,7 +149,7 @@ class FakeOps:
         if code not in self.hold:
             self.finish(origin, req.op.seq)
 
-    def reserve(self, origin, req, done):
+    def reserve(self, origin, req, done, **kwargs):
         self._run(
             Code.RESERVE, origin, req, done, ReserveResponse(Status.OK, room=req.pages)
         )
@@ -300,6 +301,21 @@ def submit(conn, code, req) -> Answer:
 
 def ping(conn):
     return conn.call(Code.PING, PingRequest(), WAIT)
+
+
+def open_when_ready(h, req):
+    """HELLO again, as a GPU run does, while an earlier origin is cleaned up."""
+    opened = []
+
+    def accepted():
+        conn, response = h.open(req)
+        if response.refusal == HelloRefusal.NOT_READY:
+            return False
+        opened.append((conn, response))
+        return True
+
+    wait_until(accepted)
+    return opened[0]
 
 
 def test_ready_and_registered_metadata_and_progress(make_server):
@@ -627,17 +643,22 @@ def test_hello_must_be_first(make_server, code):
     assert not h.ops.received
 
 
-def test_same_epoch_reconnect_keeps_ledger_and_drops_old_waiters(make_server):
+def test_same_epoch_duplicate_keeps_the_live_connection_and_ledger(make_server):
     h = make_server()
     h.ops.hold.add(Code.RESERVE)
     old, _ = h.open()
     req = request(Code.RESERVE)
     waiting = submit(old, Code.RESERVE, req)
     h.ops.wait_calls(Code.RESERVE)
-    new, _ = h.open(hello(conn_gen=2))
-    assert isinstance(waiting.get(), ConnectionError)
-    assert old._closed.wait(WAIT)
+    _, duplicate = h.open(hello(conn_gen=2))
+    assert duplicate.status == Status.REJECTED
+    assert (duplicate.refusal, duplicate.node_id) == (HelloRefusal.DUPLICATE, "memory")
+    assert ping(old).status == Status.OK
     assert not h.ops.lost and not h.ops.retired
+    old.close()
+    assert isinstance(waiting.get(), ConnectionError)
+    h.ops.wait_lost()
+    new, _ = open_when_ready(h, hello(conn_gen=2))
     replay = submit(new, Code.RESERVE, req)
     ping(new)
     assert h.server.ledger.waiters(ORIGIN) == 1
@@ -646,8 +667,8 @@ def test_same_epoch_reconnect_keeps_ledger_and_drops_old_waiters(make_server):
     assert new.call(Code.RESERVE, req, WAIT) == replay.get()
     assert len(h.ops.calls) == 1
     new.close()
-    h.ops.wait_lost()
-    assert h.ops.lost == [ORIGIN]
+    h.ops.wait_lost(2)
+    assert h.ops.lost == [ORIGIN, ORIGIN] and not h.ops.retired
 
 
 def test_new_epoch_retires_once_and_never_returns(make_server):
@@ -656,10 +677,13 @@ def test_new_epoch_retires_once_and_never_returns(make_server):
     old, _ = h.open()
     pending = submit(old, Code.RESERVE, request(Code.RESERVE))
     h.ops.wait_calls(Code.RESERVE)
-    new, accepted = h.open(hello(node_epoch="e2"))
-    assert accepted.status == Status.OK
+    _, waiting = h.open(hello(node_epoch="e2"))
+    assert waiting.status == Status.BUSY
+    assert waiting.refusal == HelloRefusal.NOT_READY
     assert isinstance(pending.get(), ConnectionError)
     assert old._closed.wait(WAIT)
+    new, accepted = open_when_ready(h, hello(node_epoch="e2"))
+    assert accepted.status == Status.OK
     assert h.ops.retired == [ORIGIN] and not h.ops.lost
     h.ops.finish(ORIGIN, 1)
     assert h.server.ledger.origins() == 1
@@ -679,10 +703,31 @@ def test_disconnected_old_epoch_is_retired_on_new_epoch(make_server):
     old, _ = h.open()
     old.close()
     h.ops.wait_lost()
-    h.open(hello(node_epoch="e2"))
+    assert open_when_ready(h, hello(node_epoch="e2"))[1].status == Status.OK
     assert h.ops.retired == [ORIGIN]
     _, refused = h.open()
     assert refused.refusal == HelloRefusal.RETIRED
+
+
+def test_new_epoch_waits_until_the_old_origin_is_retired(make_server, monkeypatch):
+    h = make_server()
+    entered, release = threading.Event(), threading.Event()
+    retire = h.ops.peer_retired
+
+    def slow_retire(origin):
+        entered.set()
+        assert release.wait(WAIT)
+        retire(origin)
+
+    monkeypatch.setattr(h.ops, "peer_retired", slow_retire)
+    h.open()
+    _, first = h.open(hello(node_epoch="e2"))
+    assert entered.wait(WAIT)
+    _, second = h.open(hello(node_epoch="e2"))
+    assert first.refusal == second.refusal == HelloRefusal.NOT_READY
+    release.set()
+    assert open_when_ready(h, hello(node_epoch="e2"))[1].status == Status.OK
+    assert h.ops.retired == [ORIGIN]
 
 
 def test_hello_ack_applies_without_creating_an_op(make_server):
@@ -691,7 +736,9 @@ def test_hello_ack_applies_without_creating_an_op(make_server):
     req = request(Code.RESERVE)
     assert old.call(Code.RESERVE, req, WAIT).status == Status.OK
     assert h.server.ledger.size(ORIGIN) == 1
-    new, _ = h.open(hello(conn_gen=2, ack=1))
+    old.close()
+    h.ops.wait_lost()
+    new, _ = open_when_ready(h, hello(conn_gen=2, ack=1))
     assert h.server.ledger.size(ORIGIN) == 0
     response = new.call(Code.RESERVE, req, WAIT)
     assert response.status == Status.REJECTED and response.error == "stale op"
@@ -704,8 +751,9 @@ def test_goodbye_retires_and_closes(make_server):
     response = conn.call(Code.GOODBYE, GoodbyeRequest(), WAIT)
     assert response.status == Status.OK
     assert conn._closed.wait(WAIT)
+    # The ACK retired the origin; its cleanup follows
+    wait_until(lambda: h.server.ledger.origins() == 0)
     assert h.ops.retired == [ORIGIN] and not h.ops.lost
-    assert h.server.ledger.origins() == 0
     _, response = h.open()
     assert response.refusal == HelloRefusal.RETIRED
     assert h.ops.retired == [ORIGIN]
@@ -964,7 +1012,7 @@ def test_operation_exception_is_recorded_and_replayed(make_server, monkeypatch):
     conn, _ = h.open()
     calls = []
 
-    def fail(origin, req, done):
+    def fail(origin, req, done, **kwargs):
         calls.append(req.op.seq)
         raise RuntimeError("test failure")
 
@@ -984,7 +1032,7 @@ def test_done_from_another_thread_can_finish_before_the_op_returns(
     completed = threading.Event()
     threads = []
 
-    def reserve(origin, req, done):
+    def reserve(origin, req, done, **kwargs):
         def finish():
             done(ReserveResponse(Status.OK, room=123))
             completed.set()

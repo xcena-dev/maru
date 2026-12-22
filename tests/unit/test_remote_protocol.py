@@ -293,6 +293,7 @@ def test_refusals_and_limits():
         "page_size",
         "retired",
         "not_ready",
+        "duplicate",
     ]
     assert [r.value for r in RoomLimit] == ["quarantine"]
     assert [e.value for e in TransferEnd] == ["done", "not_posted", "unknown"]

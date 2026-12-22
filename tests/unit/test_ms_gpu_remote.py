@@ -305,12 +305,23 @@ def _gpu_memory_pair(monkeypatch, request, profile):
     nodes, clients = [memory], []
 
     def start_gpu(config=gpu_config):
-        node = StorageService(
-            config, rpc_timeout_s=0.3, gpu_drain_grace_s=0.01, evict_interval_s=100
-        )
-        nodes.append(node)
-        node.start()
-        return node
+        # As the GPU process does, a new run follows NOT_READY while the
+        # memory node still cleans up the previous run's origin.
+        deadline = time.monotonic() + 10
+        while True:
+            node = StorageService(
+                config, rpc_timeout_s=0.3, gpu_drain_grace_s=0.01, evict_interval_s=100
+            )
+            nodes.append(node)
+            try:
+                node.start()
+                return node
+            except ServerStopped:
+                if "not_ready" not in (node.ended or "") or (
+                    time.monotonic() > deadline
+                ):
+                    raise
+                assert node.wait_finished(5)
 
     gpu = start_gpu()
     monkeypatch.setattr(

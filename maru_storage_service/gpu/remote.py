@@ -145,6 +145,8 @@ class RemoteControl:
             why = hello.refusal or hello.error or "no reason given"
             if hello.refusal == HelloRefusal.PAGE_SIZE:
                 why += f" (this node's page_size is {run.config.page_size})"
+            elif hello.refusal == HelloRefusal.DUPLICATE:
+                why += f" (memory node {hello.node_id} already serves this run)"
             elif hello.refusal == HelloRefusal.SERVER_EPOCH:
                 why += (
                     " (check that both StorageServices use the same MaruServer, "

@@ -134,7 +134,6 @@ class PeerOps:
         self._clock = clock
         self.check_memory = check_memory
         self._lock = threading.Condition(threading.Lock())
-        self._cleanup = ThreadPoolExecutor(thread_name_prefix="maru-peer-cleanup")
         self.quarantined: collections.Counter[str] = collections.Counter()
         self._tags = itertools.count()
         self._sending = {}
@@ -171,6 +170,7 @@ class PeerOps:
     def stop(self) -> None:
         with self._lock:
             self._stop.set()
+            self._lock.notify_all()
             self._turns.clear()
             for domain, entry in list(self._domains.items()):
                 if entry.state == "preparing" or (
@@ -178,7 +178,6 @@ class PeerOps:
                 ):
                     self._fence(domain, entry)
             jobs = self._setup_jobs.copy()
-        self._cleanup.shutdown(wait=True)
         logger.info("remote grant bytes by GPU run: %s", dict(self.grant_bytes))
         self._setup.shutdown(wait=False)
         self._wait_pool.shutdown(wait=True)
@@ -867,10 +866,6 @@ class PeerOps:
                 answer = CancelResponse(Status.OK, freed=freed)
         done(answer)
 
-    def forget_grant_waits(self, origin):
-        with self._lock:
-            self._cancel_wait(origin)
-
     def _cancel_wait(self, origin, worker=None, seq=None):
         self._turns.cancel(origin, worker, seq=seq)
         self.pools.grant_changes.cancel(origin, worker, seq)
@@ -1008,7 +1003,7 @@ class PeerOps:
     def peer_retired(self, origin: str) -> None:
         self.end_peer(origin, retired=True)
 
-    def end_peer(self, origin, *, retired, background=False):
+    def end_peer(self, origin, *, retired):
         with self._lock:
             if retired:
                 self._retired.add(origin)
@@ -1027,9 +1022,6 @@ class PeerOps:
                 else:
                     continue
                 closing.append((domain, entry))
-            if background and not self._stop.is_set():
-                self._cleanup.submit(self._finish_peer, origin, closing, retired)
-                return
         self._finish_peer(origin, closing, retired)
 
     def _finish_peer(self, origin, closing, retired):
@@ -1039,6 +1031,18 @@ class PeerOps:
         if retired:
             self.registrations.forget_agents(origin)
             self.pools.forget_holder(origin)
+        # Ends once revocations already running or deferred have a result
+        with self._lock:
+            self._lock.wait_for(
+                lambda: (
+                    self._stop.is_set()
+                    or not any(
+                        entry.state in ("closing", "fencing", "closing_private")
+                        for domain, entry in self._domains.items()
+                        if peer_origin(domain.node_id, domain.node_epoch) == origin
+                    )
+                )
+            )
 
     def sweep(self) -> int:
         if not self.check_memory():

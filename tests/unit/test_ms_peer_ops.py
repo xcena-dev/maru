@@ -4,6 +4,7 @@
 import collections
 import dataclasses
 import queue
+import socket
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +16,7 @@ from maru_common.remote_protocol import (
     CancelRequest,
     FenceDomainRequest,
     FenceResult,
+    HelloRefusal,
     PingRequest,
     ReaderExitRequest,
     RemoteMessageType,
@@ -219,7 +221,7 @@ def test_an_unclaimed_turn_releases_the_other_run(end):
     assert turns.request("A", "a", PAGE, 4, 12, ready.set)[1] == 4
 
 
-def test_replacing_the_grant_connection_releases_its_selected_turn(memory):
+def test_losing_the_grant_connection_releases_its_selected_turn(memory):
     old, _ = memory.connect(grant_progress=True)
     ready = threading.Event()
     old.on_grant_ready = lambda notice: ready.set()
@@ -249,11 +251,151 @@ def test_replacing_the_grant_connection_releases_its_selected_turn(memory):
         ).short_reason
         == "turn"
     )
-    new, hello = memory.connect(grant_progress=True)
-    assert hello.status == Status.OK and next_run.wait(5)
+    _, duplicate = memory.connect(grant_progress=True)
+    assert duplicate.refusal == HelloRefusal.DUPLICATE and not next_run.is_set()
+    old.close()
+    assert next_run.wait(5)
     assert ask_progress(memory, other, "live", 1, lambda error=None: None).credits
-    replay = memory.send(new, RemoteMessageType.RESERVE, request)
+    opened = []
+
+    def reconnected():
+        conn, hello = memory.connect(grant_progress=True)
+        opened.append(conn)
+        return hello.status == Status.OK
+
+    wait_until(reconnected)
+    replay = memory.send(opened[-1], RemoteMessageType.RESERVE, request)
     assert replay.credits == granted.credits and not replay.waiting
+
+
+@pytest.mark.parametrize("memory", ["", "ssd"], indirect=True)
+def test_hello_keeps_a_live_run_and_waits_for_the_old_cleanup(memory):
+    first, hello = memory.connect()
+    assert hello.status == Status.OK
+    _, duplicate = memory.connect()
+    assert duplicate.status == Status.REJECTED
+    assert duplicate.refusal == HelloRefusal.DUPLICATE
+    assert duplicate.node_id == hello.node_id
+    grant = memory.send(
+        first, RemoteMessageType.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
+    )
+    assert grant.credits
+    _, waiting = memory.connect(node_epoch="run-b")
+    assert waiting.refusal == HelloRefusal.NOT_READY
+    wait_until(lambda: first.closed)
+    wait_until(lambda: memory.connect(node_epoch="run-b")[1].status == Status.OK)
+    assert memory.connect()[1].refusal == HelloRefusal.RETIRED
+
+
+def test_new_run_waits_for_a_writer_revocation_already_running(memory, monkeypatch):
+    conn, _ = memory.connect()
+    grant = memory.send(
+        conn, RemoteMessageType.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
+    )
+    assert grant.credits
+    transport = memory.parts._writers[DOMAIN].transport
+    deregister = transport.deregister
+    revoking, release = threading.Event(), threading.Event()
+
+    def held(*args):
+        revoking.set()
+        assert release.wait(5)
+        return deregister(*args)
+
+    monkeypatch.setattr(transport, "deregister", held)
+    fence = FenceDomainRequest(memory.op(), DOMAIN)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        fencing = pool.submit(memory.send, conn, RemoteMessageType.FENCE_DOMAIN, fence)
+        try:
+            assert revoking.wait(5)
+            # Both before the revocation ends, however far the cleanup got
+            _, first = memory.connect(node_epoch="run-b")
+            _, second = memory.connect(node_epoch="run-b")
+        finally:
+            release.set()
+        with pytest.raises(ConnectionError):
+            fencing.result(5)
+    assert first.refusal == second.refusal == HelloRefusal.NOT_READY
+    wait_until(lambda: memory.connect(node_epoch="run-b")[1].status == Status.OK)
+
+
+def test_a_reserve_run_after_its_connection_was_lost_grants_nothing(
+    memory, monkeypatch
+):
+    conn, _ = memory.connect()
+    (lost,) = [c for c in memory.parts.server._connections if c.hello]
+    req = ReserveRequest(memory.op(), 1, domain=DOMAIN)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with pause_call(monkeypatch, memory.ops, "reserve") as (held, go, _):
+            first = pool.submit(memory.send, conn, RemoteMessageType.RESERVE, req)
+            assert held.wait(5)
+            lost.close()
+            # The loss cleanup waits for the RESERVE the reader took
+            assert memory.connect()[1].refusal == HelloRefusal.NOT_READY
+            go.set()
+        with pytest.raises(ConnectionError):
+            first.result(5)
+    again = []
+
+    def reconnected():
+        new, hello = memory.connect()
+        again.append(new)
+        return hello.status == Status.OK
+
+    wait_until(reconnected)
+    replay = memory.send(again[-1], RemoteMessageType.RESERVE, req)
+    assert not replay.credits
+    assert memory.node.pools.bytes_in(PageState.CREDITED) == 0
+
+
+@pytest.mark.parametrize("memory", ["", "ssd"], indirect=True)
+def test_nothing_after_an_accepted_goodbye_is_taken(memory, monkeypatch):
+    from maru_common.remote_protocol import AgentsRequest, GoodbyeRequest
+    from maru_common.serializer import op_digest
+
+    conn, _ = memory.connect()
+    grant = memory.send(
+        conn, RemoteMessageType.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
+    )
+    key = Key("ns", "after-goodbye")
+    write = RemoteWriteDoneRequest(
+        memory.op(), [Written(key, grant.credits[0], PAGE, TransferEnd.DONE)], DOMAIN
+    )
+    write = dataclasses.replace(
+        write, op=dataclasses.replace(write.op, digest=op_digest(write))
+    )
+    received = []
+    seen = memory.ops.peer_received
+
+    def count(origin):
+        received.append(origin)
+        seen(origin)
+
+    monkeypatch.setattr(memory.ops, "peer_received", count)
+    answers = queue.Queue()
+    with pause_call(monkeypatch, memory.ops, "agents") as (entered, go, _):
+        conn.submit(RemoteMessageType.AGENTS, AgentsRequest(), answers.put)
+        if memory.config.top.store == "ssd":
+            assert entered.wait(5)  # the control lane is busy
+        conn.submit(RemoteMessageType.GOODBYE, GoodbyeRequest(), answers.put)
+        conn.submit(RemoteMessageType.WRITE_DONE, write, answers.put)
+        conn._sock.shutdown(socket.SHUT_WR)  # the answers are still read
+        if memory.config.top.store == "ssd":
+            wait_until(lambda: len(received) >= 2)  # GOODBYE was taken
+        go.set()
+        replies = [answers.get(timeout=5) for _ in range(3)]
+    assert replies[0].status == Status.OK and replies[1].status == Status.OK
+    assert isinstance(replies[2], ConnectionError)
+    if memory.config.top.store == "ssd":
+        # The untaken credit is fenced with the retired run, never persisted
+        regions = memory.node.staging_regions
+        wait_until(
+            lambda: regions.stats()["write_kept_bytes"].get(DOMAIN.node_id) == PAGE
+        )
+        assert not memory.fake.server.ms_service.catalog.locations(key)
+    else:
+        wait_until(lambda: state(memory, grant.credits[0]) == PageState.FREE)
+        assert key not in memory.fake.keys()
 
 
 def add_pool(memory, name):
@@ -983,7 +1125,10 @@ def test_domain_ending_during_setup_never_grants_credit(memory, monkeypatch, end
                 wait_until(lambda: DOMAIN in parts._closed_domains)
                 assert not fencing.done()
             else:
-                getattr(memory.ops, f"peer_{end}")(A)
+                # The run's cleanup ends once the deferred revocation has
+                ending = executor.submit(getattr(memory.ops, f"peer_{end}"), A)
+                wait_until(lambda: DOMAIN in parts._closed_domains)
+                assert not ending.done()
             assert DOMAIN not in parts._writers
             assert memory.node.pools.bytes_in(PageState.FREE) == 15 * PAGE
         finally:
@@ -995,6 +1140,8 @@ def test_domain_ending_during_setup_never_grants_credit(memory, monkeypatch, end
             revoking.result(5)
         if end == "stop":
             stopping.result(5)
+        if end in ("lost", "retired"):
+            ending.result(5)
     assert reply.status == Status.REJECTED and not reply.credits
     if end in ("lost", "retired"):
         assert A not in memory.ops._last_received
