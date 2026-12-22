@@ -91,6 +91,7 @@ from .storage_conn import (
     NodeNotListeningError,
     OpTracker,
     StorageConn,
+    WithdrawnError,
     close_fds,
 )
 from .worker_rdma import StagingAllocationError, WorkerRdma
@@ -210,6 +211,8 @@ class CreditHandle:
     grant_deadline: float = 0.0
     # The negotiation whose GRANT_READY this source has not claimed yet
     grant_seq: int = 0
+    # Its caller has its answer: skipped, ended or handed to WRITE
+    decided: bool = False
     ssd_page: object = None
 
 
@@ -1661,11 +1664,7 @@ class MaruClient:
                 ):
                     items = list(group)
                     if staged:
-                        deadline = (
-                            float("inf")
-                            if self.grant_progress and not self.attach_info.remote_stage
-                            else time.monotonic() + self.config.store_timeout_s
-                        )
+                        deadline = time.monotonic() + self.config.store_timeout_s
                         for i, handle in items:
                             handle.grant_deadline = deadline
                             if self.grant_progress:
@@ -1673,6 +1672,10 @@ class MaruClient:
                             future = Future()
                             self._staged.append((keys[i], handle, future))
                             chunks.append((i, future))
+                            _deadlines().schedule(
+                                deadline,
+                                lambda h=handle, f=future: self._skip_staged(h, f),
+                            )
                         self._refill_wake.set()
                     else:
                         start = items[0][0]
@@ -1979,9 +1982,11 @@ class MaruClient:
         resend: bool = False,
         *,
         deadline: float | None = None,
+        give_up: Callable[[], bool] | None = None,
     ) -> Future:
         """Send an op, tracked until its result is known; on_result runs once.
-        Unknown and BUSY stay tracked: resent after a reconnect or a pause."""
+        Unknown and BUSY stay tracked: resent after a reconnect or a pause.
+        Once ``give_up()``, a BUSY answer ends the op: on_result(None, None)."""
         reply: Future = Future()
         if self._stopped.is_set():
             reply.set_exception(StorageUnavailableError("worker stopped"))
@@ -2000,22 +2005,41 @@ class MaruClient:
         if storage is None or storage.closed:
             reply.set_exception(StorageUnavailableError("not connected"))
             return reply
-        reply = storage.submit(code, request)
+        if resend and give_up is not None:
+            # Still wanted once the send lock is held, or it ends unsent
+            reply = storage.submit(code, request, wanted=lambda: not give_up())
+        else:
+            reply = storage.submit(code, request)
         seq = request.op.seq
 
         def done(f: Future) -> None:
             try:
                 response = f.result()
+            except WithdrawnError:
+                if ops.resolved(seq):
+                    on_result(None, None)  # as after BUSY: nothing issued
+                return
             except Exception:
                 return  # unresolved; resent after reconnecting
             if response.status == Status.BUSY:
+
+                def resend():
+                    if give_up is not None and give_up():
+                        # BUSY issued nothing: the op ends unanswered
+                        if ops.resolved(seq):
+                            on_result(None, None)
+                        return
+                    self._send_op(
+                        code,
+                        ops.origin.refresh(request),
+                        on_result,
+                        ops,
+                        True,
+                        give_up=give_up,
+                    )
+
                 _deadlines().schedule(
-                    time.monotonic() + BUSY_RESEND_S,
-                    lambda: self._post(
-                        lambda: self._send_op(
-                            code, ops.origin.refresh(request), on_result, ops, True
-                        )
-                    ),
+                    time.monotonic() + BUSY_RESEND_S, lambda: self._post(resend)
                 )
                 return
             if not ops.resolved(seq):
@@ -2376,11 +2400,49 @@ class MaruClient:
         return None
 
     def _finish_staged(self, batch):
+        """Release sources whose request is over; one still waiting gets False."""
+        unanswered = []
         with self._lock:
-            for _, handle, _ in batch:
+            for _, handle, future in batch:
                 self._finish_handle(handle, "dropped")
-        for _, _, future in batch:
+                if not handle.decided:
+                    handle.decided = True
+                    unanswered.append(future)
+        for future in unanswered:
             future.set_result([False])
+
+    def _report_skipped(self, items):
+        for _, _, future in items:
+            self._count("store_skipped_grant_timeout")
+            future.set_result([False])
+
+    def _waiting_staged(self, batch):
+        """Sources still waiting; one past its deadline is skipped here, as
+        its timer would."""
+        late, live = [], []
+        with self._lock:
+            now = time.monotonic()
+            for item in batch:
+                if item[1].decided:
+                    continue
+                if item[1].grant_deadline <= now:
+                    item[1].decided = True
+                    late.append(item)
+                else:
+                    live.append(item)
+        self._report_skipped(late)
+        return live
+
+    def _skip_staged(self, handle, future):
+        """At its grant deadline a source stops waiting. Its request still owns
+        the slot and any credit that comes later."""
+        with self._lock:
+            if handle.decided:
+                return
+            handle.decided = True
+            self._cv.notify_all()
+        self._count("store_skipped_grant_timeout")
+        future.set_result([False])
 
     def _place_staged(self):
         with self._lock:
@@ -2414,21 +2476,17 @@ class MaruClient:
                 if self._staged:
                     self._refill_wake.set()
 
-    def _expire_staged(self, batch, now):
-        expired = [item for item in batch if item[1].grant_deadline <= now]
-        if expired:
-            self._count("store_skipped_grant_timeout", len(expired))
-            self._finish_staged(expired)
-            batch[:] = [item for item in batch if item[1].grant_deadline > now]
-        return expired
-
     def _grant_staged(self, batch, storage, ops, session, info, unmapped):
-        expired = self._expire_staged(batch, time.monotonic())
-        if not batch:
-            if self.grant_progress:
+        live = self._waiting_staged(batch)
+        skipped = [item for item in batch if item not in live]
+        batch[:] = live
+        if skipped:
+            self._finish_staged(skipped)
+            if not batch and self.grant_progress:
                 # Withdrawn by the negotiation that announced it
-                for seq in {h.grant_seq for _, h, _ in expired} - {0}:
+                for seq in {h.grant_seq for _, h, _ in skipped} - {0}:
                     self._withdraw_grant(storage, seq)
+        if not batch:
             return
         for _, handle, _ in batch:
             handle.grant_seq = 0
@@ -2444,12 +2502,20 @@ class MaruClient:
             )
         )
         granted = Future()
+        sources = [handle for _, handle, _ in batch]
+
+        def stopped_waiting():
+            with self._lock:
+                return all(handle.decided for handle in sources)
+
         self._send_op(
             NodeMessageType.CREDIT,
             request,
             lambda response, conn: granted.set_result((response, conn)),
             ops,
+            give_up=stopped_waiting,
         )
+        # The request owns its sources and any credit until it is answered
         while not self._closing.is_set() and not storage.closed and ops is self._ops:
             try:
                 response, conn = granted.result(REFILL_IDLE_S)
@@ -2459,7 +2525,8 @@ class MaruClient:
         else:
             return
         if (
-            self._stopped.is_set()
+            response is None
+            or self._stopped.is_set()
             or storage is not self._storage
             or conn is not storage
         ):
@@ -2484,6 +2551,13 @@ class MaruClient:
                 len(batch),
             )
             return
+        if not self._waiting_staged(batch):
+            # Every source has its answer: nothing to install or write
+            if credits:
+                self._return_credits(credits, storage=storage)
+            if response.waiting:
+                self._withdraw_grant(storage, request.op.seq)
+            return
         if not credits and response.write_agent and response.write_agent.incremental:
             args = ([], response.write_agent, info.node_id, ops.node_epoch, conn)
             if self.grant_progress:
@@ -2491,11 +2565,19 @@ class MaruClient:
 
                 def install():
                     try:
-                        mapped.set_result(self._rdma.bind_credits(*args, wait=True))
+                        # Installed only while a source still waits for it
+                        mapped.set_result(
+                            bool(self._waiting_staged(batch))
+                            and self._rdma.bind_credits(*args, wait=True)
+                        )
                     except Exception as exc:
                         mapped.set_exception(exc)
 
                 prepared = self._post(install) and mapped.result()
+                if not self._waiting_staged(batch):
+                    if response.waiting:
+                        self._withdraw_grant(storage, request.op.seq)
+                    return
             else:
                 prepared = self._rdma.bind_credits(*args)
             if prepared is False or self.grant_progress and not prepared:
@@ -2508,51 +2590,87 @@ class MaruClient:
                 and len(set(credits)) == len(credits)
                 and agent is not None
                 and all(
-                    c.pool_id not in unmapped and c.length >= h.size
-                    for c, (_, h, _) in zip(credits, batch, strict=False)
+                    c.pool_id not in unmapped
+                    and c.length >= max(h.size for _, h, _ in batch)
+                    for c in credits
                 )
             )
-            bound = valid and self._rdma.bind_credits(
-                credits, agent, info.node_id, ops.node_epoch, conn
-            )
-            if not bound:
+            if not valid:
                 self._count("credit_bad_domain")
                 self._return_credits(
-                    credits, grant_seq=request.op.seq if response.waiting else 0
+                    credits,
+                    grant_seq=request.op.seq if response.waiting else 0,
+                    storage=storage,
                 )
-                if (
-                    not self.grant_progress
-                    and valid
-                    and self._rdma.domain_retired(agent.domain)
-                ):
-                    self._retry_staged(batch, wait=True)
-                else:
-                    self._refused_staged("domain", len(batch))
+                self._refused_staged("domain", len(batch))
                 return
-            keys, handles, futures = zip(*batch[: len(credits)], strict=True)
-            for credit, handle in zip(credits, handles, strict=True):
-                handle.location = handle.remote.location = credit
-                handle.remote.agent = bound
-            written = Future()
+            # The one decision per source, against the clock: the timer may
+            # run late. Only credit given to a source is bound.
+            late, pairs = [], []
+            with self._lock:
+                now = time.monotonic()
+                for item in batch:
+                    handle = item[1]
+                    if handle.decided:
+                        continue
+                    if handle.grant_deadline <= now:
+                        handle.decided = True
+                        late.append(item)
+                    elif len(pairs) < len(credits):
+                        handle.decided = True
+                        pairs.append((credits[len(pairs)], item))
+            self._report_skipped(late)
+            unused = credits[len(pairs) :]
+            if unused:
+                # Credit of skipped sources goes back, never bound or written
+                self._return_credits(unused, storage=storage)
+            if pairs:
+                given = [credit for credit, _ in pairs]
+                bound = self._rdma.bind_credits(
+                    given, agent, info.node_id, ops.node_epoch, conn
+                )
+                if not bound:
+                    self._count("credit_bad_domain")
+                    self._return_credits(
+                        given,
+                        grant_seq=request.op.seq if response.waiting else 0,
+                        storage=storage,
+                    )
+                    if not self.grant_progress and self._rdma.domain_retired(
+                        agent.domain
+                    ):
+                        # Asked again under a new domain: nothing was answered
+                        with self._lock:
+                            for _, (_, handle, _) in pairs:
+                                handle.decided = False
+                        self._retry_staged(batch, wait=True)
+                        return
+                    self._refused_staged("domain", len(pairs))
+                    for _, (_, _, future) in pairs:
+                        future.set_result([False])
+                    return
+                taken = {id(item) for _, item in pairs}
+                batch[:] = [item for item in batch if id(item) not in taken]
+                keys, handles, futures = zip(*(item for _, item in pairs), strict=True)
+                for (credit, _), handle in zip(pairs, handles, strict=True):
+                    handle.location = handle.remote.location = credit
+                    handle.remote.agent = bound
+                written = Future()
 
-            def complete(f):
-                for future, result in zip(futures, f.result(), strict=True):
-                    future.set_result([result])
+                def complete(f):
+                    for future, result in zip(futures, f.result(), strict=True):
+                        future.set_result([result])
 
-            written.add_done_callback(complete)
-            del batch[: len(credits)]
-            self._queue_store(keys, handles, written)
+                written.add_done_callback(complete)
+                self._queue_store(keys, handles, written)
         elif batch:
             self._count("store_grant_space_limited")
         if not self.grant_progress:
             self._retry_staged(batch, wait=not credits)
             return
-        if not batch:
-            return
         if response.waiting:
-            deadline = min(h.grant_deadline for _, h, _ in batch)
             with self._cv:
-                ready = self._cv.wait_for(
+                self._cv.wait_for(
                     lambda: (
                         self._grant_notice[0] == request.op.seq
                         or self._closing.is_set()
@@ -2560,30 +2678,28 @@ class MaruClient:
                         or self.off
                         or storage is not self._storage
                         or storage.closed
-                    ),
-                    timeout=max(0, deadline - time.monotonic())
-                    if math.isfinite(deadline)
-                    else None,
+                        or all(handle.decided for _, handle, _ in batch)
+                    )
                 )
                 seq, error = self._grant_notice
-                if (
+                ended = (
                     self._closing.is_set()
                     or self._end_grant_waits
-                    or storage.closed
                     or self.off
-                ):
-                    self._withdraw_grant(storage, request.op.seq)
-                    return
-            now = time.monotonic()
-            if not ready or now >= deadline:
+                    or storage is not self._storage
+                    or storage.closed
+                    or all(handle.decided for _, handle, _ in batch)
+                )
+            if ended:
                 self._withdraw_grant(storage, request.op.seq)
-                self._expire_staged(batch, max(deadline, now))
-            elif seq != request.op.seq or error:
+                return
+            if seq != request.op.seq or error:
                 self._refused_staged(error or "unavailable", len(batch))
                 return
-            else:
-                for _, handle, _ in batch:
-                    handle.grant_seq = request.op.seq
+            for _, handle, _ in batch:
+                handle.grant_seq = request.op.seq
+        elif not batch:
+            return
         elif not response.write_agent or (
             credits and response.short_reason not in (None, "mapping", "turn")
         ):
@@ -2640,14 +2756,21 @@ class MaruClient:
             self._staged.clear()
         self._finish_staged(remaining)
 
-    def _return_credits(self, credits: list[Location], *, grant_seq=0) -> None:
+    def _return_credits(
+        self, credits: list[Location], *, grant_seq=0, storage=None
+    ) -> None:
+        """``storage``: only that connection; once it closes, its loss
+        cleanup settles these credits."""
         if self._stopped.is_set():
             return
-        with self._lock:
-            storage = self._storage
-        if storage is None or storage.closed:
+        pinned = storage is not None
+        if not pinned:
             with self._lock:
-                self._returns.extend(credits)
+                storage = self._storage
+        if storage is None or storage.closed:
+            if not pinned:
+                with self._lock:
+                    self._returns.extend(credits)
             return
         for i in range(0, len(credits), MAX_BATCH):
             batch = credits[i : i + MAX_BATCH]
@@ -2660,8 +2783,9 @@ class MaruClient:
                 try:
                     f.result()
                 except Exception:
-                    with self._lock:
-                        self._returns.extend(batch)  # sent again after reconnect
+                    if not pinned:
+                        with self._lock:
+                            self._returns.extend(batch)  # sent after reconnect
                 else:
                     # Returned or refused, these pages are out of the worker cache.
                     if self._rdma is not None:

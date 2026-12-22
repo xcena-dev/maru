@@ -56,6 +56,10 @@ class NodeNotListeningError(StorageUnavailableError):
     """No StorageService listens on the socket yet (ENOENT, ECONNREFUSED)."""
 
 
+class WithdrawnError(StorageUnavailableError):
+    """The caller gave the request up before any byte of it was sent."""
+
+
 class AttachRefusedError(StorageUnavailableError):
     """The StorageService or MaruServer refused the client."""
 
@@ -241,9 +245,16 @@ class StorageConn:
     # -------------------------------------------------------------- requests
 
     def submit(
-        self, code: NodeMessageType, request: Any, *, deadline: float | None = None
+        self,
+        code: NodeMessageType,
+        request: Any,
+        *,
+        deadline: float | None = None,
+        wanted: Callable[[], bool] | None = None,
     ) -> Future:
-        """Send; the future fails with StorageUnavailableError on a break."""
+        """Send; the future fails with StorageUnavailableError on a break.
+        ``wanted`` is asked once the send lock is held: False ends it unsent
+        with WithdrawnError."""
         future: Future = Future()
         frame = self._serializer.encode(code, request)
         seq = MessageHeader.unpack(frame[:HEADER_SIZE]).sequence
@@ -270,6 +281,12 @@ class StorageConn:
             )
             if not acquired:
                 raise TimeoutError("send lock deadline")
+            if wanted is not None and not wanted():
+                with self._lock:
+                    entry = self._pending.pop(seq, None)
+                if entry is not None:
+                    entry[1].set_exception(WithdrawnError("withdrawn before sending"))
+                return future
             if deadline is None:
                 send_frame(sock, frame)
             else:

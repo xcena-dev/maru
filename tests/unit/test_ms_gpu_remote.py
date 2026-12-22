@@ -1020,6 +1020,206 @@ def test_worker_stages_the_next_step_while_reserve_is_in_flight(pair, monkeypatc
     assert writer.batch_store([f"next-{i}" for i in range(8)], handles) == [True] * 8
 
 
+class WorkerClock:
+    """The worker's clock, moved only by the test."""
+
+    def __init__(self, monkeypatch):
+        self.now = time.monotonic()
+        monkeypatch.setattr(
+            "maru_handler.client.maru_client.time",
+            SimpleNamespace(monotonic=lambda: self.now),
+        )
+
+    def advance(self, seconds, *, wake=True):
+        from maru_handler.client.maru_client import _deadlines
+
+        self.now += seconds
+        if wake:  # run the timers now due; without, they run late
+            _deadlines().schedule(self.now, lambda: None)
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+@pytest.mark.parametrize("timer", ["on_time", "late"])
+@pytest.mark.parametrize("cancel", ["taken", "not_taken_once"])
+def test_a_credit_after_the_grant_deadline_is_returned_unwritten(
+    pair, monkeypatch, timer, cancel
+):
+    writer = pair.client()
+    assert writer.batch_store(["warm"], [writer.alloc(PAGE)]) == [True]
+    returns = []
+    real_cancel = pair.memory.role.ops.cancel
+
+    def cancel_once_busy(origin, req, done):
+        if req.locations:
+            returns.append(req.locations)
+            if cancel == "not_taken_once" and len(returns) == 1:
+                done(CancelResponse(Status.BUSY, error=OP_WINDOW_FULL))
+                return
+        real_cancel(origin, req, done)
+
+    monkeypatch.setattr(pair.memory.role.ops, "cancel", cancel_once_busy)
+    clock = WorkerClock(monkeypatch)
+    with pause_call(monkeypatch, pair.memory.role.ops, "reserve") as (held, go, _):
+        pending = writer.store_async(["late"], [writer.alloc(PAGE)])
+        assert held.wait(5)
+        # A late timer leaves the decision to the hand-off, by the clock
+        clock.advance(writer.config.store_timeout_s + 1, wake=timer == "on_time")
+        if timer == "on_time":
+            assert pending.result(5) == [False]
+        go.set()
+        assert pending.result(5) == [False]
+    wait_until(lambda: len(returns) == (2 if cancel == "not_taken_once" else 1))
+    wait_until(lambda: pair.memory.pools.bytes_in(PageState.CREDITED) == 0)
+    assert writer.stats["store_skipped_grant_timeout"] == 1
+    assert writer.batch_exists(["warm", "late"]) == [True, False]
+    assert writer.batch_store(["next"], [writer.alloc(PAGE)]) == [True]
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_the_hand_off_reads_the_clock_under_its_lock(pair, monkeypatch):
+    writer = pair.client()
+    assert writer.batch_store(["warm"], [writer.alloc(PAGE)]) == [True]
+    clock = WorkerClock(monkeypatch)
+
+    class HandOff:
+        """The worker lock; holds the refill thread at the credit hand-off."""
+
+        def __init__(self, lock):
+            self.lock, self.armed = lock, False
+            self.reached, self.go = threading.Event(), threading.Event()
+
+        def __enter__(self):
+            if self.armed and sys._getframe(1).f_code.co_name == "_grant_staged":
+                self.armed = False
+                self.reached.set()
+                assert self.go.wait(5)
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self.lock.__exit__(*exc)
+
+        def __getattr__(self, name):
+            return getattr(self.lock, name)
+
+    gate = HandOff(writer._lock)
+    monkeypatch.setattr(writer, "_lock", gate)
+    with pause_call(monkeypatch, pair.memory.role.ops, "reserve") as (held, go, _):
+        pending = writer.store_async(["crossed"], [writer.alloc(PAGE)])
+        assert held.wait(5)
+        gate.armed = True
+        go.set()
+        assert gate.reached.wait(5)
+        # The deadline passes while the hand-off waits for the lock
+        clock.advance(writer.config.store_timeout_s + 1, wake=False)
+        gate.go.set()
+        assert pending.result(5) == [False]
+    wait_until(lambda: pair.memory.pools.bytes_in(PageState.CREDITED) == 0)
+    assert writer.batch_exists(["crossed"]) == [False]
+
+
+@pytest.mark.parametrize("pair", ["growth_dram"], indirect=True)
+def test_an_offer_no_source_waits_for_is_not_installed(pair, monkeypatch):
+    writer = pair.client()
+    clock = WorkerClock(monkeypatch)
+    post = writer._post
+    offered, release = threading.Event(), threading.Event()
+
+    def watch(task):
+        if getattr(task, "__name__", "") == "install":
+            offered.set()
+        return post(task)
+
+    monkeypatch.setattr(writer, "_post", watch)
+    post(lambda: release.wait(5))  # the sender starts nothing else meanwhile
+    pending = writer.store_async(["offered"], [writer.alloc(PAGE)])
+    try:
+        assert offered.wait(5)
+        clock.advance(writer.config.store_timeout_s + 1)
+        assert pending.result(5) == [False]
+    finally:
+        release.set()
+    flushed = threading.Event()
+    post(flushed.set)
+    assert flushed.wait(5)
+    assert writer._rdma.installed == (None, 0)
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_one_request_writes_only_sources_still_waiting(pair, monkeypatch):
+    writer = pair.client()
+    assert writer.batch_store(["warm"], [writer.alloc(PAGE)]) == [True]
+    clock = WorkerClock(monkeypatch)
+    with pause_call(monkeypatch, writer, "_place_staged") as (placing, place, _):
+        early = writer.store_async(["early"], [writer.alloc(PAGE)])
+        assert placing.wait(5)
+        clock.advance(writer.config.store_timeout_s / 2)
+        late = writer.store_async(["late"], [writer.alloc(PAGE)])
+        with pause_call(monkeypatch, pair.memory.role.ops, "reserve") as (
+            held,
+            go,
+            _,
+        ):
+            place.set()  # one CREDIT for both sources
+            assert held.wait(5)
+            clock.advance(writer.config.store_timeout_s / 2 + 1)
+            assert early.result(5) == [False]
+            go.set()
+            assert late.result(5) == [True]
+    wait_until(lambda: pair.memory.pools.bytes_in(PageState.CREDITED) == 0)
+    assert writer.batch_exists(["early", "late"]) == [False, True]
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_busy_credit_answers_end_at_the_grant_deadline(pair, monkeypatch):
+    from maru_common.remote_protocol import ReserveResponse
+
+    writer = pair.client()
+    call = pair.gpu.store.remote.call
+    asked = []
+
+    def busy(code, request, **kwargs):
+        if code == RemoteMessageType.RESERVE:
+            asked.append(request.progress_seq)
+            if request.progress_seq == asked[0]:
+                return ReserveResponse(Status.BUSY, error=OP_WINDOW_FULL)
+        return call(code, request, **kwargs)
+
+    class SenderWaits:
+        """The send lock; tells when the sender thread waits for it."""
+
+        def __init__(self, lock):
+            self.lock, self.waiting = lock, threading.Event()
+
+        def acquire(self, *args, **kwargs):
+            if threading.current_thread().name == "maru-write-done":
+                self.waiting.set()
+            return self.lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self.lock.release()
+
+    monkeypatch.setattr(pair.gpu.store.remote, "call", busy)
+    clock = WorkerClock(monkeypatch)
+    pending = writer.store_async(["busy"], [writer.alloc(PAGE)])
+    wait_until(lambda: asked)
+    storage = writer._storage
+    lock = SenderWaits(storage._send_lock)
+    monkeypatch.setattr(storage, "_send_lock", lock)
+    lock.lock.acquire()
+    try:
+        clock.advance(1)  # the BUSY resend now waits for the send lock
+        assert lock.waiting.wait(5)
+        clock.advance(writer.config.store_timeout_s)
+        assert pending.result(5) == [False]
+    finally:
+        lock.lock.release()
+    # Decided with the lock held: no source waits, so nothing is sent
+    later = writer.store_async(["later"], [writer.alloc(PAGE)])
+    assert later.result(5) == [True]
+    assert asked.count(asked[0]) == 1
+    assert writer.stats["store_skipped_grant_timeout"] == 1
+
+
 @pytest.mark.parametrize("pair", ["slow_writer"], indirect=True)
 @pytest.mark.parametrize("delay", ["descriptor", "worker_metadata"])
 def test_first_reserve_waits_for_writer_setup_before_granting_credit(
@@ -1162,11 +1362,7 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch, pending_
             return reply
 
         monkeypatch.setattr(pair.gpu.store.remote, "call", observe)
-        now = time.monotonic()
-        monkeypatch.setattr(
-            "maru_handler.client.maru_client.time",
-            SimpleNamespace(monotonic=lambda: now),
-        )
+        clock = WorkerClock(monkeypatch)
 
     def commit(items):
         held.set()
@@ -1185,9 +1381,9 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch, pending_
         next_commit = writer.store_async(["next"], [second])
         if pending_cap:
             assert waiting.wait(5)
-            if not writer.attach_info.remote_stage:
-                now += writer.config.store_timeout_s + 1
             assert not next_commit.done()
+            # Every backend ends an unassigned source at its grant deadline
+            clock.advance(writer.config.store_timeout_s + 1)
             returned = other.request(
                 NodeMessageType.CREDIT_RETURN, CreditReturnRequest(grant.credits[:1])
             )
@@ -1214,8 +1410,11 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch, pending_
     assert pending.result(5) == [True]
     if pending_cap:
         assert independent.result(5).items[0].result == ItemResult.ADDED
-    assert next_commit.result(5) == [True]
-    assert writer.batch_exists(["kv", "next"]) == [True, True]
+        assert next_commit.result(5) == [False]
+        assert writer.stats["store_skipped_grant_timeout"] == 1
+    else:
+        assert next_commit.result(5) == [True]
+    assert writer.batch_exists(["kv", "next"]) == [True, not pending_cap]
 
 
 def test_stalled_ssd_write_bounds_other_gpu_grants(ssd_pair, monkeypatch):
@@ -2878,10 +3077,7 @@ def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(
 
         monkeypatch.setattr(MaruClient, "_attach_request", legacy_attach)
     first = pair.client("empty")
-    now = time.monotonic()
-    monkeypatch.setattr(
-        "maru_handler.client.maru_client.time", SimpleNamespace(monotonic=lambda: now)
-    )
+    clock = WorkerClock(monkeypatch)
     waiting = first.store_async(["waiting"], [first.alloc(PAGE)])
     if end == "refused":
         assert waiting.result(3) == [False]
@@ -2890,7 +3086,7 @@ def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(
         wait_until(lambda: first.stats["store_grant_space_limited"])
     assert not parts._writers
     if end == "timeout":
-        now += first.config.store_timeout_s + 1
+        clock.advance(first.config.store_timeout_s + 1)
         assert waiting.result(3) == [False]
         assert first.stats["store_skipped_grant_timeout"]
     first.close()

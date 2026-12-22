@@ -835,16 +835,15 @@ class RemoteWorkerOps(WorkerOps):
                 ):
                     outcomes.append(ItemOutcome(ItemResult.REJECTED))
                     continue
+            request = CancelRequest(PLACEHOLDER_OP, locations=[credit], domain=owner[1])
             try:
-                got = self.remote.call(
-                    Code.CANCEL,
-                    CancelRequest(
-                        PLACEHOLDER_OP,
-                        locations=[credit],
-                        domain=owner[1],
-                    ),
-                    op=True,
-                )
+                # Not taken is sent once more; never taken, the loss cleanup ends it
+                for _ in range(2):
+                    got = self.remote.call(Code.CANCEL, request, op=True)
+                    if got.status != Status.BUSY or got.error != OP_WINDOW_FULL:
+                        break
+                else:
+                    self.remote.connection.close()
                 ok = got.status == Status.OK and got.freed == 1
             except (ConnectionError, TimeoutError):
                 ok = False
