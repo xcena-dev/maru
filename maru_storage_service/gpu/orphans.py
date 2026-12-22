@@ -31,6 +31,8 @@ class OrphanWatch:
                     and orphan.host_boot_id
                     and orphan.host_boot_id != self.boot
                 ):
+                    # Another boot: its process is gone, read leases included
+                    self.store.workers.orphan_exited(key)
                     self._report_exit(self.pending.pop(key))
                 elif (
                     not self.pid_ns
@@ -73,6 +75,8 @@ class OrphanWatch:
         for key in keys:
             orphan = self.pending.pop(key)
             if key not in reported:
+                # Its read leases end with the confirmed exit too
+                self.store.workers.orphan_exited(key)
                 self.store.workers.after_gpu_drain(self._report_exit, orphan)
 
     def _report_exit(self, orphan):

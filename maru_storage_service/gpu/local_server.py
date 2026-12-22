@@ -840,7 +840,7 @@ class LocalServer:
                 return reject("remote requires worker_rdma_v1")
         if (
             not probe
-            and SSD_REMOTE_CAPABILITY in self.capabilities
+            and self.relay
             and not {SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY}
             <= set(req.capabilities)
         ):

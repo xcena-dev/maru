@@ -52,6 +52,8 @@ from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -400,9 +402,11 @@ def test_extension_hints_take_the_same_path_on_every_backend(make_server, ssd):
         done(RemoteHintResponse(Status.OK))
 
     h = make_server(extension_hint=hint)
+    req = hello()
     if ssd:
         h.server.ssd, h.server.reads = True, types.SimpleNamespace(peer=None)
-    conn, _ = h.open()
+        req.capabilities += [SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY]
+    conn, _ = h.open(req)
     reply = submit(conn, Code.HINT, RemoteHintRequest(HintAction.READ_HINT, "r"))
     assert reply.get().status == Status.OK and seen == ["r"]
 

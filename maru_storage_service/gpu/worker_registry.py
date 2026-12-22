@@ -384,6 +384,9 @@ class WorkerRegistry:
     def after_gpu_drain(self, fn: Callable, *args) -> None:
         self._after(self.gpu_drain_grace_s, fn, *args)
 
+    def orphan_exited(self, incarnation: str) -> None:
+        """A worker of an earlier run ended without attaching to this one."""
+
     def _after(self, delay: float, fn: Callable, *args) -> None:
         def run() -> None:
             # The running timer, not a closure cell: no cycle with it

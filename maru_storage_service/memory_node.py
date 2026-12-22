@@ -755,5 +755,6 @@ def make_remote_parts(run) -> RemoteParts:
         extension_reserve_hint=run.role.reserve_hint,
         extension_write_end=run.role.write_end if run.role.write_ends else None,
         connection_closed=run.role.connection_closed,
+        ssd=bool(run.role.ssd),
     )
     return parts

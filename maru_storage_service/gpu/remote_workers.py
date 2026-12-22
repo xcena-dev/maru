@@ -225,6 +225,10 @@ class RemoteWorkers(WorkerRegistry):
             self._on_reader_exit(incarnation)
         return exited
 
+    def orphan_exited(self, incarnation):
+        if self._on_reader_exit:
+            self._on_reader_exit(incarnation)
+
     def _mark_exited(self, rec):
         super()._mark_exited(rec)
         self._release_staging(rec)

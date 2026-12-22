@@ -92,7 +92,9 @@ class GpuNode:
             pools=[],
             transfer_defaults=config.transfer_defaults(),
             socket_group=config.socket_group,
-            capabilities=frozenset([WORKER_RDMA_CAPABILITY, HINT_CAPABILITY])
+            capabilities=frozenset(
+                [WORKER_RDMA_CAPABILITY, HINT_CAPABILITY, SSD_REMOTE_CAPABILITY]
+            )
             if self.remote
             else frozenset(),
             ownership=run._ownership,

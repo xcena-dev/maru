@@ -44,9 +44,11 @@ def test_orphan_uses_three_way_process_evidence(evidence):
     boot, pid, start, ns = process_identity()
     reports = []
     drains = []
+    exited = []
     workers = SimpleNamespace(
         watch_process=lambda *args: evidence,
         on_process_exit=lambda key: set(),
+        orphan_exited=exited.append,
         after_gpu_drain=lambda fn, orphan: drains.append((fn, orphan)),
     )
     watch = OrphanWatch(
@@ -65,6 +67,8 @@ def test_orphan_uses_three_way_process_evidence(evidence):
         watch.on_process_exit(process_key(pid, start))
         watch.on_process_exit(process_key(pid, start))
     assert not reports
+    # A confirmed exit also ends the orphans' read leases
+    assert sorted(exited) == ["a", "b"]
     for fn, orphan in drains:
         fn(orphan)
     assert sorted(r.incarnation for r in reports) == ["a", "b"]
@@ -73,7 +77,10 @@ def test_orphan_uses_three_way_process_evidence(evidence):
 def test_incomparable_namespace_keeps_the_orphan_and_old_boot_proves_exit():
     boot, pid, start, ns = process_identity()
     reports = []
-    workers = SimpleNamespace(on_process_exit=lambda key: set())
+    exited = []
+    workers = SimpleNamespace(
+        on_process_exit=lambda key: set(), orphan_exited=exited.append
+    )
     watch = OrphanWatch(
         SimpleNamespace(_queue_exit=reports.append, workers=workers), boot
     )
@@ -86,6 +93,7 @@ def test_incomparable_namespace_keeps_the_orphan_and_old_boot_proves_exit():
     )
     watch.on_process_exit(process_key(pid, start))
     assert [r.incarnation for r in reports] == ["old-boot"]
+    assert exited == ["old-boot"]
     assert watch.unwatchable == {"namespace", "unknown-boot"}
     assert len(watch.pending) == 2
 
@@ -328,10 +336,14 @@ def test_reattached_local_worker_keeps_pins_through_copy_and_drain(
 @pytest.mark.parametrize("same_boot", [True, False])
 def test_unknown_pid_namespace_needs_boot_evidence(service_ns, orphan_ns, same_boot):
     boot, pid, start, _ = process_identity()
-    reported = []
-    watch = OrphanWatch(SimpleNamespace(_queue_exit=reported.append), boot)
+    reported, exited = [], []
+    workers = SimpleNamespace(orphan_exited=exited.append)
+    watch = OrphanWatch(
+        SimpleNamespace(_queue_exit=reported.append, workers=workers), boot
+    )
     watch.pid_ns = service_ns
     orphan_boot = boot if same_boot else "earlier-boot"
     watch.start([OrphanWorker("unknown", pid, start, orphan_boot, orphan_ns)])
     assert [r.incarnation for r in reported] == ([] if same_boot else ["unknown"])
+    assert exited == ([] if same_boot else ["unknown"])
     assert ("unknown" in watch.unwatchable) == same_boot

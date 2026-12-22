@@ -266,6 +266,11 @@ def _gpu_memory_pair(monkeypatch, request, profile):
     memory.start()
     if profile == "legacy_memory":
         memory.role.parts.server.capabilities.remove(STAGED_STORE_CAPABILITY)
+    if profile == "stage_support_memory":
+        from maru_common.storage_types import SSD_REMOTE_CAPABILITY
+
+        # STAGE support advertised by a node that exports only direct rows
+        memory.role.parts.server.capabilities.append(SSD_REMOTE_CAPABILITY)
     gpu_config = parse_node_config(
         {
             "node_id": "gpu",
@@ -2030,6 +2035,7 @@ def test_read_agent_metadata_covers_every_memory_pool(pair):
     [
         ("connected", "ssd"),
         ("detach", "ssd"),
+        ("restart", "ssd"),
         ("connected", "dram"),
         ("restart", "dram"),
         ("reattach", "dram"),
@@ -2107,6 +2113,7 @@ elif command == "reattach":
         if after == "restart":
             pin = service.pins.get(info["pin"])
             item = KeyLocation(pin.key, pin.location)
+        if after == "restart" and not regions:
             (peer,) = pair.gpu.store.remote.peers
             pool = next(p for p in peer.pools if p.pool_id == pin.location.pool_id)
             staging, address = mapped(PAGE)
@@ -2178,8 +2185,9 @@ elif command == "reattach":
             )
             assert service.pins.get(info["pin"]) is not None
             assert pair.memory.server.retire([item]).items[0].result == ItemResult.KEPT
-            assert agent.finish_stalled() == 1
-            assert agent.poll_nowait(read) and read.completed
+            if read is not None:
+                assert agent.finish_stalled() == 1
+                assert agent.poll_nowait(read) and read.completed
             resume()
         else:
             child.kill()
@@ -3460,6 +3468,17 @@ def test_stage_relay_accepts_reads_while_credit_is_blocked(pair, monkeypatch, ca
             assert busy.known and busy.status == Status.BUSY
             assert busy.items[0].end == StageEnd.CANCELLED
     assert credit.result(3).status == Status.OK
+
+
+@pytest.mark.parametrize("pair", ["dram", "stage_support_memory"], indirect=True)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_direct_rows_pick_the_read_path_whatever_stage_support_says(pair, legacy):
+    from maru_common.storage_types import SSD_REMOTE_CAPABILITY
+
+    writer = pair.client(legacy=legacy)
+    assert SSD_REMOTE_CAPABILITY in writer.attach_info.capabilities
+    assert not writer.attach_info.remote_stage
+    check_remote_round_trip(pair, writer)
 
 
 def background_config():

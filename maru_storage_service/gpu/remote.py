@@ -38,6 +38,7 @@ from maru_common.remote_protocol import (
     HelloRefusal,
     HelloRequest,
     PingRequest,
+    ReaderExitRequest,
     RemoteHintRequest,
     RemoteWriteDoneRequest,
     ReserveRequest,
@@ -55,7 +56,6 @@ from maru_common.storage_types import (
     MAX_POOLS_PER_NODE,
     MEMORY_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
-    SSD_CAPABILITY,
     SSD_REMOTE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     HintAction,
@@ -157,21 +157,20 @@ class RemoteControl:
                 raise MemoryNodeBusyError(reason)
             raise ConnectionError(reason)
         self.dynamic = POOL_GROWTH_CAPABILITY in hello.capabilities
+        # The exported location, not a capability bit, picks the read path
         stage = hello.stage
-        ssd = SSD_REMOTE_CAPABILITY in hello.capabilities
         page = run.config.page_size
         if (
             hello.server_epoch != run.server.server_epoch
             or not hello.node_id
             or not hello.node_epoch
             or MEMORY_CAPABILITY not in hello.capabilities
-            or (not ssd and run.dynamic != self.dynamic)
-            or (not self.dynamic and not hello.pools and not ssd)
-            or ssd != (stage is not None)
+            or (not stage and run.dynamic != self.dynamic)
+            or (not self.dynamic and not hello.pools and not stage)
             or (
-                ssd
+                stage
                 and (
-                    SSD_CAPABILITY not in hello.capabilities
+                    SSD_REMOTE_CAPABILITY not in hello.capabilities
                     or STAGED_STORE_CAPABILITY not in hello.capabilities
                     or self.dynamic
                     or hello.pools
@@ -209,7 +208,6 @@ class RemoteControl:
         if stage:
             self.relay = StageRelay(conn, self.peers[0], page)
             run.local.relay = self.relay
-            run.local.capabilities |= {SSD_REMOTE_CAPABILITY}
             run.local.transfer_defaults.async_load = True
         if self.dynamic and hello.pool_version:
             self._sync_pools(hello.pool_version)
@@ -1032,6 +1030,17 @@ class RemoteWorkerOps(WorkerOps):
     def _reader_exit(self, incarnation):
         if self.remote.relay:
             self.remote.relay.reader_exit(incarnation)
+        else:
+            # A node without read leases answers OK
+            self._control_tasks.submit(self._send_reader_exit, incarnation)
+
+    def _send_reader_exit(self, incarnation):
+        # A notice, as on the stage relay: a lost answer never ends the link
+        conn = self.remote.connection
+        if conn is not None and not conn.closed:
+            conn.submit(
+                Code.READER_EXIT, ReaderExitRequest(incarnation), lambda reply: None
+            )
 
     def queue_control(self, conn, header, method, rec, request):
         def run():

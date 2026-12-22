@@ -771,9 +771,11 @@ class MaruClient:
     def _prepare_attach(self, conn, response, fds):
         staged = [p for p in response.peers if p.stage]
         if (
-            bool(staged) != (SSD_REMOTE_CAPABILITY in response.capabilities)
-            or (staged and STAGED_STORE_CAPABILITY not in response.capabilities)
-        ) and self.role == SessionRole.WORKER:
+            staged
+            and not {SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY}
+            <= set(response.capabilities)
+            and self.role == SessionRole.WORKER
+        ):
             raise AttachRefusedError("invalid remote SSD capability")
         if staged and (
             len(response.peers) != 1

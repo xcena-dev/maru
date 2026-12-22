@@ -431,6 +431,7 @@ class TcpRemoteServer(RemoteServer):
         extension_reserve_hint: Callable | None = None,
         extension_write_end: Callable | None = None,
         connection_closed: Callable[[int], None] | None = None,
+        ssd: bool = False,
     ):
         if not key:
             raise ValueError("a remote server requires a key")
@@ -445,7 +446,8 @@ class TcpRemoteServer(RemoteServer):
         self.boot = boot
         self.netdev = netdev
         self.write_pinned = False
-        self.ssd = SSD_REMOTE_CAPABILITY in capabilities
+        # The configured store, not an advertised bit, makes an SSD node
+        self.ssd = ssd
         self.reads = None
         self._metadata = b""
         self._rooms = {}
@@ -675,7 +677,7 @@ class TcpRemoteServer(RemoteServer):
                 SSD_REMOTE_CAPABILITY,
             }
             or (
-                SSD_REMOTE_CAPABILITY in self.capabilities
+                self.ssd
                 and not {SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY}
                 <= set(req.capabilities)
             )
@@ -828,6 +830,8 @@ class TcpRemoteServer(RemoteServer):
                         Status.REJECTED,
                         items=[StageAnswer(StageEnd.CANCELLED)] * len(req.items),
                     )
+                elif code == RemoteMessageType.READER_EXIT:
+                    reply = ReaderExitResponse(Status.OK)  # no read lease here
                 else:
                     reply = response_cls(Status.REJECTED)
             elif code == RemoteMessageType.STAGE:
