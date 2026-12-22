@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Credit ownership, COMMIT boundaries and registration revocation."""
 
+import collections
 import dataclasses
 import queue
 import threading
@@ -107,15 +108,18 @@ def test_backlogged_gpu_runs_share_new_grant_bytes(memory, monkeypatch, ranks):
         == 1
     )
     ready = queue.Queue()
+    asks = collections.defaultdict(list)
 
     def ask(domain, worker):
-        return ask_progress(
+        reply = ask_progress(
             memory,
             domain,
             worker,
             8,
             lambda error=None: ready.put((domain, worker, error)),
         )
+        asks[domain, worker].append(memory.seq)
+        return reply
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pause_call(monkeypatch, memory.node.store.metadata, "commit") as (
@@ -151,9 +155,12 @@ def test_backlogged_gpu_runs_share_new_grant_bytes(memory, monkeypatch, ranks):
     assert len(seen) == ranks + 1
     leaving, worker, _ = ready.get(timeout=5)
     origin = peer_origin(leaving.node_id, leaving.node_epoch)
-    cancel = CancelRequest(
-        memory.op(origin), worker=worker, progress_seq=memory.op(origin).seq
-    )
+    *earlier, current = asks[leaving, worker]
+    # A late cancel of an earlier negotiation keeps the current one
+    stale = CancelRequest(memory.op(origin), worker=worker, progress_seq=earlier[-1])
+    assert call(memory.ops.cancel, origin, stale).status == Status.OK
+    assert ready.empty()
+    cancel = CancelRequest(memory.op(origin), worker=worker, progress_seq=current)
     assert call(memory.ops.cancel, origin, cancel).status == Status.OK
     next_domain, next_worker, _ = ready.get(timeout=5)
     assert (leaving, worker) != (next_domain, next_worker)
@@ -1421,7 +1428,10 @@ def test_write_done_failure_reports_only_known_outcomes(memory, monkeypatch, fau
 
 
 @pytest.mark.parametrize("memory", ["ssd"], indirect=True)
-def test_full_control_lane_leaves_write_done_unadmitted(memory, monkeypatch):
+@pytest.mark.parametrize(
+    "code", [RemoteMessageType.WRITE_DONE, RemoteMessageType.CANCEL]
+)
+def test_full_control_lane_leaves_the_op_unadmitted(memory, monkeypatch, code):
     from maru_common.remote_protocol import OP_WINDOW_FULL
     from maru_storage_service import remote_server
 
@@ -1429,14 +1439,22 @@ def test_full_control_lane_leaves_write_done_unadmitted(memory, monkeypatch):
     grant = memory.send(
         conn, RemoteMessageType.RESERVE, ReserveRequest(memory.op(), 1, domain=DOMAIN)
     )
-    req = RemoteWriteDoneRequest(
-        memory.op(),
-        [Written(Key("ns", "k"), grant.credits[0], PAGE, TransferEnd.DONE)],
-        DOMAIN,
-    )
+    req = {
+        RemoteMessageType.WRITE_DONE: RemoteWriteDoneRequest(
+            memory.op(),
+            [Written(Key("ns", "k"), grant.credits[0], PAGE, TransferEnd.DONE)],
+            DOMAIN,
+        ),
+        RemoteMessageType.CANCEL: CancelRequest(
+            memory.op(), locations=grant.credits, domain=DOMAIN
+        ),
+    }[code]
     with monkeypatch.context() as patch:
         patch.setattr(remote_server, "_MAX_PENDING_HINTS", 0)
-        full = memory.send(conn, RemoteMessageType.WRITE_DONE, req)
+        full = memory.send(conn, code, req)
     assert (full.status, full.error) == (Status.BUSY, OP_WINDOW_FULL)
-    done = memory.send(conn, RemoteMessageType.WRITE_DONE, req)
-    assert done.items[0].result == ItemResult.ADDED
+    done = memory.send(conn, code, req)
+    if code == RemoteMessageType.WRITE_DONE:
+        assert done.items[0].result == ItemResult.ADDED
+    else:
+        assert done.freed == 1

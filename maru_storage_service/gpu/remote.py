@@ -597,8 +597,6 @@ class RemoteWorkerOps(WorkerOps):
             return
         stride = rec.ident.page_size or self.pools.page_size
         want = min(MAX_BATCH, (req.want_bytes + stride - 1) // stride)
-        allowed = want
-        demand = None
         conn = rec.conn
 
         def wake(error=None):
@@ -607,34 +605,32 @@ class RemoteWorkerOps(WorkerOps):
                     Notify(NotifyKind.GRANT_READY, grant_seq=req.op.seq, error=error)
                 )
 
-        if {STAGED_STORE_CAPABILITY, GRANT_PROGRESS_CAPABILITY} <= rec.capabilities:
-            selected = self.workers.while_attached(
-                rec,
-                lambda: self._turns.request(
-                    rec.ident.instance, rec.incarnation, stride, want, req.op.seq, wake
-                ),
-            )
-            if selected is None:
-                reply(
-                    self._finish_op(
-                        rec,
-                        entry,
-                        CreditResponse(Status.REJECTED, error="worker has ended"),
-                    )
-                )
-                return
-            demand, allowed = selected
-            if not allowed:
-                reply(
-                    self._finish_op(
-                        rec,
-                        entry,
-                        CreditResponse(Status.OK, waiting=True, short_reason="turn"),
-                    )
-                )
-                return
-
         def grant():
+            # Turn, grant and charge run in order with every other RESERVE
+            allowed, demand = want, None
+            if {STAGED_STORE_CAPABILITY, GRANT_PROGRESS_CAPABILITY} <= rec.capabilities:
+                selected = self.workers.while_attached(
+                    rec,
+                    lambda: self._turns.request(
+                        rec.ident.instance,
+                        rec.incarnation,
+                        stride,
+                        want,
+                        req.op.seq,
+                        wake,
+                    ),
+                )
+                if selected is None:
+                    answer = CreditResponse(Status.REJECTED, error="worker has ended")
+                    reply(self._finish_op(rec, entry, answer))
+                    return
+                demand, allowed = selected
+                if not allowed:
+                    answer = CreditResponse(
+                        Status.OK, waiting=True, short_reason="turn"
+                    )
+                    reply(self._finish_op(rec, entry, answer))
+                    return
             answer = self._credit(rec, req, allowed)
             if demand:
                 issued = len(answer.credits)
@@ -861,26 +857,31 @@ class RemoteWorkerOps(WorkerOps):
         return outcomes
 
     def _cancel_wait(self, rec, seq=0):
-        if GRANT_PROGRESS_CAPABILITY in rec.capabilities:
-            self._turns.cancel(
-                rec.ident.instance,
-                rec.incarnation,
-                seq=(seq or None) if self.remote.relay else None,
-            )
-            request = CancelRequest(
-                PLACEHOLDER_OP, worker=rec.incarnation, progress_seq=seq
-            )
-            for _ in range(2):
-                answer = self.remote.call(Code.CANCEL, request, op=True)
-                if answer.status == Status.OK:
-                    return
-                if answer.status != Status.BUSY or answer.error != OP_WINDOW_FULL:
-                    self.remote.connection.close()
-                    return
+        """End one negotiation's grant wait, or all of the worker's for seq 0.
+        Unconfirmed, it closes the memory connection: only the peer's loss
+        cleanup ends the wait then."""
+        if GRANT_PROGRESS_CAPABILITY not in rec.capabilities:
+            return True
+        self._turns.cancel(rec.ident.instance, rec.incarnation, seq=seq or None)
+        request = CancelRequest(
+            PLACEHOLDER_OP, worker=rec.incarnation, progress_seq=seq
+        )
+        for _ in range(2):
+            answer = self.remote.call(Code.CANCEL, request, op=True)
+            if answer.status == Status.OK:
+                return True
+            if answer.status != Status.BUSY or answer.error != OP_WINDOW_FULL:
+                break
+        self.remote.connection.close()
+        return False
 
     def credit_return(self, rec, req):
-        if req.grant_seq:
-            self._cancel_wait(rec, req.grant_seq)
+        if req.grant_seq and not self._cancel_wait(rec, req.grant_seq):
+            return CreditReturnResponse(
+                Status.REJECTED,
+                error="grant wait cancel unconfirmed",
+                items=self._cancel(rec, req.credits),
+            )
         return CreditReturnResponse(Status.OK, items=self._cancel(rec, req.credits))
 
     def abort(self, rec, decoded):

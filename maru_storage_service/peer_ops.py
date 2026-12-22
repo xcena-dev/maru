@@ -445,7 +445,9 @@ class PeerOps:
             with self._lock:
                 if entry.state != "open":
                     if answer.waiting:
-                        self._cancel_wait(origin, request.worker)
+                        self._cancel_wait(
+                            origin, request.worker, request.progress_seq or None
+                        )
                     answer = self._closed_reply(entry)
                 else:
                     answer.credits = [c for c in answer.credits if self._owns(entry, c)]
@@ -455,7 +457,9 @@ class PeerOps:
             logger.exception("validating write wait grant failed")
             with self._lock:
                 if answer.waiting:
-                    self._cancel_wait(origin, request.worker)
+                    self._cancel_wait(
+                        origin, request.worker, request.progress_seq or None
+                    )
                 entry = self._domains.get(request.domain)
                 answer = (
                     self._registration_failed(request.domain, entry)
@@ -833,8 +837,8 @@ class PeerOps:
         with self._lock:
             domain = request.domain
             if request.worker and not request.locations and request.reserve_seq is None:
-                seq = request.progress_seq if self.write_staging else 0
-                self._cancel_wait(origin, request.worker, seq or None)
+                # One negotiation by its seq; seq 0 ends the whole worker.
+                self._cancel_wait(origin, request.worker, request.progress_seq or None)
                 answer = CancelResponse(Status.OK)
             elif not self._valid(origin, domain):
                 answer = CancelResponse(Status.REJECTED, error="invalid cancel/domain")

@@ -208,6 +208,8 @@ class CreditHandle:
     state: str = "writing"
     remote: object = None
     grant_deadline: float = 0.0
+    # The negotiation whose GRANT_READY this source has not claimed yet
+    grant_seq: int = 0
     ssd_page: object = None
 
 
@@ -2418,13 +2420,18 @@ class MaruClient:
             self._count("store_skipped_grant_timeout", len(expired))
             self._finish_staged(expired)
             batch[:] = [item for item in batch if item[1].grant_deadline > now]
+        return expired
 
     def _grant_staged(self, batch, storage, ops, session, info, unmapped):
-        self._expire_staged(batch, time.monotonic())
+        expired = self._expire_staged(batch, time.monotonic())
         if not batch:
             if self.grant_progress:
-                self._withdraw_grant(storage, self._grant_notice[0])
+                # Withdrawn by the negotiation that announced it
+                for seq in {h.grant_seq for _, h, _ in expired} - {0}:
+                    self._withdraw_grant(storage, seq)
             return
+        for _, handle, _ in batch:
+            handle.grant_seq = 0
         installed_domain, installed = self._rdma.installed
         request = ops.origin.stamp(
             CreditRequest(
@@ -2574,6 +2581,9 @@ class MaruClient:
             elif seq != request.op.seq or error:
                 self._refused_staged(error or "unavailable", len(batch))
                 return
+            else:
+                for _, handle, _ in batch:
+                    handle.grant_seq = request.op.seq
         elif not response.write_agent or (
             credits and response.short_reason not in (None, "mapping", "turn")
         ):

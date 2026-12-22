@@ -842,7 +842,11 @@ class TcpRemoteServer(RemoteServer):
         ):
             if not conn.enqueue_control(partial(self._ssd_control, conn, decoded)):
                 # Not taken: the op never reached the ledger.
-                error = OP_WINDOW_FULL if code == RemoteMessageType.WRITE_DONE else ""
+                error = (
+                    OP_WINDOW_FULL
+                    if code in (RemoteMessageType.WRITE_DONE, RemoteMessageType.CANCEL)
+                    else ""
+                )
                 conn.post_response(header, response_cls(Status.BUSY, error=error))
             return
         if not self.check_memory():

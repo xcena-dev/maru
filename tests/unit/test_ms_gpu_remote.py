@@ -2671,7 +2671,10 @@ def test_domain_withdrawal_wakes_rank_with_partial_grant_in_flight(pair, monkeyp
     assert writer.batch_store(["next"], [writer.alloc(PAGE)]) == [True]
 
 
-def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch):
+@pytest.mark.parametrize("busy_replies", [1, 2])
+def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(
+    pair, monkeypatch, busy_replies
+):
     independent = pair.start_gpu(
         dataclasses.replace(
             pair.config, node_id="gpu-b", socket=pair.config.socket + ".b"
@@ -2681,13 +2684,13 @@ def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch
     sibling, _ = pair.raw()
     grant = sibling.credit(PAGE)
     writer = pair.client()
-    busy, cancelled = threading.Event(), threading.Event()
+    busy, cancelled = [], threading.Event()
     cancel = pair.memory.role.ops.cancel
 
     def cancel_wait(origin, req, done):
         if req.worker == writer.identity.incarnation and req.progress_seq:
-            if not busy.is_set():
-                busy.set()
+            if len(busy) < busy_replies:
+                busy.append(req.progress_seq)
                 done(CancelResponse(Status.BUSY, error=OP_WINDOW_FULL))
                 return
             cancel(origin, req, done)
@@ -2726,8 +2729,13 @@ def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch
             == ItemResult.OK
         )
     assert stored.result(5) == [False, False]
-    assert busy.is_set() and cancelled.wait(5)
-    assert sibling.credit(PAGE).credits
+    if busy_replies == 1:
+        assert cancelled.wait(5)
+        assert sibling.credit(PAGE).credits
+    else:
+        # Never confirmed: the GPU run ends and the memory node's loss
+        # cleanup ends the wait
+        assert pair.gpu.wait_finished(5) and not cancelled.is_set()
     assert other.batch_store(["live"], [other.alloc(PAGE)]) == [True]
 
 
