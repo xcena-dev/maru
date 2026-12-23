@@ -103,6 +103,6 @@ All settings are in `env.sh`:
 | `env.sh` | Environment variables (ports, pool size, chunk tokens) |
 | `single_vllm_launcher.sh` | Launch one vLLM instance with MaruKVConnector, prefix cache OFF |
 | `single_example.sh` | Full automated example (server + 1x vLLM + verification) |
-| `run_simple_query.sh` | Simple query test: same prompt twice (store then reuse) |
+| `run_simple_query.sh` | Simple query test: one greedy request per call; run it twice to store, then reuse |
 | `run_benchmark.sh` | Benchmark wrapper (around run_benchmark.py) |
 | `run_benchmark.py` | TTFT measurement: cold store vs warm Maru reuse |
