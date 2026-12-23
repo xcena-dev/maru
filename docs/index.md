@@ -138,7 +138,7 @@ Resource Manager Admin (maru-rm-ctl) <source/api_reference/maru_rm_ctl>
 
 ## Future Work
 
-- **NUMA node support for CXL memory** — The Resource Manager discovers CXL memory exposed as devdax devices (`/dev/dax*`) or as FS_DAX filesystems mounted from `/dev/pmem*` devices; with an allocator plugin it takes node regions from another allocator instead. We plan to support CXL memory mapped as NUMA nodes, enabling broader hardware compatibility and simplified deployment.
+- **NUMA node support for CXL memory** — The Resource Manager discovers CXL memory exposed as devdax devices (`/dev/dax*`) or as FS_DAX filesystems mounted from `/dev/pmem*` devices; with an allocator plugin it takes regions from another allocator instead. We plan to support CXL memory mapped as NUMA nodes, enabling broader hardware compatibility and simplified deployment.
 
 - **Direct integration with more inference frameworks** — Native KV cache connectors for additional frameworks, with the supported storage backend and copy path documented for each integration.
 
