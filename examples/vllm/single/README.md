@@ -61,7 +61,8 @@ model and settings it is
 load modes log other lines. vLLM configures only its own `vllm` logger, so
 enable the `maru_vllm` logger first, for example in a logging config passed
 through `VLLM_LOGGING_CONFIG_PATH`, which replaces vLLM's default config. To
-check the restored KV, compare greedy output (temperature 0) with recompute.
+check the restored KV, compare greedy output with `run_simple_query.sh` as in
+the manual steps below.
 
 ## Step-by-Step (Manual)
 
@@ -74,9 +75,14 @@ maru-server --port $MARU_SERVER_PORT
 ./single_vllm_launcher.sh Qwen/Qwen2.5-0.5B
 
 # 3. Verify
-./run_simple_query.sh                       # prompt + output (same query twice)
+# Greedy output (temperature 0). Each call sends one request.
+./run_simple_query.sh                       # 1st: computes and stores, if the prompt is not in Maru yet
+./run_simple_query.sh                       # 2nd: loads from Maru; compare its output with the 1st
 ./run_benchmark.sh --model Qwen/Qwen2.5-0.5B # TTFT: cold vs warm speedup
 ```
+
+Both calls use the default model. Confirm that the second one loaded KV with the
+worker's load line described above, in the instance's own output.
 
 ## Configuration
 

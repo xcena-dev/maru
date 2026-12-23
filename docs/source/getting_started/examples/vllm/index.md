@@ -43,7 +43,7 @@ cd examples/vllm/single
 ./single_example.sh --model meta-llama/Llama-3-8B
 ```
 
-The script starts MaruServer and one vLLM instance, then sends the same prompt twice. Check the hit and the worker's completed restore, and compare greedy output (temperature 0) with recompute. TTFT alone does not prove a correct restore. The script prints `Cache Hit: Yes` when its `TTFT Speedup`, rounded to two decimals, is above 1.50x, and exits non-zero otherwise. To confirm the restore, find the worker's load line for the second request in `single.log`. With the example's default model and settings it is `Maru: packed-loaded L layers x M chunks (T tokens) for req …`, and its counts show how much KV was loaded; other models and load modes log other lines. vLLM configures only its own `vllm` logger, so Maru prints this INFO line only once you enable the `maru_vllm` logger, for example in a logging config passed through `VLLM_LOGGING_CONFIG_PATH`, which replaces vLLM's default config.
+The script starts MaruServer and one vLLM instance, then sends the same prompt twice. This benchmark measures TTFT only, which does not prove a correct restore; to compare greedy output, use `run_simple_query.sh` in the steps below. The script prints `Cache Hit: Yes` when its `TTFT Speedup`, rounded to two decimals, is above 1.50x, and exits non-zero otherwise. To confirm the restore, find the worker's load line for the second request in `single.log`. With the example's default model and settings it is `Maru: packed-loaded L layers x M chunks (T tokens) for req …`, and its counts show how much KV was loaded; other models and load modes log other lines. vLLM configures only its own `vllm` logger, so Maru prints this INFO line only once you enable the `maru_vllm` logger, for example in a logging config passed through `VLLM_LOGGING_CONFIG_PATH`, which replaces vLLM's default config.
 
 ### Step-by-step
 
@@ -58,9 +58,14 @@ maru-server --port $MARU_SERVER_PORT
 ./single_vllm_launcher.sh Qwen/Qwen2.5-0.5B
 
 # 3. Verify
-./run_simple_query.sh                            # same prompt twice
+# Greedy output (temperature 0). Each call sends one request.
+./run_simple_query.sh                            # 1st: computes and stores, if the prompt is not in Maru yet
+./run_simple_query.sh                            # 2nd: loads from Maru; compare its output with the 1st
 ./run_benchmark.sh --model Qwen/Qwen2.5-0.5B     # TTFT: cold vs warm
 ```
+
+Both calls use the default model. Confirm that the second one loaded KV with the
+worker's load line described above, in the instance's own output.
 
 ### Configuration
 
