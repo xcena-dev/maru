@@ -212,14 +212,16 @@ def _endpoint(reply, path=None, *, fd_offset=None):
                     return
                 with conn:
                     request = MsgHeader.unpack(read_full(conn, HEADER_SIZE))
-                    read_full(conn, request.payload_len)
+                    payload = read_full(conn, request.payload_len)
                     if reply is None:
                         conn.recv(1)
+                    elif callable(reply):
+                        conn.sendall(reply(request.msg_type, payload))
                     elif fd_offset is not None:
                         conn.sendall(reply[:fd_offset])
                         socket.send_fds(conn, [reply[fd_offset:]], [conn.fileno()])
                     else:
-                        conn.sendall(reply() if callable(reply) else reply)
+                        conn.sendall(reply)
 
         thread = threading.Thread(target=serve)
         thread.start()
@@ -562,7 +564,11 @@ def test_node_claim_recovers_a_lost_reply_before_the_tier_waits():
         tier.previous = {}
         tier.claim(stopped)
         assert not stopped.is_set()
-        assert replies.call_count == 2
+        first, second = replies.call_args_list
+        assert first == second
+        kind, payload = first.args
+        assert kind == MsgType.NODE_CLAIM_REQ
+        assert int.from_bytes(payload[-8:], "little") != 0
         assert tier.rm_domain == "rm"
 
 
