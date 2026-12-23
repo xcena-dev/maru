@@ -157,7 +157,7 @@ GPU-only keys are `socket` (default `/run/maru/node.sock`), `socket_group` (defa
 | `dram.hugepage` | `false` | Uses ordinary memfd pages by default. Set to `true` with huge pages reserved for the pool. |
 | `local_cxl.size` | Required to serve | Maximum owned backing bytes across all page sizes, including alignment and quarantine. |
 | `local_cxl.region_size` | 1 GiB rounded down to whole configured pages, at least one page | Fixed request size. Only whole pages fit in the aligned region. |
-| `local_cxl.rm` | `127.0.0.1:9850` | Resource Manager address as `host:port` or `unix:/path`. Use `unix:/absolute/path/to/rm.sock` for FD regions. |
+| `local_cxl.rm` | Automatic | Set `host:port` or `unix:/path` to use only that address. For a custom FD socket, use `unix:/absolute/path/to/rm.sock`. |
 | `local_cxl.visibility` | `coherent` | `coherent` or `flush` |
 | `local_cxl.dax_path` | Any device the RM serves | A DAX device path, or a list of them. New regions come from the listed devices in order: the next one is used once a device has no room. Regions taken over from the previous run keep their device. |
 | `high_watermark`, `low_watermark` | `0.9`, `0.8` | Memory nodes only; `0 < low < high <= 1` |
@@ -169,6 +169,12 @@ When a store needs space for its object size, the node assigns a prepared region
 The Catalog accepts OPEN inputs and returns registrations in pages of up to 1,024 rows. It adopts or removes previous pools once it has the complete manifest. A recovered region keeps its original capacity and stride. A live run registers an additional pool with `NODE_POOL_ADD`.
 
 When a GPU node has no prepared region or capacity left for a page size, it takes back a region of another page size whose pages are all free and whose page size no attached writer uses: workers unmap it, MaruServer removes it with `NODE_POOL_REMOVE` (negotiated as `pool_reclaim_v1` and refused while the pool has Catalog entries), and the node registers it for the new page size. A region that a worker has not unmapped is not reused until it is.
+
+When `rm` is absent, StorageService queries `127.0.0.1:9850` before claiming regions. It keeps TCP for DAX or an older RM with no mode and switches to `unix:/var/lib/maru-resourced/rm.sock` for FD regions. A configured `dax_path` skips this query and keeps the default TCP address. An explicit `rm` always wins.
+
+StorageService repeats the query while the RM is down, restarting or busy: the connection is refused or closed, the accept queue is full, or no reply arrives in time. Any other failure at either endpoint stops startup and names the endpoint and cause. Examples are a `STATS` reply with another protocol version or a malformed payload, an error reply, and a socket path that is missing, inaccessible, not a socket (`ENOTSOCK`) or in use by another socket type (`EPROTOTYPE`). A socket file without a listener looks like a stopped RM whatever its type, so StorageService keeps retrying it.
+
+Automatic FD selection requires a StorageService with this feature and the same RM reporting `FD` at both default endpoints. On earlier FD-aware releases, with multiple RMs or with a different TCP or socket address, set `rm` to the actual Unix address, for example `"rm": "unix:/var/lib/maru-resourced/rm.sock"`.
 
 For allocator plugin FD regions, leave `local_cxl.dax_path` unset. If the allocator rounds up the region size, the full region counts against `local_cxl.size`. Workers use the RM Unix address from StorageService and map the fd from `NODE_HOLD` at offset 0. They use the default `cudaHostRegister` flags. If registration fails, GPU copies use the existing staging path for pageable buffers.
 
@@ -233,7 +239,7 @@ Validation requires `credit_refill_low <= credit_refill_high <= credit_max_bytes
   "node_id": "gpu-1",
   "server": "tcp://127.0.0.1:5556",
   "page_size": "32MiB",
-  "tiers": [{"store": "local_cxl", "size": "16GiB", "region_size": "1GiB", "rm": "127.0.0.1:9850", "visibility": "coherent"}]
+  "tiers": [{"store": "local_cxl", "size": "16GiB", "region_size": "1GiB", "visibility": "coherent"}]
 }
 ```
 
@@ -257,7 +263,7 @@ Memory-node configuration:
   "node_id": "memory-1",
   "server": "tcp://192.0.2.1:5556",
   "page_size": "32MiB",
-  "tiers": [{"store": "local_cxl", "size": "16GiB", "region_size": "1GiB", "rm": "127.0.0.1:9850"}],
+  "tiers": [{"store": "local_cxl", "size": "16GiB", "region_size": "1GiB"}],
   "remote_server": {"listen": "192.0.2.10:9871", "key_file": "/etc/maru/maru.key"}
 }
 ```

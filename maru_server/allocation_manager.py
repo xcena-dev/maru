@@ -8,7 +8,8 @@ from concurrent.futures import Executor, Future
 from dataclasses import dataclass
 from threading import RLock
 
-from maru_shm import AccessType, MaruHandle, MaruShmClient
+from maru_shm import DEFAULT_ADDRESS, AccessType, MaruHandle, MaruShmClient
+from maru_shm import client as shm
 from maru_shm.client import RegionError, validate_fd_address
 
 logger = logging.getLogger(__name__)
@@ -40,14 +41,19 @@ class AllocationManager:
     """Manages memory allocation lifecycle."""
 
     def __init__(self, rm_address: str | None = None):
-        self._client = MaruShmClient(address=rm_address)
-        self.cxl_fd = self._client.allocation_mode() == AccessType.FD
-        if self.cxl_fd:
-            self._client.close()
-            validate_fd_address(rm_address)
-            self._client = MaruShmClient(address=rm_address, fd_required=True)
+        if rm_address is None:
+            self.rm_address, self._client = shm.select_local_rm()
+            self.cxl_fd = shm.is_unix_rm_address(self.rm_address)
+        else:
+            self.rm_address = rm_address or DEFAULT_ADDRESS
+            self._client = MaruShmClient(address=rm_address)
+            self.cxl_fd = self._client.allocation_mode() == AccessType.FD
+            if self.cxl_fd:
+                self._client.close()
+                validate_fd_address(rm_address)
+                self._client = MaruShmClient(address=rm_address, fd_required=True)
         self._control = (
-            MaruShmClient(address=rm_address, fd_required=True)
+            MaruShmClient(address=self.rm_address, fd_required=True)
             if self.cxl_fd
             else self._client
         )

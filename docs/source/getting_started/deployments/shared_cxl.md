@@ -22,16 +22,24 @@ Install an FD-aware Resource Manager (RM), MaruServer and MaruHandler. Run all t
 **Use the RM's hostname for every worker.** Before checking whether a worker's PID has exited, the RM compares the hostname in the worker's client ID with its own. A container in a separate UTS namespace can report a different hostname even when it shares the PID namespace and socket. If the names differ and the worker crashes, the RM cannot automatically drop its holds. Freed regions can stay in the draining state and later allocations can fail with `ALLOC -ENOMEM`.
 
 ```bash
-maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock
+maru-server --backend cxl
 ```
 
-Replace the path if the RM uses a different state directory or `--socket`. Omit `--dax-path`. Only connect to a trusted MaruServer. It checks the allocation mode with `STATS` at startup and advertises `cxl_fd` and the socket address. Each data worker receives its own fd over that socket. Leave engine settings unchanged and continue to {ref}`the Python check <quickstart-clients>`.
+Without `--rm-address`, MaruServer asks the RM at `127.0.0.1:9850` for its mode with `STATS`. It keeps TCP for DAX or an older RM that omits the mode. For FD regions it checks `unix:/var/lib/maru-resourced/rm.sock` and logs the switch. Omit `--dax-path`.
+
+Both endpoints must belong to the same RM and report `FD`. If multiple RMs share the host or the RM uses another state directory, `--socket` path or TCP endpoint, pass `--rm-address unix:/absolute/path/to/rm.sock` for FD regions. An explicit address disables automatic selection, even `127.0.0.1:9850`.
+
+Only connect to a trusted MaruServer. It advertises `cxl_fd` and the socket address for FD regions. Each data worker receives its own fd over that socket. Leave engine settings unchanged and continue to {ref}`the Python check <quickstart-clients>`.
 
 | Symptom | What to check |
 |---|---|
 | `MaruServer handshake failed` or two failed handshake attempts | Check server reachability and the server version. The data worker stops before scanning DAX or requesting a region. |
-| Startup rejects the address or device option | Use an absolute `unix:` address and remove all `--dax-path` options. TCP cannot carry an fd. |
-| Socket connection fails with `ENOENT` or `EACCES` | Check the socket path in each process and the RM user's permissions or `--socket-group`. |
+| Startup rejects the address or device option | Remove explicit TCP and `--dax-path` options for FD regions. TCP cannot carry an fd. |
+| Cannot reach `127.0.0.1:9850` | Check the RM listener. If it uses a different endpoint, specify the RM address directly. |
+| `Invalid STATS reply from` an endpoint | Something other than a compatible RM answers there. Check which process owns the endpoint and that the RM and its clients come from compatible releases. |
+| `ENOENT` at the default socket | Check the RM's `--state-dir` and `--socket`. Pass `--rm-address unix:/absolute/path/to/rm.sock` and make that path visible to every worker. |
+| `EPROTOTYPE`, `ENOTSOCK` or `ELOOP` at the default socket | The path is not a stream socket, or its symbolic links form a loop. Check what created it and the RM's `--socket` path. |
+| `EACCES` at the socket | Run as the RM user or add MaruServer and worker accounts to the group set by `--socket-group`. Check directory search permissions and restart the clients. |
 | `ALLOC -EAGAIN` or `ALLOC -ENOMEM` | Retry after the allocator becomes available for `EAGAIN`. Check free capacity for `ENOMEM`. |
 | `ALLOC -ETIMEDOUT` before MaruServer sends a complete `ALLOC` | The RM received no complete allocation request. Retry the allocation. |
 | Any error ending in `(outcome unknown)`, including `ALLOC -ETIMEDOUT (outcome unknown)` or `STATS -EOPNOTSUPP (outcome unknown)` after reconnecting | The RM may have allocated the region. After a lost reply, MaruServer rechecks the RM mode before retrying `ALLOC` once with the same request ID and payload. If `MAP_HOLD` on the replayed handle returns `-ENOENT`, MaruServer discards that handle and tries once with a new request ID. Check the RM's live allocations with the command below. |
