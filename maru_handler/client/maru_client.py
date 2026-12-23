@@ -2027,9 +2027,9 @@ class MaruClient:
             return reply
         if resend and give_up is not None:
             # Still wanted once the send lock is held, or it ends unsent
-            reply = storage.submit(code, request, wanted=lambda: not give_up())
+            sent = storage.submit(code, request, wanted=lambda: not give_up())
         else:
-            reply = storage.submit(code, request)
+            sent = storage.submit(code, request)
         seq = request.op.seq
 
         def done(f: Future) -> None:
@@ -2069,7 +2069,17 @@ class MaruClient:
             except Exception:
                 logger.exception("handling the result of 0x%02X failed", code)
 
-        reply.add_done_callback(done)
+        def handled(f: Future) -> None:
+            # A waiter on the reply wakes after on_result
+            try:
+                done(f)
+            finally:
+                if f.exception() is None:
+                    reply.set_result(f.result())
+                else:
+                    reply.set_exception(f.exception())
+
+        sent.add_done_callback(handled)
         return reply
 
     def _end_unresolved_writes(self, ops):
