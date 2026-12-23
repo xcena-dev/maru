@@ -2,6 +2,7 @@
 # Copyright 2026 XCENA Inc.
 """Node configs and a worker speaking the node protocol directly."""
 
+import errno
 import json
 import os
 import select
@@ -363,7 +364,7 @@ class FakeRm:
         self.calls.append("claim")
         if self.unreachable:
             self.unreachable -= 1
-            raise ConnectionRefusedError("RM down")
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "RM down")
         self.epochs[node_id] = node_epoch
         regions = [
             replace(

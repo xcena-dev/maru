@@ -307,9 +307,9 @@ class CxlTier(RegionTier, Leased):
         self, stopped: threading.Event | None = None, retry_s: float = 1.0
     ) -> None:
         """Take the node's regions back, then allocate up to the tier size.
-        Retries until the RM answers: no pool is announced that this run has
-        not claimed. Returns early, with no pools, once ``stopped`` (by
-        default ``interrupted``) is set."""
+        Retry while the RM is unavailable or asks us to retry. Other failures
+        stop startup. Return early with no pools once ``stopped`` (by default
+        ``interrupted``) is set."""
         if self.previous is None and self.tier.region_size % self.page_size:
             raise CxlTierError("fixed pools require a page-aligned region_size")
         if stopped is None:
@@ -325,17 +325,22 @@ class CxlTier(RegionTier, Leased):
                         return
                 sent = self._clock()  # the RM's lease restarts no earlier than this
                 claim = self.source.node_claim(self.node_id, self.node_epoch)
-            except (OSError, ConnectionError, TimeoutError, RetryableNodeError) as e:
+            except (OSError, RetryableNodeError) as e:
                 if self.tier.rm is None:  # selection names the endpoint it asked
                     logger.warning("%s; retrying", e)
                 else:
+                    reason = shm.rm_failure_reason(self.tier.rm, e, claiming=True)
+                    if reason is not None:
+                        raise CxlTierError(
+                            f"RM {self.tier.rm}: NODE_CLAIM failed ({reason})"
+                        ) from e
                     logger.warning(
                         "RM %s not answering NODE_CLAIM (%s); retrying",
                         self.tier.rm,
                         e,
                     )
                 stopped.wait(retry_s)
-            except RuntimeError as e:
+            except (RuntimeError, ValueError, OverflowError) as e:
                 rm = f"RM {self.tier.rm}: " if self.tier.rm else ""
                 raise CxlTierError(f"{rm}{e}") from e
         if claim is None:

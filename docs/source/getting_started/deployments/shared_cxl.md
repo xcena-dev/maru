@@ -29,6 +29,8 @@ Without `--rm-address`, MaruServer asks the RM at `127.0.0.1:9850` for its mode 
 
 Both endpoints must belong to the same RM and report `FD`. If multiple RMs share the host or the RM uses another state directory, `--socket` path or TCP endpoint, pass `--rm-address unix:/absolute/path/to/rm.sock` for FD regions. An explicit address disables automatic selection, even `127.0.0.1:9850`.
 
+For StorageService, set `local_cxl.rm` to the same Unix address. StorageService retries `NODE_CLAIM` while the RM is down, restarting or busy. If the socket is missing, it keeps retrying the configured or already selected path, so check the spelling. A missing socket during automatic selection stops startup. A wrong socket type, denied access or an incompatible reply stops startup in both cases. MaruServer exits if its startup query fails.
+
 Only connect to a trusted MaruServer. It advertises `cxl_fd` and the socket address for FD regions. Each data worker receives its own fd over that socket. Leave engine settings unchanged and continue to {ref}`the Python check <quickstart-clients>`.
 
 | Symptom | What to check |

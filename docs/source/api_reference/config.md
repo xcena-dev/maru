@@ -38,6 +38,8 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 
 With `local_cxl.rm` omitted, StorageService selects the RM at startup as described under [Direct CXL configuration](#direct-cxl-configuration). A tier with `dax_path` skips selection and uses `127.0.0.1:9850` unless you specify `rm`. Automatic FD selection needs a StorageService that supports it and the same RM reporting `FD` at both default endpoints. For earlier FD-aware releases, multiple RMs or a different TCP or socket address, set `"rm": "unix:/absolute/path/to/rm.sock"` and omit `dax_path`. Workers receive the selected address with each pool. `--check` leaves an omitted `rm` out of its output.
 
+At a configured or selected address, StorageService retries `NODE_CLAIM` while the RM is down, restarting or busy. A missing Unix socket stops automatic selection but is retried during `NODE_CLAIM`. Other failures, including a wrong socket type, denied access or an incompatible reply, stop startup with the address and cause.
+
 GPU-local and memory-node DRAM and CXL prepare whole regions in the background at startup, up to the tier’s `size` and the limit of 4,096 owned regions per node. DRAM uses this memory from startup, and CXL requests it from the RM at startup. The first store for an object size takes a prepared region. Workers with that object size can share the pool. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
 
 `high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only.

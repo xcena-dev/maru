@@ -18,7 +18,14 @@ from maru_server import MaruServer
 from maru_shm import DEFAULT_ADDRESS, AccessType
 from maru_shm import client as shm
 from maru_shm.client import MaruShmClient as RealShmClient
-from maru_shm.ipc import HEADER_SIZE, ErrorResp, MsgHeader, MsgType, StatsResp
+from maru_shm.ipc import (
+    HEADER_SIZE,
+    ErrorResp,
+    MsgHeader,
+    MsgType,
+    NodeClaimResp,
+    StatsResp,
+)
 from maru_shm.types import MaruPoolInfo
 from maru_shm.uds_helpers import read_full
 from maru_storage_service.cli import config_to_dict
@@ -190,7 +197,7 @@ _FD_REPLY = _reply(StatsResp(access_type=AccessType.FD).pack())
 
 
 @contextmanager
-def _endpoint(reply, path=None):
+def _endpoint(reply, path=None, *, fd_offset=None):
     """Answer each connection's request with these bytes, or None: no answer."""
     family = socket.AF_INET if path is None else socket.AF_UNIX
     with socket.socket(family, socket.SOCK_STREAM) as listener:
@@ -208,6 +215,9 @@ def _endpoint(reply, path=None):
                     read_full(conn, request.payload_len)
                     if reply is None:
                         conn.recv(1)
+                    elif fd_offset is not None:
+                        conn.sendall(reply[:fd_offset])
+                        socket.send_fds(conn, [reply[fd_offset:]], [conn.fileno()])
                     else:
                         conn.sendall(reply)
 
@@ -243,10 +253,8 @@ def _discovery(tcp, path):
 
 def _claim_retries(tcp, path):
     """Whether claim() retries. An error that stops the node is raised."""
-    stopped = _StopAtRetry()
-    with _discovery(tcp, path), closing(_tier()) as tier:
-        tier.claim(stopped)
-    return stopped.is_set()
+    with _discovery(tcp, path):
+        return _node_claim_retries()
 
 
 @pytest.mark.parametrize(
@@ -279,8 +287,9 @@ def test_legacy_tcp_stats_without_a_mode_keeps_tcp(socket_path):
         assert address == tcp
 
 
-@pytest.mark.parametrize("reason", ["EPROTOTYPE", "ENOTSOCK", "ELOOP"])
-def test_node_stops_on_an_unusable_socket_path(reason, socket_path):
+@pytest.fixture(params=["EPROTOTYPE", "ENOTSOCK", "ELOOP"])
+def unusable_socket(request, socket_path):
+    reason = request.param
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as datagram:
         if reason == "EPROTOTYPE":
             datagram.bind(socket_path)
@@ -288,11 +297,15 @@ def test_node_stops_on_an_unusable_socket_path(reason, socket_path):
             Path(socket_path).touch()
         else:
             Path(socket_path).symlink_to(socket_path)
-        with (
-            _endpoint(_FD_REPLY) as tcp,
-            pytest.raises(cxl.CxlTierError, match=reason) as caught,
-        ):
-            assert not _claim_retries(tcp, socket_path), "retried a wrong path"
+        yield reason
+
+
+def test_node_stops_on_an_unusable_socket_path(unusable_socket, socket_path):
+    with (
+        _endpoint(_FD_REPLY) as tcp,
+        pytest.raises(cxl.CxlTierError, match=unusable_socket) as caught,
+    ):
+        assert not _claim_retries(tcp, socket_path), "retried a wrong path"
     assert f"STATS on unix:{socket_path}" in str(caught.value)
 
 
@@ -406,6 +419,139 @@ def test_node_claim_failure_names_the_selected_endpoint(refused_address):
         select.assert_called_once_with()
     message, *args = log.call_args.args
     assert f"RM {refused_address} not answering NODE_CLAIM" in message % tuple(args)
+
+
+def _node_claim_retries(**options):
+    stopped = _StopAtRetry()
+    with closing(_tier(**options)) as tier:
+        tier.claim(stopped)
+    return stopped.is_set()
+
+
+def test_node_claim_stops_on_an_unusable_socket_path(unusable_socket, socket_path):
+    address = f"unix:{socket_path}"
+    with pytest.raises(cxl.CxlTierError, match=unusable_socket) as caught:
+        assert not _node_claim_retries(rm=address)
+    assert address in str(caught.value)
+
+
+def test_node_claim_retries_a_missing_or_stopped_socket(socket_path, refused_address):
+    address = f"unix:{socket_path}"
+    assert _node_claim_retries(rm=address)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stopped:
+        stopped.bind(socket_path)
+    assert _node_claim_retries(rm=address)
+    assert _node_claim_retries(rm=refused_address)
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_node_claim_after_selection_uses_the_selected_socket(missing, socket_path):
+    address = f"unix:{socket_path}"
+    with patch.object(
+        shm, "select_local_rm", return_value=(address, RealShmClient(address))
+    ) as select:
+        if missing:
+            assert _node_claim_retries()
+        else:
+            Path(socket_path).touch()
+            with pytest.raises(cxl.CxlTierError, match="ENOTSOCK") as caught:
+                assert not _node_claim_retries()
+            assert address in str(caught.value)
+        select.assert_called_once_with()
+
+
+@pytest.mark.parametrize("code", _RETRIED + _STOPPED, ids=errno.errorcode.get)
+def test_node_claim_tcp_connect_errors(code, refused_address, monkeypatch):
+    def fail(sock, address):
+        raise OSError(code, "connect failed")
+
+    monkeypatch.setattr(socket.socket, "connect", fail)
+    if code in _RETRIED:
+        assert _node_claim_retries(rm=refused_address)
+    else:
+        with pytest.raises(cxl.CxlTierError, match=errno.errorcode[code]) as caught:
+            assert not _node_claim_retries(rm=refused_address)
+        assert refused_address in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [OSError("unknown failure"), socket.gaierror(socket.EAI_NONAME, "unknown host")],
+)
+def test_node_claim_keeps_the_tcp_connect_cause(error, refused_address):
+    with (
+        patch.object(socket.socket, "connect", side_effect=error),
+        pytest.raises(cxl.CxlTierError) as caught,
+    ):
+        assert not _node_claim_retries(rm=refused_address)
+    assert refused_address in str(caught.value)
+    assert str(error) in str(caught.value)
+
+
+def test_node_claim_retries_a_timeout_without_errno(refused_address):
+    with patch.object(socket.socket, "connect", side_effect=TimeoutError("timeout")):
+        assert _node_claim_retries(rm=refused_address)
+
+
+def _claim_reply(payload=b"", **header):
+    return _reply(payload, msg_type=MsgType.NODE_CLAIM_RESP, **header)
+
+
+@pytest.mark.parametrize(
+    "reply, reason",
+    [
+        (_claim_reply(magic=0), "magic=0x00000000"),
+        (_claim_reply(version=0), "version=0"),
+        (_claim_reply(), "NodeClaimResp too short"),
+        (_claim_reply(NodeClaimResp(rm_domain="rm").pack()[:-1]), "truncated"),
+        (_reply(NodeClaimResp(status=-errno.EAGAIN).pack()), "response type"),
+        (_reply(msg_type=MsgType.ERROR_RESP), "ErrorResp too short"),
+    ],
+    ids=["magic", "version", "empty", "truncated", "wrong-type", "short-error"],
+)
+def test_node_claim_stops_on_invalid_tcp_reply(reply, reason):
+    with (
+        _endpoint(reply) as address,
+        patch.object(
+            RealShmClient,
+            "_exchange",
+            autospec=True,
+            side_effect=RealShmClient._exchange,
+        ) as exchange,
+        pytest.raises(cxl.CxlTierError, match=reason) as caught,
+    ):
+        assert not _node_claim_retries(rm=address)
+    assert address in str(caught.value)
+    assert exchange.call_count == 1
+
+
+def test_node_claim_with_dax_path_stops_on_invalid_default_tcp_reply(monkeypatch):
+    with _endpoint(_claim_reply(version=0)) as address:
+        monkeypatch.setattr(cxl, "DEFAULT_RM", address)
+        with pytest.raises(cxl.CxlTierError, match="version=0") as caught:
+            assert not _node_claim_retries(dax_path="/dev/dax9.0")
+        assert address in str(caught.value)
+
+
+@pytest.mark.parametrize("offset", [0, HEADER_SIZE], ids=["header", "body"])
+def test_node_claim_stops_on_unexpected_fd(socket_path, offset):
+    reply = _claim_reply(NodeClaimResp(status=-errno.EAGAIN).pack())
+    with (
+        _endpoint(reply, socket_path, fd_offset=offset) as address,
+        pytest.raises(cxl.CxlTierError, match="unexpected fd") as caught,
+    ):
+        assert not _node_claim_retries(rm=address)
+    assert address in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [b"", _claim_reply()[:5], _claim_reply(NodeClaimResp(status=-errno.EAGAIN).pack())],
+    ids=["closed", "partial-header", "busy"],
+)
+def test_node_claim_retries_a_lost_reply_or_busy_rm(reply, socket_path):
+    with _endpoint(reply, socket_path) as address:
+        assert _node_claim_retries(rm=address)
 
 
 def test_stop_during_discovery_does_not_claim_a_node():
