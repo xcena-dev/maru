@@ -96,6 +96,57 @@ class MemoryNodeBusyError(ConnectionError):
     """The memory node cannot accept this run's HELLO yet."""
 
 
+class ReaderExits:
+    """Worker exits the memory peer has not acknowledged. They outlive the
+    run: each new link to the peer sends them again."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        # Incarnation -> the link it last went out on
+        self._pending = {}
+        self._link = None
+
+    def link(self, conn, post):
+        """Send the pending exits on ``conn``; ``post`` runs a send off the
+        caller's thread."""
+        with self._lock:
+            self._link = conn, post
+        conn.on_close(partial(self._unlink, conn))
+        self._flush()
+
+    def _unlink(self, conn):
+        with self._lock:
+            if self._link is not None and self._link[0] is conn:
+                self._link = None
+
+    def add(self, incarnation):
+        with self._lock:
+            self._pending.setdefault(incarnation, None)
+        self._flush()
+
+    def _flush(self):
+        with self._lock:
+            if self._link is None:
+                return
+            conn, post = self._link
+            due = [i for i, sent in self._pending.items() if sent is not conn]
+            for incarnation in due:
+                self._pending[incarnation] = conn
+        for incarnation in due:
+            try:
+                post(self._send, conn, incarnation)
+            except RuntimeError:  # the run is stopping: the next link sends it
+                pass
+
+    def _send(self, conn, incarnation):
+        def answered(reply):
+            if not isinstance(reply, ConnectionError) and reply.status == Status.OK:
+                with self._lock:
+                    self._pending.pop(incarnation, None)
+
+        conn.submit(Code.READER_EXIT, ReaderExitRequest(incarnation), answered)
+
+
 class RemoteControl:
     def __init__(self, run, notify):
         self.run, self.notify = run, notify
@@ -375,6 +426,9 @@ class RemoteControl:
 class RemoteWorkerOps(WorkerOps):
     def __init__(self, *, run, **kwargs):
         self.remote = RemoteControl(run, self._notify)
+        if run.reader_exits is None:
+            run.reader_exits = ReaderExits()
+        self._reader_exits = run.reader_exits
         cap = self.remote.options.get("staging_max_bytes")
         self._turns = GrantTurns.for_budget(
             run.config.page_size, run.config.budgets.credit_total_max_bytes
@@ -421,6 +475,7 @@ class RemoteWorkerOps(WorkerOps):
                 raise
             self.end_run(f"memory node unavailable: {exc}")
             raise ServerStopped(self.ended) from exc
+        self._reader_exits.link(self.remote.connection, self._control_tasks.submit)
         for attempt in range(2):
             try:
                 response = self.remote.run.server.heartbeat([])
@@ -1028,19 +1083,8 @@ class RemoteWorkerOps(WorkerOps):
             notify("domain")
 
     def _reader_exit(self, incarnation):
-        if self.remote.relay:
-            self.remote.relay.reader_exit(incarnation)
-        else:
-            # A node without read leases answers OK
-            self._control_tasks.submit(self._send_reader_exit, incarnation)
-
-    def _send_reader_exit(self, incarnation):
-        # A notice, as on the stage relay: a lost answer never ends the link
-        conn = self.remote.connection
-        if conn is not None and not conn.closed:
-            conn.submit(
-                Code.READER_EXIT, ReaderExitRequest(incarnation), lambda reply: None
-            )
+        # Every store: a node without read leases answers OK
+        self._reader_exits.add(incarnation)
 
     def queue_control(self, conn, header, method, rec, request):
         def run():

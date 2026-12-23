@@ -2249,7 +2249,17 @@ def test_a_read_batch_hint_that_cannot_be_queued_leaves_the_retrieve(
 
 @pytest.mark.parametrize("env", [{"staged": True, "max_frame_items": 1}], indirect=True)
 @pytest.mark.parametrize(
-    "result", ["done", "send_busy", "next_load", "reconnect", "busy", "expired"]
+    "result",
+    [
+        "done",
+        "send_busy",
+        "unstage_busy",
+        "unstage_unanswered",
+        "next_load",
+        "reconnect",
+        "busy",
+        "expired",
+    ],
 )
 def test_remote_stage_frames_and_release_on_a_new_connection(env, monkeypatch, result):
     from maru_handler.client import remote_stage, staging_reader
@@ -2313,10 +2323,30 @@ def test_remote_stage_frames_and_release_on_a_new_connection(env, monkeypatch, r
             return submit(code, make, **kwargs)
 
         monkeypatch.setattr(env.conn, "submit_ssd", contended)
+    delivered = ("done", "send_busy", "unstage_busy", "unstage_unanswered")
+    refused = []
+    if result.startswith("unstage_"):
+        unstage = env.conn.submit
+
+        class Unanswered:
+            def result(self, timeout=None):
+                raise TimeoutError
+
+        def first_refused(code, req, *, deadline):
+            if refused:
+                return unstage(code, req, deadline=deadline)
+            refused.extend(req.items)
+            if result == "unstage_unanswered":
+                return Unanswered()
+            answer = Future()
+            answer.set_result(peer_wire.UnstageResponse(Status.BUSY))
+            return answer
+
+        monkeypatch.setattr(env.conn, "submit", first_refused)
     batch = []
     requests = [env.start(env.outcome(offset), batch=batch) for offset in (0, PAGE)]
     env.reader.post_reads(batch)
-    if result in ("done", "send_busy"):
+    if result in delivered:
         now[0] += env.reader.config.rdma_timeout_s / 2
     if result == "expired":
         now[0] += env.reader.config.rdma_timeout_s + 1
@@ -2333,18 +2363,22 @@ def test_remote_stage_frames_and_release_on_a_new_connection(env, monkeypatch, r
     if result == "send_busy":
         env.reader.progress()
     reads = [req.result() for req in requests]
-    if result in ("done", "send_busy"):
+    if result in delivered:
         assert [bytes(r.view) for r in reads] == [b"a" * PAGE, b"b" * PAGE]
         for r in reads:
             r.release()
         first, second = env.conn.frames
         # A frame held back by a busy send lock goes out with the later budget.
         assert 0 < second.budget_ms <= first.budget_ms
-        assert (second.budget_ms < first.budget_ms) == (result == "done")
+        assert (second.budget_ms < first.budget_ms) == (result != "send_busy")
         assert not first.unstage and second.unstage == [
             peer_wire.Unstaged(env.peer.node_epoch, 1, 0, peer_wire.UnstageEnd.DONE)
         ]
-        assert conn.releases.get(timeout=2).offset == PAGE
+        released = conn.releases.get(timeout=2)
+        assert released.offset == PAGE
+        if refused:
+            # A return refused or unanswered goes again unchanged
+            assert [released] == refused
     else:
         assert reads == [None, None]
         assert len(env.conn.frames) == 1
@@ -2359,6 +2393,37 @@ def test_remote_stage_frames_and_release_on_a_new_connection(env, monkeypatch, r
             )
     assert set(env.unpins) == {r.outcome.pin_id for r in requests}
     assert env.reader.capacity() == 4
+
+
+@pytest.mark.parametrize("env", [{"staged": True}], indirect=True)
+def test_unstage_in_flight_keeps_its_queue_slots(env, monkeypatch):
+    from maru_handler.client import remote_stage
+
+    monkeypatch.setattr(remote_stage, "UNSTAGE_QUEUE_MAX", 2)
+    returns = [
+        peer_wire.Unstaged(env.peer.node_epoch, n, n * PAGE, peer_wire.UnstageEnd.DONE)
+        for n in range(3)
+    ]
+    unstage, sending, refuse = env.conn.submit, threading.Event(), threading.Event()
+
+    def first_refused(code, req, *, deadline):
+        if sending.is_set():
+            return unstage(code, req, deadline=deadline)
+        sending.set()
+        assert refuse.wait(5)
+        answer = Future()
+        answer.set_result(peer_wire.UnstageResponse(Status.BUSY))
+        return answer
+
+    monkeypatch.setattr(env.conn, "submit", first_refused)
+    stages = env.reader.stages
+    stages.release_all(returns[:1])
+    assert sending.wait(2)
+    # One slot is left beside the return in flight
+    stages.release_all(returns[1:])
+    assert env.reader.snapshot()["unstage_dropped"] == 1
+    refuse.set()
+    assert [env.conn.releases.get(timeout=2) for _ in range(2)] == returns[:2]
 
 
 @pytest.mark.parametrize("env", [{"staged": True}], indirect=True)

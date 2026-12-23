@@ -184,7 +184,7 @@ class _Connection:
         self.draining = False
         # A GOODBYE was taken: later requests are not
         self.goodbye = False
-        self._outbox: collections.deque[tuple[bytes, bool]] = collections.deque()
+        self._outbox: collections.deque[tuple[bytes, bool, Any]] = collections.deque()
         self._hints: collections.deque[DecodedRequest] = collections.deque()
         self._cv = threading.Condition()
         self._control = collections.deque()
@@ -201,15 +201,24 @@ class _Connection:
         self._reader.start()
 
     def post_response(
-        self, header: MessageHeader, response: Any, *, close: bool = False
+        self,
+        header: MessageHeader,
+        response: Any,
+        *,
+        close: bool = False,
+        discarded: Callable[[], None] | None = None,
     ) -> None:
+        """``discarded`` runs if the answer never goes out: the connection
+        closed before the writer took it."""
         frame = self.server.serializer.encode_response(header, response)
         with self._cv:
-            if self.closed.is_set() or self.draining:
-                return
-            self.draining = close
-            self._outbox.append((frame, close))
-            self._cv.notify_all()
+            taken = not (self.closed.is_set() or self.draining)
+            if taken:
+                self.draining = close
+                self._outbox.append((frame, close, discarded))
+                self._cv.notify_all()
+        if not taken and discarded is not None:
+            discarded()
 
     def enqueue_control(self, task, *, cleanup=False):
         with self._cv:
@@ -266,9 +275,13 @@ class _Connection:
             if self.closed.is_set():
                 return
             self.closed.set()
+            # A frame the writer took may have gone out; the rest never do
+            discarded = [d for _, _, d in self._outbox if d is not None]
             self._outbox.clear()
             self._hints.clear()
             self._cv.notify_all()
+        for callback in discarded:
+            callback()
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -373,7 +386,7 @@ class _Connection:
                     self._cv.wait_for(lambda: self._outbox or self.closed.is_set())
                     if self.closed.is_set():
                         return
-                    frame, close = self._outbox.popleft()
+                    frame, close, _ = self._outbox.popleft()
                 send_frame(self.sock, frame)
                 if close:
                     return

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worker staging through GPU control, memory COMMIT and Catalog pins."""
 
+import collections
 import dataclasses
 import errno
 import json
@@ -63,6 +64,7 @@ from maru_handler.client.maru_client import MaruClient
 from maru_remote.auth import write_key
 from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import RemoteServerConfig, parse_node_config
+from maru_storage_service.gpu.remote import ReaderExits
 from maru_storage_service.grant_turns import GrantTurns
 from maru_storage_service.pool_manager import PageState
 from maru_storage_service.ports import ReplyError, ServerStopped
@@ -309,6 +311,7 @@ def _gpu_memory_pair(monkeypatch, request, profile):
         }
     )
     nodes, clients = [memory], []
+    reader_exits = collections.defaultdict(ReaderExits)
 
     def start_gpu(config=gpu_config):
         # As the GPU process does, a new run follows NOT_READY while the
@@ -318,6 +321,8 @@ def _gpu_memory_pair(monkeypatch, request, profile):
             node = StorageService(
                 config, rpc_timeout_s=0.3, gpu_drain_grace_s=0.01, evict_interval_s=100
             )
+            # Unacknowledged reader exits outlive the run, as in Node
+            node.reader_exits = reader_exits[config.node_id]
             nodes.append(node)
             try:
                 node.start()
@@ -2036,10 +2041,12 @@ def test_read_agent_metadata_covers_every_memory_pool(pair):
         ("connected", "ssd"),
         ("detach", "ssd"),
         ("restart", "ssd"),
+        ("link_lost", "ssd"),
         ("connected", "dram"),
         ("restart", "dram"),
         ("reattach", "dram"),
         ("disconnect", "dram"),
+        ("link_lost", "dram"),
     ],
     indirect=["pair"],
 )
@@ -2179,6 +2186,45 @@ elif command == "reattach":
                     assert not orphan_reports
                 assert service.pins.get(info["pin"]) is not None
                 resume.set()
+        elif after == "link_lost":
+            server = pair.memory.role.parts.server
+            dispatch, lost, delivered = server._dispatch, [], []
+
+            def lossy(conn, decoded):
+                if (
+                    decoded.header.msg_type == RemoteMessageType.READER_EXIT
+                    and decoded.request.worker == info["incarnation"]
+                ):
+                    if not lost:
+                        lost.append(decoded)
+                        return  # lost with the link, closed below
+                    delivered.append(decoded)
+                dispatch(conn, decoded)
+
+            monkeypatch.setattr(server, "_dispatch", lossy)
+            reported = threading.Event()
+            metadata = pair.gpu.store.metadata
+            worker_exit = metadata.worker_exit
+
+            def exit_reported(refs, cause):
+                reply = worker_exit(refs, cause)
+                if reply.status == Status.OK and any(
+                    r.incarnation == info["incarnation"] for r in refs
+                ):
+                    reported.set()
+                return reply
+
+            monkeypatch.setattr(metadata, "worker_exit", exit_reported)
+            child.kill()
+            child.wait(5)
+            wait_until(lambda: lost)
+            # MaruServer has the exit: the next run finds no orphan to report
+            assert reported.wait(5)
+            old = pair.gpu
+            old.store.remote.connection.close()
+            assert old.wait_finished(5)
+            pair.gpu = pair.start_gpu()
+            wait_until(lambda: delivered)
         elif after == "restart":
             resume = exit_before_orphan_drain(
                 pair.gpu, child, info["incarnation"], monkeypatch

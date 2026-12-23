@@ -158,11 +158,6 @@ class StageRelay:
             peer.RemoteMessageType.UNSTAGE, peer.UnstageRequest(worker, items)
         )
 
-    def reader_exit(self, worker):
-        self._enqueue(
-            peer.RemoteMessageType.READER_EXIT, peer.ReaderExitRequest(worker)
-        )
-
     def _enqueue(self, code, req):
         with self._cv:
             if self._closed or len(self._notices) >= RELAY_MAX_FRAMES:

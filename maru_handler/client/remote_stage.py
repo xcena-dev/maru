@@ -19,6 +19,9 @@ from maru_common.storage_types import MAX_BATCH, Status
 from .storage_conn import SSD_BUSY
 
 UNSTAGE_QUEUE_MAX = 4096
+# Pause before returns refused (BUSY) or unanswered go again
+UNSTAGE_RETRY_S = 0.01
+UNSTAGE_RETRY_MAX_S = 1.0
 
 
 @dataclass(eq=False)
@@ -302,6 +305,8 @@ class RemoteStages:
         self._local = threading.local()
         self._cv = threading.Condition()
         self._notices = collections.deque()
+        # Returns of the UNSTAGE in flight keep their queue slots
+        self._inflight = 0
         self._connection = None
         self._thread = None
         self._closed = False
@@ -328,7 +333,7 @@ class RemoteStages:
 
     def release_all(self, items):
         with self._cv:
-            room = UNSTAGE_QUEUE_MAX - len(self._notices)
+            room = max(0, UNSTAGE_QUEUE_MAX - len(self._notices) - self._inflight)
             if self._closed or self.reader.stopped.is_set():
                 room = 0
             self._notices.extend(items[:room])
@@ -352,6 +357,7 @@ class RemoteStages:
             self._cv.notify()
 
     def _send(self):
+        pause = UNSTAGE_RETRY_S
         while True:
             with self._cv:
                 self._cv.wait_for(
@@ -376,7 +382,9 @@ class RemoteStages:
             items = []
 
             def make(items=items):
-                items.extend(self.take(MAX_BATCH))
+                with self._cv:
+                    items.extend(self.take(MAX_BATCH))
+                    self._inflight = len(items)
                 return UnstageRequest(items) if items else None
 
             try:
@@ -391,16 +399,20 @@ class RemoteStages:
             except Exception:
                 accepted = False
             with self._cv:
-                if not accepted and conn.closed and not self._closed:
+                self._inflight = 0
+                if accepted or not items:
+                    pause = UNSTAGE_RETRY_S
+                    continue
+                # Back into their slots: on the next connection, or after a pause
+                self._notices.extendleft(reversed(items))
+                if conn.closed:
                     if self._connection is conn:
                         self._connection = None
-                    self.release_all(items)
-                elif not accepted:
-                    self.reader.stats["unstage_dropped"] += len(items)
-                if self._closed:
-                    self.reader.stats["unstage_dropped"] += len(self._notices)
-                    self._notices.clear()
-                    return
+                else:
+                    self._cv.wait_for(
+                        lambda conn=conn: self._connection is not conn, pause
+                    )
+                    pause = min(pause * 2, UNSTAGE_RETRY_MAX_S)
 
     def close(self):
         with self._cv:

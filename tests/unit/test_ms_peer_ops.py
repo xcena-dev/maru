@@ -1446,9 +1446,19 @@ def test_ssd_read_page_needs_matching_evidence(memory, evidence):
     )
 
 
+def reconnected(memory):
+    conn, hello = memory.connect()
+    if hello.status == Status.OK:
+        return conn
+    conn.close()
+    return None
+
+
 @pytest.mark.parametrize("memory", ["ssd"], indirect=True)
-@pytest.mark.parametrize("fault", ["exit", "read_error"])
+@pytest.mark.parametrize("fault", ["exit", "read_error", "link_lost", "queued_lost"])
 def test_ssd_pread_keeps_charge_until_io_finishes(memory, monkeypatch, fault):
+    from maru_common.remote_protocol import StageResponse
+    from maru_storage_service import remote_server
     from maru_storage_service.drivers import ssd_extents
 
     conn, hello = memory.connect()
@@ -1465,16 +1475,62 @@ def test_ssd_pread_keeps_charge_until_io_finishes(memory, monkeypatch, fault):
                 raise OSError("read failed")
 
             patch.setattr(ssd_extents, "transfer", fail)
+        if fault == "queued_lost":
+            posted, held, go = (threading.Event() for _ in range(3))
+            post = remote_server._Connection.post_response
+            send = remote_server.send_frame
+
+            def observed(connection, header, response, **kwargs):
+                result = post(connection, header, response, **kwargs)
+                if isinstance(response, StageResponse) and any(
+                    i.end == StageEnd.READY for i in response.items
+                ):
+                    posted.set()
+                return result
+
+            def held_send(sock, frame):
+                if not held.is_set():
+                    held.set()
+                    assert go.wait(5)
+                return send(sock, frame)
+
+            patch.setattr(remote_server._Connection, "post_response", observed)
         with pause_call(monkeypatch, ssd_extents, "transfer") as (entered, _, _):
             first = threads.submit(conn.call, RemoteMessageType.STAGE, req, 3)
             assert entered.wait(2)
             if fault == "exit":
                 conn.call(RemoteMessageType.READER_EXIT, ReaderExitRequest("worker"), 3)
             next_req = dataclasses.replace(req, seq=2, worker="other")
-            assert conn.call(RemoteMessageType.STAGE, next_req, 3).status == Status.BUSY
-        assert first.result(3).items[0].end == (
-            StageEnd.CANCELLED if fault == "exit" else StageEnd.ERR
-        )
+            if fault == "queued_lost":
+                # The writer holds the BUSY answer: the READY queues behind it
+                patch.setattr(remote_server, "send_frame", held_send)
+                threads.submit(conn.call, RemoteMessageType.STAGE, next_req, 3)
+                assert held.wait(2)
+            else:
+                assert (
+                    conn.call(RemoteMessageType.STAGE, next_req, 3).status
+                    == Status.BUSY
+                )
+            if fault == "link_lost":
+                # The answer has no way to the GPU node once the read ends
+                conn.close()
+                conn = wait_until(lambda: reconnected(memory))
+        if fault == "queued_lost":
+            try:
+                assert posted.wait(2)
+                conn.close()  # the link ends before the writer takes the READY
+                conn = wait_until(lambda: reconnected(memory))
+            finally:
+                go.set()
+        if fault in ("link_lost", "queued_lost"):
+            with pytest.raises(ConnectionError):
+                first.result(3)
+            stats = memory.node.staging_regions.stats
+            wait_until(lambda: not stats()["read_held_bytes"].get("gpu-a"))
+        else:
+            assert first.result(3).items[0].end == (
+                StageEnd.CANCELLED if fault == "exit" else StageEnd.ERR
+            )
     assert (
         conn.call(RemoteMessageType.STAGE, dataclasses.replace(next_req, seq=3), 3)
         .items[0]

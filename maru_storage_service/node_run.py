@@ -146,6 +146,7 @@ class NodeRun:
         self.ssd_file = SsdFile(self._ownership)
         self.staging_ledger = None
         self.staging_regions = None
+        self.reader_exits = None
         # Pools taken over from the run before: adopted or claimed from the RM
         self.adopted: list[str] = []
         self._credit_tiers: set[str] = set()

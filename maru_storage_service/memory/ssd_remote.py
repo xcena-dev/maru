@@ -7,6 +7,7 @@ import mmap
 import threading
 import time
 from dataclasses import dataclass, replace
+from functools import partial
 
 from maru_common.remote_protocol import (
     RemoteWriteDoneResponse,
@@ -107,6 +108,16 @@ class StagingRegions:
                 self._release(owner, ident)
             else:
                 self.metrics["unstage_ignored"] += 1
+
+    def not_posted(self, owner, idents):
+        """Release READY leases whose STAGE answer never went out: no READ
+        can name them."""
+        with self.lock:
+            leases = self.leases.get(owner, {})
+            for ident in idents:
+                if ident in leases:
+                    self._release(owner, ident)
+                    self.metrics["not_posted"] += 1
 
     def reader_exit(self, node, worker):
         owner = node, worker
@@ -233,7 +244,13 @@ class ReadLeases:
                     remaining -= 1
                     last = remaining == 0
                 if last:
-                    done(StageResponse(Status.OK, items=answers))
+                    ready = [
+                        ident
+                        for ident, a in zip(ids, answers, strict=False)
+                        if a.end == StageEnd.READY
+                    ]
+                    release = partial(r.not_posted, owner, ready) if ready else None
+                    done(StageResponse(Status.OK, items=answers), discarded=release)
 
             self.extents.post(batch, deadline=deadline, done=finished)
 
