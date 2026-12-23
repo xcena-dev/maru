@@ -12,6 +12,7 @@ import mmap as mmap_module
 import os
 import re
 import socket
+import stat
 import struct
 import threading
 import time
@@ -1562,6 +1563,13 @@ class MaruShmClient:
             pass  # Exported buffers outlive the client; nothing to report to.
 
 
+def _is_not_a_socket(path: str) -> bool:
+    try:
+        return not stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
 def _query_mode(
     client: MaruShmClient, address: str, remedy: str = ""
 ) -> AccessType | None:
@@ -1573,14 +1581,19 @@ def _query_mode(
     except RegionError as exc:
         raise RuntimeError(f"RM {address}: {exc}") from exc
     except OSError as exc:
+        code = exc.errno
+        path = _unix_path(address)
+        # Linux refuses any other file just like the socket of a stopped RM.
+        if code == errno.ECONNREFUSED and path and _is_not_a_socket(path):
+            code = errno.ENOTSOCK
         if (
             isinstance(exc, (ConnectionResetError, TimeoutError))
-            or exc.errno in _RM_UNAVAILABLE
+            or code in _RM_UNAVAILABLE
         ):
             raise ConnectionError(f"RM {address} not answering STATS ({exc})") from exc
         reason = str(exc)
-        if exc.errno in errno.errorcode:
-            reason = f"{errno.errorcode[exc.errno]}: {os.strerror(exc.errno)}"
+        if code in errno.errorcode:
+            reason = f"{errno.errorcode[code]}: {os.strerror(code)}"
         raise RuntimeError(
             f"Cannot query STATS on {address} ({reason}){remedy}"
         ) from exc

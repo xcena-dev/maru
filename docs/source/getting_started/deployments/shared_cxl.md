@@ -38,7 +38,7 @@ Only connect to a trusted MaruServer. It advertises `cxl_fd` and the socket addr
 | Cannot reach `127.0.0.1:9850` | Check the RM listener. If it uses a different endpoint, specify the RM address directly. |
 | `Invalid STATS reply from` an endpoint | Something other than a compatible RM answers there. Check which process owns the endpoint and that the RM and its clients come from compatible releases. |
 | `ENOENT` at the default socket | Check the RM's `--state-dir` and `--socket`. Pass `--rm-address unix:/absolute/path/to/rm.sock` and make that path visible to every worker. |
-| `EPROTOTYPE` or `ELOOP` at the default socket | The path is not a stream socket, or its symbolic links form a loop. Check what created it and the RM's `--socket` path. |
+| `EPROTOTYPE`, `ENOTSOCK` or `ELOOP` at the default socket | The path is not a stream socket, or its symbolic links form a loop. Check what created it and the RM's `--socket` path. |
 | `EACCES` at the socket | Run as the RM user or add MaruServer and worker accounts to the group set by `--socket-group`. Check directory search permissions and restart the clients. |
 | `ALLOC -EAGAIN` or `ALLOC -ENOMEM` | Retry after the allocator becomes available for `EAGAIN`. Check free capacity for `ENOMEM`. |
 | `ALLOC -ETIMEDOUT` before MaruServer sends a complete `ALLOC` | The RM received no complete allocation request. Retry the allocation. |

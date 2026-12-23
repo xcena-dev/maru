@@ -3,11 +3,13 @@
 """Address selection without any connection to a host RM."""
 
 import errno
+import shutil
 import socket
 import struct
 import threading
 from contextlib import closing, contextmanager
 from functools import partial
+from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import pytest
@@ -22,7 +24,7 @@ from maru_shm.uds_helpers import read_full
 from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import parse_node_config
 from maru_storage_service.drivers import cxl
-from tests.unit.ms_node_helpers import FakeRm
+from tests.unit.ms_node_helpers import FakeRm, short_tmpdir
 
 
 @pytest.mark.parametrize("mode", [AccessType.LOCAL, None])
@@ -221,6 +223,13 @@ def _endpoint(reply, path=None):
             thread.join()
 
 
+@pytest.fixture
+def socket_path():
+    root = short_tmpdir()
+    yield f"{root}/rm.sock"
+    shutil.rmtree(root)
+
+
 @contextmanager
 def _discovery(tcp, path):
     """Automatic selection with real clients of these endpoints."""
@@ -250,42 +259,48 @@ def _claim_retries(tcp, path):
         pytest.param(_reply(struct.pack("<II", 0, 9)), id="unknown-mode"),
     ],
 )
-def test_invalid_tcp_stats_stops_node_and_server(reply, tmp_path):
-    path = str(tmp_path / "rm.sock")
+def test_invalid_tcp_stats_stops_node_and_server(reply, socket_path):
     with _endpoint(reply) as tcp:
         with pytest.raises(cxl.CxlTierError, match="Invalid STATS") as caught:
-            assert not _claim_retries(tcp, path), "retried an incompatible RM"
+            assert not _claim_retries(tcp, socket_path), "retried an incompatible RM"
         assert tcp in str(caught.value)
         with (
-            _discovery(tcp, path),
+            _discovery(tcp, socket_path),
             pytest.raises(RuntimeError, match=f"Invalid STATS reply from {tcp}"),
         ):
             MaruServer()
 
 
-def test_legacy_tcp_stats_without_a_mode_keeps_tcp(tmp_path):
+def test_legacy_tcp_stats_without_a_mode_keeps_tcp(socket_path):
     legacy = StatsResp(pools=[MaruPoolInfo(dax_path="/dev/dax9.0")]).pack()
-    path = str(tmp_path / "rm.sock")
-    with _endpoint(_reply(legacy)) as tcp, _discovery(tcp, path):
+    with _endpoint(_reply(legacy)) as tcp, _discovery(tcp, socket_path):
         address, client = shm.select_local_rm()
         client.close()
         assert address == tcp
 
 
-@pytest.mark.parametrize("reason", ["EPROTOTYPE", "ELOOP"])
-def test_node_stops_on_an_unusable_socket_path(reason, tmp_path):
-    path = tmp_path / "rm.sock"
+@pytest.mark.parametrize("reason", ["EPROTOTYPE", "ENOTSOCK", "ELOOP"])
+def test_node_stops_on_an_unusable_socket_path(reason, socket_path):
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as datagram:
-        if reason == "ELOOP":
-            path.symlink_to(path)
+        if reason == "EPROTOTYPE":
+            datagram.bind(socket_path)
+        elif reason == "ENOTSOCK":
+            Path(socket_path).touch()
         else:
-            datagram.bind(str(path))
+            Path(socket_path).symlink_to(socket_path)
         with (
             _endpoint(_FD_REPLY) as tcp,
             pytest.raises(cxl.CxlTierError, match=reason) as caught,
         ):
-            assert not _claim_retries(tcp, str(path)), "retried a wrong socket path"
-    assert f"STATS on unix:{path}" in str(caught.value)
+            assert not _claim_retries(tcp, socket_path), "retried a wrong path"
+    assert f"STATS on unix:{socket_path}" in str(caught.value)
+
+
+def test_node_retries_the_socket_a_stopped_rm_left(socket_path):
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stopped:
+        stopped.bind(socket_path)
+    with _endpoint(_FD_REPLY) as tcp:
+        assert _claim_retries(tcp, socket_path)
 
 
 _RETRIED = [
@@ -310,7 +325,7 @@ _STOPPED = [
 
 @pytest.mark.parametrize("step", ["tcp", "unix"])
 @pytest.mark.parametrize("code", _RETRIED + _STOPPED, ids=errno.errorcode.get)
-def test_only_listed_connect_errors_are_retried(step, code, tmp_path, monkeypatch):
+def test_only_listed_connect_errors_are_retried(step, code, socket_path, monkeypatch):
     connect = socket.socket.connect
     family = socket.AF_UNIX if step == "unix" else socket.AF_INET
 
@@ -320,14 +335,13 @@ def test_only_listed_connect_errors_are_retried(step, code, tmp_path, monkeypatc
         connect(sock, address)
 
     monkeypatch.setattr(socket.socket, "connect", fail)
-    path = str(tmp_path / "rm.sock")
     with _endpoint(_FD_REPLY) as tcp:
-        address = f"unix:{path}" if step == "unix" else tcp
+        address = f"unix:{socket_path}" if step == "unix" else tcp
         if code in _RETRIED:
-            assert _claim_retries(tcp, path)
+            assert _claim_retries(tcp, socket_path)
             return
         with pytest.raises(cxl.CxlTierError, match=errno.errorcode[code]) as caught:
-            assert not _claim_retries(tcp, path), "retried a permanent error"
+            assert not _claim_retries(tcp, socket_path), "retried a permanent error"
         assert f"STATS on {address}" in str(caught.value)
 
 
@@ -341,37 +355,34 @@ def test_only_listed_connect_errors_are_retried(step, code, tmp_path, monkeypatc
         pytest.param(_FD_REPLY[:-1], id="partial-payload"),
     ],
 )
-def test_node_retries_a_lost_stats_reply(step, reply, tmp_path, monkeypatch):
+def test_node_retries_a_lost_stats_reply(step, reply, socket_path, monkeypatch):
     monkeypatch.setattr(shm, "RM_RPC_TIMEOUT_S", 0.05 if reply is None else 10)
-    path = str(tmp_path / "rm.sock")
     first = _FD_REPLY if step == "unix" else reply
-    with _endpoint(first) as tcp, _endpoint(reply, path):
-        assert _claim_retries(tcp, path)
+    with _endpoint(first) as tcp, _endpoint(reply, socket_path):
+        assert _claim_retries(tcp, socket_path)
 
 
 @pytest.mark.parametrize("step", ["tcp", "unix"])
-def test_a_refused_query_names_the_endpoint(step, tmp_path):
-    path = str(tmp_path / "rm.sock")
+def test_a_refused_query_names_the_endpoint(step, socket_path):
     error = ErrorResp(status=-errno.EINVAL).pack()
     refusal = _reply(error, msg_type=MsgType.ERROR_RESP)
     first = _FD_REPLY if step == "unix" else refusal
-    with _endpoint(first) as tcp, _endpoint(refusal, path) as unix:
+    with _endpoint(first) as tcp, _endpoint(refusal, socket_path) as unix:
         with pytest.raises(cxl.CxlTierError) as caught:
-            _claim_retries(tcp, path)
+            _claim_retries(tcp, socket_path)
         address = unix if step == "unix" else tcp
         assert str(caught.value) == f"RM {address}: STATS -EINVAL"
 
 
 @pytest.mark.parametrize("step", ["tcp", "unix"])
-def test_a_retried_query_logs_the_endpoint_and_stats(step, tmp_path):
-    path = str(tmp_path / "rm.sock")
+def test_a_retried_query_logs_the_endpoint_and_stats(step, socket_path):
     first = _FD_REPLY if step == "unix" else b""
     with (
         _endpoint(first) as tcp,
-        _endpoint(b"", path) as unix,
+        _endpoint(b"", socket_path) as unix,
         patch.object(cxl.logger, "warning") as log,
     ):
-        assert _claim_retries(tcp, path)
+        assert _claim_retries(tcp, socket_path)
         address = unix if step == "unix" else tcp
     message, *args = log.call_args.args
     line = message % tuple(args)
