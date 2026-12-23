@@ -172,7 +172,7 @@ When a GPU node has no prepared region or capacity left for a page size, it take
 
 When `rm` is absent, StorageService queries `127.0.0.1:9850` before claiming regions. It keeps TCP for DAX or an older RM with no mode and switches to `unix:/var/lib/maru-resourced/rm.sock` for FD regions. A configured `dax_path` skips this query and keeps the default TCP address. An explicit `rm` always wins.
 
-StorageService repeats the query while the RM is down, restarting or busy: the connection is refused or closed, the accept queue is full, or no reply arrives in time. Any other failure at either endpoint stops startup and names the endpoint and cause. Examples are a `STATS` reply with another protocol version or a malformed payload, an error reply, and a socket path that is missing, inaccessible or not a stream socket.
+StorageService repeats the query while the RM is down, restarting or busy: the connection is refused or closed, the accept queue is full, or no reply arrives in time. Any other failure at either endpoint stops startup and names the endpoint and cause. Examples are a `STATS` reply with another protocol version or a malformed payload, an error reply, and a socket path that is missing, inaccessible, not a socket (`ENOTSOCK`) or in use by another socket type (`EPROTOTYPE`). A socket file without a listener looks like a stopped RM whatever its type, so StorageService keeps retrying it.
 
 Automatic FD selection requires a StorageService with this feature and the same RM reporting `FD` at both default endpoints. On earlier FD-aware releases, with multiple RMs or with a different TCP or socket address, set `rm` to the actual Unix address, for example `"rm": "unix:/var/lib/maru-resourced/rm.sock"`.
 
