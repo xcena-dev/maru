@@ -346,7 +346,7 @@ maru-resource-manager --host 127.0.0.1 --port 9850 \
 
 ### RM address propagation
 
-On one host, omit `maru-server --rm-address` or the StorageService tier's `local_cxl.rm` to query `127.0.0.1:9850` with extended `STATS`. A `LOCAL` reply or a missing mode keeps the TCP connection. An `FD` reply selects `unix:/var/lib/maru-resourced/rm.sock`. The service checks that the socket also reports `FD` before using it. A tier with `dax_path` skips discovery and defaults to TCP.
+On one host, omit `maru-server --rm-address` or the StorageService tier's `local_cxl.rm` to query `127.0.0.1:9850` with extended `STATS`. A `LOCAL` reply or a missing mode keeps the TCP connection. An `FD` reply selects `unix:/var/lib/maru-resourced/rm.sock`. The service checks that the socket also reports `FD` before using it. MaruServer exits if either query fails. StorageService repeats the query while the RM is down, restarting or busy, and stops on any other failure. A tier with `dax_path` skips discovery and defaults to TCP.
 
 Both default endpoints must belong to the same RM. `STATS` reports the mode but carries no RM identifier. If several RMs run on the host or either endpoint differs, specify the intended RM directly. Explicit addresses disable selection. For FD regions, pass `--rm-address unix:/absolute/path/to/rm.sock` or set `local_cxl.rm` to that address. MaruServer sends the FD address in its handshake. StorageService sends the selected address with each pool.
 

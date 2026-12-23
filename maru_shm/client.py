@@ -121,6 +121,18 @@ _NOT_RETRYABLE = (
     -errno.EOPNOTSUPP,
 )
 
+# A stopped, restarting or busy RM: select_local_rm() may succeed later. After
+# a signal interrupts the wait for a full accept queue, sending gets ENOTCONN.
+_RM_UNAVAILABLE = (
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.ECONNABORTED,
+    errno.EPIPE,
+    errno.ENOTCONN,
+    errno.EAGAIN,
+    errno.ETIMEDOUT,
+)
+
 _UNIX_PREFIX = "unix:"
 _UNIX_CONNECT_TIMEOUT = 5
 # struct timeval for SO_SNDTIMEO.
@@ -380,10 +392,11 @@ class MaruShmClient:
         except OSError as e:
             sock.close()
             raise ConnectionError(
+                e.errno or errno.ETIMEDOUT,
                 f"Resource manager is not running "
                 f"(address: {self._address}).\n"
                 f"Start it first: maru-resource-manager "
-                f"--host {host} --port {port}"
+                f"--host {host} --port {port}",
             ) from e
 
         # Warn when connecting to a remote host over plaintext TCP
@@ -1549,17 +1562,31 @@ class MaruShmClient:
             pass  # Exported buffers outlive the client; nothing to report to.
 
 
-def _query_mode(client: MaruShmClient, address: str) -> AccessType | None:
+def _query_mode(
+    client: MaruShmClient, address: str, remedy: str = ""
+) -> AccessType | None:
     """The allocation mode for select_local_rm().
 
     Raises:
-        RuntimeError: the endpoint does not speak this protocol.
-        OSError: the query failed.
+        OSError: the RM is stopped, restarting or busy. The caller may retry.
+        RuntimeError: any other failure, which a retry would repeat.
     """
     try:
         return client.allocation_mode()
     except (ValueError, _InvalidHeaderError) as exc:
         raise RuntimeError(f"Invalid STATS reply from {address}: {exc}") from exc
+    except OSError as exc:
+        if (
+            isinstance(exc, (ConnectionResetError, TimeoutError))
+            or exc.errno in _RM_UNAVAILABLE
+        ):
+            raise
+        reason = str(exc)
+        if exc.errno in errno.errorcode:
+            reason = f"{errno.errorcode[exc.errno]}: {os.strerror(exc.errno)}"
+        raise RuntimeError(
+            f"Cannot query STATS on {address} ({reason}){remedy}"
+        ) from exc
 
 
 def select_local_rm(
@@ -1574,19 +1601,14 @@ def select_local_rm(
 
     address = f"unix:{socket_path}"
     client = MaruShmClient(address=address, fd_required=True)
-    try:
-        mode = _query_mode(client, address)
-    except OSError as exc:
-        if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOTDIR):
-            raise
-        reason = errno.errorcode[exc.errno]
-        raise RuntimeError(
-            f"Cannot use {address} ({reason}) for FD regions reported by "
-            f"{tcp_address}. For EACCES, run as the RM user or add the "
-            "service account to the socket group set by --socket-group. "
-            "For a different --state-dir or --socket, set --rm-address unix:/path "
-            "or local_cxl.rm to unix:/path."
-        ) from exc
+    mode = _query_mode(
+        client,
+        address,
+        f" for FD regions reported by {tcp_address}. For EACCES, run as the RM "
+        "user or add the service account to the socket group set by "
+        "--socket-group. For a different --state-dir or --socket, set "
+        "--rm-address unix:/path or local_cxl.rm to unix:/path.",
+    )
     if mode != AccessType.FD:
         client.close()
         raise RuntimeError(

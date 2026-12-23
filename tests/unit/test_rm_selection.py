@@ -103,7 +103,7 @@ def test_fd_socket_must_also_report_fd(refused_address, tmp_path):
 
 
 def test_tcp_failure_preserves_server_error_and_node_retry():
-    down = ConnectionError("RM unavailable")
+    down = ConnectionError(errno.ECONNREFUSED, "RM unavailable")
     tcp = Mock(wraps=FakeRm(), close=Mock())
     tcp.allocation_mode = Mock(side_effect=[down, down, AccessType.LOCAL])
     with patch.object(shm, "MaruShmClient", return_value=tcp) as factory:
@@ -184,11 +184,15 @@ def _reply(payload=b"", **header):
     return MsgHeader(**fields).pack() + payload
 
 
+_FD_REPLY = _reply(StatsResp(access_type=AccessType.FD).pack())
+
+
 @contextmanager
-def _endpoint(reply):
-    """Answer each connection's request with these bytes."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.bind(("127.0.0.1", 0))
+def _endpoint(reply, path=None):
+    """Answer each connection's request with these bytes, or None: no answer."""
+    family = socket.AF_INET if path is None else socket.AF_UNIX
+    with socket.socket(family, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0) if path is None else path)
         listener.listen()
 
         def serve():
@@ -200,12 +204,18 @@ def _endpoint(reply):
                 with conn:
                     request = MsgHeader.unpack(read_full(conn, HEADER_SIZE))
                     read_full(conn, request.payload_len)
-                    conn.sendall(reply)
+                    if reply is None:
+                        conn.recv(1)
+                    else:
+                        conn.sendall(reply)
 
         thread = threading.Thread(target=serve)
         thread.start()
         try:
-            yield f"127.0.0.1:{listener.getsockname()[1]}"
+            if path is None:
+                yield f"127.0.0.1:{listener.getsockname()[1]}"
+            else:
+                yield f"unix:{path}"
         finally:
             listener.shutdown(socket.SHUT_RDWR)
             thread.join()
@@ -260,6 +270,83 @@ def test_legacy_tcp_stats_without_a_mode_keeps_tcp(tmp_path):
         address, client = shm.select_local_rm()
         client.close()
         assert address == tcp
+
+
+@pytest.mark.parametrize("reason", ["EPROTOTYPE", "ELOOP"])
+def test_node_stops_on_an_unusable_socket_path(reason, tmp_path):
+    path = tmp_path / "rm.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as datagram:
+        if reason == "ELOOP":
+            path.symlink_to(path)
+        else:
+            datagram.bind(str(path))
+        with (
+            _endpoint(_FD_REPLY) as tcp,
+            pytest.raises(cxl.CxlTierError, match=reason) as caught,
+        ):
+            assert not _claim_retries(tcp, str(path)), "retried a wrong socket path"
+    assert f"STATS on unix:{path}" in str(caught.value)
+
+
+_RETRIED = [
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.ECONNABORTED,
+    errno.EPIPE,
+    errno.ENOTCONN,
+    errno.EAGAIN,
+    errno.ETIMEDOUT,
+]
+_STOPPED = [
+    errno.EACCES,
+    errno.EPERM,
+    errno.ENOENT,
+    errno.ENOTDIR,
+    errno.ENAMETOOLONG,
+    errno.ENETUNREACH,
+    errno.EMFILE,
+]
+
+
+@pytest.mark.parametrize("step", ["tcp", "unix"])
+@pytest.mark.parametrize("code", _RETRIED + _STOPPED, ids=errno.errorcode.get)
+def test_only_listed_connect_errors_are_retried(step, code, tmp_path, monkeypatch):
+    connect = socket.socket.connect
+    family = socket.AF_UNIX if step == "unix" else socket.AF_INET
+
+    def fail(sock, address):
+        if sock.family == family:
+            raise OSError(code, "connect failed")
+        connect(sock, address)
+
+    monkeypatch.setattr(socket.socket, "connect", fail)
+    path = str(tmp_path / "rm.sock")
+    with _endpoint(_FD_REPLY) as tcp:
+        address = f"unix:{path}" if step == "unix" else tcp
+        if code in _RETRIED:
+            assert _claim_retries(tcp, path)
+            return
+        with pytest.raises(cxl.CxlTierError, match=errno.errorcode[code]) as caught:
+            assert not _claim_retries(tcp, path), "retried a permanent error"
+        assert f"STATS on {address}" in str(caught.value)
+
+
+@pytest.mark.parametrize("step", ["tcp", "unix"])
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(None, id="timeout"),
+        pytest.param(b"", id="closed"),
+        pytest.param(_FD_REPLY[:5], id="partial-header"),
+        pytest.param(_FD_REPLY[:-1], id="partial-payload"),
+    ],
+)
+def test_node_retries_a_lost_stats_reply(step, reply, tmp_path, monkeypatch):
+    monkeypatch.setattr(shm, "RM_RPC_TIMEOUT_S", 0.05 if reply is None else 10)
+    path = str(tmp_path / "rm.sock")
+    first = _FD_REPLY if step == "unix" else reply
+    with _endpoint(first) as tcp, _endpoint(reply, path):
+        assert _claim_retries(tcp, path)
 
 
 def test_stop_during_discovery_does_not_claim_a_node():
