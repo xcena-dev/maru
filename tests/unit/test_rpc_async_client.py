@@ -1178,3 +1178,48 @@ class TestRpcAsyncClientFullAsyncFlow:
                 pass
 
         asyncio.run(test_coro())
+
+
+@pytest.mark.parametrize(
+    ("timeout", "expected"), [(2000, 25), (20000, 25), (30000, 30)]
+)
+def test_only_fd_alloc_extends_future_wait(timeout, expected):
+    client = RpcAsyncClient(timeout_ms=timeout)
+    client._running = True
+    future = MagicMock()
+    future.result.side_effect = [
+        {},
+        {},
+        {"capabilities": ["cxl_fd"]},
+        {},
+        {},
+        {},
+        {},
+        {},
+    ]
+
+    def submit(coro, loop):
+        coro.close()
+        return future
+
+    with patch("asyncio.run_coroutine_threadsafe", submit):
+        client.handshake()
+        client.request_alloc("dax", 4096)
+        client.handshake()
+        client.request_alloc("initial", 4096)
+        client.request_alloc("expand", 4096)
+        client.lookup_kv("key")
+        assert client.request_alloc_async("caller", 4096) is future
+        client.handshake()
+        client.request_alloc("legacy", 4096)
+    normal = timeout / 1000
+    assert [call.kwargs["timeout"] for call in future.result.call_args_list] == [
+        normal,
+        normal,
+        normal,
+        expected,
+        expected,
+        normal,
+        normal,
+        normal,
+    ]

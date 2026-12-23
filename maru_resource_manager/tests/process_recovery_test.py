@@ -8,6 +8,7 @@ import errno
 import fcntl
 import grp
 import mmap
+import multiprocessing
 import os
 import re
 import resource
@@ -43,6 +44,31 @@ REQUEST_S = 30
 STOP_S = 30
 
 
+def local_client_id():
+    client_id = f"{socket.gethostname()}:{os.getpid()}".encode()
+    return struct.pack("<H", len(client_id)) + client_id
+
+
+def map_as_another_process(path, handle, pipe):
+    mapper = ProcessRecoveryTest()
+    mapper.connection = None
+    mapper.client_id = local_client_id()
+    mapper.connect_unix(path)
+    holder = b"mapper"
+    with pipe, mapper.connection:
+        try:
+            view = mapper.fd_hold(handle, holder)
+        except AssertionError as error:
+            pipe.send(f"MAP_HOLD failed ({error})")
+            return
+        with view:
+            pipe.send(view[:4])
+            mapper.assertTrue(pipe.poll(REQUEST_S))
+            mapper.assertEqual(pipe.recv(), "freed")
+            mapper.assertEqual(view[:4], b"data")
+        mapper.assertEqual(mapper.unhold(handle, holder, holder), 0)
+
+
 class ProcessRecoveryTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="maru-rm-process-")
@@ -63,8 +89,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.connection = None
         self.starts = 0
         self.addCleanup(self.cleanup_process)
-        client_id = f"{socket.gethostname()}:{os.getpid()}".encode()
-        self.client_id = struct.pack("<H", len(client_id)) + client_id
+        self.client_id = local_client_id()
         self.add_device(0)
 
     def add_device(self, pool):
@@ -794,6 +819,240 @@ class ProcessRecoveryTest(unittest.TestCase):
                 self.assertTrue(device.read_bytes() == contents)
         self.stop()
 
+    def test_stats_access_type_is_opt_in_and_independent_of_backing(self):
+        option = struct.pack("<I", 1)
+        self.start()
+        old = self.request(5)
+        self.assertEqual(self.request(5, option), old + struct.pack("<I", 0))
+        for bad in (b"\x01", option + b"\0", struct.pack("<I", 3)):
+            reply = self.request(5, bad, expected_kind=255)
+            self.assertEqual(struct.unpack_from("<i", reply)[0], -errno.EINVAL)
+        self.stop()
+
+        self.install_test_plugin()
+        self.start(allocator_plugin_config=f"backing={self.root / 'absent'}")
+        self.assertEqual(self.request(5), struct.pack("<I", 0))
+        self.assertEqual(self.request(5, option), struct.pack("<II", 0, 2))
+        self.assertIn("live_chunks=0\n", self.ctl("status")[1])
+        self.stop()
+
+    def test_stats_access_type_is_local_without_dax_pools(self):
+        (self.sysfs / "dax0.0").rename(self.root / "hidden-device")
+        self.start()
+        self.assertEqual(self.request(5), struct.pack("<I", 0))
+        self.assertEqual(
+            self.request(5, struct.pack("<I", 1)), struct.pack("<II", 0, 0)
+        )
+        self.stop()
+
+    def fd_alloc(self, request_id, status=0, flags=1, path=b""):
+        payload = struct.pack("<QII", ALIGN, len(path), flags) + path + self.client_id
+        fds = []
+        try:
+            reply = self.request(1, payload + struct.pack("<Q", request_id), fds=fds)
+            self.assertEqual(fds, [])
+        finally:
+            for fd in fds:
+                os.close(fd)
+        self.assertEqual(len(reply), 54)
+        self.assertEqual(struct.unpack_from("<i", reply)[0], status)
+        if status:
+            return None
+        self.assertEqual(struct.unpack_from("<I", reply, 4)[0], 2)
+        self.assertEqual(struct.unpack_from("<QIH", reply, 40), (ALIGN, 0, 0))
+        handle = HANDLE.unpack_from(reply, 8)
+        self.assertEqual(handle[1:3], (0, ALIGN))
+        return handle
+
+    def fd_hold(self, handle, holder, status=0, flags=1, gone=False):
+        pid, start = (
+            (2147483647, 1) if gone else (os.getpid(), self.pid_start(os.getpid()))
+        )
+        fds = []
+        try:
+            reply = self.map_hold(
+                handle,
+                holder,
+                pid,
+                start,
+                expected_kind=255 if status == -errno.EACCES else 32,
+                flags=flags,
+                fds=fds,
+            )
+            self.assertEqual(struct.unpack_from("<i", reply)[0], status)
+            if status:
+                self.assertEqual(fds, [])
+                return None
+            self.assertEqual(struct.unpack("<iIQQH", reply), (0, 0, 0, ALIGN, 0))
+            self.assertEqual(len(fds), 1)
+            return mmap.mmap(fds[0], ALIGN, flags=mmap.MAP_SHARED)
+        finally:
+            for fd in fds:
+                os.close(fd)
+
+    def wait_for_status(self, line):
+        deadline = time.monotonic() + REQUEST_S
+        while True:
+            code, output = self.ctl("status")
+            self.assertEqual(code, 0, output)
+            if line in output.splitlines():
+                return
+            self.assertLess(time.monotonic(), deadline, output)
+            time.sleep(0.05)
+
+    def test_fd_region_transport_checked_before_cache(self):
+        self.install_test_plugin()
+        self.start()
+        tcp = self.connect_unix(self.state / "rm.sock")
+        self.addCleanup(tcp.close)
+        h = self.fd_alloc(1)
+        self.assertEqual(self.fd_alloc(1), h)
+        self.fd_alloc(1, -errno.EOPNOTSUPP, flags=0)
+        self.fd_alloc(1, -errno.EINVAL, flags=3)
+        self.fd_alloc(1, -errno.EINVAL, path=b"/dev/dax0.0")
+        self.fd_hold(h, b"legacy", -errno.EOPNOTSUPP, flags=0)
+        self.fd_hold(h, b"unknown", -errno.EINVAL, flags=3)
+        self.fd_hold((*h[:3], h[3] ^ 1), b"wrong", -errno.EACCES)
+        self.fd_hold((h[0] + 1, *h[1:]), b"absent", -errno.ENOENT)
+        self.assertEqual(self.access_status(h), -errno.EOPNOTSUPP)
+        self.assertEqual(struct.unpack_from("<i", self.hold(h))[0], -errno.EOPNOTSUPP)
+        unix, self.connection = self.connection, tcp
+        self.addCleanup(unix.close)
+        self.fd_alloc(1, -errno.EOPNOTSUPP)
+        self.fd_alloc(1, -errno.EINVAL, flags=3, path=b"/dev/dax0.0")
+        self.fd_alloc(1, -errno.EOPNOTSUPP, path=b"/dev/dax0.0")
+        self.fd_alloc(2, -errno.EOPNOTSUPP, flags=0)
+        self.fd_hold(h, b"tcp", -errno.EOPNOTSUPP)
+        self.assertIn("holds=0 draining=0", self.ctl("status")[1])
+        self.connection = unix
+        self.free(h)
+        self.stop()
+
+    def test_fd_region_dax_and_unavailable_backing_are_distinct(self):
+        self.start(socket_name="state/rm.sock")
+        self.connect_unix(self.state / "rm.sock").close()
+        self.fd_alloc(1, -errno.EOPNOTSUPP)
+        self.fd_alloc(1, -errno.EOPNOTSUPP, path=b"/dev/dax0.0")
+        self.check_stats()
+        self.stop()
+
+        self.install_test_plugin()
+        backing = self.root / "allocator"
+        self.start(allocator_plugin_config=f"backing={backing}")
+        self.connect_unix(self.state / "rm.sock").close()
+        self.fd_alloc(2, -errno.EAGAIN)
+        backing.touch()
+        h = self.fd_alloc(2)
+        self.assertEqual(self.fd_alloc(2), h)
+        self.free(h)
+        self.stop()
+
+    def test_fd_region_drains_while_another_process_maps_it(self):
+        self.install_test_plugin()
+        self.start(allocator_plugin_config="capacity=1,busy=1")
+        path = self.state / "rm.sock"
+        self.connect_unix(path).close()
+        h = self.fd_alloc(1)
+        with self.fd_hold(h, b"writer") as writer:
+            writer[:4] = b"data"
+        self.assertEqual(self.unhold(h, b"writer", b"writer"), 0)
+
+        ctx = multiprocessing.get_context("spawn")
+        parent, child = ctx.Pipe()
+        mapper = ctx.Process(target=map_as_another_process, args=(path, h, child))
+        mapper.start()
+        child.close()
+        try:
+            self.assertTrue(parent.poll(REQUEST_S))
+            self.assertEqual(parent.recv(), b"data")
+            self.assertIn(
+                f"pid={mapper.pid},start={self.pid_start(mapper.pid)},",
+                self.ctl("allocations")[1],
+            )
+            self.free(h)
+            self.assertIn("holds=1 draining=1", self.ctl("status")[1])
+            self.fd_alloc(2, -errno.ENOMEM)
+            self.assertIn("busy_releases=0", self.ctl("status")[1].splitlines())
+            parent.send("freed")
+            mapper.join(REQUEST_S)
+            self.assertEqual(mapper.exitcode, 0)
+        finally:
+            parent.close()
+            if mapper.is_alive():
+                mapper.kill()
+            mapper.join(STOP_S)
+        self.assertIn("holds=0 draining=0", self.ctl("status")[1])
+        self.free(self.fd_alloc(3))
+        self.stop()
+
+    def test_fd_region_drains_until_last_mapping(self):
+        self.install_test_plugin()
+        self.start(allocator_plugin_config="capacity=1,busy=1")
+        self.connect_unix(self.state / "rm.sock").close()
+        h = self.fd_alloc(1)
+        with self.fd_hold(h, b"a") as writer, self.fd_hold(h, b"b") as reader:
+            writer[:4] = b"data"
+            with self.fd_hold(h, b"a") as again:
+                self.assertEqual(again[:4], b"data")
+            self.assertIn("holds=2 draining=0", self.ctl("status")[1])
+            self.free(h)
+            self.fd_hold(h, b"late", -errno.ENOENT)
+            self.fd_alloc(2, -errno.ENOMEM)
+            self.assertEqual(reader[:4], b"data")
+            self.assertIn("holds=2 draining=1", self.ctl("status")[1])
+        self.assertEqual(self.unhold(h, b"a", b"a"), 0)
+        self.fd_alloc(3, -errno.ENOMEM)
+        self.assertEqual(self.unhold(h, b"b", b"b"), 0)
+        self.assertGreater(self.fd_alloc(4)[0], h[0])
+        self.assertIn("busy_releases=0", self.ctl("status")[1])
+        self.stop()
+
+    def test_fd_region_grace_starts_at_last_owner_connection(self):
+        self.install_test_plugin()
+        self.start(grace_period=1, hold_grace=2)
+        self.connect_unix(self.state / "rm.sock").close()
+        h = self.fd_alloc(1)
+        first = self.connect_unix(self.state / "rm.sock")
+        self.addCleanup(first.close)
+        self.assertEqual(self.access_status(h), -errno.EOPNOTSUPP)
+        first.close()
+        self.fd_hold(h, b"gone", gone=True).close()
+        self.wait_for_status("holds=0 draining=0")
+        self.assertEqual(self.access_status(h), -errno.EOPNOTSUPP)
+        self.connection.close()
+        self.wait_for_status("live_chunks=0")
+        self.stop()
+
+    def test_fd_region_dead_owner_is_reaped_with_an_open_connection(self):
+        self.install_test_plugin()
+        self.start()
+        self.connect_unix(self.state / "rm.sock").close()
+        gone = f"{socket.gethostname()}:2147483647".encode()
+        self.client_id = struct.pack("<H", len(gone)) + gone
+        h = self.fd_alloc(1)
+        self.wait_for_status("live_chunks=0")
+        self.free(h, -errno.ENOENT)
+        self.stop()
+
+    def test_fd_region_restart_drops_holds_and_keeps_the_next_id(self):
+        self.install_test_plugin()
+        self.start()
+        self.connect_unix(self.state / "rm.sock").close()
+        self.assertEqual(self.node_claim(b"unrelated", b"e1", 1)[0], 0)
+        h = self.fd_alloc(1)
+        with self.fd_hold(h, b"mapper") as view:
+            view[:4] = b"kept"
+            self.stop(signal.SIGKILL)
+            self.start()
+            self.connect_unix(self.state / "rm.sock").close()
+            self.checkpoint(0, h[0] + 1)
+            self.assertIn("holds=0 draining=0", self.ctl("status")[1])
+            self.assertEqual(self.node_status(23, b"unrelated", b"e1", 2), 0)
+            self.fd_hold(h, b"mapper", -errno.ENOENT)
+            self.assertGreater(self.fd_alloc(2)[0], h[0])
+            self.assertEqual(view[:4], b"kept")
+        self.stop()
+
     def test_allocator_plugin_backing_can_start_late(self):
         self.install_test_plugin("memfd_allocator_plugin_absent.so", "a-absent.so")
         plugin = self.install_test_plugin(name="b-present.so")
@@ -1310,15 +1569,27 @@ class ProcessRecoveryTest(unittest.TestCase):
         response = self.request(27, payload + struct.pack("<Q", request_id), fds=fds)
         return struct.unpack_from("<i", response)[0], response
 
-    def map_hold(self, handle, holder, pid=2147483647, start=1, expected_kind=None):
+    def map_hold(
+        self,
+        handle,
+        holder,
+        pid=2147483647,
+        start=1,
+        expected_kind=None,
+        *,
+        flags=0,
+        fds=None,
+    ):
         """A process on this host, in this boot and pid namespace, maps the
         region; by default one that is gone."""
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip().encode()
         ns = os.stat("/proc/self/ns/pid").st_ino
         fixed = HANDLE.pack(*handle) + struct.pack(
-            "<IIIIQQ", len(holder), len(boot), pid, 0, start, ns
+            "<IIIIQQ", len(holder), len(boot), pid, flags, start, ns
         )
-        return self.request(31, fixed + holder + boot + self.client_id, expected_kind)
+        return self.request(
+            31, fixed + holder + boot + self.client_id, expected_kind, fds
+        )
 
     def test_map_hold_over_tcp(self):
         """A region reclaimed from a gone owner stays out of use while a

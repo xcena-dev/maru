@@ -12,6 +12,8 @@ Maru integrates with SGLang's **Hierarchical Cache (HiCache)** as an L3 storage 
 
 When GPU memory pressure triggers eviction, KV pages flow down: L1 → L2 → L3. On cache hit, pages flow back up. In this guide the Maru adapter uses the directly mapped `cxl` backend, so SGLang instances on the same node can reuse the shared L3 without a P2P network payload transfer. Cache hits still copy bytes from CXL to host DRAM and then to GPU memory. See the {doc}`vLLM guide <vllm>` for the node backend (selected by `maru_node`) and its remote stores.
 
+For {ref}`single-host FD regions <cxl-fd-setup>`, give MaruServer `--rm-address unix:/var/lib/maru-resourced/rm.sock` with the local RM's socket path. Keep `maru_server_url` and the HiCache settings unchanged. For a socket permission error, check the RM's `--socket-group`. Multi-host CXL switches require DAX.
+
 ## Prerequisites
 
 **SGLang** — requires the write-through idle fix [`079a1fd`](https://github.com/sgl-project/sglang/commit/079a1fd). Install from main:
@@ -142,7 +144,7 @@ See [examples/sglang/p2p_sharing/README.md](https://github.com/xcena-dev/maru/bl
 
 | Symptom | Cause | Fix |
 |---------|-------|-----|
-| `RuntimeError: Failed to connect MaruHandler` | MaruServer not running | Start `maru-server --port 5555` |
+| `RuntimeError: Failed to connect MaruHandler` | Connection, allocation or mapping failed | Check MaruServer and the Handler log for {ref}`RM errors <cxl-fd-setup>`. |
 | No cache hits on Instance 2 | Write-through not flushed | Send two queries to Instance 1 first (hit-count threshold) and wait ~3s |
 | `ImportError: maru_sglang` | Package not installed | Run `uv pip install -e .` from `maru/` root |
 | Cache hits without a TTFT improvement | Transfer, prompt length, scheduling or compute costs can dominate | Check the actual restore path and compare matching requests before attributing the cause |

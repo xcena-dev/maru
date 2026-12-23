@@ -32,6 +32,7 @@ class LedgerEntry:
         self.digest = digest
         self.done = threading.Event()
         self.response: Any = None
+        self.grant_connection: int | None = None
         # Waiters per connection; dropped when it closes
         self.waiters: dict[object, list[Callable]] = {}
 

@@ -511,7 +511,7 @@ def test_staging_is_whole_pages(page, slots, explicit):
     if explicit:
         assert staging.size == 146 * page and staging.quarantine_max == page
     elif slots:
-        assert staging.size == max(fallback, (8 << 30) // page * page)
+        assert staging.size == slots * page
     else:
         assert staging.size == fallback
 

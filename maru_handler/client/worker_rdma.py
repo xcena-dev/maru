@@ -11,6 +11,7 @@ import time
 import uuid
 from collections import Counter, deque
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 
 from maru_common.remote_protocol import TransferEnd
@@ -26,13 +27,12 @@ from maru_common.storage_types import (
 from maru_handler.storage.cpu import CpuReadLease
 from maru_handler.storage.lease import RELEASED_VIEW
 from maru_handler.storage.staging import StagingBuffer
-from maru_remote.transport import NixlTransport
+from maru_remote.transport import NixlTransport, PendingTransfer
 
 from .storage_conn import RECONNECT_S
 
 logger = logging.getLogger(__name__)
 _KEPT_UNTIL_EXIT: list[object] = []
-_GATE_WAIT_S = 0.002
 _STANDALONE = object()
 
 
@@ -111,6 +111,7 @@ class WriteBuffer:
     agent: WriteAgent | None
     size: int
     released: bool = False
+    sending: bool = False
 
 
 def _transport(config, name):
@@ -125,6 +126,10 @@ def _transport(config, name):
     return NixlTransport(name, agent=agent)
 
 
+class StagingAllocationError(RuntimeError):
+    """Staging allocation or registration failed with confirmed cleanup."""
+
+
 class WorkerRdma:
     def __init__(
         self,
@@ -137,17 +142,21 @@ class WorkerRdma:
     ):
         self.config = config
         self.gate = threading.Lock()
-        # Slot bookkeeping is independent of RDMA posting and progress.
+        # Protect slots and credit bindings independently of native posts.
         self._slot_available = threading.Condition()
-        self._wait_slots = True
+        self._slot_mode = "wait"
+        self._submitted_writes = set()
         self.generation = 0
         self.stopped = threading.Event()
         self.closed = False
         self.stats = Counter()
         self.name = f"maru-direct-{uuid.uuid4().hex}"
-        self.staging = StagingBuffer(
-            config.rdma_staging_size or max(1 << 30, 64 * page_size), page_size
-        )
+        try:
+            self.staging = StagingBuffer(
+                config.rdma_staging_size or max(1 << 30, 64 * page_size), page_size
+            )
+        except (MemoryError, OSError) as exc:
+            raise StagingAllocationError("cannot allocate worker staging") from exc
         self.kept_limit = max(
             1,
             min(
@@ -165,6 +174,7 @@ class WorkerRdma:
         self._connection = _STANDALONE
         self._pin_waiters: deque[ReadRequest] = deque()
         self._peer_lock = threading.Lock()
+        self._write_range_lock = threading.Lock()
         self._loaded: dict[str, bytes] = {}
         self._read_ranges = {}
         self._write_ranges = {}
@@ -175,7 +185,7 @@ class WorkerRdma:
         self._retired_domains = set()
         self._domain_agents = {}
         self._agent_domains = {}
-        self._write_pending: dict[WriteBuffer, object] = {}
+        self._write_pending: dict[PendingTransfer, list[WriteBuffer]] = {}
         self._wake = threading.Event()
         self._thread = None
         self.transport = None
@@ -184,16 +194,21 @@ class WorkerRdma:
             self.transport = (
                 transport_factory or (lambda name: _transport(config, name))
             )(self.name)
-            self.transport.register(
-                self.staging.address, self.staging.nbytes, "worker-staging"
-            )
+            try:
+                self.transport.register(
+                    self.staging.address, self.staging.nbytes, "worker-staging"
+                )
+            except Exception as exc:
+                raise StagingAllocationError("cannot register worker staging") from exc
         except BaseException:
             try:
                 if self.transport is not None:
                     self.transport.close()
-                self.staging.close()
-            except Exception:
+                if not self.staging.close():
+                    raise RuntimeError("worker staging still owned")
+            except Exception as exc:
                 _KEPT_UNTIL_EXIT.append(self)
+                raise RuntimeError("worker staging cleanup unconfirmed") from exc
             raise
         if progress:
             self._thread = threading.Thread(
@@ -205,14 +220,34 @@ class WorkerRdma:
     def slot_count(self):
         return self.staging.count
 
+    @property
+    def write_slots(self):
+        return self.slot_count - int(self.slot_count * self.config.rdma_load_reserve)
+
     def _acquire_gate(self, deadline=None):
-        timeout = _GATE_WAIT_S
-        if deadline is not None:
-            timeout = min(timeout, max(0, deadline - time.monotonic()))
-        return self.gate.acquire(timeout=timeout)
+        remaining = (
+            self.config.rdma_timeout_s
+            if deadline is None
+            else deadline - time.monotonic()
+        )
+        return self.gate.acquire(timeout=max(0.0, remaining))
+
+    @contextmanager
+    def _post_gate(self, deadline):
+        if self.stopped.is_set():
+            yield "generation"
+            return
+        with self.transport.post_lock(deadline) as acquired:
+            if acquired and self._acquire_gate(deadline):
+                try:
+                    yield ""
+                finally:
+                    self.gate.release()
+                return
+        yield "gate_busy" if acquired else "transport_busy"
 
     def capacity(self):
-        if not self._acquire_gate():
+        if self.stopped.is_set() or not self._acquire_gate():
             return 0
         try:
             if self.stopped.is_set() or self.closed:
@@ -246,7 +281,7 @@ class WorkerRdma:
             self.gate.release()
 
     def capture(self):
-        if not self._acquire_gate():
+        if self.stopped.is_set() or not self._acquire_gate():
             return None
         try:
             return None if self.closed or self.stopped.is_set() else self.generation
@@ -258,7 +293,8 @@ class WorkerRdma:
         with self.gate:
             self._advance()
             if drop_credits:
-                self._credit_agents.clear()
+                with self._slot_available:
+                    self._credit_agents.clear()
 
     def _advance(self):
         self.generation += 1
@@ -272,7 +308,8 @@ class WorkerRdma:
         with self.gate:
             self._set_connection(None if conn.closed else conn)
             if drop_credits:
-                self._credit_agents.clear()
+                with self._slot_available:
+                    self._credit_agents.clear()
 
     def connection_lost(self, conn):
         with self.gate:
@@ -280,7 +317,9 @@ class WorkerRdma:
                 self._set_connection(None)
 
     def _set_connection(self, conn):
-        self._connection = conn
+        with self._slot_available:
+            self._connection = conn
+            self._slot_available.notify_all()
         self.installed = (None, 0)
         self._write_ranges.clear()
         self._peers = {}
@@ -314,14 +353,16 @@ class WorkerRdma:
     def stop(self):
         """Record CUDA stop immediately, including during a post."""
         self.stopped.set()
+        self.stop_slot_waits()
         for flight in tuple(self._flights):
             for request in tuple(flight.waiters):
                 request.ready.set()
         self._wake.set()
 
     def _load(self, name, metadata, *, read=False):
-        if self.closed or self.stopped.is_set():
-            return False
+        with self.gate:
+            if self.closed or self.stopped.is_set():
+                return False
         if name in self._loaded:
             if self._loaded[name] == metadata and (
                 not read or self.transport.peer_ready_hint(name)
@@ -394,9 +435,10 @@ class WorkerRdma:
         """Reconnect failed read peers outside the request path."""
         ready = {}
         with self._peer_lock:
-            if self.closed or self.stopped.is_set():
-                return
-            entries = self._peers
+            with self.gate:
+                if self.closed or self.stopped.is_set():
+                    return
+                entries = self._peers
             for pool_id, access in entries.items():
                 name = access.agent_name
                 if (
@@ -456,128 +498,131 @@ class WorkerRdma:
         current=lambda: True,
         batch=None,
     ):
-        request = ReadRequest(
-            self,
-            outcome,
-            generation,
-            unpin,
-            deadline
-            if deadline is not None
-            else time.monotonic() + self.config.rdma_timeout_s,
+        own = [] if batch is None else batch
+        (request,) = self.start_many(
+            [(outcome, generation, current)], unpin, deadline=deadline, batch=own
         )
-        if not self._acquire_gate(request.deadline):
-            request.reason = "gate_busy"
-            request.ready.set()
-            return request
-        log_kept_limit = False
-        try:
-            loc = outcome.location
-            peer = self._ready_peers.get(loc.pool_id) if loc else None
-            reason = ""
-            if (
-                self.closed
-                or self.stopped.is_set()
-                or self._connection is None
-                or generation != self.generation
-                or not current()
-            ):
-                reason = "generation"
-            elif (
-                not outcome.pin_id
-                or not peer
-                or self._peers.get(loc.pool_id) is not peer
-            ):
-                reason = "no_peer"
-            elif outcome.pool_registration != peer.pool_registration:
-                reason = "stale_reg"
-            elif (
-                loc.kind != peer.kind
-                or loc.offset < 0
-                or loc.length <= 0
-                or loc.offset + loc.length > peer.capacity
-                or loc.length > self.staging.slot_bytes
-                or (
-                    peer.incremental
-                    and (
-                        peer.page_size <= 0
-                        or loc.offset % peer.page_size
-                        or loc.length > peer.page_size
-                    )
-                )
-            ):
-                reason = "bad_location"
-            if reason:
+        if batch is None and own:
+            self.post_reads(own)
+        return request
+
+    def start_many(self, items, unpin, *, deadline=None, batch, out=None):
+        """Reserve reads for ``items`` ``(outcome, generation, current)`` under
+        one gate hold; new flights join ``batch`` for ``post_reads``. The
+        requests go to ``out`` before any is reserved, so a caller that sees
+        an exception can still finish each one."""
+        if deadline is None:
+            deadline = time.monotonic() + self.config.rdma_timeout_s
+        requests = [ReadRequest(self, o, g, unpin, deadline) for o, g, _ in items]
+        if out is not None:
+            out.extend(requests)
+        if self.stopped.is_set() or not self._acquire_gate(deadline):
+            reason = "generation" if self.stopped.is_set() else "gate_busy"
+            for request in requests:
                 request.reason = reason
                 request.ready.set()
-                return request
-            join_key = (loc, outcome.pool_registration, id(peer), generation)
-            flight = self._joining.get(join_key)
-            if (
-                flight is not None
-                and flight.state == "reading"
-                and not flight.pending.completed
-            ):
-                request.flight = flight
-                flight.waiters.append(request)
-                return request
+            return requests
+        log_kept_limit = False
+        try:
+            # A batch adds only reading flights, so the kept count holds.
             kept = sum(f.state == "kept" for f in self._flights)
-            if kept >= self.kept_limit:
-                request.reason = "kept_limit"
-                self.stats[request.reason] += 1
-                log_kept_limit = self.stats[request.reason] == 1
-                request.ready.set()
-                return request
-            with self._slot_available:
-                if not self._free:
-                    request.reason = "no_slot"
-                    self.stats[request.reason] += 1
-                    request.ready.set()
-                    return request
-                slot = self._free.popleft()
-            flight = Flight(
-                loc,
-                outcome.pool_registration,
-                peer,
-                generation,
-                slot,
-                current,
-            )
-            request.flight = flight
-            flight.waiters.append(request)
-            self._flights.add(flight)
-            self._joining[join_key] = flight
-            # Ownership is visible before the transport can post.
-            if batch is not None:
-                batch.append(flight)
-            else:
-                self._post_reads([flight])
+            for request, (outcome, generation, current) in zip(
+                requests, items, strict=True
+            ):
+                if self._reserve(request, outcome, generation, current, batch, kept):
+                    log_kept_limit = True
         finally:
             self.gate.release()
             if log_kept_limit:
                 logger.error("RDMA kept slot limit reached")
-        self._wake.set()
-        return request
+        return requests
+
+    def _reserve(self, request, outcome, generation, current, batch, kept):
+        """Join or reserve the read under the gate. True on the first kept-limit stop."""
+        loc = outcome.location
+        peer = self._ready_peers.get(loc.pool_id) if loc else None
+        reason = ""
+        if (
+            self.closed
+            or self.stopped.is_set()
+            or self._connection is None
+            or generation != self.generation
+            or not current()
+        ):
+            reason = "generation"
+        elif not outcome.pin_id or not peer or self._peers.get(loc.pool_id) is not peer:
+            reason = "no_peer"
+        elif outcome.pool_registration != peer.pool_registration:
+            reason = "stale_reg"
+        elif (
+            loc.kind != peer.kind
+            or loc.offset < 0
+            or loc.length <= 0
+            or loc.offset + loc.length > peer.capacity
+            or loc.length > self.staging.slot_bytes
+            or (
+                peer.incremental
+                and (
+                    peer.page_size <= 0
+                    or loc.offset % peer.page_size
+                    or loc.length > peer.page_size
+                )
+            )
+        ):
+            reason = "bad_location"
+        if reason:
+            request.reason = reason
+            request.ready.set()
+            return False
+        join_key = (loc, outcome.pool_registration, id(peer), generation)
+        flight = self._joining.get(join_key)
+        if (
+            flight is not None
+            and flight.state == "reading"
+            and not flight.pending.completed
+        ):
+            request.flight = flight
+            flight.waiters.append(request)
+            return False
+        if kept >= self.kept_limit:
+            request.reason = "kept_limit"
+            self.stats[request.reason] += 1
+            request.ready.set()
+            return self.stats[request.reason] == 1
+        with self._slot_available:
+            if not self._free:
+                request.reason = "no_slot"
+                self.stats[request.reason] += 1
+                request.ready.set()
+                return False
+            slot = self._free.popleft()
+        flight = Flight(loc, outcome.pool_registration, peer, generation, slot, current)
+        request.flight = flight
+        flight.waiters.append(request)
+        self._flights.add(flight)
+        self._joining[join_key] = flight
+        # Ownership is visible before the transport can post.
+        batch.append(flight)
+        return False
 
     def post_reads(self, batch):
         """Post reserved reads by peer, with ownership and checks under the gate."""
-        if not batch:
-            return
-        deadline = min(r.deadline for flight in batch for r in flight.waiters)
-        if not self._acquire_gate(deadline):
-            for flight in batch:
-                for request in flight.waiters:
-                    request.reason = "gate_busy"
-                    request.ready.set()
-            return
+        by_peer = {}
+        for flight in batch:
+            by_peer.setdefault(flight.peer.agent_name, []).append(flight)
         try:
-            by_peer = {}
-            for flight in batch:
-                by_peer.setdefault(flight.peer.agent_name, []).append(flight)
             for flights in by_peer.values():
-                self._post_reads(flights)
+                deadline = min(r.deadline for f in flights for r in f.waiters)
+                with self._post_gate(deadline) as busy:
+                    if busy:
+                        for flight in flights:
+                            for request in flight.waiters:
+                                request.reason = busy
+                                request.ready.set()
+                    else:
+                        self._post_reads(flights)
         finally:
-            self.gate.release()
-        self._wake.set()
+            self._wake.set()
 
     def _post_reads(self, flights):
         valid = []
@@ -608,7 +653,7 @@ class WorkerRdma:
         pending = None
         state, reason = "done", "transport_busy"
         try:
-            pending = self.transport.post_nowait(
+            pending = self.transport.post_locked(
                 "READ",
                 valid[0].peer.agent_name,
                 [
@@ -645,22 +690,36 @@ class WorkerRdma:
             return False
         if not self.gate.acquire(False):
             return True
-        active = False
         try:
-            polled = set()
-            for _ in range(len(self._releases)):
-                self._release_read(self._releases.popleft())
+            pending = {
+                f.pending
+                for f in self._flights
+                if f.pending is not None and not f.pending.finished
+            }
+        finally:
+            self.gate.release()
+        with self._slot_available:
+            pending.update(self._write_pending)
+        for transfer in pending:
+            if self.stopped.is_set():
+                return False
+            self.transport.poll_nowait(transfer)
+        if not self.gate.acquire(False):
+            return True
+        active = False
+        unpins = []
+        try:
+            if self.stopped.is_set():
+                return False
+            with self._slot_available:
+                if self._releases:
+                    while self._releases:
+                        self._release_read(self._releases.popleft())
+                    self._slot_available.notify_all()
             for flight in list(self._flights):
                 if flight.consumers:
                     continue
                 pending = flight.pending
-                if (
-                    pending is not None
-                    and not pending.finished
-                    and id(pending) not in polled
-                ):
-                    self.transport.poll_nowait(pending)
-                    polled.add(id(pending))
                 if pending is not None and pending.finished:
                     flight.state = "done" if pending.completed else "kept"
                 if flight.state != "reading":
@@ -670,7 +729,7 @@ class WorkerRdma:
                         continue
                     if not self._valid(flight):
                         request.reason = "generation"
-                    elif time.monotonic() >= request.deadline:
+                    elif not request.reason and time.monotonic() >= request.deadline:
                         request.reason = "timeout"
                     elif flight.state == "kept":
                         request.reason = "io_error"
@@ -682,17 +741,22 @@ class WorkerRdma:
                 request = self._pin_waiters.popleft()
                 flight = request.flight
                 if flight is None or flight.pending is None or flight.pending.completed:
-                    if not self.stopped.is_set():
-                        request.unpin([request.outcome.pin_id])
+                    unpins.append(request)
                 else:
                     self._pin_waiters.append(request)
-            for buffer, pending in list(self._write_pending.items()):
-                if self.transport.poll_nowait(pending):
-                    del self._write_pending[buffer]
-                    self.release_write_unlocked(buffer)
-            return active or bool(self._write_pending)
         finally:
             self.gate.release()
+        with self._slot_available:
+            for transfer, buffers in list(self._write_pending.items()):
+                if transfer.finished and not self.stopped.is_set():
+                    del self._write_pending[transfer]
+                    for buffer in buffers:
+                        self._release_write_slot(buffer)
+            active = active or bool(self._write_pending)
+        for request in unpins:
+            if not self.stopped.is_set():
+                request.unpin([request.outcome.pin_id])
+        return active
 
     def _remove_join(self, flight):
         key = (flight.location, flight.registration, id(flight.peer), flight.generation)
@@ -718,7 +782,7 @@ class WorkerRdma:
             self._slot_available.notify_all()
 
     def finish(self, request):
-        if request.decided:
+        if request.decided or self.stopped.is_set():
             return None
         result = None
         defer_pin = False
@@ -796,7 +860,8 @@ class WorkerRdma:
         if self.stopped.is_set() or read._released:
             return
         if not self.gate.acquire(False):
-            self._releases.append(read)
+            with self._slot_available:
+                self._releases.append(read)
             self._wake.set()
             return
         try:
@@ -812,34 +877,46 @@ class WorkerRdma:
         read.flight.consumers.discard(read)
         self._reclaim(read.flight)
 
-    def bind_credits(self, credits, agent, node_id, node_epoch, conn=_STANDALONE):
+    def bind_credits(
+        self, credits, agent, node_id, node_epoch, conn=_STANDALONE, *, wait=False
+    ):
         agent = copy.deepcopy(agent)
         domain = agent.domain
-        old = self._domain_agents.get(domain)
-        if old is not None and (
-            old.agent_name != agent.agent_name
-            or (not agent.incremental and old != agent)
-        ):
-            return False
-        if self._agent_domains.get(agent.agent_name, domain) != domain:
-            return False
         if (
-            domain in self._retired_domains
-            or domain.node_id != node_id
+            domain.node_id != node_id
             or domain.node_epoch != node_epoch
             or domain.instance != self.config.instance_id
             or domain.number <= 0
         ):
             return False
-        with self._peer_lock:
-            if agent.incremental:
-                if (
-                    self._connection is not conn
-                    or (credits and agent.pools)
-                    or len(agent.pools) > 1
-                ):
+
+        def current():
+            old = self._domain_agents.get(domain)
+            return (
+                not self.stopped.is_set()
+                and not self.closed
+                and self._connection is conn
+                and domain not in self._retired_domains
+                and self._agent_domains.get(agent.agent_name, domain) == domain
+                and (
+                    old is None
+                    or (
+                        old.agent_name == agent.agent_name
+                        and (agent.incremental or old == agent)
+                    )
+                )
+            )
+
+        with self._write_range_lock if agent.incremental else self._peer_lock:
+            with self.gate:
+                if not current():
                     return False
-                known = self._write_ranges.setdefault(domain, {})
+                if agent.incremental:
+                    known = self._write_ranges.get(domain, {})
+            install = None
+            if agent.incremental:
+                if (credits and agent.pools) or len(agent.pools) > 1:
+                    return False
                 if agent.pools:
                     pool = agent.pools[0]
                     if (
@@ -854,13 +931,14 @@ class WorkerRdma:
                     if previous is None:
                         try:
                             if not self.transport.add_range(
-                                agent.agent_name, pool.metadata
+                                agent.agent_name,
+                                pool.metadata,
+                                wait_s=self.config.rdma_timeout_s if wait else None,
                             ):
                                 return None
                         except Exception:
                             return False
-                        known[pool.pool_id] = pool
-                    self.installed = (domain, pool.pool_registration)
+                    install = pool
                 if any(c.pool_id not in known for c in credits):
                     return False
                 agent.pools = [
@@ -868,52 +946,51 @@ class WorkerRdma:
                 ]
             elif not self._load(agent.agent_name, agent.agent_metadata):
                 return False
-        pools = {p.pool_id: p for p in agent.pools}
-        with self.gate:
-            if (
-                self.stopped.is_set()
-                or self.closed
-                or self._connection is not conn
-                or domain in self._retired_domains
-            ):
-                return False
-            for credit in credits:
-                pool = pools.get(credit.pool_id)
-                if (
-                    pool is None
-                    or pool.pool_registration <= 0
-                    or (
-                        agent.incremental
-                        and (
-                            credit.length != pool.page_size
-                            or credit.offset % pool.page_size
+            pools = {p.pool_id: p for p in agent.pools}
+            with self.gate, self._slot_available:
+                if not current():
+                    return False
+                for credit in credits:
+                    pool = pools.get(credit.pool_id)
+                    if (
+                        pool is None
+                        or pool.pool_registration <= 0
+                        or (
+                            agent.incremental
+                            and (
+                                credit.length != pool.page_size
+                                or credit.offset % pool.page_size
+                            )
                         )
-                    )
-                    or credit.offset < 0
-                    or credit.length <= 0
-                    or credit.offset + credit.length > pool.capacity
-                    or pool.kind != credit.kind
+                        or credit.offset < 0
+                        or credit.length <= 0
+                        or credit.offset + credit.length > pool.capacity
+                        or pool.kind != credit.kind
+                    ):
+                        return False
+                if any(
+                    c in self._credit_agents and self._credit_agents[c].domain != domain
+                    for c in credits
                 ):
                     return False
-            if any(
-                c in self._credit_agents and self._credit_agents[c].domain != domain
-                for c in credits
-            ):
-                return False
-            self._domain_agents[domain] = agent
-            self._agent_domains[agent.agent_name] = domain
-            self._credit_agents.update((credit, agent) for credit in credits)
+                if install is not None:
+                    self._write_ranges.setdefault(domain, {})[install.pool_id] = install
+                    self.installed = (domain, install.pool_registration)
+                self._domain_agents[domain] = agent
+                self._agent_domains[agent.agent_name] = domain
+                self._credit_agents.update((credit, agent) for credit in credits)
         return agent
 
     def domain_retired(self, domain):
-        with self.gate:
+        with self._slot_available:
             return domain in self._retired_domains
 
     def owns_credit(self, credit):
-        return credit in self._credit_agents
+        with self._slot_available:
+            return credit in self._credit_agents
 
     def forget_credits(self, credits, conn=_STANDALONE):
-        with self.gate:
+        with self.gate, self._slot_available:
             if self._connection is not conn:
                 return
             for credit in credits:
@@ -921,46 +998,65 @@ class WorkerRdma:
 
     def discard_retired_credit(self, credit):
         """Called by the exclusive owner of an unused credit."""
-        agent = self._credit_agents.get(credit)
-        if agent is None or agent.domain not in self._retired_domains:
-            return False
-        self._credit_agents.pop(credit, None)
-        return True
+        with self._slot_available:
+            agent = self._credit_agents.get(credit)
+            if agent is None or agent.domain not in self._retired_domains:
+                return False
+            self._credit_agents.pop(credit, None)
+            return True
+
+    def at_write_limit(self):
+        with self._slot_available:
+            return len(self._writing) >= self.write_slots
+
+    def submitting_write(self, buffer):
+        with self._slot_available:
+            self._submitted_writes.add(buffer)
 
     def stop_slot_waits(self):
         with self._slot_available:
-            self._wait_slots = False
+            if self._slot_mode == "wait":
+                self._slot_mode = "nowait"
             self._slot_available.notify_all()
 
     def alloc_write(self, credit, size, wait_s=0.0):
         if not 0 < size <= self.staging.slot_bytes or (credit and size > credit.length):
             return None
         with self._slot_available:
-            reserve = int(self.slot_count * self.config.rdma_load_reserve)
+            connection = self._connection
+            promoting = wait_s is None
+            if promoting and connection is None:
+                raise StorageUnavailableError("remote worker unavailable")
 
             def room():
-                return self._free and len(self._writing) < self.slot_count - reserve
+                return self._free and len(self._writing) < self.write_slots
 
-            if wait_s > 0:
+            def release_pending():
+                return self._submitted_writes or (
+                    self._releases and len(self._writing) < self.write_slots
+                )
+
+            if promoting or wait_s > 0:
                 self._slot_available.wait_for(
                     lambda: (
                         room()
-                        or not self._wait_slots
+                        or self._connection is not connection
+                        or (promoting and not release_pending())
+                        or self._slot_mode != "wait"
                         or self.stopped.is_set()
-                        or self.closed
                     ),
                     wait_s,
                 )
-            if self.stopped.is_set() or self.closed:
+            if self.stopped.is_set() or self._slot_mode == "closed":
                 if credit is None:
                     raise StorageUnavailableError("remote staging closed")
+                return None
+            if not room() or self._connection is not connection:
                 return None
             agent = self._credit_agents.get(credit)
             if credit is not None and (
                 agent is None or agent.domain in self._retired_domains
             ):
-                return None
-            if not room():
                 return None
             slot = self._free.popleft()
             buffer = WriteBuffer(
@@ -970,50 +1066,82 @@ class WorkerRdma:
             return buffer
 
     def release_write(self, buffer):
-        with self.gate:
-            if buffer not in self._write_pending:
-                self.release_write_unlocked(buffer)
+        with self._slot_available:
+            if not buffer.sending:
+                self._release_write_slot(buffer)
 
     def write(self, buffer):
-        """Called after D2H completion; UNKNOWN pages require domain fencing."""
-        pending = None
-        with self.gate:
-            if self.stopped.is_set() or buffer.released:
-                return TransferEnd.NOT_POSTED
-            binding = self._credit_agents.pop(buffer.location, None)
-            if (
-                self.closed
-                or self._connection is None
-                or buffer.agent is None
-                or buffer.size > buffer.location.length
-                or binding is not buffer.agent
-                or buffer.agent.domain in self._retired_domains
-            ):
-                return TransferEnd.NOT_POSTED
-            pool = next(
-                p for p in buffer.agent.pools if p.pool_id == buffer.location.pool_id
-            )
-            try:
-                pending = self.transport.post_nowait(
-                    "WRITE",
-                    buffer.agent.agent_name,
-                    [
-                        (
-                            self.staging.addr(buffer.slot),
-                            pool.base + buffer.location.offset,
-                            buffer.size,
-                        )
-                    ],
+        return self.write_batch([buffer])[buffer]
+
+    def write_batch(self, buffers: list[WriteBuffer]) -> dict[WriteBuffer, TransferEnd]:
+        """Post the completed D2H copies in one WRITE per peer."""
+        ends = dict.fromkeys(buffers, TransferEnd.NOT_POSTED)
+        by_peer = {}
+        for buffer in ends:
+            if buffer.agent is not None:
+                by_peer.setdefault(buffer.agent.agent_name, []).append(buffer)
+        for peer, group in by_peer.items():
+            self._write_peer(peer, group, ends)
+        return ends
+
+    def _prepare_writes(self, buffers, busy):
+        posted = []
+        pairs = []
+        with self._slot_available:
+            if self.stopped.is_set():
+                return posted, pairs
+            for buffer in buffers:
+                if buffer.released or buffer.sending:
+                    continue
+                binding = self._credit_agents.pop(buffer.location, None)
+                if (
+                    busy
+                    or self.closed
+                    or self._connection is None
+                    or binding is not buffer.agent
+                    or binding.domain in self._retired_domains
+                    or buffer.size > buffer.location.length
+                ):
+                    self._release_write_slot(buffer)
+                    continue
+                pool = next(
+                    p for p in binding.pools if p.pool_id == buffer.location.pool_id
                 )
-            except Exception as exc:
-                pending = getattr(exc, "pending_transfer", None)
-                if pending is None:
-                    self.release_write_unlocked(buffer)
-                    return TransferEnd.NOT_POSTED
-            if pending is None:
-                self.release_write_unlocked(buffer)
-                return TransferEnd.NOT_POSTED
+                pairs.append(
+                    (
+                        self.staging.addr(buffer.slot),
+                        pool.base + buffer.location.offset,
+                        buffer.size,
+                    )
+                )
+                buffer.sending = True
+                posted.append(buffer)
+        return posted, pairs
+
+    def _write_peer(self, peer, buffers, ends):
         deadline = time.monotonic() + self.config.rdma_timeout_s
+        with self._post_gate(deadline) as busy:
+            if busy:
+                # The deadline bounds the post only; returning the owned slots
+                # and credit bindings waits for the gate.
+                if not self.stopped.is_set():
+                    with self.gate:
+                        self._prepare_writes(buffers, busy)
+                return
+            posted, pairs = self._prepare_writes(buffers, busy)
+            if not posted:
+                return
+            pending = None
+            if not self.stopped.is_set() and time.monotonic() < deadline:
+                try:
+                    pending = self.transport.post_locked("WRITE", peer, pairs)
+                except Exception as exc:
+                    pending = getattr(exc, "pending_transfer", None)
+            if pending is None:
+                with self._slot_available:
+                    for buffer in posted:
+                        self._release_write_slot(buffer)
+                return
         while (
             not self.stopped.is_set()
             and not pending.finished
@@ -1022,33 +1150,40 @@ class WorkerRdma:
             self.transport.poll_nowait(pending)
             if not pending.finished:
                 time.sleep(0.0002)
-        with self.gate:
-            if self.stopped.is_set():
-                self._write_pending[buffer] = pending
-                return TransferEnd.UNKNOWN
-            if not pending.finished:
-                self._write_pending[buffer] = pending
-                self._wake.set()
-            end = TransferEnd.DONE if pending.completed else TransferEnd.UNKNOWN
-            if end == TransferEnd.UNKNOWN:
-                self._retired_domains.add(buffer.agent.domain)
-            if pending.finished:
-                self.release_write_unlocked(buffer)
-            return end
-
-    def release_write_unlocked(self, buffer):
-        with self._slot_available:
-            if not buffer.released and not self.stopped.is_set():
-                buffer.released = True
-                buffer.view = RELEASED_VIEW
-                self._writing.discard(buffer)
-                self._free.append(buffer.slot)
+        with self.gate, self._slot_available:
+            stopped = self.stopped.is_set()
+            end = (
+                TransferEnd.DONE
+                if pending.completed and not stopped
+                else TransferEnd.UNKNOWN
+            )
+            ends.update(dict.fromkeys(posted, end))
+            if end == TransferEnd.UNKNOWN and not stopped:
+                self._retired_domains.update(buffer.agent.domain for buffer in posted)
+                self._submitted_writes.difference_update(posted)
                 self._slot_available.notify_all()
+            if pending.finished and not stopped:
+                for buffer in posted:
+                    self._release_write_slot(buffer)
+            else:
+                self._write_pending[pending] = posted
+                self._wake.set()
+
+    def _release_write_slot(self, buffer):
+        if not buffer.released and not self.stopped.is_set():
+            buffer.sending = False
+            buffer.released = True
+            buffer.view = RELEASED_VIEW
+            self._writing.discard(buffer)
+            self._submitted_writes.discard(buffer)
+            self._free.append(buffer.slot)
+            self._slot_available.notify_all()
 
     def close(self):
         self.advance(drop_credits=not self.stopped.is_set())
         with self.gate, self._slot_available:
             self.closed = True
+            self._slot_mode = "closed"
             self._slot_available.notify_all()
             keep = bool(
                 self.stopped.is_set()
@@ -1059,7 +1194,7 @@ class WorkerRdma:
         self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=1)
-        with self._peer_lock:
+        with self._write_range_lock, self._peer_lock:
             if not keep and not self.stopped.is_set():
                 try:
                     self.transport.close()
@@ -1070,7 +1205,10 @@ class WorkerRdma:
         return False
 
     def _run(self):
-        while not self.closed:
+        while True:
+            with self.gate:
+                if self.closed:
+                    return
             active = self.progress()
             self._wake.wait(0.0002 if active else None)
             self._wake.clear()

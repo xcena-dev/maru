@@ -490,7 +490,7 @@ def test_first_reserve_allows_writer_setup_plus_write_wait(world, monkeypatch):
 
     def record(code, request, timeout):
         reply = call(code, request, timeout)
-        if code == RemoteMessageType.RESERVE:
+        if code == RemoteMessageType.RESERVE and reply.credits:
             reserves.append((request.hint, timeout, len(reply.credits)))
         return reply
 
@@ -602,7 +602,7 @@ def test_busy_write_wait_still_grants_new_and_existing_writers(
 
     def record(code, request, timeout):
         reply = call(code, request, timeout)
-        if code == RemoteMessageType.RESERVE:
+        if code == RemoteMessageType.RESERVE and reply.credits:
             grants.append(
                 (request.writer_setup_timeout_s, request.hint, len(reply.credits))
             )

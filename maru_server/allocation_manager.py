@@ -3,12 +3,24 @@
 """Allocation Manager - Server-side memory allocation lifecycle management."""
 
 import logging
+from collections.abc import Callable
+from concurrent.futures import Executor, Future
 from dataclasses import dataclass
 from threading import RLock
 
-from maru_shm import MaruHandle, MaruShmClient
+from maru_shm import AccessType, MaruHandle, MaruShmClient
+from maru_shm.client import RegionError, validate_fd_address
 
 logger = logging.getLogger(__name__)
+
+_MAX_REQUESTS = 1024
+
+
+@dataclass
+class AllocationRequest:
+    key: tuple[str, str]
+    size: int
+    result: Future[MaruHandle | None]
 
 
 @dataclass
@@ -20,6 +32,8 @@ class AllocationInfo:
     kv_ref_count: int = 0
     owner_connected: bool = True
     legacy_visible: bool = True
+    request_id: str | None = None
+    requested_size: int = 0
 
 
 class AllocationManager:
@@ -27,14 +41,96 @@ class AllocationManager:
 
     def __init__(self, rm_address: str | None = None):
         self._client = MaruShmClient(address=rm_address)
-        if not self._client.is_running():
-            addr = rm_address or "127.0.0.1:9850"
-            raise ConnectionError(
-                f"Resource manager is not running (address: {addr}).\n"
-                f"Start it first: sudo maru-resource-manager"
-            )
+        self.cxl_fd = self._client.allocation_mode() == AccessType.FD
+        if self.cxl_fd:
+            self._client.close()
+            validate_fd_address(rm_address)
+            self._client = MaruShmClient(address=rm_address, fd_required=True)
+        self._control = (
+            MaruShmClient(address=rm_address, fd_required=True)
+            if self.cxl_fd
+            else self._client
+        )
         self._allocations: dict[int, AllocationInfo] = {}  # region_id -> info
         self._lock = RLock()
+        self._requests: dict[tuple[str, str], AllocationRequest] = {}
+
+    def _reserve_request(self, request: AllocationRequest) -> Future | None:
+        key, size = request.key, request.size
+        with self._lock:
+            existing = self._requests.get(key)
+            if existing is not None:
+                if existing.size != size:
+                    raise ValueError("Allocation request ID reused with another size")
+                return existing.result
+            for info in self._allocations.values():
+                if (
+                    info.owner_connected
+                    and (info.owner_instance_id, info.request_id) == key
+                ):
+                    if info.requested_size != size:
+                        raise ValueError(
+                            "Allocation request ID reused with another size"
+                        )
+                    request.result.set_result(info.handle)
+                    return request.result
+            if len(self._requests) >= _MAX_REQUESTS:
+                for old, entry in self._requests.items():
+                    if entry.result.done():
+                        del self._requests[old]
+                        break
+                else:
+                    raise ValueError("Allocation queue full")
+            self._requests[key] = request
+        return None
+
+    def submit(
+        self,
+        instance_id: str,
+        size: int,
+        request_id: str | None,
+        allocate: Callable[[AllocationRequest | None], MaruHandle | None],
+        worker: Executor | None,
+    ) -> Future[MaruHandle | None]:
+        """Share one allocation result across retries, including while queued."""
+        result: Future[MaruHandle | None] = Future()
+        request = None
+        if request_id is not None:
+            if not isinstance(request_id, str) or not 1 <= len(request_id) <= 64:
+                raise ValueError("Invalid allocation request ID")
+            if not isinstance(instance_id, str) or type(size) is not int or size <= 0:
+                raise ValueError("Invalid allocation request")
+            request = AllocationRequest((instance_id, request_id), size, result)
+            replay = self._reserve_request(request)
+            if replay is not None:
+                return replay
+
+        def cancel():
+            with self._lock:
+                if request and self._requests.get(request.key) is request:
+                    del self._requests[request.key]
+                result.cancel()
+
+        def run():
+            if not result.set_running_or_notify_cancel():
+                return
+            try:
+                handle = allocate(request)
+            except Exception as exc:
+                result.set_exception(exc)
+            else:
+                result.set_result(handle)
+
+        if worker is None:
+            run()
+        else:
+            try:
+                job = worker.submit(run)
+            except Exception:
+                cancel()
+                raise
+            job.add_done_callback(lambda task: cancel() if task.cancelled() else None)
+        return result
 
     def allocate(
         self,
@@ -43,6 +139,7 @@ class AllocationManager:
         dax_path: str = "",
         *,
         legacy_visible: bool = True,
+        request: AllocationRequest | None = None,
     ) -> MaruHandle | None:
         """Allocate memory via ShmClient and track ownership.
 
@@ -51,6 +148,8 @@ class AllocationManager:
         """
         try:
             handle = self._client.alloc(size, dax_path=dax_path)
+        except RegionError:
+            raise
         except RuntimeError as e:
             logger.warning(
                 "alloc failed for instance=%s size=%d dax_path=%s: %s",
@@ -64,12 +163,19 @@ class AllocationManager:
             return None
 
         with self._lock:
+            if request is not None:
+                if self._requests.get(request.key) is not request:
+                    self._control.free(handle)
+                    return None
+                del self._requests[request.key]
             self._allocations[handle.region_id] = AllocationInfo(
                 handle=handle,
                 owner_instance_id=instance_id,
                 kv_ref_count=0,
                 owner_connected=True,
                 legacy_visible=legacy_visible,
+                request_id=request.key[1] if request else None,
+                requested_size=size,
             )
         return handle
 
@@ -110,7 +216,7 @@ class AllocationManager:
                     region_id,
                     info.owner_instance_id,
                 )
-                self._client.free(info.handle)
+                self._control.free(info.handle)
                 del self._allocations[region_id]
 
             return True
@@ -126,6 +232,7 @@ class AllocationManager:
                 return False
 
             info.owner_connected = False
+            info.request_id = None
 
             if info.kv_ref_count <= 0:
                 logger.info(
@@ -135,7 +242,7 @@ class AllocationManager:
                     instance_id,
                     info.kv_ref_count,
                 )
-                self._client.free(info.handle)
+                self._control.free(info.handle)
                 del self._allocations[region_id]
             else:
                 logger.info(
@@ -151,10 +258,14 @@ class AllocationManager:
     def disconnect_client(self, instance_id: str) -> None:
         """Handle client disconnection - release all owned allocations."""
         with self._lock:
+            for key in list(self._requests):
+                if key[0] == instance_id:
+                    self._requests.pop(key).result.cancel()
             to_free = []
             for region_id, info in self._allocations.items():
                 if info.owner_instance_id == instance_id:
                     info.owner_connected = False
+                    info.request_id = None
                     if info.kv_ref_count <= 0:
                         to_free.append(region_id)
 
@@ -167,7 +278,7 @@ class AllocationManager:
                     instance_id,
                     info.kv_ref_count,
                 )
-                self._client.free(info.handle)
+                self._control.free(info.handle)
                 del self._allocations[region_id]
 
     def list_allocations(
@@ -230,7 +341,7 @@ class AllocationManager:
             owner_instance_id -> {dax_path -> allocated_bytes}. The device for
             each region is resolved via the shared-memory client's
             ``get_dax_path`` (served from the cache populated at ``alloc()`` —
-            every region here was allocated by this client, so it is present).
+            FD regions have no device path).
             Resolution is done outside the lock and is best-effort: any failure
             or missing path falls back to ``"(unknown)"`` so GET_USAGE never
             fails on device breakdown alone.
@@ -274,11 +385,12 @@ class AllocationManager:
 
     def pool_stats(self) -> list:
         """Get pool stats from resource manager."""
-        return self._client.stats()
+        return self._control.stats()
 
     def close(self) -> None:
         """Close the resource manager client."""
-        try:
-            self._client.close()
-        except Exception:
-            logger.warning("Failed to close resource manager client", exc_info=True)
+        for client in (self._client, self._control) if self.cxl_fd else (self._client,):
+            try:
+                client.close()
+            except Exception:
+                logger.warning("Failed to close resource manager client", exc_info=True)

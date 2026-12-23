@@ -70,7 +70,7 @@ For a same-host `MaruHandler` using the `cxl` backend, set `MaruConfig.rm_addres
 | `MAP_HOLD_REQ` / `MAP_HOLD_RESP` | client ↔ server | Get access and record the mapping client's process identity (§5) |
 | `UNHOLD_REQ` / `UNHOLD_RESP` | client ↔ server | Drop the holder's hold after deregistration or unmapping (requires the handle) |
 | `RESET_HOLDS_REQ` / `RESET_HOLDS_RESP` | client ↔ server | A restarted holder drops the holds of its earlier process |
-| `STATS_REQ` / `STATS_RESP` | client ↔ server | Query per-pool statistics |
+| `STATS_REQ` / `STATS_RESP` | client ↔ server | Query per-pool statistics and optionally the allocation mode |
 | `ERROR_RESP` | server → client | Error with status code and message |
 
 Every allocation returns a **Handle** containing a region ID unique within this Resource Manager, mmap offset, allocation length and an auth token. Independent RMs can issue the same numeric ID; keep the RM/pool identity with it. Clients present the handle for free and access operations.
@@ -86,6 +86,22 @@ For a path-backed region, the server returns a **device path string** in `ALLOC_
 
 ### Region fds
 
+**Ordinary owners.** Before sending `kFdRequired`, a client that requires an fd must confirm `FD` through the [extended `STATS` request](#pool-statistics-and-allocation-mode). Older RMs omit the mode. An older DAX RM ignores the flag and can allocate a path-backed region, while an older plugin RM returns `-ENODEV` for ordinary allocations. Check `ALLOC_RESP.accessType` on every successful allocation before mapping. If it is `LOCAL`, immediately `FREE` the returned handle and report the mismatch. Never open the returned path as a fallback.
+
+For FD allocations, use the RM's Unix socket, set bit 0 (`kFdRequired`) of `AllocReq.reserved` and leave the device path empty. Leave both reserved fields zero for DAX. An RM that supports the flag checks well-formed `ALLOC` requests in this order before consulting the response cache.
+
+1. Unknown bits return `-EINVAL`.
+2. A DAX RM rejects the FD flag with `-EOPNOTSUPP`. In plugin mode, TCP or a missing FD flag now returns `-EOPNOTSUPP` instead of `-ENODEV`.
+3. An FD request that passes those checks but includes a device path returns `-EINVAL`.
+
+`ALLOC_RESP` carries `FD` (2), the handle, the requested byte count and empty path and UUID fields. The handle's offset is zero and its length is the full grant, which may exceed the request. The RM keeps the original fd. The allocating process owns the region and can pass the handle to other processes on the same host.
+
+Each mapper sets bit 0 of `MapHoldReq.reserved` and sends `MAP_HOLD` to the same Unix socket. The RM checks the handle and owner type, duplicates the fd and records a durable process hold before sending one fd with `SCM_RIGHTS`. The `MAP_HOLD_RESP` payload has an empty path and UUID, offset zero and the full grant length. Repeating the request with the same holder returns another fd under one hold. Map with `MAP_SHARED` and close each received fd after the mapping attempt. Unregister and unmap before `UNHOLD`. If the response is lost, the hold may already exist.
+
+TCP or unflagged `MAP_HOLD`, `GET_ACCESS` and `HOLD` cannot obtain a plugin region and return `-EOPNOTSUPP`. A missing or draining region returns `-ENOENT` and a bad token returns `-EACCES`. A path on another host refers to that host's socket. An independent RM has no matching allocation or token. Multi-host direct mappings over a CXL switch still require DAX mode.
+
+**Node owners.**
+
 A node region from an allocator plugin has no device path. `NODE_ALLOC_RESP`, and each region of `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP`, mark it with access type `FD` (2; `NodeRegionInfo.accessType`, formerly a reserved zero) and an empty path. A process maps it through the fd that a successful `NODE_HOLD_RESP` carries (`SCM_RIGHTS`) on the Unix socket. Over TCP, `NODE_HOLD` of such a region answers `-EOPNOTSUPP` and records no hold, and `GET_ACCESS`, `HOLD` and `MAP_HOLD` answer `-EOPNOTSUPP` on either socket.
 
 StorageService and workers map `local_cxl` FD regions read-write at offset 0 and close each received fd after the mapping attempt. Workers use the RM address from the pool descriptor. For a second mapping under the same hold, the worker sends `NODE_HOLD` again with the same holder to receive a fresh fd. It drops the hold after the last mapping has been unregistered and unmapped.
@@ -96,11 +112,19 @@ When StorageService restarts while the RM stays up, it can claim those FD region
 
 Requests that require owner tracking (`ALLOC_REQ`, `FREE_REQ`) include a `client_id` field in the payload (`hostname:pid` format). The server extracts the PID for allocation ownership and Reaper tracking.
 
-The `STATS_RESP` returns per-pool statistics. Each pool entry contains:
+### Pool statistics and allocation mode
+
+An empty `STATS_REQ` keeps the original response layout. To discover the allocation mode without allocating, send the little-endian uint32 value `1` (`kStatsIncludeAccessType`) as the request body. The RM appends one uint32 after all pool entries, `LOCAL` (0) for DAX or `FD` (2) for a selected allocator plugin, even if its backing allocator is down. Other nonempty request bodies return `-EINVAL`.
+
+Only ordinary FD `ALLOC` requires `FD` in the extended `STATS` response. Older RMs ignore the option and omit the field. If the field is missing, clients that require an fd must stop before sending ordinary `ALLOC`. Path-based clients can still use a DAX RM. An empty pool list alone does not distinguish plugin mode from a DAX host with no available pools.
+
+Node clients use the access type in `NODE_ALLOC_RESP`, `NODE_CLAIM_RESP` and `NODE_HOLDS_RESP` directly. Older RMs that support plugin-backed node regions already serve `NODE_ALLOC` and pass fds with `NODE_HOLD` over Unix sockets even when `STATS` omits the mode.
+
+The response starts with a uint32 pool count. Each pool entry contains these fields, followed by the device path bytes.
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `pool_id` | uint32 | Pool identifier |
+| `devPathLen` | uint32 | Byte length of the device path |
 | `dax_type` | enum | `DEV_DAX` (character device) or `FS_DAX` (filesystem DAX) |
 | `total_size` | uint64 | Total pool capacity in bytes |
 | `free_size` | uint64 | Currently available space in bytes |
@@ -121,7 +145,7 @@ All allocation sizes are rounded up to the pool's alignment boundary. For DEV_DA
 (allocator-plugin-deployment)=
 ### Allocator plugins
 
-On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects an allocator plugin, it skips DAX discovery and gets its node regions from the plugin. It opens `<state-dir>/rm.sock` by default for FD mapping, or the path set by `--socket`.
+On some hosts another allocator already keeps the ledger of who owns which bytes of the CXL memory, for example a host service that other runtimes allocate from too. If the RM split the same devices by itself, each ledger would hand out bytes the other one had already given away. When the RM selects an allocator plugin, it skips DAX discovery and gets both ordinary and node regions from the plugin. It opens `<state-dir>/rm.sock` by default for FD mapping, or the path set by `--socket`.
 
 The *backing allocator* is the allocator outside Maru that owns the memory. An *allocator plugin* is the `.so` the RM loads to get chunks from it. The RM stays the broker for Maru processes: node runs, holds and the cleanup after dead processes stay in the RM, and the plugin only grants chunks and takes them back.
 
@@ -132,7 +156,7 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 - Each plugin exports `maru_allocator_plugin_v1()`; see `maru_resource_manager/include/maru/allocator_plugin.h`. After checking the ABI and required callbacks, the RM calls `probe()` for each candidate. It reports whether the backing allocator is installed on this host (`1` or `0`) or returns `-errno` if the check fails. It checks installation independently of whether the allocator is running.
 - If exactly one plugin reports an installed allocator, the RM selects it. With no match or a missing plugin directory, the RM uses DAX. Multiple matches, an unsafe or unreadable directory, a candidate that fails to load, or a failed probe stop startup. The RM fails closed here because falling back to DAX could let two allocators hand out the same memory. Handler plugins supply optional hooks and can soft-fail.
 - `--allocator-plugin=NAME` checks only `NAME.so` and requires its `probe()` to report an installed allocator. `--allocator-plugin=none` skips discovery and forces DAX mode.
-- Only the selected plugin gets an `open()` call. With no `--allocator-plugin-config` override, the plugin uses its own settings. `probe()` and `open()` leave connecting to `allocate()`, so the RM can start while its allocator is still starting or restarting. Until the plugin reaches it, `NODE_ALLOC` answers `-EAGAIN`.
+- Only the selected plugin gets an `open()` call. With no `--allocator-plugin-config` override, the plugin uses its own settings. `probe()` and `open()` leave connecting to `allocate()`, so the RM can start while its allocator is still starting or restarting. Until the plugin reaches it, eligible `ALLOC` and `NODE_ALLOC` requests return `-EAGAIN`.
 
 **Deployment.**
 - Deploy the RM's Unix socket and plugin support first. Upgrade StorageService and workers to a release with FD mapping support before installing the allocator plugin package.
@@ -149,18 +173,21 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 **Device commands.** In plugin mode, the plugin manages the devices. The RM refuses `exclude`, `include`, `discard`, and `wipe` with `EOPNOTSUPP` before touching the devices or the excluded device list, and `maru-rm-ctl` prints the refusal and exits with status 1. `status` and `allocations` remain available.
 
 **Regions.**
-- `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it a region of the chunk's size, of access type `FD` (no path; see "Region fds" in §2).
-- The plugin's errors reach the StorageService unchanged:
+- A flagged `ALLOC` on the Unix socket or a `NODE_ALLOC` without a device path asks the plugin for one chunk and makes it an FD region.
+- Overlapping retries of the same FD `ALLOC` with the same client ID and nonzero request ID share one result. A timeout leaves the outcome unknown. Retry with the same ID and unchanged payload. The RM caches up to 1,024 replies for up to 60 seconds. After eviction or an RM restart, a retry can allocate another region.
+- The reply cache and the allocation have separate lifetimes for both ordinary FD and DAX `ALLOC`. After the owner's last connection closes, the reaper can reclaim the region once the disconnect grace period expires (30 seconds by default). A retry can still replay a successful reply with the old handle. If `MAP_HOLD` on that handle returns `-ENOENT`, treat the allocation as lost. Discard the handle and send `ALLOC` with a new request ID.
+- Both `ALLOC` and `NODE_ALLOC` return the plugin's errors unchanged. After an explicit `-EAGAIN`, retry the same request with the same nonzero request ID once the allocator is ready. The RM does not cache that error.
 
   | Error | Meaning |
   |---|---|
-  | `-EAGAIN` | nothing ready, or the allocator cannot be reached; try again later |
+  | `-EAGAIN` | nothing ready, or the allocator cannot be reached |
   | `-ENOMEM` | no capacity left |
   | `-EINVAL` | the size or another condition of the request cannot be met |
   | `-ENODEV` | no pool to allocate from |
   | `-EIO` | any other failure |
 
-- The RM keeps each chunk's fd for as long as the region lives and hands a copy to each `NODE_HOLD` on the Unix socket.
+- The RM keeps each chunk's fd for as long as the region lives and hands a copy to each successful `MAP_HOLD` or `NODE_HOLD` on the Unix socket.
+- Ordinary owners use `FREE` and the usual reaper rules. Owner exit, PID reuse or grace expiry after the last connection closes can reclaim a live chunk. A held region drains until the last `UNHOLD` or the reaper removes the last dead mapper's hold. Node leases apply only to node owners.
 - Once a region is freed and its last hold dropped, the RM closes its fd and calls `release()` before the next plugin allocation or on the reaper's next pass, whichever comes first.
 - The RM relies on three guarantees from the plugin, specified in `allocator_plugin.h`:
   - A chunk's bytes stay valid, and go to no one else, while any fd or mapping of it exists, even after the plugin loses its connection to the backing allocator or the allocator restarts. A worker that has not unmapped yet keeps valid memory.
@@ -170,7 +197,7 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 **Open files.** Each live chunk region, and each chunk waiting for release, keeps one open fd in the RM. At start the RM raises its soft open file limit to the hard one. It warns if that is below `max_chunks()` plus `--max-clients`; under systemd, raise `LimitNOFILE` then.
 
 **Restarts (ABI version 1).**
-- A plugin's chunks live as long as the RM process: when the RM exits, the allocator takes them back once nothing maps them.
+- ABI v1 cannot reattach chunks. On restart the RM drops ordinary and node chunk records and their holds. The allocator keeps the bytes reserved until all previous fds and mappings are gone. Ordinary clients must allocate again.
 - The ledger still records chunk regions in the WAL, so their region IDs are never issued again. At the next start the RM drops their records and ends the current run of each node that still owned a chunk region. If all of a node's lost chunk regions were already freed and waiting for their last holds to drop, its current run continues.
 - The StorageService of an ended run gets `-EKEYEXPIRED` at its next `NODE_RENEW` and claims the node again with a new run. The node's `local_cxl` KV is then a miss.
 - A StorageService restart keeps the regions, as for DAX regions.
@@ -223,7 +250,7 @@ To defend against **PID reuse**, the server caches each client's process start t
 
 Allocations of a pool that is not served (absent, refused or excluded device) are reclaimed only when a local owner is gone; the grace period below does not apply to them, because a remote owner cut off by the network may still be running.
 
-The server also monitors TCP connection state, for local and remote clients alike; for a **remote client** (different hostname) it is the only liveness signal. A process shares one `client_id` across its connections, so a client counts as disconnected only once the last connection that named its `client_id` has closed. A grace period then begins (configurable via `--grace-period`, default 30 seconds). If the client reconnects within the grace period, the timer is cancelled and allocations are preserved. If not, its allocations are reclaimed, even those of a local client whose process is still running.
+The server tracks both TCP and Unix socket connections. For a **remote client** (different hostname), connection state is the only liveness signal. The grace period starts when the last connection that named a process's `client_id` closes (`--grace-period`, default 30 seconds). A new connection that sends the same `client_id` during that period cancels the timer. Otherwise the reaper can reclaim the allocations even if the local owner is still running.
 
 Local vs. remote is determined by comparing the client's hostname (from `client_id`) against the server's hostname. TCP keepalive (idle 10s, interval 5s, count 3) detects dead connections in ~25 seconds, after which the grace period starts — so a crashed remote client's allocations are reclaimed after ~55 seconds total.
 
@@ -245,7 +272,7 @@ The secret is generated on first start and persisted to the state directory. On 
 
 **Owner verification** ensures that clients can only free their own allocations — the `client_id` (`hostname:pid`) is recorded at allocation time and must match the freeing client's identity. Note that `client_id` is self-reported by the client; it provides ownership tracking rather than authentication. The auth token is cryptographically bound to the `client_id`, so forging a valid token requires knowing both the Handle fields and the server-side secret.
 
-**PID reuse tracking:** The Reaper compares local process start times and uses a disconnect grace period for remote clients. This controls allocation ownership; valid handles may also be held by metadata services or readers. NIC registrations and mappings have the separate RM hold/draining lifetime described in §5.
+**PID reuse tracking.** The reaper checks local process start times. The disconnect grace period applies to both local and remote owners. Metadata services or readers may still hold handles. NIC registrations and mappings have the separate RM hold/draining lifetime described in §5.
 
 **Device permissions:** For path-backed DAX regions, clients open device paths directly and need read/write access to the CXL device files. Configure via `chmod` or group-based permissions.
 
@@ -267,7 +294,7 @@ The server is configured via CLI arguments. On startup, the resource manager wri
 | `--state-dir`, `-d` | `/var/lib/maru-resourced` | State directory for WAL and checkpoints |
 | `--log-level`, `-l` | `info` | Log level: `debug`, `info`, `warn`, `error` |
 | `--num-workers`, `-w` | `32` | Worker thread pool size |
-| `--grace-period`, `-g` | `30` | Seconds to wait before reaping a disconnected remote client's allocations |
+| `--grace-period`, `-g` | `30` | Seconds to wait after a local or remote owner's last connection closes before reaping its allocations |
 | `--max-clients`, `-m` | `256` | Maximum concurrent client connections |
 | `--socket` | Off in DAX mode. `<state-dir>/rm.sock` in plugin mode. | Enable the client Unix socket at this absolute path. Mode 0600 by default. |
 | `--socket-group` | (none) | Set the enabled client socket's group (name or gid) and mode 0660. With the socket off, the RM logs a warning. |

@@ -36,9 +36,11 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
 
-GPU-local and memory-node DRAM and CXL allocate pools on store demand. Workers with the same object-size class can share a pool. The tier byte limit covers all its classes. A node owns at most 4,096 pools. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
+GPU-local and memory-node DRAM and CXL prepare whole regions in the background at startup, up to the tier’s `size` and the limit of 4,096 owned regions per node. DRAM uses this memory from startup, and CXL requests it from the RM at startup. The first store for an object size takes a prepared region. Workers with that object size can share the pool. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
 
-`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only. ATTACH derives remote staging from the step estimate, load share and negotiated stride. Write-behind includes the longest prompt for packed full-attention groups. The default is capped at 8 GiB per worker rounded down to whole slots, or the no-estimate fallback if larger. That fallback is the larger of 64 slots and 1 GiB rounded up to whole slots. Dynamic pools round an explicit `staging_size` down to whole strides and require at least two. The optional `staging_max_bytes` limits the sum of admitted worker allocations.
+`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only.
+
+ATTACH derives remote staging from the step estimate, load share and negotiated stride. Write-behind includes the longest prompt for packed full-attention groups. Without an estimate, sizing starts from the larger of 64 slots and 1 GiB rounded up to whole slots. Only workers without negotiated `grant_progress_v1` have an 8 GiB cap on this derived request, rounded down to whole slots. An explicit `staging_size` overrides the derived request. Dynamic pools round it down to whole strides and require at least two. Admission checks host and cgroup headroom and any node-wide `staging_max_bytes`.
 
 See {doc}`../design_doc/node_storage_service` for every store and budget validation rule, derived defaults and complete JSON examples. See {doc}`../design_doc/read_hints` for extension hooks and memory generations.
 
@@ -69,7 +71,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_kv_chunk_tokens` | `256` | Tokens per stored chunk, aligned to vLLM blocks |
 | `maru_async_load` | `true` for `remote`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
 | `maru_async_store` | `true` for `remote` when the memory node supports staged stores, `false` otherwise | Asynchronous store completion |
-| `maru_lookup_timeout_ms` | `100` | Foreground Catalog lookup timeout |
+| `maru_lookup_timeout_ms` | `2000` | Foreground Catalog lookup timeout |
 | `maru_credit_wait_ms` | `0` | Engine-thread credit wait per step for directly mapped stores |
 | `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across async loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
 | `maru_read_hints` | `false` | Advisory scheduler read hints to remote extensions |
@@ -112,12 +114,12 @@ config = MaruConfig(
 | `chunk_size_bytes` | `1MiB` | Required object/page size on the Python interface |
 | `auto_connect` | `True` | Connect on context-manager entry |
 | `auto_expand` | `True` | Expand `cxl` allocation when full |
-| `timeout_ms` | `2000` | Metadata socket timeout |
-| `lookup_timeout_ms` | `100` | Node foreground lookup timeout |
-| `use_async_rpc` | `True` | Async DEALER client to the `cxl` MaruServer, which answers on a REP socket; `False` uses a blocking REQ client |
+| `timeout_ms` | `2000` | Metadata socket timeout in ms. Only FD initial and expansion `REQUEST_ALLOC` replies wait `max(timeout_ms, 25000)`. This allows 10 seconds each for the RM request and its retry, plus 5 seconds for overhead. This limit applies per attempt. An FD server advertising `alloc_replay` allows one automatic retry after timeout, so the default total reply wait can reach 50 seconds. |
+| `lookup_timeout_ms` | `2000` | Node foreground lookup timeout |
+| `use_async_rpc` | `True` | Async DEALER client to the `cxl` MaruServer's ROUTER socket; `False` uses a blocking REQ client |
 | `max_inflight` | `64` | Maximum in-flight async RPCs |
 | `eager_map` | `True` | Premap shared `cxl` regions |
-| `rm_address` | `127.0.0.1:9850` | Resource Manager address, either `host:port` or an explicitly configured `unix:/path` |
+| `rm_address` | `127.0.0.1:9850` | DAX address (`host:port` or local `unix:/path`). For FD, the server supplies the Unix address. |
 | `store_timeout_s` | `10` | Python store publication wait on node stores |
 | `credit_wait_s` | `0` | Directly mapped store credit wait budget |
 | `node_connect_timeout_s` | `30` | Initial node connection wait |
@@ -136,6 +138,12 @@ Running `maru-server` without `--backend` selects `cxl`. MaruServer accepts thes
 | `--log-level` | `INFO` | Logging level |
 | `--rm-address` | `127.0.0.1:9850` | Resource Manager address as `host:port` or `unix:/path` |
 | `--dax-path` | Any pool | Repeat for multiple DAX pools |
+
+For {ref}`single-host FD regions <cxl-fd-setup>`, use `maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock` with the RM's absolute socket path. A plugin RM requires this Unix transport and rejects device selection. A malformed mode reply or a failed startup query stops MaruServer.
+
+Before scanning devices or requesting memory, a data Handler needs a successful handshake. On timeout, transport error or an invalid or failed reply, it tries once more immediately. Each attempt uses `timeout_ms`. If both fail, `connect()` returns `False` without allocating.
+
+Only a `cxl_fd` handshake selects the server's Unix address, even if the Handler has another local address. On a successful reply without this capability, including an older server reply with no capability list, a local Unix address takes priority. Otherwise the Handler accepts an advertised TCP address and warns and ignores an advertised Unix address. Multi-host CXL switches use DAX and local UUID resolution.
 
 The native vLLM `cxl` configuration uses `maru_server_url` (`tcp://localhost:5555`), `maru_pool_size` (`1G`), `maru_chunk_size` (`4M` unless sized from the model), `maru_instance_id` (generated) and `maru_eager_map` (`true`). These are separate from service JSON. `maru_cache_namespace` names the weights in every `cxl` object key; it defaults to the model vLLM loads (`--model`, not `--served-model-name`) and is required when vLLM loads the weights, a `--hf-config-path` directory or a draft model from a local path outside the Hugging Face cache, or applies a callable `hf_overrides` (see {ref}`vllm-chunk-keys`).
 

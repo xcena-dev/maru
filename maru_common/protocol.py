@@ -93,6 +93,7 @@ class MessageType(IntEnum):
     NODE_OPEN_PART = 0x4B
     NODE_POOL_LIST = 0x4C
     NODE_POOL_ADD = 0x4D
+    NODE_POOL_REMOVE = 0x4E
     PROBE = 0x50
     LOOKUP_AND_PIN = 0x51
     UNPIN = 0x52
@@ -211,6 +212,7 @@ class RequestAllocRequest:
 
     instance_id: str
     size: int
+    request_id: str | None = None
 
 
 @dataclass
@@ -708,6 +710,24 @@ class NodePoolAddResponse:
 
 
 @dataclass
+class NodePoolRemoveRequest:
+    """Unregister an empty pool so the node can register it anew."""
+
+    session: str
+    server_epoch: str
+    node_epoch: str
+    pool_id: str
+    registration: int
+    op: OpRef
+
+
+@dataclass
+class NodePoolRemoveResponse:
+    status: Status
+    error: str | None = None
+
+
+@dataclass
 class NodeOpenResponse:
     status: Status
     error: str | None = None
@@ -1015,6 +1035,7 @@ MS_MESSAGE_CLASSES = {
     MessageType.NODE_OPEN_PART: (NodeOpenPartRequest, NodeOpenPartResponse),
     MessageType.NODE_POOL_LIST: (NodePoolListRequest, NodePoolListResponse),
     MessageType.NODE_POOL_ADD: (NodePoolAddRequest, NodePoolAddResponse),
+    MessageType.NODE_POOL_REMOVE: (NodePoolRemoveRequest, NodePoolRemoveResponse),
     MessageType.NODE_ORPHANS: (NodeOrphansRequest, NodeOrphansResponse),
     MessageType.NODE_HEARTBEAT: (NodeHeartbeatRequest, NodeHeartbeatResponse),
     MessageType.NODE_CLOSE: (NodeCloseRequest, NodeCloseResponse),

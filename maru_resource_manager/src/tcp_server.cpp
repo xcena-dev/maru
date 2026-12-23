@@ -529,31 +529,40 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
                                                 const std::string &epoch,
                                                 const std::string &daxPath,
                                                 const std::string &key, uint64_t requestId) {
+    return sharedAllocResponse(key, requestId, MsgType::NODE_ALLOC_RESP,
+        [&] { return handler_.handleNodeAlloc(req, nodeId, epoch, daxPath); },
+        [&] { return handler_.nodeRunStatus(nodeId, epoch); });
+}
+
+std::vector<uint8_t> TcpServer::sharedAllocResponse(const std::string &key, uint64_t requestId,
+                                                   MsgType replyType,
+                                                   const std::function<AllocResult()> &run,
+                                                   const std::function<int()> &runStatus) {
     auto allocate = [&] {
-        const auto result = handler_.handleNodeAlloc(req, nodeId, epoch, daxPath);
+        const auto result = run();
         auto response = serializeAllocResp(result.resp, result.devicePath, result.deviceUuid);
         if (result.resp.status != -EAGAIN) {
-            cacheInsert(key, requestId, static_cast<uint16_t>(MsgType::NODE_ALLOC_RESP),
+            cacheInsert(key, requestId, static_cast<uint16_t>(replyType),
                         response.data(), response.size());
         }
         return response;
     };
     if (requestId == 0) return allocate();
 
-    std::shared_ptr<PendingNodeAlloc> pending;
+    std::shared_ptr<PendingAlloc> pending;
     bool first;
     {
-        std::lock_guard<std::mutex> lock(nodeAllocMutex_);
-        auto [entry, inserted] = pendingNodeAllocs_.try_emplace(key);
-        if (inserted) entry->second = std::make_shared<PendingNodeAlloc>();
+        std::lock_guard<std::mutex> lock(allocMutex_);
+        auto [entry, inserted] = pendingAllocs_.try_emplace(key);
+        if (inserted) entry->second = std::make_shared<PendingAlloc>();
         pending = entry->second;
         first = inserted;
     }
     if (!first) {
-        int retryStatus = handler_.nodeRunStatus(nodeId, epoch);
+        int retryStatus = runStatus();
         if (retryStatus == 0) {
             const auto &response = pending->reply.get();
-            retryStatus = handler_.nodeRunStatus(nodeId, epoch);
+            retryStatus = runStatus();
             if (retryStatus == 0) return response;
         }
         AllocResp refusal{};
@@ -562,13 +571,12 @@ std::vector<uint8_t> TcpServer::nodeAllocResponse(const NodeAllocReq &req,
     }
 
     CachedResponse cached;
-    const bool replay = cacheFind(key, requestId, cached) &&
-                        handler_.nodeRunStatus(nodeId, epoch) == 0;
+    const bool replay = cacheFind(key, requestId, cached) && runStatus() == 0;
     auto response = replay ? std::move(cached.payload) : allocate();
     {
-        std::lock_guard<std::mutex> lock(nodeAllocMutex_);
+        std::lock_guard<std::mutex> lock(allocMutex_);
         pending->result.set_value(response);
-        pendingNodeAllocs_.erase(key);
+        pendingAllocs_.erase(key);
     }
     return response;
 }
@@ -613,7 +621,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
         AllocReq req{};
         std::memcpy(&req, payload.data(), sizeof(req));
 
-        // Extract pool path (variable-length, before client_id)
         std::string daxPath;
         size_t daxPathEnd = sizeof(AllocReq);
         if (req.daxPathLen > 0) {
@@ -635,7 +642,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
         }
         daxPathEnd += req.daxPathLen;
 
-        // client_id parsing now starts at daxPathEnd (was sizeof(AllocReq))
         size_t cidEnd = 0;
         std::string cid = parseClientId(payload, daxPathEnd, cidEnd);
         if (cid.empty()) {
@@ -648,8 +654,27 @@ bool TcpServer::handleOneRequest(int clientFd) {
         }
         uint64_t requestId = parseRequestId(payload, cidEnd);
 
-        // Check idempotency cache
+        const bool fdRequired = req.reserved == kFdRequired;
+        int status = 0;
+        if (req.reserved != 0 && !fdRequired)
+            status = -EINVAL;
+        else if (fdRequired != pm_.usesChunks() || (fdRequired && !passesFds(clientFd)))
+            status = -EOPNOTSUPP;
+        else if (fdRequired && !daxPath.empty())
+            status = -EINVAL;
+        if (status != 0) {
+            AllocResp refused{};
+            refused.status = status;
+            const auto reply = serializeAllocResp(refused, "");
+            return sendResp(clientFd, MsgType::ALLOC_RESP, reply.data(), reply.size()) == 0;
+        }
         const std::string key = cacheKey(type, cid, requestId);
+        if (fdRequired) {
+            const auto response = sharedAllocResponse(key, requestId, MsgType::ALLOC_RESP,
+                [&] { return handler_.handleAlloc(req, {cid, daxPath}); },
+                [] { return 0; });
+            return sendResp(clientFd, MsgType::ALLOC_RESP, response.data(), response.size()) == 0;
+        }
         if (cacheLookup(key, requestId, clientFd)) {
             return true;
         }
@@ -703,7 +728,14 @@ bool TcpServer::handleOneRequest(int clientFd) {
             return false;
         }
     } else if (type == MsgType::STATS_REQ) {
-        auto result = handler_.handleStats();
+        if (!payload.empty()) {
+            uint32_t options = 0;
+            if (payload.size() == sizeof(options))
+                std::memcpy(&options, payload.data(), sizeof(options));
+            if (options != kStatsIncludeAccessType)
+                return sendError(clientFd, -EINVAL, "invalid stats options") == 0;
+        }
+        auto result = handler_.handleStats(!payload.empty());
         if (sendResp(clientFd, MsgType::STATS_RESP,
                      result.payload.data(), result.payload.size()) != 0) {
             return false;
@@ -816,8 +848,6 @@ bool TcpServer::handleOneRequest(int clientFd) {
             }
         }
     } else if (type == MsgType::MAP_HOLD_REQ) {
-        // Holder and boot ID follow the fixed part, then client_id (required:
-        // it names the process's host) and request id. Idempotent, as HOLD.
         MapHoldReq req{};
         if (payload.size() < sizeof(req)) {
             sendError(clientFd, -EPROTO, "bad map hold req");
@@ -841,18 +871,20 @@ bool TcpServer::handleOneRequest(int clientFd) {
             sendError(clientFd, -EPERM, "client_id mismatch on connection");
             return false;
         }
-        auto result = handler_.handleMapHold(req, holder, bootId, cid);
+        auto result = handler_.handleMapHold(req, holder, bootId, cid,
+                                             req.reserved == kFdRequired && passesFds(clientFd));
         if (result.status == -EACCES) {
             sendError(clientFd, -EACCES, "invalid auth token");
-            return true;  // protocol error, but keep connection open
+            return true;
         }
         auto respPayload = serializeGetAccessResp(
             result.status, result.devicePath, result.offset, result.length,
             result.deviceUuid);
-        if (sendResp(clientFd, MsgType::MAP_HOLD_RESP,
-                     respPayload.data(), respPayload.size()) != 0) {
-            return false;
-        }
+        if (result.fd.valid())
+            return sendRespWithFd(clientFd, MsgType::MAP_HOLD_RESP, respPayload.data(),
+                                  respPayload.size(), result.fd.get()) == 0;
+        return sendResp(clientFd, MsgType::MAP_HOLD_RESP,
+                        respPayload.data(), respPayload.size()) == 0;
     } else if (type == MsgType::NODE_CLAIM_REQ || type == MsgType::NODE_ALLOC_REQ ||
                type == MsgType::NODE_FREE_REQ || type == MsgType::NODE_RENEW_REQ ||
                type == MsgType::NODE_RELEASE_REQ || type == MsgType::NODE_HOLD_REQ ||

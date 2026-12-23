@@ -33,6 +33,7 @@ from maru_common.protocol import (
     NodeOrphansRequest,
     NodePoolAddRequest,
     NodePoolListRequest,
+    NodePoolRemoveRequest,
     NodeRecoverListRequest,
     RecoverItem,
     RetireRequest,
@@ -290,6 +291,18 @@ class ServerClient:
         if reply.status != Status.OK or reply.registration <= 0:
             raise NodeOpenError(reply.error or "pool registration refused")
         return reply.registration
+
+    def remove_pool(self, pool_id, registration):
+        session, epoch = self._ids()
+        reply = self._call_op(
+            MessageType.NODE_POOL_REMOVE,
+            NodePoolRemoveRequest(
+                session, epoch, self.node_epoch, pool_id, registration, PLACEHOLDER_OP
+            ),
+            1,
+        )
+        if reply.status != Status.OK:
+            raise NodeOpenError(reply.error or "pool removal refused")
 
     def orphans(self, opened):
         items = list(opened.orphans)
@@ -661,7 +674,8 @@ class ServerClient:
                 raise ReplyError(response.error or f"{msg_type.name} outcome unknown")
             if (
                 response.status == Status.OK
-                and msg_type != MessageType.NODE_POOL_ADD
+                and msg_type
+                not in (MessageType.NODE_POOL_ADD, MessageType.NODE_POOL_REMOVE)
                 and len(response.items) != count
             ):
                 logger.error(

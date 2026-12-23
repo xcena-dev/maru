@@ -2,6 +2,7 @@
 
 #include <pthread.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 
 #include <cstring>
 #include <functional>
@@ -11,6 +12,7 @@
 #include <utility>
 
 #include "chunk_source.h"
+#include "ipc_serialize.h"
 #include "tcp_server.h"
 
 namespace {
@@ -56,10 +58,37 @@ public:
         return server.nodeAllocResponse(request, "n1", "e1", "", allocKey(), 1);
     }
 
+    static std::vector<uint8_t> allocFd(TcpServer &server, const AllocReq &request) {
+        int pair[2];
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) != 0) {
+            ADD_FAILURE() << std::strerror(errno);
+            return {};
+        }
+        UniqueFd client(pair[0]), peer(pair[1]);
+        const std::string id = "test:1";
+        const uint16_t length = id.size();
+        const uint64_t requestId = 1;
+        std::string payload(reinterpret_cast<const char *>(&request), sizeof(request));
+        payload.append(reinterpret_cast<const char *>(&length), sizeof(length));
+        payload.append(id);
+        payload.append(reinterpret_cast<const char *>(&requestId), sizeof(requestId));
+        EXPECT_EQ(sendResp(client.get(), MsgType::ALLOC_REQ, payload.data(), payload.size()), 0);
+        ::shutdown(client.get(), SHUT_WR);
+        EXPECT_TRUE(server.handleOneRequest(peer.get()));
+        peer.reset();
+        MsgHeader header{};
+        EXPECT_EQ(readFull(client.get(), &header, sizeof(header)), 0);
+        EXPECT_EQ(header.type, static_cast<uint16_t>(MsgType::ALLOC_RESP));
+        std::vector<uint8_t> response(sizeof(AllocResp) + sizeof(uint32_t) + sizeof(uint16_t));
+        EXPECT_EQ(header.payloadLen, response.size());
+        EXPECT_EQ(readFull(client.get(), response.data(), response.size()), 0);
+        return response;
+    }
+
     static bool hasAllocRetry(TcpServer &server) {
-        std::lock_guard<std::mutex> lock(server.nodeAllocMutex_);
-        const auto it = server.pendingNodeAllocs_.find(allocKey());
-        return it != server.pendingNodeAllocs_.end() && it->second.use_count() >= 3;
+        std::lock_guard<std::mutex> lock(server.allocMutex_);
+        return server.pendingAllocs_.size() == 1 &&
+               server.pendingAllocs_.begin()->second.use_count() >= 3;
     }
 
     static std::unique_lock<std::mutex> lockCache(TcpServer &server) {
@@ -67,7 +96,7 @@ public:
     }
 
     static std::unique_lock<std::mutex> lockPendingAllocs(TcpServer &server) {
-        return std::unique_lock<std::mutex>(server.nodeAllocMutex_);
+        return std::unique_lock<std::mutex>(server.allocMutex_);
     }
 
 private:
@@ -104,6 +133,8 @@ struct FakeChunks {
     uint64_t nextId{1};
     size_t capacity{SIZE_MAX};
     int failWith{0};
+    uint64_t grantSize{kGranule};
+    bool omitFd{false};
     std::function<void()> duringAllocate;
     std::vector<uint64_t> granted;
     std::vector<uint64_t> released;
@@ -124,8 +155,8 @@ public:
         struct stat st{};
         ::fstat(fd.get(), &st);
         out.id = chunks_->nextId++;
-        out.size = kGranule;
-        out.fd = std::move(fd);
+        out.size = chunks_->grantSize;
+        if (!chunks_->omitFd) out.fd = std::move(fd);
         chunks_->granted.push_back(out.id);
         chunks_->inodes[out.id] = st.st_ino;
         return 0;
@@ -178,6 +209,22 @@ protected:
         w.pidNs = st.st_ino;
         return w;
     }
+    static std::string owner() {
+        return thisHost() + ":" + std::to_string(::getpid());
+    }
+    int allocFd(PoolManager &pm, Handle &h, uint64_t size = 1) {
+        std::string path, uuid;
+        uint64_t requested = 0;
+        const int rc = pm.alloc(size, owner(), h, path, uuid, "", requested, true);
+        if (rc == 0) {
+            EXPECT_EQ(requested, size);
+            EXPECT_EQ(h.offset, 0u);
+            EXPECT_EQ(h.length, kGranule);
+            EXPECT_TRUE(path.empty());
+            EXPECT_TRUE(uuid.empty());
+        }
+        return rc;
+    }
     std::vector<PoolManager::NodeRegion> claim(PoolManager &pm, const std::string &epoch) {
         std::vector<PoolManager::NodeRegion> regions;
         EXPECT_EQ(pm.nodeClaim("n1", epoch, thisHost(), regions), 0);
@@ -207,9 +254,112 @@ protected:
         EXPECT_NE(p, MAP_FAILED);
         return p;
     }
+    void expectSharedGrant(TcpServer &server, const std::function<std::vector<uint8_t>()> &allocate);
     void expectStaleAllocRetry(bool joinsBeforeTakeover);
 };
 }  // namespace
+
+TEST_F(ChunkRegionTest, OrdinaryGrantsAreCheckedAndReturnedOnFailure) {
+    auto pm = start();
+    Handle h{};
+    EXPECT_EQ(allocFd(*pm, h, 0), -EINVAL);
+    EXPECT_EQ(allocFd(*pm, h, (1ULL << 48) + 1), -EINVAL);
+    EXPECT_TRUE(chunks->granted.empty());
+    chunks->failWith = -EAGAIN;
+    EXPECT_EQ(allocFd(*pm, h, 1ULL << 48), -EAGAIN);
+    chunks->failWith = 0;
+    chunks->omitFd = true;
+    EXPECT_EQ(allocFd(*pm, h), -EIO);
+    chunks->omitFd = false;
+    chunks->grantSize = 1;
+    EXPECT_EQ(allocFd(*pm, h, 2), -EIO);
+    chunks->grantSize = (1ULL << 48) + 1;
+    EXPECT_EQ(allocFd(*pm, h), -EIO);
+    chunks->grantSize = kGranule;
+    checkpoint_fault::arm(state + "/maru-resource-manager.wal",
+                          checkpoint_fault::Operation::Write, ENOSPC);
+    EXPECT_EQ(allocFd(*pm, h), -ENOSPC);
+    checkpoint_fault::clear();
+    EXPECT_EQ(pm->allocationCount(), 0u);
+    EXPECT_EQ(chunks->released, (std::vector<uint64_t>{1, 2, 3, 4}));
+    ASSERT_EQ(allocFd(*pm, h), 0);
+    EXPECT_EQ(pm->verifyAndFree(h, "other:123"), -EPERM);
+    EXPECT_EQ(pm->verifyAndFree(h, owner()), 0);
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released, chunks->granted);
+}
+
+TEST_F(ChunkRegionTest, OrdinaryMapRequiresADurableHoldAndADuplicate) {
+    auto pm = start();
+    Handle h{};
+    ASSERT_EQ(allocFd(*pm, h), 0);
+    std::string path;
+    UniqueFd fd;
+    auto mapFd = [&] { return pm->mapHold(h, "p", worker(""), path, &fd); };
+    checkpoint_fault::arm(state + "/holds.tmp", checkpoint_fault::Operation::Fsync, EIO);
+    EXPECT_EQ(mapFd(), -EIO);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, h.regionId).empty());
+    checkpoint_fault::arm(state, checkpoint_fault::Operation::Fsync, EIO);
+    EXPECT_EQ(mapFd(), -EIO);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_EQ(mapFd(), -EIO);
+    EXPECT_FALSE(fd.valid());
+    checkpoint_fault::clear();
+    ASSERT_EQ(mapFd(), 0);
+    EXPECT_EQ(inodeOf(fd), chunks->inodes.at(1));
+    EXPECT_EQ(PoolManagerTestPeer::holders(*pm, h.regionId), std::vector<std::string>{"p"});
+    fd.reset();
+    ASSERT_EQ(pm->unhold(h, "p", "p"), 0);
+    PoolManagerTestPeer::closeChunkFd(*pm, h.regionId);
+    EXPECT_EQ(mapFd(), -ENOENT);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, h.regionId).empty());
+}
+
+TEST_F(ChunkRegionTest, OrdinaryAndNodeMappingsCannotExchangeOwners) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto node = alloc(*pm, "e1");
+    Handle h{};
+    ASSERT_EQ(allocFd(*pm, h), 0);
+    UniqueFd fd;
+    std::string path;
+    EXPECT_EQ(pm->mapHold(node.handle, "p", worker(""), path, &fd), -EOPNOTSUPP);
+    EXPECT_EQ(hold(*pm, h, "w", true, fd), -EPERM);
+    EXPECT_EQ(pm->nodeFree(h, "n1", "e1"), -EPERM);
+    EXPECT_EQ(pm->verifyAndFree(node.handle, "@node:n1"), -EPERM);
+    EXPECT_FALSE(fd.valid());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, h.regionId).empty());
+    EXPECT_TRUE(PoolManagerTestPeer::holders(*pm, node.handle.regionId).empty());
+}
+
+TEST_F(ChunkRegionTest, ReusedOwnerPidDrainsOnlyOrdinaryChunks) {
+    auto pm = start();
+    claim(*pm, "e1");
+    const auto node = alloc(*pm, "e1");
+    Handle h{};
+    ASSERT_EQ(allocFd(*pm, h), 0);
+    std::string path;
+    UniqueFd fd;
+    ASSERT_EQ(pm->mapHold(h, "p", worker(""), path, &fd), 0);
+    const auto startTime = getPidStartTime(::getpid());
+    ASSERT_NE(startTime, 0u);
+    ASSERT_EQ(PoolManagerTestPeer::pidStartTime(*pm, ::getpid()), startTime);
+    PoolManagerTestPeer::setPidStartTime(*pm, ::getpid(), startTime + 1);
+    uint64_t reaped = 0;
+    pm->reapExpired(reaped);
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(PoolManagerTestPeer::pidStartTime(*pm, ::getpid()), 0u);
+    EXPECT_EQ(pm->allocationCount(), 2u);
+    UniqueFd other;
+    EXPECT_EQ(pm->mapHold(h, "late", worker(""), path, &other), -ENOENT);
+    fd.reset();
+    ASSERT_EQ(pm->unhold(h, "p", "p"), 0);
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released, std::vector<uint64_t>{2});
+    EXPECT_EQ(hold(*pm, node.handle, "w", true, other), 0);
+}
 
 TEST_F(ChunkRegionTest, NodeAllocGivesAChunkRegionWithoutAPath) {
     auto pm = start();
@@ -426,14 +576,10 @@ TEST_F(ChunkRegionTest, ARestartKeepsTheRunThatDidNotOwnTheDrainingChunk) {
     EXPECT_GT(alloc(*pm, "e2").handle.regionId, handle.regionId);
 }
 
-TEST_F(ChunkRegionTest, OverlappingNodeAllocRetryUsesTheFirstGrant) {
+void ChunkRegionTest::expectSharedGrant(TcpServer &server,
+                                        const std::function<std::vector<uint8_t>()> &allocate) {
     using namespace std::chrono_literals;
 
-    auto pm = start();
-    ASSERT_TRUE(claim(*pm, "e1").empty());
-    TcpServer server(*pm, "127.0.0.1", 0);
-    NodeAllocReq request{};
-    request.size = kGranule;
     std::promise<void> entered;
     std::promise<void> resume;
     auto resumeAlloc = resume.get_future();
@@ -442,7 +588,6 @@ TEST_F(ChunkRegionTest, OverlappingNodeAllocRetryUsesTheFirstGrant) {
         resumeAlloc.wait();
     };
 
-    auto allocate = [&] { return TcpServerTestPeer::alloc(server, request); };
     auto original = std::async(std::launch::async, allocate);
     const auto started = entered.get_future().wait_for(5s);
     auto retry = std::async(std::launch::async, allocate);
@@ -457,6 +602,22 @@ TEST_F(ChunkRegionTest, OverlappingNodeAllocRetryUsesTheFirstGrant) {
     EXPECT_EQ(header.status, 0);
     EXPECT_NE(header.handle.regionId, 0u);
     EXPECT_EQ(chunks->granted, std::vector<uint64_t>{1});
+}
+
+TEST_F(ChunkRegionTest, OverlappingFdAllocOnTwoConnectionsUsesTheFirstGrant) {
+    auto pm = start();
+    TcpServer server(*pm, "127.0.0.1", 0);
+    const AllocReq request{kGranule, 0, kFdRequired};
+    expectSharedGrant(server, [&] { return TcpServerTestPeer::allocFd(server, request); });
+}
+
+TEST_F(ChunkRegionTest, OverlappingNodeAllocRetryUsesTheFirstGrant) {
+    auto pm = start();
+    ASSERT_TRUE(claim(*pm, "e1").empty());
+    TcpServer server(*pm, "127.0.0.1", 0);
+    NodeAllocReq request{};
+    request.size = kGranule;
+    expectSharedGrant(server, [&] { return TcpServerTestPeer::alloc(server, request); });
 }
 
 void ChunkRegionTest::expectStaleAllocRetry(bool joinsBeforeTakeover) {

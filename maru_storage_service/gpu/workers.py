@@ -25,12 +25,12 @@ from maru_common.node_protocol import (
 from maru_common.protocol import CommitItem
 from maru_common.serializer import DecodedRequest, op_digest
 from maru_common.storage_types import (
+    LOCAL_CREDIT_CAPABILITY,
     MAX_BATCH,
     POOL_GROWTH_CAPABILITY,
     ExitCause,
     ItemOutcome,
     ItemResult,
-    Location,
     NotifyKind,
     OpRef,
     PoolKind,
@@ -169,7 +169,9 @@ class WorkerOps(NodeStore):
         decoded: DecodedRequest,
         response_cls: Callable[..., R],
         stale: Callable[[], R],
-    ) -> LedgerEntry | R:
+        *,
+        reply=None,
+    ) -> LedgerEntry | R | None:
         """Op rules for a synchronous request: a new LedgerEntry to run it,
         or the response to answer now."""
         digest, reason = self._check_op(rec, op, decoded)
@@ -182,7 +184,14 @@ class WorkerOps(NodeStore):
         if verdict == Verdict.NEW and entry is not None:
             return entry
         if verdict == Verdict.REPLAY and entry is not None:
-            entry.done.wait()
+            if reply is not None:
+                waiting, displaced = self.ledger.attach(entry, reply, rec.conn)
+                if displaced:
+                    displaced(response_cls(Status.BUSY, error="too many resends"))
+                if waiting:
+                    return None
+            else:
+                entry.done.wait()
             replay: R = entry.response
             return replay
         if verdict == Verdict.STALE:
@@ -228,26 +237,39 @@ class WorkerOps(NodeStore):
         if not isinstance(entry, LedgerEntry):
             return entry
 
-        def grant() -> tuple[list[Location], list[tuple[WorkerEndpoint, int]]]:
+        def grant():
             rec.worker_session = req.worker_session
             dynamic = POOL_GROWTH_CAPABILITY in rec.capabilities
-            credits, _ = self.pools.grant(
-                rec.incarnation,
-                req.want_bytes,
-                self.credit_tiers,
-                unmapped_pools=set(req.unmapped_pools),
-                page_size=rec.ident.page_size,
-                allowed=rec.conn.mapped if dynamic else None,
-                demand=dynamic
-                and req.store_demand
-                and rec.ident.page_size not in rec.conn.failed_mappings.values(),
-            )
+            cause = None
+            if LOCAL_CREDIT_CAPABILITY in rec.capabilities:
+                credits, cause, donors = self.pools.grant_local(
+                    rec.incarnation,
+                    req.want_bytes,
+                    req.demand_bytes,
+                    self.credit_tiers,
+                    rec.conn.mapped,
+                    rec.ident.page_size in rec.conn.failed_mappings.values(),
+                    self.workers,
+                )
+            else:
+                credits, _ = self.pools.grant(
+                    rec.incarnation,
+                    req.want_bytes,
+                    self.credit_tiers,
+                    unmapped_pools=set(req.unmapped_pools),
+                    page_size=rec.ident.page_size,
+                    allowed=rec.conn.mapped if dynamic else None,
+                    demand=dynamic
+                    and req.store_demand
+                    and rec.ident.page_size not in rec.conn.failed_mappings.values(),
+                )
+                donors = self.pools.credit_asks(rec.incarnation)
             asks = [
                 (conn, nbytes)
-                for incarnation, nbytes in self.pools.credit_asks(rec.incarnation)
+                for incarnation, nbytes in donors
                 if (conn := self.workers.endpoint(incarnation)) is not None
             ]
-            return credits, asks
+            return credits, cause, asks
 
         asks: list[tuple[WorkerEndpoint, int]] = []
         try:
@@ -255,8 +277,10 @@ class WorkerOps(NodeStore):
             if granted is None:
                 response = CreditResponse(status=Status.REJECTED, error="ended")
             else:
-                credits, asks = granted
-                response = CreditResponse(status=Status.OK, credits=credits)
+                credits, cause, asks = granted
+                response = CreditResponse(
+                    status=Status.OK, credits=credits, short_reason=cause
+                )
         except Exception as e:
             logger.exception("CREDIT failed")
             response = CreditResponse(status=Status.REJECTED, error=f"internal: {e}")
@@ -410,15 +434,20 @@ class WorkerOps(NodeStore):
             self._cv.notify_all()
         return UnmapAckResponse(status=Status.OK)
 
-    def unmap_pools(self, pools: list[tuple[str, int]], timeout_s: float) -> set[str]:
+    def unmap_pools(
+        self,
+        pools: list[tuple[str, int]],
+        timeout_s: float,
+        cancelled: Callable[[], bool] = lambda: False,
+    ) -> set[str]:
         """Ask every worker of this run that may map ``pools`` (pool_id,
         generation) to unmap them; the pool_ids each one unmapped (UNMAP_ACK)
         or settled (detached, or ended with its GPU drain grace over) within
-        ``timeout_s``. A worker that reconnects is asked again; one whose
-        connection dropped counts only once it settles. A timeout is no
-        confirmation. The caller stops new ATTACHes from mapping them first.
-        Whatever this answers, the RM keeps a region out of reuse while any
-        worker holds it."""
+        ``timeout_s``, or until ``cancelled()``. A worker that reconnects is
+        asked again; one whose connection dropped counts only once it settles.
+        A timeout is no confirmation. The caller stops new ATTACHes from
+        mapping them first. Whatever this answers, the RM keeps a region out
+        of reuse while any worker holds it."""
         asked: dict[str, WorkerEndpoint | None] = {}
         deadline = time.monotonic() + timeout_s
         with self._cv:
@@ -447,7 +476,10 @@ class WorkerOps(NodeStore):
                     )
                 }
                 left = deadline - time.monotonic()
-                if len(done) == len(pools) or left <= 0:
+                if len(done) == len(pools) or left <= 0 or cancelled():
+                    # A generation unmapped by all is never asked about again
+                    gone = {p for p in pools if p[0] in done}
+                    self._unmapped = {u for u in self._unmapped if u[1:] not in gone}
                     return done
                 # An exit or a reconnect does not notify: look again shortly
                 self._cv.wait(min(left, 0.05))

@@ -84,7 +84,7 @@ class ServerConn:
         pid: int,
         pid_start: int,
         timeout_s: float,
-        lookup_timeout_s: float = 0.1,
+        lookup_timeout_s: float = 2.0,
         role: SessionRole = SessionRole.WORKER,
         attached_epoch: Callable[[], str | None] | None = None,
     ):

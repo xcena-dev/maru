@@ -9,6 +9,7 @@ the production class — the server's GET_USAGE device breakdown depends on it.
 """
 
 from maru_shm.client import MaruShmClient as RealShmClient
+from maru_shm.types import MaruHandle
 
 
 def test_real_client_defines_get_dax_path():
@@ -19,6 +20,6 @@ def test_real_client_defines_get_dax_path():
 
 def test_get_dax_path_reads_path_cache():
     client = RealShmClient(address="127.0.0.1:9850")
-    client._path_cache[42] = "/dev/dax0.0"
+    client._cache_path(MaruHandle(region_id=42), "/dev/dax0.0", "", "alloc")
     assert client.get_dax_path(42) == "/dev/dax0.0"
     assert client.get_dax_path(999) is None  # cache miss -> None, not an error

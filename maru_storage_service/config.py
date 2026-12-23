@@ -134,6 +134,7 @@ class NodeConfig:
     # Group the socket is given to (mode 0660); None keeps the service's group
     socket_group: str | None = None
     source: str = field(default="", compare=False)
+    refill_overrides: frozenset[str] = frozenset()
 
     @property
     def top(self) -> TierConfig:
@@ -456,6 +457,12 @@ def parse_node_config(raw: Any, source: str = "", *, role: str = "gpu") -> NodeC
         remote_server=remote_server,
         region_extension=extension,
         source=source,
+        refill_overrides=(
+            frozenset(raw.get("budgets") or {})
+            & {"credit_refill_low", "credit_refill_high"}
+            if role == "gpu" and tiers[0].store != "remote"
+            else frozenset()
+        ),
     )
 
 

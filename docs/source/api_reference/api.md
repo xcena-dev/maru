@@ -39,11 +39,27 @@ The following behaviors describe the default `cxl` backend:
 
 - **Context-manager connection**: Entering `with MaruHandler(config)` connects when `auto_connect=True` (default). Construction alone does not connect; outside a context manager call `connect()` explicitly.
 - **Auto-expand**: Automatically allocates new memory regions when current ones are full
-- **Deduplication**: Skips store if the key already exists
+- **Deduplication**: A single `store()` skips registration if the key exists. If the existence check times out, fails or returns an invalid reply, `store()` returns `False` and keeps the original page. It frees the unused new page. Only a confirmed miss lets it replace the original page.
 - **Zero-copy retrieve**: Returns memoryview pointing directly into mmap region
 - **Concurrency**: The `cxl` write lock serializes store/delete. Reads can still perform RPC, mapping and synchronization; this is not a promise of lock-free execution.
 
 For node reads, retain each result until its final CPU read or GPU copy completes, then call `handler.release_retrieved([result])`.
+
+### Local FD regions
+
+For {ref}`an allocator plugin on one host <cxl-fd-setup>`, the same Handler calls work with an fd from the RM. Each mapping holds the region until unmap. Release exported views before closing the Handler. `get_region_dax_path()` returns `None` for FD regions.
+
+On initial failure, `connect()` logs the cause and returns `False`. If expansion fails, `alloc()` raises `ValueError`. Failed shared mappings are skipped during eager mapping or return a miss on retrieval. The Handler tries to return its own failed allocation. `RequestAllocResponse.error` preserves FD failures such as `ALLOC -EAGAIN` and `ALLOC -ENOMEM`.
+
+If the RM socket is missing or inaccessible before the server sends an allocation, the error is `ALLOC -ENOENT` or `ALLOC -EACCES`. If a complete request was sent and the server cannot determine its result after retrying, the error includes `(outcome unknown)`. The allocation may have succeeded even if the Handler timed out.
+
+For initial and expansion allocations the Handler generates a request ID. An FD server advertising `alloc_replay` lets the Handler retry a timeout once automatically with that ID. After another timeout, retrying `connect()` or the next expansion on the same Handler reuses the outstanding ID. A fresh Handler cannot resume it. An explicit allocator refusal ends the request.
+
+Direct RPC callers can pass the same keyword-only `request_id` to `request_alloc()` or `request_alloc_async()` when retrying with the same instance and size. Use a fresh nonempty string of at most 64 characters for each new allocation. Omitting the ID makes each call independent. The nonblocking call leaves the wait and retries to its caller. Older servers may ignore the ID. Check for `alloc_replay` before retrying automatically.
+
+At the RM client level, `MaruShmClient.allocation_mode()` returns `AccessType.FD`, `AccessType.LOCAL` or `None` for an older RM. `stats()` still returns pool statistics. `MaruShmClient(address, *, fd_required=True)` requires a local Unix socket and checks the mode before ordinary allocation. The keyword defaults to `False`. With it enabled, `mmap()` maps only an fd from `MAP_HOLD` and closes the received descriptor even if mapping fails.
+
+For both FD and DAX, a cached mapping belongs to the full handle. If a different token, offset or length arrives for the same region ID, `mmap()` and `munmap()` raise a `RuntimeError` with `-EACCES` and leave the original mapping intact. Handler retrieval treats the conflicting entry as a miss.
 
 ### Backend-specific operations
 

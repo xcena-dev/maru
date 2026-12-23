@@ -24,7 +24,7 @@ class AccessType(IntEnum):
 
     LOCAL = 0  # Open the device path and mmap at the handle's offset
     REMOTE = 1  # Reserved
-    FD = 2  # mmap the fd NODE_HOLD returns on the RM's Unix socket, at offset 0
+    FD = 2  # mmap the fd MAP_HOLD or NODE_HOLD returns on the RM's Unix socket, at offset 0
 
 
 # Handle binary layout: 4 x uint64 = 32 bytes, little-endian byte order
@@ -34,7 +34,7 @@ _HANDLE_SIZE = struct.calcsize(_HANDLE_FORMAT)  # 32
 
 @dataclass
 class MaruHandle:
-    """Handle for an allocation within a pool-backed DAX device.
+    """Handle for a DAX or FD allocation.
 
     Attributes:
         region_id: Global unique region identifier.

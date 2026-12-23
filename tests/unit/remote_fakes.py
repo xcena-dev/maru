@@ -416,7 +416,8 @@ class FakeStorageControl:
     def submit(self, code, request):
         from concurrent.futures import Future
 
-        from maru_common.node_protocol import NodeMessageType
+        from maru_common.node_protocol import AbortResponse, NodeMessageType
+        from maru_common.storage_types import Status
 
         self.requests.append((code, request))
         future = Future()
@@ -424,6 +425,8 @@ class FakeStorageControl:
             future.set_result(self.credit_response)
         elif code == NodeMessageType.WRITE_DONE:
             self.writes.append((request, future))
+        elif code == NodeMessageType.ABORT:
+            future.set_result(AbortResponse(Status.OK))
         else:
             raise AssertionError(code)
         return future

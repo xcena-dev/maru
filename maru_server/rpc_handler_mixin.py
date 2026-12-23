@@ -2,9 +2,11 @@
 
 import logging
 from collections.abc import Callable
+from concurrent.futures import Executor, Future
 from typing import TYPE_CHECKING, Any
 
 from maru_common import MessageType
+from maru_shm.client import RegionError
 
 if TYPE_CHECKING:
     from .server import MaruServer
@@ -62,25 +64,29 @@ class RpcHandlerMixin:
     # Allocation Handlers
     # =========================================================================
 
-    def _handle_request_alloc(self, req: Any) -> dict:
-        handle = self._server.request_alloc(
-            instance_id=req.instance_id,
-            size=req.size,
+    def _submit_alloc(self, req: Any, worker: Executor | None = None) -> Future:
+        return self._server.submit_alloc(
+            req.instance_id, req.size, getattr(req, "request_id", None), worker
         )
+
+    @staticmethod
+    def _alloc_reply(job: Future) -> dict:
+        if job.cancelled():
+            return {"success": False, "error": "Allocation cancelled"}
+        error = job.exception()
+        if isinstance(error, RegionError):
+            return {"success": False, "error": str(error)}
+        handle = job.result()
         if handle is None:
-            logger.debug(
-                "[REQUEST_ALLOC] instance=%s, size=%d -> FAILED",
-                req.instance_id,
-                req.size,
-            )
             return {"success": False, "error": "Allocation failed"}
-        logger.debug(
-            "[REQUEST_ALLOC] instance=%s, size=%d -> region_id=%d",
-            req.instance_id,
-            req.size,
-            handle.region_id,
-        )
         return {"success": True, "handle": handle.to_dict()}
+
+    def _handle_request_alloc(self, req: Any) -> dict:
+        try:
+            job = self._submit_alloc(req)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+        return self._alloc_reply(job)
 
     def _handle_return_alloc(self, req: Any) -> dict:
         success = self._server.return_alloc(
@@ -263,5 +269,5 @@ class RpcHandlerMixin:
         return {
             "success": True,
             "rm_address": self._server.rm_address,
-            "capabilities": [],
+            "capabilities": ["cxl_fd", "alloc_replay"] if self._server.cxl_fd else [],
         }
