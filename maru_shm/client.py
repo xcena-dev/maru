@@ -1590,7 +1590,6 @@ def rm_failure_reason(
     address: str, exc: OSError | RetryableNodeError, *, claiming: bool
 ) -> str | None:
     """Why startup must stop, or None if the RM may become available."""
-    # TCP connect wraps errors without an errno as ETIMEDOUT.
     if (
         claiming
         and isinstance(exc, ConnectionError)

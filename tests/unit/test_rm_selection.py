@@ -198,7 +198,7 @@ _FD_REPLY = _reply(StatsResp(access_type=AccessType.FD).pack())
 
 @contextmanager
 def _endpoint(reply, path=None, *, fd_offset=None):
-    """Answer each connection's request with these bytes, or None: no answer."""
+    """Reply with bytes or the result of a callable. None leaves the peer waiting."""
     family = socket.AF_INET if path is None else socket.AF_UNIX
     with socket.socket(family, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0) if path is None else path)
@@ -219,7 +219,7 @@ def _endpoint(reply, path=None, *, fd_offset=None):
                         conn.sendall(reply[:fd_offset])
                         socket.send_fds(conn, [reply[fd_offset:]], [conn.fileno()])
                     else:
-                        conn.sendall(reply)
+                        conn.sendall(reply() if callable(reply) else reply)
 
         thread = threading.Thread(target=serve)
         thread.start()
@@ -552,6 +552,18 @@ def test_node_claim_stops_on_unexpected_fd(socket_path, offset):
 def test_node_claim_retries_a_lost_reply_or_busy_rm(reply, socket_path):
     with _endpoint(reply, socket_path) as address:
         assert _node_claim_retries(rm=address)
+
+
+def test_node_claim_recovers_a_lost_reply_before_the_tier_waits():
+    reply = _claim_reply(NodeClaimResp(rm_domain="rm", lease_ms=60000).pack())
+    replies = Mock(side_effect=[b"", reply])
+    stopped = _StopAtRetry()
+    with _endpoint(replies) as address, closing(_tier(rm=address)) as tier:
+        tier.previous = {}
+        tier.claim(stopped)
+        assert not stopped.is_set()
+        assert replies.call_count == 2
+        assert tier.rm_domain == "rm"
 
 
 def test_stop_during_discovery_does_not_claim_a_node():
