@@ -16,7 +16,6 @@ from maru_storage_service.cli import (
     main,
 )
 from maru_storage_service.config import (
-    DEFAULT_RM,
     NodeConfigError,
     TierConfig,
     load_node_config,
@@ -219,7 +218,8 @@ def test_single_store_examples(raw, role, store, kind):
     assert c.traits()[store].kind is kind
     assert c.traits()[store].evicts is (c.role == "memory")
     if store == "local_cxl":
-        assert c.top.rm == DEFAULT_RM and c.top.region_size == G
+        assert c.top.rm is None and c.top.region_size == G
+        assert "rm" not in config_to_dict(c)["tiers"][0]
         assert c.top.visibility is Visibility.COHERENT
     else:
         assert c.top.hugepage is False

@@ -21,14 +21,14 @@ def read_full(sock: socket.socket, n: int) -> bytes:
         Exactly n bytes.
 
     Raises:
-        ConnectionError: If connection closed before n bytes received.
+        ConnectionResetError: If connection closed before n bytes received.
     """
     parts: list[bytes] = []
     remaining = n
     while remaining > 0:
         chunk = sock.recv(remaining)
         if not chunk:
-            raise ConnectionError("Connection closed before all data received")
+            raise ConnectionResetError("Connection closed before all data received")
         parts.append(chunk)
         remaining -= len(chunk)
     return b"".join(parts)
@@ -48,9 +48,9 @@ def read_full_with_fds(
 ) -> tuple[bytes, list[int]]:
     """Read exactly n bytes, and the fds (SCM_RIGHTS) that come with them.
 
-    The caller owns the returned fds. Raises ConnectionError, with every
-    received fd closed, if the connection closes early, the control data is
-    truncated, or the peer sent more than ``max_fds`` fds.
+    The caller owns the returned fds. Raises, with every received fd closed,
+    ConnectionResetError if the connection closes early, or ConnectionError if
+    the control data is truncated or the peer sent more than ``max_fds`` fds.
     """
     item = array.array("i").itemsize
     space = socket.CMSG_SPACE(max_fds * item)
@@ -80,7 +80,7 @@ def read_full_with_fds(
                     "the peer sent more file descriptors than expected"
                 )
             if not data:
-                raise ConnectionError("Connection closed before all data received")
+                raise ConnectionResetError("Connection closed before all data received")
             parts.append(data)
             remaining -= len(data)
     except BaseException:
