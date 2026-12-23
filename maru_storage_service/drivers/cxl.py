@@ -326,14 +326,18 @@ class CxlTier(RegionTier, Leased):
                 sent = self._clock()  # the RM's lease restarts no earlier than this
                 claim = self.source.node_claim(self.node_id, self.node_epoch)
             except (OSError, ConnectionError, TimeoutError, RetryableNodeError) as e:
-                logger.warning(
-                    "RM %s not answering NODE_CLAIM (%s); retrying",
-                    self.tier.rm or DEFAULT_RM,
-                    e,
-                )
+                if self.tier.rm is None:  # selection names the endpoint it asked
+                    logger.warning("%s; retrying", e)
+                else:
+                    logger.warning(
+                        "RM %s not answering NODE_CLAIM (%s); retrying",
+                        self.tier.rm,
+                        e,
+                    )
                 stopped.wait(retry_s)
             except RuntimeError as e:
-                raise CxlTierError(f"RM {self.tier.rm or DEFAULT_RM}: {e}") from e
+                rm = f"RM {self.tier.rm}: " if self.tier.rm else ""
+                raise CxlTierError(f"{rm}{e}") from e
         if claim is None:
             return
         self._renewed_at = sent

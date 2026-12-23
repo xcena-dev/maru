@@ -1565,22 +1565,19 @@ class MaruShmClient:
 def _query_mode(
     client: MaruShmClient, address: str, remedy: str = ""
 ) -> AccessType | None:
-    """The allocation mode for select_local_rm().
-
-    Raises:
-        OSError: the RM is stopped, restarting or busy. The caller may retry.
-        RuntimeError: any other failure, which a retry would repeat.
-    """
+    """The allocation mode for select_local_rm(). Errors name the address."""
     try:
         return client.allocation_mode()
     except (ValueError, _InvalidHeaderError) as exc:
         raise RuntimeError(f"Invalid STATS reply from {address}: {exc}") from exc
+    except RegionError as exc:
+        raise RuntimeError(f"RM {address}: {exc}") from exc
     except OSError as exc:
         if (
             isinstance(exc, (ConnectionResetError, TimeoutError))
             or exc.errno in _RM_UNAVAILABLE
         ):
-            raise
+            raise ConnectionError(f"RM {address} not answering STATS ({exc})") from exc
         reason = str(exc)
         if exc.errno in errno.errorcode:
             reason = f"{errno.errorcode[exc.errno]}: {os.strerror(exc.errno)}"
@@ -1593,7 +1590,12 @@ def select_local_rm(
     tcp_address: str = DEFAULT_ADDRESS,
     socket_path: str = f"{DEFAULT_STATE_DIR}/rm.sock",
 ) -> tuple[str, MaruShmClient]:
-    """When no address was given, return the selected address and its open client."""
+    """When no address was given, return the selected address and its open client.
+
+    Raises:
+        ConnectionError: the RM is stopped, restarting or busy. The caller may retry.
+        RuntimeError: any other failure, which a retry would repeat.
+    """
     tcp = MaruShmClient(address=tcp_address)
     if _query_mode(tcp, tcp_address) != AccessType.FD:
         return tcp_address, tcp

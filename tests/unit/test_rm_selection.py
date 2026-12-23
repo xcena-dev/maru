@@ -16,7 +16,7 @@ from maru_server import MaruServer
 from maru_shm import DEFAULT_ADDRESS, AccessType
 from maru_shm import client as shm
 from maru_shm.client import MaruShmClient as RealShmClient
-from maru_shm.ipc import HEADER_SIZE, MsgHeader, MsgType, StatsResp
+from maru_shm.ipc import HEADER_SIZE, ErrorResp, MsgHeader, MsgType, StatsResp
 from maru_shm.types import MaruPoolInfo
 from maru_shm.uds_helpers import read_full
 from maru_storage_service.cli import config_to_dict
@@ -109,7 +109,7 @@ def test_tcp_failure_preserves_server_error_and_node_retry():
     with patch.object(shm, "MaruShmClient", return_value=tcp) as factory:
         with pytest.raises(ConnectionError) as caught:
             MaruServer()
-        assert caught.value is down
+        assert caught.value.__cause__ is down
         with closing(_tier()) as tier:
             tier.claim(retry_s=0)
             assert tier.tier.rm == DEFAULT_ADDRESS
@@ -347,6 +347,54 @@ def test_node_retries_a_lost_stats_reply(step, reply, tmp_path, monkeypatch):
     first = _FD_REPLY if step == "unix" else reply
     with _endpoint(first) as tcp, _endpoint(reply, path):
         assert _claim_retries(tcp, path)
+
+
+@pytest.mark.parametrize("step", ["tcp", "unix"])
+def test_a_refused_query_names_the_endpoint(step, tmp_path):
+    path = str(tmp_path / "rm.sock")
+    error = ErrorResp(status=-errno.EINVAL).pack()
+    refusal = _reply(error, msg_type=MsgType.ERROR_RESP)
+    first = _FD_REPLY if step == "unix" else refusal
+    with _endpoint(first) as tcp, _endpoint(refusal, path) as unix:
+        with pytest.raises(cxl.CxlTierError) as caught:
+            _claim_retries(tcp, path)
+        address = unix if step == "unix" else tcp
+        assert str(caught.value) == f"RM {address}: STATS -EINVAL"
+
+
+@pytest.mark.parametrize("step", ["tcp", "unix"])
+def test_a_retried_query_logs_the_endpoint_and_stats(step, tmp_path):
+    path = str(tmp_path / "rm.sock")
+    first = _FD_REPLY if step == "unix" else b""
+    with (
+        _endpoint(first) as tcp,
+        _endpoint(b"", path) as unix,
+        patch.object(cxl.logger, "warning") as log,
+    ):
+        assert _claim_retries(tcp, path)
+        address = unix if step == "unix" else tcp
+    message, *args = log.call_args.args
+    line = message % tuple(args)
+    assert f"RM {address} not answering STATS" in line
+    assert "retrying" in line and "NODE_CLAIM" not in line
+
+
+def test_node_claim_failure_names_the_selected_endpoint(refused_address):
+    rm = FakeRm()
+    rm.unreachable = 1
+    with (
+        patch.object(
+            shm,
+            "select_local_rm",
+            return_value=(refused_address, Mock(wraps=rm, close=Mock())),
+        ) as select,
+        patch.object(cxl.logger, "warning") as log,
+        closing(_tier()) as tier,
+    ):
+        tier.claim(retry_s=0)
+        select.assert_called_once_with()
+    message, *args = log.call_args.args
+    assert f"RM {refused_address} not answering NODE_CLAIM" in message % tuple(args)
 
 
 def test_stop_during_discovery_does_not_claim_a_node():
