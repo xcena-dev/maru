@@ -163,7 +163,8 @@ The *backing allocator* is the allocator outside Maru that owns the memory. An *
 - Open the RM's client Unix socket before installing the plugin on a `local_cxl` host. In DAX mode the RM opens it only with `--socket`. Use the absolute path of `<state-dir>/rm.sock` when the state directory meets the requirements in §7. Otherwise, use a client socket directory that meets those requirements and keep the same `--socket` after installing the plugin.
 - The client socket defaults to mode `0600`, which gives access to the RM account. If StorageService or workers run under other accounts, set `--socket-group GROUP` on the RM to give a trusted group access with mode `0660`. Include all local StorageService and worker accounts in that group. Give them search (execute) permission on every directory leading to the socket, and keep the socket's immediate parent free of group and other write permission.
 - After setting the socket options, restart the RM to apply them. For the packaged systemd service, set the options in the `ExecStart` override described in §7 and run `sudo systemctl restart maru-resource-manager`. Start new login sessions or restart client services after changing their groups. Check that each client account can connect before switching the tier.
-- Set `local_cxl.rm` to the socket's `unix:/path` address, remove any `dax_path` settings from the tier, and restart StorageService. StorageService advertises that RM address to the worker with each pool. An older client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
+- Remove `dax_path` from the tier. Omit `local_cxl.rm` only with a StorageService release that supports automatic RM selection and an RM that reports `FD` in `STATS` at both default endpoints. With earlier FD-aware releases of either component, specify `"rm": "unix:/var/lib/maru-resourced/rm.sock"`. Also specify the actual Unix address if either endpoint differs.
+- Restart StorageService. It advertises the selected RM address to the worker with each pool. A client that sends `NODE_HOLD` for an FD region over TCP gets `-EOPNOTSUPP`, and the RM records no hold.
 - Before installing the plugin package, stop StorageService, its workers, and any other clients using DAX regions. With the RM still in DAX mode, use `maru-rm-ctl allocations` to find remaining regions and holds. Run `maru-rm-ctl release-node NODE --confirm` for each stopped StorageService node that owns DAX regions. Use `maru-rm-ctl release REGION --confirm` for allocations from other stopped clients. Once a holder is gone for good, clear its remaining holds with `maru-rm-ctl drop-holds HOLDER --confirm`.
 - Check that `maru-rm-ctl allocations` shows no DAX regions before switching the RM to the plugin. Plugin mode refuses to start while a DAX region remains, including a freed region with an outstanding hold. If that happens, restart the RM with `--allocator-plugin=none` and finish returning the regions. Keep StorageService and its workers stopped until the RM has restarted with the plugin selected.
 - The plugin package must declare a dependency on a Maru release that includes FD support in both StorageService and the worker. The version requirement must block installation with older Maru releases.
@@ -345,20 +346,16 @@ maru-resource-manager --host 127.0.0.1 --port 9850 \
 
 ### RM address propagation
 
-MaruServer and MaruHandler need to know the resource manager's address:
+On one host, omit `maru-server --rm-address` or the StorageService tier's `local_cxl.rm` to query `127.0.0.1:9850` with extended `STATS`. A `LOCAL` reply or a missing mode keeps the TCP connection. An `FD` reply selects `unix:/var/lib/maru-resourced/rm.sock`. The service checks that the socket also reports `FD` before using it. MaruServer exits if either query fails. StorageService repeats the query while the RM is down, restarting or busy, and stops on any other failure. A tier with `dax_path` skips discovery and defaults to TCP.
+
+Both default endpoints must belong to the same RM. `STATS` reports the mode but carries no RM identifier. If several RMs run on the host or either endpoint differs, specify the intended RM directly. Explicit addresses disable selection. For FD regions, pass `--rm-address unix:/absolute/path/to/rm.sock` or set `local_cxl.rm` to that address. MaruServer sends the FD address in its handshake. StorageService sends the selected address with each pool.
+
+For multi-host DAX, specify a TCP address reachable from every host.
 
 ```bash
-# MaruServer — pass RM address
 maru-server --port 5555 --rm-address 192.168.1.100:9850
-
-# MaruHandler — uses the address MaruServer sends in its handshake:
-# --rm-address, or 127.0.0.1:9850 when the server was started without it.
-# With an allocator plugin (FD regions) that is always the server's unix:/path.
-# In DAX mode MaruConfig.rm_address is used instead when it is a unix:/path
-# address, or when the server sends a unix:/path address or none.
-# connect() fails if the handshake fails twice.
 ```
 
-Default `127.0.0.1:9850` works for single-node setups without explicit configuration.
+MaruHandler takes the address from MaruServer's handshake. For FD regions it always uses the server's `unix:/path`. In DAX mode it uses `MaruConfig.rm_address` instead when that is a `unix:/path` address, or when the server sends a `unix:/path` address or none. `connect()` fails if the handshake fails twice.
 
 When a client socket moves, update every affected `unix:/path` address before restarting those clients. Check `maru-server --rm-address`, local `MaruConfig.rm_address`, addresses passed directly to `MaruShmClient`, and the StorageService tier's `local_cxl.rm` setting. Recreate clients or restart the affected services and workers so they use the new address. When the state directory moves, use `maru-rm-ctl --state-dir` with the new directory or pass the new admin socket path with `--socket`.

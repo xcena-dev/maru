@@ -173,7 +173,7 @@ Maru keys a chunk by its token ids alone. A request whose KV also depends on som
 
 ## Setup
 
-For {ref}`FD regions on one host <cxl-fd-setup>`, use `maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock` with the local RM's socket path. Keep the `MaruKVConnector` configuration below, without `maru_node`. Only the data workers map regions. The metadata-only scheduler has no RM connection. For `MAP_HOLD` errors, check that all workers use the same RM. Keep CXL switch deployments on DAX.
+For {ref}`FD regions on one host <cxl-fd-setup>`, omit `--rm-address` to let MaruServer query `127.0.0.1:9850` and select `unix:/var/lib/maru-resourced/rm.sock`. For multiple RMs or a different TCP or socket address, pass `--rm-address unix:/absolute/path/to/rm.sock`. Keep the `MaruKVConnector` configuration below, without `maru_node`. Only the data workers map regions. The metadata-only scheduler has no RM connection. For `MAP_HOLD` errors, check that all workers use the same RM. Keep CXL switch deployments on DAX.
 
 For DAX, start the Resource Manager as in {ref}`the Shared CXL setup <quickstart-single-host>`. Run MaruServer and each engine in separate terminals. For two GPUs on one host, set `CUDA_VISIBLE_DEVICES=0` in the first engine's environment and `CUDA_VISIBLE_DEVICES=1` in the second.
 
@@ -226,6 +226,8 @@ Check both engines' `/health` endpoints before sending requests. See {ref}`Verif
 ### Node backend
 
 Set `maru_node` in `kv_connector_extra_config` to the socket of the GPU StorageService (`maru-storage --role gpu`). Each GPU node serves one `dram`, `local_cxl` or `remote` store. A memory StorageService (`maru-storage --role memory`) owns a `dram` or `local_cxl` store. MaruServer (`maru-server --backend node`) tracks keys for the node backend.
+
+For a `local_cxl` tier, omit `rm` and `dax_path` to let StorageService select TCP for DAX or the default Unix socket for FD regions. An explicit `local_cxl.rm` disables selection. For older FD-aware releases, multiple RMs or a different TCP or socket address, set `"rm": "unix:/absolute/path/to/rm.sock"` in the tier. See {ref}`allocator-plugin-deployment` for version requirements.
 
 Start one MaruServer:
 
