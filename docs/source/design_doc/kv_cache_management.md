@@ -31,7 +31,7 @@ Maru treats keys as **opaque identifiers** — it does not interpret or validate
 
 ## 2. Location Model
 
-Each KV cache chunk is located by a triple stored in the server's `KVEntry` metadata record: **(region_id, kv_offset, kv_length)**. This is the information a client needs to read data directly from shared memory, without server involvement.
+Each stored object is located by a triple stored in the server's `KVEntry` metadata record: **(region_id, kv_offset, kv_length)**. This is the information a client needs to read data directly from shared memory, without server involvement.
 
 - `region_id` (int): identifier unique within the allocating Resource Manager, not across independent RMs.
 - `kv_offset` (int): byte offset within the region, computed as `page_index * chunk_size_bytes`.
