@@ -31,13 +31,15 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | GPU service | Store `dram`, `local_cxl`, `remote` or `ssd` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
 | Memory service | Store `dram`, `local_cxl` or `ssd` | `remote_server`, `region_extension` |
 | `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
-| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (`host:port` or `unix:/path`, default `127.0.0.1:9850`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
+| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (automatic, or specify `host:port` or `unix:/path`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
 | `ssd` (both roles) | Absolute `path` and file `size` of at least two pages | `hugepage` (false), `io_threads` (8), `io_inflight_max_bytes` (4 pages per I/O thread), `timeout_s` (30) |
 | GPU `ssd` | Worker staging | `staging_size` (derived at ATTACH at the file stride), `staging_max_bytes` (unlimited by default), `instance_inflight_max_bytes` (explicit staging cap or I/O budget) |
 | Memory `ssd` | `remote_server` | `read_staging_size` (twice the I/O budget, rounded up to whole pages), `peer_read_max_bytes` (the I/O budget), `write_staging_size` (`min(32 GiB, MemTotal / 4)` rounded down to whole pages, subject to the minimum below) |
 | `remote` | One `url`, `key_file` | `rdma_device` (empty), `timeout_s` (`30`), `staging_size`, `staging_max_bytes`, `quarantine_max`, `write_hints` (`false`), `write_wait_ms` (`50`) |
 | `remote_server` | `listen`, `key_file` | `rdma_device`, `ssd_write_qualified` (`false`), `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
+
+With `local_cxl.rm` omitted, StorageService selects the RM at startup as described under [Direct CXL configuration](#direct-cxl-configuration). A tier with `dax_path` skips selection and uses `127.0.0.1:9850` unless you specify `rm`. Automatic FD selection needs a StorageService that supports it and the same RM reporting `FD` at both default endpoints. For earlier FD-aware releases, multiple RMs or a different TCP or socket address, set `"rm": "unix:/absolute/path/to/rm.sock"` and omit `dax_path`. Workers receive the selected address with each pool. `--check` leaves an omitted `rm` out of its output.
 
 GPU-local and memory-node DRAM and CXL prepare whole regions in the background at startup, up to the tier’s `size` and the limit of 4,096 owned regions per node. DRAM uses this memory from startup, and CXL requests it from the RM at startup. The first store for an object size takes a prepared region. Workers with that object size can share the pool. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
 
@@ -149,10 +151,10 @@ Running `maru-server` without `--backend` selects `cxl`. MaruServer accepts thes
 | `--host` | `127.0.0.1` | Bind address |
 | `--port` | `5555` | Bind port |
 | `--log-level` | `INFO` | Logging level |
-| `--rm-address` | `127.0.0.1:9850` | Resource Manager address as `host:port` or `unix:/path` |
+| `--rm-address` | Automatic | Resource Manager address as `host:port` or `unix:/path` |
 | `--dax-path` | Any pool | Repeat for multiple DAX pools |
 
-For {ref}`single-host FD regions <cxl-fd-setup>`, use `maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock` with the RM's absolute socket path. A plugin RM requires this Unix transport and rejects device selection. A malformed mode reply or a failed startup query stops MaruServer.
+With no address, MaruServer queries `127.0.0.1:9850` and keeps TCP for DAX or an RM that omits the mode. For {ref}`single-host FD regions <cxl-fd-setup>`, it switches to `unix:/var/lib/maru-resourced/rm.sock`. Omit `--dax-path` for FD regions. If either endpoint differs or multiple RMs share the host, pass `--rm-address unix:/absolute/path/to/rm.sock`. Explicit addresses always disable selection, even `127.0.0.1:9850`. A malformed mode reply or a failed startup query stops MaruServer. StorageService repeats the query while the RM is down, restarting or busy, and stops on any other failure.
 
 Before scanning devices or requesting memory, a data Handler needs a successful handshake. On timeout, transport error or an invalid or failed reply, it tries once more immediately. Each attempt uses `timeout_ms`. If both fail, `connect()` returns `False` without allocating.
 
