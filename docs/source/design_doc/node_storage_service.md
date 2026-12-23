@@ -172,6 +172,8 @@ When a GPU node has no prepared region or capacity left for a page size, it take
 
 When `rm` is absent, StorageService queries `127.0.0.1:9850` before claiming regions. It keeps TCP for DAX or an older RM with no mode and switches to `unix:/var/lib/maru-resourced/rm.sock` for FD regions. A configured `dax_path` skips this query and keeps the default TCP address. An explicit `rm` always wins.
 
+A `STATS` reply with another protocol version or a malformed payload stops startup at either endpoint. The error names the endpoint.
+
 Automatic FD selection requires a StorageService with this feature and the same RM reporting `FD` at both default endpoints. On earlier FD-aware releases, with multiple RMs or with a different TCP or socket address, set `rm` to the actual Unix address, for example `"rm": "unix:/var/lib/maru-resourced/rm.sock"`.
 
 For allocator plugin FD regions, leave `local_cxl.dax_path` unset. If the allocator rounds up the region size, the full region counts against `local_cxl.size`. Workers use the RM Unix address from StorageService and map the fd from `NODE_HOLD` at offset 0. They use the default `cudaHostRegister` flags. If registration fails, GPU copies use the existing staging path for pageable buffers.

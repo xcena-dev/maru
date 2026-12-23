@@ -4,8 +4,9 @@
 
 import errno
 import socket
+import struct
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import partial
 from unittest.mock import Mock, call, patch
 
@@ -15,7 +16,9 @@ from maru_server import MaruServer
 from maru_shm import DEFAULT_ADDRESS, AccessType
 from maru_shm import client as shm
 from maru_shm.client import MaruShmClient as RealShmClient
-from maru_shm.ipc import MsgHeader, MsgType
+from maru_shm.ipc import HEADER_SIZE, MsgHeader, MsgType, StatsResp
+from maru_shm.types import MaruPoolInfo
+from maru_shm.uds_helpers import read_full
 from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import parse_node_config
 from maru_storage_service.drivers import cxl
@@ -166,6 +169,97 @@ def test_node_stops_on_invalid_unix_stats(header, tmp_path, refused_address):
             tier.claim(retry_s=0)
         assert path in str(caught.value)
         assert sock.fileno() == -1
+
+
+class _StopAtRetry(threading.Event):
+    """Ends claim() where it would wait to retry: set means it retried."""
+
+    def wait(self, timeout=None):
+        self.set()
+        return True
+
+
+def _reply(payload=b"", **header):
+    fields = {"msg_type": MsgType.STATS_RESP, "payload_len": len(payload), **header}
+    return MsgHeader(**fields).pack() + payload
+
+
+@contextmanager
+def _endpoint(reply):
+    """Answer each connection's request with these bytes."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+
+        def serve():
+            while True:
+                try:
+                    conn, _ = listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    request = MsgHeader.unpack(read_full(conn, HEADER_SIZE))
+                    read_full(conn, request.payload_len)
+                    conn.sendall(reply)
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            yield f"127.0.0.1:{listener.getsockname()[1]}"
+        finally:
+            listener.shutdown(socket.SHUT_RDWR)
+            thread.join()
+
+
+@contextmanager
+def _discovery(tcp, path):
+    """Automatic selection with real clients of these endpoints."""
+    select = partial(shm.select_local_rm, tcp, path)
+    with (
+        patch.object(shm, "MaruShmClient", RealShmClient),
+        patch.object(shm, "select_local_rm", select),
+    ):
+        yield
+
+
+def _claim_retries(tcp, path):
+    """Whether claim() retries. An error that stops the node is raised."""
+    stopped = _StopAtRetry()
+    with _discovery(tcp, path), closing(_tier()) as tier:
+        tier.claim(stopped)
+    return stopped.is_set()
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        pytest.param(_reply(magic=0), id="magic"),
+        pytest.param(_reply(version=0), id="version"),
+        pytest.param(_reply(), id="empty-payload"),
+        pytest.param(_reply(struct.pack("<I", 1)), id="missing-pool"),
+        pytest.param(_reply(struct.pack("<II", 0, 9)), id="unknown-mode"),
+    ],
+)
+def test_invalid_tcp_stats_stops_node_and_server(reply, tmp_path):
+    path = str(tmp_path / "rm.sock")
+    with _endpoint(reply) as tcp:
+        with pytest.raises(cxl.CxlTierError, match="Invalid STATS") as caught:
+            assert not _claim_retries(tcp, path), "retried an incompatible RM"
+        assert tcp in str(caught.value)
+        with (
+            _discovery(tcp, path),
+            pytest.raises(RuntimeError, match=f"Invalid STATS reply from {tcp}"),
+        ):
+            MaruServer()
+
+
+def test_legacy_tcp_stats_without_a_mode_keeps_tcp(tmp_path):
+    legacy = StatsResp(pools=[MaruPoolInfo(dax_path="/dev/dax9.0")]).pack()
+    path = str(tmp_path / "rm.sock")
+    with _endpoint(_reply(legacy)) as tcp, _discovery(tcp, path):
+        address, client = shm.select_local_rm()
+        client.close()
+        assert address == tcp
 
 
 def test_stop_during_discovery_does_not_claim_a_node():

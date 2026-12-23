@@ -36,6 +36,7 @@ Only connect to a trusted MaruServer. It advertises `cxl_fd` and the socket addr
 | `MaruServer handshake failed` or two failed handshake attempts | Check server reachability and the server version. The data worker stops before scanning DAX or requesting a region. |
 | Startup rejects the address or device option | Remove explicit TCP and `--dax-path` options for FD regions. TCP cannot carry an fd. |
 | Cannot reach `127.0.0.1:9850` | Check the RM listener. If it uses a different endpoint, specify the RM address directly. |
+| `Invalid STATS reply from` an endpoint | Something other than a compatible RM answers there. Check which process owns the endpoint and that the RM and its clients come from compatible releases. |
 | `ENOENT` at the default socket | Check the RM's `--state-dir` and `--socket`. Pass `--rm-address unix:/absolute/path/to/rm.sock` and make that path visible to every worker. |
 | `EACCES` at the socket | Run as the RM user or add MaruServer and worker accounts to the group set by `--socket-group`. Check directory search permissions and restart the clients. |
 | `ALLOC -EAGAIN` or `ALLOC -ENOMEM` | Retry after the allocator becomes available for `EAGAIN`. Check free capacity for `ENOMEM`. |

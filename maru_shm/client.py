@@ -70,8 +70,8 @@ from .uds_helpers import close_fds, read_full, read_full_with_fds, write_full
 logger = logging.getLogger(__name__)
 
 
-class _InvalidStatsHeaderError(ConnectionError):
-    """The FD endpoint replied with an incompatible protocol header."""
+class _InvalidHeaderError(ConnectionError):
+    """The endpoint replied with an incompatible protocol header."""
 
 
 class _AllocNotSentError(ConnectionError):
@@ -498,12 +498,9 @@ class MaruShmClient:
                 data = read_full(sock, HEADER_SIZE)
             reply = MsgHeader.unpack(data)
             if not reply.validate():
-                if self._fd_required and msg_type == MsgType.STATS_REQ:
-                    raise _InvalidStatsHeaderError(
-                        f"magic=0x{reply.magic:08X}, version={reply.version}"
-                    )
-                raise ConnectionError(
-                    f"Invalid response header: magic=0x{reply.magic:08X}"
+                raise _InvalidHeaderError(
+                    f"Invalid response header: magic=0x{reply.magic:08X}, "
+                    f"version={reply.version}"
                 )
             if sock.family == socket.AF_UNIX and msg_type == MsgType.MAP_HOLD_REQ:
                 body, extra = read_full_with_fds(sock, reply.payload_len)
@@ -1552,22 +1549,33 @@ class MaruShmClient:
             pass  # Exported buffers outlive the client; nothing to report to.
 
 
+def _query_mode(client: MaruShmClient, address: str) -> AccessType | None:
+    """The allocation mode for select_local_rm().
+
+    Raises:
+        RuntimeError: the endpoint does not speak this protocol.
+        OSError: the query failed.
+    """
+    try:
+        return client.allocation_mode()
+    except (ValueError, _InvalidHeaderError) as exc:
+        raise RuntimeError(f"Invalid STATS reply from {address}: {exc}") from exc
+
+
 def select_local_rm(
     tcp_address: str = DEFAULT_ADDRESS,
     socket_path: str = f"{DEFAULT_STATE_DIR}/rm.sock",
 ) -> tuple[str, MaruShmClient]:
     """When no address was given, return the selected address and its open client."""
     tcp = MaruShmClient(address=tcp_address)
-    if tcp.allocation_mode() != AccessType.FD:
+    if _query_mode(tcp, tcp_address) != AccessType.FD:
         return tcp_address, tcp
     tcp.close()
 
     address = f"unix:{socket_path}"
     client = MaruShmClient(address=address, fd_required=True)
     try:
-        mode = client.allocation_mode()
-    except (ValueError, _InvalidStatsHeaderError) as exc:
-        raise RuntimeError(f"Invalid STATS reply from {address}: {exc}") from exc
+        mode = _query_mode(client, address)
     except OSError as exc:
         if exc.errno not in (errno.ENOENT, errno.EACCES, errno.EPERM, errno.ENOTDIR):
             raise
