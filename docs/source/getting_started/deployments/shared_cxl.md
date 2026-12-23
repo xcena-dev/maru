@@ -7,7 +7,7 @@ On one host, the `cxl` backend can map regions from an {ref}`allocator plugin <c
 | {ref}`Single node <quickstart-single-host>` | One x86 node with a CXL DEV_DAX device and two NVIDIA GPUs | Both on the same node |
 | {ref}`Multiple nodes <quickstart-multi-host>` | Two x86 nodes connected to shared CXL memory through a CXL switch/fabric, each with an NVIDIA GPU | Engine 1 on Node A, engine 2 on Node B |
 
-For DAX, complete {doc}`../bios_setup`. On each GPU node, install vLLM 0.16 or later for async loads before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>` and {doc}`../installation`. Activate the Maru environment in each terminal. Install one Resource Manager on the node that owns the shared CXL pool. In DAX mode, both clients reach that Resource Manager on port `9850` and MaruServer (`maru-server --backend cxl`) on port `5555`.
+For DAX, complete {doc}`../bios_setup`. On each GPU node, install vLLM 0.16 to 0.33 for async loads before installing Maru. The connector does not run on vLLM 0.34 or later yet ([#199](https://github.com/xcena-dev/maru/issues/199)). See the {ref}`vLLM prerequisites <vllm-prerequisites>` and {doc}`../installation`. Activate the Maru environment in each terminal. Install one Resource Manager on the node that owns the shared CXL pool. In DAX mode, both clients reach that Resource Manager on port `9850` and MaruServer (`maru-server --backend cxl`) on port `5555`.
 
 ## 1. Start the services
 

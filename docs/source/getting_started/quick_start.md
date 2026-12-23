@@ -6,7 +6,7 @@ Two vLLM engines on one GPU node share KV cache through its DRAM store. For shar
 
 ## Prerequisites
 
-Use a node with at least one NVIDIA GPU. Install vLLM 0.16 or later for async loads. See the {ref}`vLLM prerequisites <vllm-prerequisites>`. Then follow {doc}`installation` and activate the Maru environment in each terminal. The engines use `Qwen/Qwen3-0.6B`. For another {doc}`supported model <../integration/supported_models>`, its largest stored KV object must fit in `page_size`.
+Use a node with at least one NVIDIA GPU. Install vLLM 0.16 to 0.33 for async loads. The connector does not run on vLLM 0.34 or later yet ([#199](https://github.com/xcena-dev/maru/issues/199)). See the {ref}`vLLM prerequisites <vllm-prerequisites>`. Then follow {doc}`installation` and activate the Maru environment in each terminal. The engines use `Qwen/Qwen3-0.6B`. For another {doc}`supported model <../integration/supported_models>`, its largest stored KV object must fit in `page_size`.
 
 Create `/run/maru` for the GPU StorageService's node lock and worker socket.
 
