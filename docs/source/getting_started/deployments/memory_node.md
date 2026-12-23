@@ -91,9 +91,11 @@ maru-storage --role memory --config memory.json
 ```
 
 Look for `StorageService <epoch> serving memory node memory-1` in the memory
-StorageService log. The node can accept HELLO with zero pools. Store demand allocates
-DRAM or CXL regions at the configured extent size. Workers sharing an object-size
-class can use the same pool. Up to 4,096 pools share the tier byte budget. The TCP port starts listening earlier.
+StorageService log. The TCP port starts listening earlier. Once it serves, the node
+prepares whole regions in the background, up to the tier's `size`. When a store first
+needs space for its object size, the node assigns a prepared region to that page size
+and publishes it as a pool, so GPU nodes can connect while the node still has no pool.
+Workers that use the same page size can share a pool. A node owns at most 4,096 regions.
 If the memory node starts late or restarts, leave the GPU StorageServices running.
 The first retry waits 1 second. The delay doubles between runs up to 60 seconds
 and resets to 1 second when the preceding run lasted at least 5 minutes.
@@ -153,7 +155,8 @@ vllm serve Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca -
     "maru_node": "/run/maru/node.sock",
     "maru_engine_id": "engine-a",
     "maru_cache_namespace": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
-    "maru_async_load": true
+    "maru_async_load": true,
+    "maru_log_timing": true
   }
 }'
 ```
@@ -170,7 +173,8 @@ vllm serve Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca -
     "maru_node": "/run/maru/node.sock",
     "maru_engine_id": "engine-b",
     "maru_cache_namespace": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
-    "maru_async_load": true
+    "maru_async_load": true,
+    "maru_log_timing": true
   }
 }'
 ```
@@ -197,7 +201,7 @@ python3 send.py "$engine_b"
 metrics
 ```
 
-A rise in `vllm:external_prefix_cache_hits_total` counts tokens matched by the lookup. Check that `vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}` also increases and that the worker reports a completed load. See {ref}`the Quick Start sharing check <quickstart-node-verify>` for load failures.
+A rise in `vllm:external_prefix_cache_hits_total` counts tokens matched by the lookup. Check that `vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}` also increases. Then check engine B's log for a `REQ-TRACE recv_reported` line with `success=1`, which the worker writes when the load has finished. See {ref}`the Quick Start sharing check <quickstart-node-verify>` for load failures.
 
 ## 5. Stop
 

@@ -101,7 +101,7 @@ The consumer should print `Success: read 1 MiB from the producer`.
 
 ## 3. Start two vLLM engines
 
-Start two engines in separate terminals. They connect to the default socket `/run/maru/node.sock`. Give each engine a distinct `maru_engine_id`. Pin the same immutable revision in both engine commands and include it in their shared namespace so a cache key identifies the same weights on both engines.
+Start two engines in separate terminals. They connect to the default socket `/run/maru/node.sock`. Give each engine a distinct `maru_engine_id`. Pin the same immutable revision in both engine commands and include it in their shared namespace so a cache key identifies the same weights on both engines. `maru_log_timing` makes the worker write a line when an async load finishes, which step 4 checks.
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-0.6B --revision c1899de289a04d12100db370d81485cdf75e47ca --port 8000 --kv-transfer-config '{
@@ -113,7 +113,8 @@ CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-0.6B --revision c1899de289a04d12100
     "maru_node": "/run/maru/node.sock",
     "maru_engine_id": "engine-1",
     "maru_cache_namespace": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
-    "maru_async_load": true
+    "maru_async_load": true,
+    "maru_log_timing": true
   }
 }'
 ```
@@ -128,7 +129,8 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-0.6B --revision c1899de289a04d12100
     "maru_node": "/run/maru/node.sock",
     "maru_engine_id": "engine-2",
     "maru_cache_namespace": "Qwen/Qwen3-0.6B@c1899de289a04d12100db370d81485cdf75e47ca",
-    "maru_async_load": true
+    "maru_async_load": true,
+    "maru_log_timing": true
   }
 }'
 ```
@@ -184,7 +186,7 @@ python3 send.py "$engine_b"
 metrics
 ```
 
-A rise in `vllm:external_prefix_cache_hits_total` counts tokens matched by the lookup. Check that `vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}` also increases and that the worker reports a completed load. With `kv_load_failure_policy` set to `recompute`, a cache miss or recoverable load failure triggers recomputation. Check the worker log for the reason. A CUDA error that leaves a copy unconfirmed stops the worker.
+A rise in `vllm:external_prefix_cache_hits_total` counts tokens matched by the lookup. Check that `vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}` also increases. Then check engine B's log for a `REQ-TRACE recv_reported` line with `success=1`, which the worker writes when the load has finished. With `kv_load_failure_policy` set to `recompute`, a cache miss or recoverable load failure triggers recomputation. Check the worker log for the reason. A CUDA error that leaves a copy unconfirmed stops the worker.
 
 ## 5. Stop
 
