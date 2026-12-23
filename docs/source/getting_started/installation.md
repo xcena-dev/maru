@@ -232,7 +232,7 @@ On the `cxl` backend:
 On the node backend:
 
 - **Node MaruServer**: change `--host` (`maru-server --backend node --host <address>`) so that node services and engines on other hosts can reach it
-- **Node services**: set `server` to the node MaruServer URL and `local_cxl.rm` to the Resource Manager of that store. With a `remote` tier, also set GPU `remote.url` to the memory endpoint and memory `remote_server.listen` to its reachable bind address; workers and their GPU service must then share a PID namespace.
+- **Node services**: set `server` to the node MaruServer URL. A `local_cxl` tier finds a Resource Manager at the default local endpoints by itself; set `local_cxl.rm` for any other address. With a `remote` tier, also set GPU `remote.url` to the memory endpoint and memory `remote_server.listen` to its reachable bind address; workers and their GPU service must then share a PID namespace.
 
 To run the Resource Manager as the systemd service on a network address, override its command line:
 
