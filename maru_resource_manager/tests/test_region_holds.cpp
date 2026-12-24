@@ -104,6 +104,7 @@ TEST_F(RegionHoldTest, ReaperDrainsHeldRegionsOfGoneOwners) {
     Handle remote{}, exited{};
     ASSERT_EQ(allocate(pm, remote), 0);
     ASSERT_EQ(allocate(pm, exited, 0, exitedLocalClient()), 0);
+    EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(pm), 0u);
     std::string path;
     ASSERT_EQ(pm.hold(remote, "node-a", "epoch-1", path), 0);
     ASSERT_EQ(pm.hold(exited, "node-a", "epoch-1", path), 0);
@@ -126,8 +127,9 @@ TEST_F(RegionHoldTest, ReaperDrainsHeldRegionsOfGoneOwners) {
     Handle mine{};
     ASSERT_EQ(allocate(pm, mine, 0, me), 0);
     ASSERT_EQ(pm.hold(mine, "node-a", "epoch-1", path), 0);
-    PoolManagerTestPeer::setPidStartTime(pm, ::getpid(), getPidStartTime(::getpid()) - 1);
+    pretendEarlierProcessOwns(pm, mine);
     ASSERT_EQ(pm.verifyAndFree(mine, me), 0);
+    EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(pm), 0u);
     Handle next{};
     ASSERT_EQ(allocate(pm, next, 0, me), 0);
     pm.reapExpired(reaped);
@@ -144,6 +146,112 @@ TEST_F(RegionHoldTest, ReaperDrainsHeldRegionsOfGoneOwners) {
     EXPECT_EQ(reaped, 0u);
     EXPECT_EQ(pm.allocationCount(), 1u);
     EXPECT_EQ(holdsFile(), "");
+}
+
+TEST_F(RegionHoldTest, ReusedPidKeepsNewDaxRegionBeforeReaperRuns) {
+    addDevice(0);
+    PoolManager pm(state);
+    ASSERT_EQ(pm.loadPools(), 0);
+    const auto me = localClient(::getpid());
+    const auto start = getPidStartTime(::getpid());
+    Handle old[2]{}, current[2]{};
+    for (auto &h : old) {
+        ASSERT_EQ(allocate(pm, h, 0, me), 0);
+        pretendEarlierProcessOwns(pm, h);
+    }
+    for (auto &h : current) {
+        ASSERT_EQ(allocate(pm, h, 0, me), 0);
+        EXPECT_EQ(PoolManagerTestPeer::ownerStartTime(pm, h.regionId), start);
+    }
+    uint64_t reaped = 0;
+    pm.reapExpired(reaped);
+    EXPECT_EQ(reaped, 2u);
+    for (const auto &h : old) EXPECT_EQ(access(pm, h), "error " + std::to_string(-ENOENT));
+    for (const auto &h : current) EXPECT_EQ(access(pm, h), dev(0));
+
+    ASSERT_EQ(pm.verifyAndFree(current[0], me), 0);
+    pretendEarlierProcessOwns(pm, current[1]);
+    pm.reapExpired(reaped);
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(pm.allocationCount(), 0u);
+    EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(pm), 0u);
+}
+
+TEST_F(RegionHoldTest, ReusedPidDrainsOnlyTheEarlierOwnersHeldRegion) {
+    addDevice(0);
+    PoolManager pm(state);
+    ASSERT_EQ(pm.loadPools(), 0);
+    const auto me = localClient(::getpid());
+    Handle old{}, current{};
+    std::string path;
+    ASSERT_EQ(allocate(pm, old, 0, me), 0);
+    ASSERT_EQ(pm.hold(old, "node-a", "epoch-1", path), 0);
+    pretendEarlierProcessOwns(pm, old);
+    ASSERT_EQ(allocate(pm, current, 0, me), 0);
+    uint64_t reaped = 0;
+    pm.reapExpired(reaped);
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(pm.allocationCount(), 2u);
+    EXPECT_EQ(access(pm, old), "error " + std::to_string(-ENOENT));
+    EXPECT_EQ(pm.hold(old, "node-b", "epoch-1", path), -ENOENT);
+    EXPECT_EQ(access(pm, current), dev(0));
+    ASSERT_EQ(pm.hold(current, "node-a", "epoch-1", path), 0);
+    pm.reapExpired(reaped);
+    EXPECT_EQ(reaped, 0u);
+    ASSERT_EQ(pm.unhold(old, "node-a", "epoch-1"), 0);
+    EXPECT_EQ(pm.allocationCount(), 1u);
+    EXPECT_EQ(access(pm, current), dev(0));
+
+    pretendEarlierProcessOwns(pm, current);
+    pm.reapExpired(reaped);
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(access(pm, current), "error " + std::to_string(-ENOENT));
+    ASSERT_EQ(pm.unhold(current, "node-a", "epoch-1"), 0);
+    EXPECT_EQ(pm.allocationCount(), 0u);
+    EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(pm), 0u);
+}
+
+TEST_F(RegionHoldTest, DisconnectOfEarlierOwnerKeepsNewDaxRegion) {
+    addDevice(0);
+    PoolManager pm(state, 0);
+    ASSERT_EQ(pm.loadPools(), 0);
+    const auto me = localClient(::getpid());
+    expectNewOwnerSurvivesEarlierDisconnect(
+        pm, me, [&](Handle &h) { return allocate(pm, h, 0, me); },
+        [&](const Handle &h) {
+            std::string path;
+            return pm.verifyAndGetPath(h, path);
+        });
+}
+
+TEST_F(RegionHoldTest, RestoredRegionDoesNotTakeALaterOwnersStartTime) {
+    addDevice(0);
+    const auto me = localClient(::getpid());
+    for (bool checkpointed : {false, true}) {
+        SCOPED_TRACE(checkpointed ? "checkpointed" : "WAL only");
+        resetState();
+        Handle restored{}, current{};
+        {
+            PoolManager pm(state);
+            ASSERT_EQ(pm.loadPools(), 0);
+            ASSERT_EQ(allocate(pm, restored, 0, me), 0);
+            if (checkpointed) {
+                ASSERT_EQ(pm.checkpoint(), 0);
+            }
+        }
+        PoolManager pm(state);
+        ASSERT_EQ(pm.loadPools(), 0);
+        ASSERT_EQ(allocate(pm, current, 0, me), 0);
+        EXPECT_EQ(PoolManagerTestPeer::ownerStartTime(pm, restored.regionId), 0u);
+        uint64_t reaped = 0;
+        pm.reapExpired(reaped);
+        EXPECT_EQ(reaped, 0u);
+        pretendEarlierProcessOwns(pm, current);
+        pm.reapExpired(reaped);
+        EXPECT_EQ(reaped, 1u);
+        EXPECT_EQ(access(pm, restored), dev(0));
+        EXPECT_EQ(access(pm, current), "error " + std::to_string(-ENOENT));
+    }
 }
 
 TEST_F(RegionHoldTest, ResetDropsHoldsOfEarlierInstances) {

@@ -131,7 +131,7 @@ Process exit, session expiry and network loss are different events. The RM usual
 | Node MaruServer | Worker/run identity and source pins | Keeps orphan pins while old workers can still read |
 | Memory node | Worker loss, uncertain write, lost connection or a silent GPU-node run | Revokes the instance's write registration within its GPU-node run before reclaiming that domain's pages; failed revocation quarantines them |
 
-The reaper defends against PID reuse by caching each client's process start time at allocation time. If the PID is recycled by the OS, the start-time mismatch triggers reclamation.
+The reaper defends against PID reuse by recording the owner's process start time with each allocation. If another process gets the PID, the start-time mismatch triggers reclamation of the exited owner's allocations only.
 
 > **See also:** [MaruResourceManager Architecture](maru_resource_manager.md), [MaruServer Architecture](maru_server.md)
 

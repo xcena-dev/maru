@@ -692,13 +692,8 @@ void PoolManager::recountClients()
     // PID or disconnect applies to them.
     for (const auto &[id, a] : allocations_)
         if (!isDraining(id) && nodeIdOfOwner(a.clientId).empty()) ++clientAllocCounts_[a.clientId];
-    // A PID that owns nothing now may be reused: its next owner must not be
-    // compared with the old start time (the reaper would take it for reuse).
-    std::set<pid_t> owners;
-    for (const auto &[clientId, count] : clientAllocCounts_)
-        if (isLocalClient(clientId)) owners.insert(pidFromClientId(clientId));
-    for (auto it = pidStartTimes_.begin(); it != pidStartTimes_.end();)
-        it = owners.count(it->first) ? std::next(it) : pidStartTimes_.erase(it);
+    for (auto it = ownerStartTimes_.begin(); it != ownerStartTimes_.end();)
+        it = allocations_.count(it->first) ? std::next(it) : ownerStartTimes_.erase(it);
 }
 
 bool PoolManager::hasPools() const
@@ -1037,7 +1032,8 @@ int PoolManager::allocLocked(uint64_t size, const std::string &clientId, Handle 
         return walRc;
     }
 
-    if (nodeIdOfOwner(clientId.c_str()).empty()) addClientRefLocked(clientId);
+    if (nodeIdOfOwner(clientId.c_str()).empty())
+        addClientRefLocked(alloc.handle.regionId, clientId);
 
     allocations_[alloc.handle.regionId] = alloc;
 
@@ -1194,8 +1190,8 @@ void PoolManager::reapExpired(uint64_t &reapedCount)
         if (::kill(pid, 0) == 0)
         {
             // Process exists — verify it's the same process via start time
-            auto stIt = pidStartTimes_.find(pid);
-            if (stIt != pidStartTimes_.end())
+            auto stIt = ownerStartTimes_.find(kv.first);
+            if (stIt != ownerStartTimes_.end())
             {
                 uint64_t currentSt = getPidStartTime(pid);
                 if (currentSt != 0 && currentSt != stIt->second)
@@ -1381,7 +1377,7 @@ int PoolManager::doFreeAllocation(uint64_t regionId)
         draining_.erase(regionId);
         return rc;
     }
-    dropClientRef(globalIt->second.clientId);
+    dropClientRef(regionId, globalIt->second.clientId);
     logf(LogLevel::Info, "region %llu freed while held (%s); draining until unheld",
          static_cast<unsigned long long>(regionId), holdState(regionId).c_str() + 1);
     // Draining stands (the file has it), but a power loss could undo it: the
@@ -1389,18 +1385,19 @@ int PoolManager::doFreeAllocation(uint64_t regionId)
     return syncRc;
 }
 
-void PoolManager::addClientRefLocked(const std::string &clientId)
+void PoolManager::addClientRefLocked(uint64_t regionId, const std::string &clientId)
 {
     ++clientAllocCounts_[clientId];
     if (!isLocalClient(clientId)) return;
     const pid_t pid = pidFromClientId(clientId);
-    if (pid <= 0 || pidStartTimes_.count(pid)) return;
+    if (pid <= 0) return;
     const uint64_t start = getPidStartTime(pid);
-    if (start != 0) pidStartTimes_[pid] = start;
+    if (start != 0) ownerStartTimes_[regionId] = start;
 }
 
-void PoolManager::dropClientRef(const char *clientId)
+void PoolManager::dropClientRef(uint64_t regionId, const char *clientId)
 {
+    ownerStartTimes_.erase(regionId);
     if (clientId[0] == '\0')
     {
         return;
@@ -1411,11 +1408,6 @@ void PoolManager::dropClientRef(const char *clientId)
         if (--countIt->second == 0)
         {
             clientAllocCounts_.erase(countIt);
-            if (isLocalClient(clientId))
-            {
-                pid_t pid = pidFromClientId(clientId);
-                if (pid > 0) pidStartTimes_.erase(pid);
-            }
         }
     }
 }
@@ -1483,7 +1475,7 @@ int PoolManager::releaseAllocation(uint64_t regionId)
     // A draining region dropped its owner's count when it was freed.
     if (draining_.erase(regionId) == 0)
     {
-        dropClientRef(alloc.clientId);
+        dropClientRef(regionId, alloc.clientId);
     }
     holds_.erase(regionId);
 

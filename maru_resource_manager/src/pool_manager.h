@@ -302,8 +302,8 @@ private:
     int doFreeAllocation(uint64_t regionId);
     /// Log the free and return the range. Caller MUST hold mu_.
     int releaseAllocation(uint64_t regionId);
-    void addClientRefLocked(const std::string &clientId);
-    void dropClientRef(const char *clientId);
+    void addClientRefLocked(uint64_t regionId, const std::string &clientId);
+    void dropClientRef(uint64_t regionId, const char *clientId);
 
     int verifyMappingLocked(const Handle &handle, std::string &outPath, UniqueFd *outFd);
 
@@ -456,9 +456,7 @@ private:
     std::mutex retiredChunkReleaseMutex_;
     uint64_t nextRegionId_{1};
 
-    // client_id → {pid, start_time} for reaper PID-reuse detection (in-memory only)
-    // Only tracked for local clients (same hostname)
-    std::map<pid_t, uint64_t> pidStartTimes_;
+    std::map<uint64_t, uint64_t> ownerStartTimes_;
     // client_id allocation refcount for O(1) reaper cleanup
     std::map<std::string, uint32_t> clientAllocCounts_;
 

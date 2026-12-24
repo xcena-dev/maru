@@ -96,7 +96,7 @@ int PoolManager::addChunkRegionLocked(const std::string &owner, NodeState *node,
     allocations_[a.handle.regionId] = a;
     chunks_.emplace(a.handle.regionId, std::move(chunk));
     if (node) node->seen = SteadyClock::now();
-    else addClientRefLocked(owner);
+    else addClientRefLocked(a.handle.regionId, owner);
     out = a.handle;
     if (++opCount_ % checkpointInterval_ == 0)
     {

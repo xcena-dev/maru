@@ -357,10 +357,11 @@ TEST_F(DeviceExclusionTest, ReleaseNeedsExitedOwnerAndConfirmation) {
     EXPECT_EQ(restarted.adminDiscard("dax0.0", true, false, out), -EBUSY);
     // The running process reused the owner's PID: the RM recorded the old
     // owner's start time.
-    PoolManagerTestPeer::setPidStartTime(restarted, ::getpid(), getPidStartTime(::getpid()) - 1);
+    pretendEarlierProcessOwns(restarted, a);
     out.clear();
     ASSERT_EQ(restarted.adminDiscard("dax0.0", true, true, out), 0) << out;
     EXPECT_EQ(restarted.allocationCount(), 0u);
+    EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(restarted), 0u);
     std::vector<PoolState> stats;
     restarted.getStats(stats);
     ASSERT_EQ(stats.size(), 1u);
