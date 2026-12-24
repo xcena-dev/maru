@@ -164,6 +164,10 @@ extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t 
 }
 
 extern "C" int __wrap_setsockopt(int fd, int level, int name, const void *value, socklen_t size) {
+    if (level == SOL_SOCKET && name == SO_RCVTIMEO && std::getenv("MARU_TEST_SMALL_SEND_BUFFER")) {
+        const int bytes = 4096;
+        if (__real_setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) != 0) return -1;
+    }
     const char *divisor = std::getenv("MARU_TEST_SEND_TIMEOUT_DIVISOR");
     if (!divisor || level != SOL_SOCKET || name != SO_SNDTIMEO)
         return __real_setsockopt(fd, level, name, value, size);

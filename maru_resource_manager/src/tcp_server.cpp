@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -24,6 +25,8 @@
 namespace maru {
 
 static constexpr time_t kClientIoTimeoutSec = 30;
+static constexpr auto kStopSendLimit = std::chrono::seconds(2);
+static constexpr auto kStopPollInterval = std::chrono::milliseconds(100);
 
 TcpServer::TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
                      int numWorkers, int maxClients, std::string unixPath,
@@ -136,6 +139,7 @@ int TcpServer::start() {
     stop_ = false;
 
     // Start worker threads
+    runningWorkers_ = numWorkers_;
     for (int i = 0; i < numWorkers_; ++i) {
         workers_.emplace_back(&TcpServer::workerLoop, this);
     }
@@ -165,8 +169,16 @@ void TcpServer::stop() {
     }
     unixListener_.stop();
 
+    {
+        std::lock_guard<std::mutex> lk(fdSetMutex_);
+        for (int clientFd : connectedFds_) {
+            ::shutdown(clientFd, SHUT_RD);
+        }
+    }
+
     // Wake up all workers and join
     queueCv_.notify_all();
+    waitForWorkers();
     for (auto &w : workers_) {
         if (w.joinable()) {
             w.join();
@@ -199,6 +211,32 @@ void TcpServer::stop() {
     if (epollFd_ >= 0) {
         ::close(epollFd_);
         epollFd_ = -1;
+    }
+}
+
+void TcpServer::waitForWorkers() {
+    std::unordered_map<int, SteadyClock::time_point> blockedSince;
+    std::unique_lock<std::mutex> lk(queueMutex_);
+    while (!queueCv_.wait_for(lk, kStopPollInterval, [this] { return runningWorkers_ == 0; })) {
+        lk.unlock();
+        disconnectBlockedClients(blockedSince);
+        lk.lock();
+    }
+}
+
+void TcpServer::disconnectBlockedClients(
+    std::unordered_map<int, SteadyClock::time_point> &blockedSince) {
+    const auto now = SteadyClock::now();
+    std::lock_guard<std::mutex> lk(fdSetMutex_);
+    for (int fd : connectedFds_) {
+        pollfd client{fd, POLLOUT, 0};
+        const bool blocked = ::poll(&client, 1, 0) == 0;
+        if (!blocked) {
+            blockedSince.erase(fd);
+        } else if (now - blockedSince.try_emplace(fd, now).first->second >= kStopSendLimit) {
+            logf(LogLevel::Warn, "fd=%d does not read its replies; disconnected to stop", fd);
+            ::shutdown(fd, SHUT_RDWR);
+        }
     }
 }
 
@@ -354,6 +392,7 @@ void TcpServer::workerLoop() {
                 return stop_ || !taskQueue_.empty();
             });
             if (stop_) {
+                if (--runningWorkers_ == 0) queueCv_.notify_all();
                 return;
             }
             cfd = taskQueue_.front();

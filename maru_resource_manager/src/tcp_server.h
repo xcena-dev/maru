@@ -42,6 +42,9 @@ private:
     /// Dispatches ready connections to the worker pool.
     void eventLoop();
     void workerLoop();
+    void waitForWorkers();
+    void disconnectBlockedClients(
+        std::unordered_map<int, std::chrono::steady_clock::time_point> &blockedSince);
     /// Handle one request on a persistent connection. Returns false on EOF/error.
     bool handleOneRequest(int clientFd);
     /// Remove a client fd from epoll, close it, and update tracking state.
@@ -69,6 +72,7 @@ private:
     std::queue<int> taskQueue_;
     std::mutex queueMutex_;
     std::condition_variable queueCv_;
+    int runningWorkers_{0};
 
     // Track all connected client fds for graceful shutdown cleanup
     std::mutex fdSetMutex_;

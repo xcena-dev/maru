@@ -21,6 +21,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 import uuid
@@ -43,6 +44,8 @@ CTL = Path(__file__).resolve().parents[1] / "tools/maru_rm_ctl.py"
 START_S = 30
 REQUEST_S = 30
 STOP_S = 30
+# Below the RM's 30 s socket timeouts, so that waiting one out is a failure.
+STUCK_CLIENT_STOP_S = 15
 
 
 def local_client_id():
@@ -135,6 +138,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         allocator_plugin_config=None,
         allocator_plugin_directory=None,
         send_timeout_divisor=None,
+        small_send_buffer=False,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -180,6 +184,9 @@ class ProcessRecoveryTest(unittest.TestCase):
         env.pop("MARU_TEST_SEND_TIMEOUT_DIVISOR", None)
         if send_timeout_divisor is not None:
             env["MARU_TEST_SEND_TIMEOUT_DIVISOR"] = str(send_timeout_divisor)
+        env.pop("MARU_TEST_SMALL_SEND_BUFFER", None)
+        if small_send_buffer:
+            env["MARU_TEST_SMALL_SEND_BUFFER"] = "1"
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)],
@@ -2023,19 +2030,78 @@ class ProcessRecoveryTest(unittest.TestCase):
         for name in ("rm.sock", "admin.sock"):
             self.assertFalse((self.state / name).exists(), name)
 
-    def client(self, family):
-        """Another connection. Over TCP, its receive buffer is small enough to
-        fill soon and large enough that the RM stalls in a send: with 4 KiB the
-        client drops ACKs too, and the RM may wait for half a request instead."""
+    def client(self, family, receive_buffer=1 << 16):
+        """Another connection; the receive buffer is set over TCP only. A client
+        that keeps sending needs more than 4 KiB: below that it drops ACKs too,
+        and the RM can end up waiting for half a request."""
         client = socket.socket(family, socket.SOCK_STREAM)
         self.addCleanup(client.close)
         client.settimeout(REQUEST_S)
         if family == socket.AF_UNIX:
             client.connect(str(self.state / "rm.sock"))
         else:
-            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 16)
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
             client.connect(self.connection.getpeername())
         return client
+
+    def stop_with_stuck_client(self):
+        self.process.send_signal(signal.SIGTERM)
+        try:
+            status = self.process.wait(timeout=STUCK_CLIENT_STOP_S)
+        except subprocess.TimeoutExpired:
+            self.fail(
+                f"RM still running {STUCK_CLIENT_STOP_S} s after SIGTERM: "
+                f"{self.log.read_text()}"
+            )
+        self.assertEqual(status, 0, self.log.read_text())
+
+    def stop_with_unread_replies(self, family):
+        self.start(socket_name="state/rm.sock", small_send_buffer=True)
+        reply_size = WIRE_HEADER.size + len(self.request(5))
+        client = self.client(family, receive_buffer=4096)
+        # Whole requests that fit in the RM's receive buffer: it never waits for
+        # the rest of one, only to send.
+        requests = 4000
+        client.sendall(WIRE_HEADER.pack(0x4D415255, 2, 5, 0) * requests)
+        unread, seen = 0, -1
+        while unread != seen:
+            seen = unread
+            time.sleep(0.5)
+            unread = struct.unpack(
+                "i", fcntl.ioctl(client, termios.FIONREAD, b"0" * 4)
+            )[0]
+        self.assertGreater(unread, 0)
+        self.assertLess(unread, requests * reply_size, "RM sent every reply")
+        self.stop_with_stuck_client()
+
+    def test_sigterm_with_unread_replies_over_tcp(self):
+        self.stop_with_unread_replies(socket.AF_INET)
+
+    def test_sigterm_with_unread_replies_over_unix(self):
+        self.stop_with_unread_replies(socket.AF_UNIX)
+
+    def test_sigterm_with_partial_requests(self):
+        self.start(socket_name="state/rm.sock")
+        self.client(socket.AF_INET).sendall(WIRE_HEADER.pack(0x4D415255, 2, 5, 0)[:4])
+        self.client(socket.AF_UNIX).sendall(
+            WIRE_HEADER.pack(0x4D415255, 2, 1, 64) + bytes(8)
+        )
+        self.stop_with_stuck_client()
+
+    def test_sigterm_waits_for_a_slow_allocation_reply(self):
+        self.install_test_plugin()
+        self.start(allocator_plugin_config="delay_ms=5000")
+        client = self.client(socket.AF_UNIX)
+        payload = struct.pack("<QII", ALIGN, 0, 1) + self.client_id
+        client.sendall(WIRE_HEADER.pack(0x4D415255, 2, 1, len(payload)) + payload)
+        self.process.send_signal(signal.SIGTERM)
+        self.connection.close()
+        self.connection = client
+        reply = self.receive(WIRE_HEADER.size + 54)
+        self.assertEqual(WIRE_HEADER.unpack_from(reply), (0x4D415255, 2, 2, 54))
+        self.assertEqual(struct.unpack_from("<i", reply, WIRE_HEADER.size)[0], 0)
+        self.assertEqual(self.process.wait(timeout=STOP_S), 0, self.log.read_text())
+        self.assertIn("shutting down", self.log.read_text())
 
     def assert_unread_client_is_dropped(self, name, family, kind, payload):
         """Send one request over and over and read no reply until the RM closes
