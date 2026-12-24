@@ -143,6 +143,27 @@ _TINY_MODEL_CONFIG = {
 }
 
 
+def full_attention_group(layer_names: list[str], **spec: Any) -> Any:
+    """A full-attention KV cache group, as the installed vLLM builds one.
+
+    Args:
+        layer_names: The group's layers.
+        **spec: Fields of the spec the layers share.
+    """
+    from vllm.v1 import kv_cache_interface
+
+    if not hasattr(kv_cache_interface, "KVCacheGroup"):  # vLLM 0.34 and older
+        return kv_cache_interface.KVCacheGroupSpec(
+            layer_names, kv_cache_interface.FullAttentionSpec(**spec)
+        )
+    from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+
+    layer = FullAttentionManager.layer_config(kv_cache_interface.AttentionSpec(**spec))
+    return kv_cache_interface.KVCacheGroup.from_layers(
+        dict.fromkeys(layer_names, layer)
+    )
+
+
 def make_vllm_scheduler(
     model_dir: Path,
     block_size: int,
@@ -172,8 +193,8 @@ def make_vllm_scheduler(
         speculative_method: Optional draft-model, EAGLE or ngram configuration.
         num_speculative_tokens: Draft tokens when speculation is enabled.
         max_model_len: Token limit used by the model and scheduler.
-        kv_cache_groups: ``KVCacheGroupSpec`` list replacing the default single
-            full-attention group, for models with several groups.
+        kv_cache_groups: The installed vLLM's KV cache groups, replacing the
+            default single full-attention group, for models with several.
         kv_load_failure_policy: vLLM's policy for a failed KV load.
 
     Returns:
@@ -193,11 +214,7 @@ def make_vllm_scheduler(
     )
     from vllm.platforms import current_platform
     from vllm.v1.core.sched.scheduler import Scheduler
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheConfig,
-        KVCacheGroupSpec,
-    )
+    from vllm.v1.kv_cache_interface import KVCacheConfig
     from vllm.v1.structured_output import StructuredOutputManager
 
     (model_dir / "config.json").write_text(json.dumps(_TINY_MODEL_CONFIG))
@@ -264,21 +281,18 @@ def make_vllm_scheduler(
         kv_cache_tensors=[],
         kv_cache_groups=kv_cache_groups
         or [
-            KVCacheGroupSpec(
+            full_attention_group(
                 ["layer"],
-                FullAttentionSpec(
-                    block_size=block_size,
-                    num_kv_heads=1,
-                    head_size=1,
-                    dtype=torch.float32,
-                ),
+                block_size=block_size,
+                num_kv_heads=1,
+                head_size=1,
+                dtype=torch.float32,
             )
         ],
     )
     return Scheduler(
         vllm_config=vllm_config,
         kv_cache_config=kv_cache_config,
-        log_stats=False,
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=block_size,
     )
@@ -473,6 +487,7 @@ def tp_model_config(
         use_mla=use_mla,
         max_model_len=4096,
         get_total_num_kv_heads=lambda: total_kv_heads,
+        get_sliding_window=lambda: None,
         get_num_kv_heads=lambda pc: max(1, total_kv_heads // pc.tensor_parallel_size),
         get_head_size=lambda: head_size,
     )
@@ -550,13 +565,19 @@ def fake_cached_reqs(
     num_computed_tokens: Any = (),
     resumed: Any = (),
 ) -> SimpleNamespace:
-    """Stand-in for SchedulerOutput.scheduled_cached_reqs."""
-    return SimpleNamespace(
+    """Stand-in for SchedulerOutput.scheduled_cached_reqs.
+
+    ``resumed`` names the requests resumed from preemption, as vLLM 0.33 and
+    older report them. vLLM 0.34 dropped the field, so it is set only then.
+    """
+    cached = SimpleNamespace(
         req_ids=list(req_ids),
         new_block_ids=list(new_block_ids),
         num_computed_tokens=list(num_computed_tokens),
-        resumed_req_ids=set(resumed),
     )
+    if resumed:
+        cached.resumed_req_ids = set(resumed)
+    return cached
 
 
 def fake_scheduler_output(
@@ -642,6 +663,7 @@ def model_vllm_config(
             dtype="float16",
             hf_config=SimpleNamespace(to_dict=lambda: {"heads": total_heads}),
             get_total_num_kv_heads=lambda: total_heads,
+            get_sliding_window=lambda: None,
             get_num_kv_heads=lambda pc: max(1, total_heads // pc.tensor_parallel_size),
             get_head_size=lambda: 2,
         ),

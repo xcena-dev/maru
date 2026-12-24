@@ -17,6 +17,12 @@ import torch  # noqa: E402
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (  # noqa: E402
     KVConnectorRole,
 )
+from vllm.v1 import kv_cache_interface  # noqa: E402
+
+if not hasattr(kv_cache_interface, "KVCacheGroupSpec"):
+    # test_vllm_managed_groups.py covers the groups of vLLM 0.35 and later.
+    pytest.skip("needs vLLM 0.34 or older", allow_module_level=True)
+
 from vllm.v1.core.kv_cache_utils import (  # noqa: E402
     generate_scheduler_kv_cache_config,
 )

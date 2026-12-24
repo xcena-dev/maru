@@ -14,6 +14,8 @@ This is an interface minimum. Check the selected store's model and transfer rest
 
 **Storing a hybrid model as several KV cache groups requires vLLM v0.30.0+.** A model whose layers keep different kinds of KV cache, such as sliding-window or Mamba-type layers next to full attention, has several KV cache groups; see {ref}`vllm-hybrid-models`. On older versions the connector does not declare hybrid support: vLLM then runs sliding-window models as one KV cache group and refuses Mamba hybrids at startup.
 
+**vLLM v0.35+ runs Mamba-type hybrids only without Maru.** From that release vLLM can keep a Mamba-type state that ends inside a block, and Maru stores each block's state as the one at the block's end, so the connector refuses such a model at startup. Run it on vLLM 0.34 or older. Models whose layers all keep attention KV, sliding windows included, run on either.
+
 ```bash
 uv pip install vllm
 ```

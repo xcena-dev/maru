@@ -25,6 +25,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     supports_hma,
 )
 from vllm.v1 import kv_cache_interface
+
+if not hasattr(kv_cache_interface, "KVCacheGroupSpec"):
+    # test_vllm_managed_groups.py covers the groups of vLLM 0.35 and later.
+    pytest.skip("needs vLLM 0.34 or older", allow_module_level=True)
+
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheGroupSpec,
@@ -45,6 +50,7 @@ from maru_vllm.connector import (
     _UnconfirmedCopyError,
 )
 from maru_vllm.kv_groups import (
+    _SUPPORTED_SPECS,
     GROUP_FULL,
     GROUP_MAMBA,
     GROUP_MLA,
@@ -53,7 +59,6 @@ from maru_vllm.kv_groups import (
     GROUP_UNSUPPORTED,
     KVGroup,
     _fills_its_span,
-    _spec_kind,
     check_multi_group_support,
     check_one_group_support,
     chunk_tokens_for_groups,
@@ -161,7 +166,7 @@ def test_spec_kind_accepts_only_verified_vllm_classes(name, kind):
     spec_cls = getattr(kv_cache_interface, name, None)
     if spec_cls is None:
         pytest.skip(f"this vLLM has no {name}")
-    assert _spec_kind(spec_cls) == kind
+    assert _SUPPORTED_SPECS.get(spec_cls.__name__, GROUP_UNSUPPORTED) == kind
 
 
 def test_describe_qwen35_groups():
@@ -1845,7 +1850,9 @@ def _connector_config(block_size, **extra):
         kv_transfer_config=SimpleNamespace(kv_connector_extra_config=extra),
         cache_config=SimpleNamespace(block_size=block_size, mamba_cache_mode="align"),
         speculative_config=None,
-        model_config=SimpleNamespace(max_model_len=4096),
+        model_config=SimpleNamespace(
+            max_model_len=4096, get_sliding_window=lambda: None
+        ),
     )
 
 
