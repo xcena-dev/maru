@@ -143,8 +143,12 @@ class StageRelay:
             for notice in tuple(self._notices):
                 if len(items) >= limit:
                     break
-                code, req = notice
-                if req.worker != worker or code != peer.RemoteMessageType.UNSTAGE:
+                code, req, reply = notice
+                if (
+                    reply
+                    or req.worker != worker
+                    or code != peer.RemoteMessageType.UNSTAGE
+                ):
                     continue
                 n = min(limit - len(items), len(req.items))
                 items.extend(req.items[:n])
@@ -153,23 +157,32 @@ class StageRelay:
                     self._notices.remove(notice)
         return items
 
-    def unstage(self, worker, items):
-        return self._enqueue(
-            peer.RemoteMessageType.UNSTAGE, peer.UnstageRequest(worker, items)
-        )
+    def unstage(self, worker, items, reply=None):
+        """Queue returns for the memory node; ``reply(status)``, if given, gets
+        OK once the memory node took them, else BUSY."""
+        if self._enqueue(
+            peer.RemoteMessageType.UNSTAGE, peer.UnstageRequest(worker, items), reply
+        ):
+            return True
+        if reply:
+            reply(Status.BUSY)
+        return False
 
-    def _enqueue(self, code, req):
+    def _enqueue(self, code, req, reply=None):
         with self._cv:
             if self._closed or len(self._notices) >= RELAY_MAX_FRAMES:
                 self.metrics["notice_dropped"] += 1
                 return False
-            self._notices.append((code, req))
+            self._notices.append((code, req, reply))
             self._cv.notify()
             return True
 
-    def _notice_result(self, reply):
-        if isinstance(reply, ConnectionError) or reply.status != Status.OK:
+    def _notice_result(self, answer, reply=None):
+        taken = not isinstance(answer, ConnectionError) and answer.status == Status.OK
+        if not taken:
             self.metrics["notice_failed"] += 1
+        if reply:
+            reply(Status.OK if taken else Status.BUSY)
 
     def _send_notices(self):
         while True:
@@ -177,27 +190,37 @@ class StageRelay:
                 self._cv.wait_for(lambda: self._closed or self._notices)
                 if self._closed:
                     return
-                code, req = self._notices[0]
+                code, req, reply = self._notices[0]
+            taken = []
 
-            def make(req=req):
+            def make(req=req, taken=taken):
                 with self._cv:
                     if self._notices and self._notices[0][1] is req:
-                        return self._notices.popleft()[1]
+                        taken.append(self._notices.popleft())
+                        return req
                     return None
 
             status = self.connection.try_submit(
-                code, make, self._notice_result, nowait=False
+                code,
+                make,
+                lambda answer, reply=reply: self._notice_result(answer, reply),
+                nowait=False,
             )
             if status == Status.REJECTED:
                 with self._cv:
-                    if self._notices and self._notices[0][1] is req:
-                        self._notices.popleft()
-                        self.metrics["notice_failed"] += 1
+                    if not taken and self._notices and self._notices[0][1] is req:
+                        taken.append(self._notices.popleft())
+                if taken:
+                    self._notice_result(ConnectionError("not sent"), reply)
 
     def close(self):
         with self._cv:
             self._closed = True
-            self.metrics["notice_dropped"] += len(self._notices)
+            dropped = list(self._notices)
+            self.metrics["notice_dropped"] += len(dropped)
             self._notices.clear()
             self._cv.notify()
+        for _, _, reply in dropped:
+            if reply:
+                reply(Status.BUSY)
         self._thread.join()

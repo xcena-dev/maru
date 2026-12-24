@@ -650,10 +650,15 @@ class LocalServer:
             if not 0 < len(request.items) <= MAX_BATCH:
                 conn.close()
                 return
-            accepted = self.relay and self.relay.unstage(rec.incarnation, request.items)
-            conn.post_response(
-                header, UnstageResponse(Status.OK if accepted else Status.BUSY)
-            )
+            if self.relay:
+                # Answered OK only once the memory node took the returns
+                self.relay.unstage(
+                    rec.incarnation,
+                    request.items,
+                    lambda status: conn.post_response(header, UnstageResponse(status)),
+                )
+            else:
+                conn.post_response(header, UnstageResponse(Status.BUSY))
             return
         if hasattr(manager, "queue_control") and code in (
             NodeMessageType.CREDIT_RETURN,

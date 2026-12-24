@@ -3724,3 +3724,44 @@ def test_proxy_releases_only_ready_undeliverable_before_post(
             control.relay.unstage("marker", [])
             assert seen.wait(2)
         assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
+
+
+@pytest.mark.parametrize("pair", ["ssd"], indirect=True)
+@pytest.mark.parametrize("lost_at", ["queued", "sent"])
+def test_unstage_lost_with_the_link_is_sent_again(pair, monkeypatch, lost_at):
+    writer = store(pair)
+    regions = pair.memory.staging_regions
+    server = pair.memory.role.parts.server
+    dispatch, lost = server._dispatch, []
+
+    def lossy(conn, decoded):
+        code = decoded.header.msg_type
+        if code == RemoteMessageType.UNSTAGE and lost_at == "sent" and not lost:
+            lost.append(decoded)
+            return  # lost with the link, closed below
+        dispatch(conn, decoded)
+
+    monkeypatch.setattr(server, "_dispatch", lossy)
+    old = pair.gpu
+    link = old.store.remote.connection
+    with pause_call(
+        monkeypatch,
+        link,
+        "try_submit",
+        when=lambda code, *args, **kw: (
+            lost_at == "queued" and code == RemoteMessageType.UNSTAGE
+        ),
+    ) as (queued, resume, _):
+        wait_until(lambda: read_value(writer, "kv", offthread=True) == b"a" * PAGE)
+        if lost_at == "queued":
+            assert queued.wait(2)
+        else:
+            wait_until(lambda: lost)
+        wait_until(lambda: regions.stats()["read_held_bytes"].get("gpu") == PAGE)
+        link.close()
+        resume.set()
+    assert old.wait_finished(5)
+    pair.gpu = pair.start_gpu()
+    # The worker keeps the return until the memory node takes it
+    wait_until(lambda: not regions.stats()["read_held_bytes"].get("gpu"))
+    wait_until(lambda: read_value(writer, "kv", offthread=True) == b"a" * PAGE)
