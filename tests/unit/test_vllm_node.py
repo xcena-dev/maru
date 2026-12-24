@@ -110,6 +110,7 @@ from tests.unit.vllm_connector_helpers import (
     cuda_error,
     engine_config,
     fake_scheduler_output,
+    full_attention_group,
     holds,
     kept_by,
     make_flash_attn_metadata,
@@ -523,12 +524,6 @@ def format_engine(
     chunk=16,
     num_blocks=3,
 ):
-    from vllm.v1.kv_cache_interface import (
-        FullAttentionSpec,
-        KVCacheGroupSpec,
-        MLAAttentionSpec,
-    )
-
     config = model_vllm_config(
         tp,
         total_heads,
@@ -582,8 +577,9 @@ def format_engine(
         )
         quant["kv_quant_mode"] = get_kv_quant_mode(cache_dtype)
     heads = 1 if mla else max(1, total_heads // tp)
-    spec_cls = MLAAttentionSpec if mla else FullAttentionSpec
-    spec = spec_cls(
+    group = full_attention_group(
+        list(names),
+        mla=mla,
         block_size=16,
         num_kv_heads=heads,
         head_size=64,
@@ -591,9 +587,7 @@ def format_engine(
         dtype=dtype,
         **quant,
     )
-    cache = SimpleNamespace(
-        kv_cache_groups=[KVCacheGroupSpec(list(names), spec)], num_blocks=num_blocks
-    )
+    cache = SimpleNamespace(kv_cache_groups=[group], num_blocks=num_blocks)
     shape = (num_blocks, heads, 16, 64 if mla else 64 + v_width)
     tensors = {
         name: torch.full(shape, 0x38, dtype=dtype)
