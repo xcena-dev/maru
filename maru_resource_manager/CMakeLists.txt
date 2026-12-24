@@ -132,12 +132,15 @@ if(MARU_BUILD_TESTS)
         tests/test_region_holds.cpp tests/test_node_ownership.cpp tests/test_node_holds.cpp
         tests/test_map_holds.cpp
         tests/test_chunk_regions.cpp
+        tests/test_server_stop.cpp
         tests/fake_dax_fs.cpp
         tests/checkpoint_fault.cpp ${RM_LIB_SOURCES})
     target_include_directories(maru_rm_recovery_tests PRIVATE include src)
     target_compile_options(maru_rm_recovery_tests PRIVATE -Wall -Wextra -Wpedantic)
     target_link_options(maru_rm_recovery_tests PRIVATE ${TEST_SYSCALL_WRAPS}
-        -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_unlock)
+        -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_unlock
+        -Wl,--wrap=_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE
+        -Wl,--wrap=_ZNSt18condition_variable10notify_allEv)
     target_link_libraries(maru_rm_recovery_tests PRIVATE GTest::gtest_main pthread
         OpenSSL::Crypto ${CMAKE_DL_LIBS})
     gtest_discover_tests(maru_rm_recovery_tests)

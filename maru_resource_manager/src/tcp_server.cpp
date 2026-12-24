@@ -146,7 +146,10 @@ int TcpServer::start() {
 }
 
 void TcpServer::stop() {
-    stop_ = true;
+    {
+        std::lock_guard<std::mutex> lk(queueMutex_);
+        stop_ = true;
+    }
 
     // Wake up event loop by closing listen fd
     int fd = listenFd_.exchange(-1);
