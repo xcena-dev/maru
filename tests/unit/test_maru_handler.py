@@ -2261,7 +2261,7 @@ def test_eager_mapping_reports_a_conflicting_handle_and_continues(monkeypatch):
         ]
         warning = MagicMock()
         monkeypatch.setattr("maru_handler.handler.logger.warning", warning)
-        handler._premap_shared_regions()
+        handler._premap_shared_regions(handler.mapper)
         warning.assert_called_once()
         assert "EACCES" in str(warning.call_args.args[-1])
         assert handler.is_region_mapped(200)

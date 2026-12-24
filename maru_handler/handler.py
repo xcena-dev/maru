@@ -222,6 +222,8 @@ class MaruHandler:
         Returns:
             Writable memoryview, or None if region not mapped.
         """
+        if self._mapper is None:
+            return None
         return self._mapper.get_buffer_view(region_id, offset, size)
 
     def get_region_page_count(self, region_id: int) -> int | None:
@@ -237,6 +239,8 @@ class MaruHandler:
             region = self._owned.get_owned_region(region_id)
             if region is not None:
                 return region.allocator.page_count
+        if self._mapper is None:
+            return None
         mapped = self._mapper.get_region(region_id)
         if mapped is None:
             return None
@@ -287,12 +291,16 @@ class MaruHandler:
         """Register callback invoked with (region_id, page_count) after region added.
 
         On registration, replays callback for all existing owned regions
-        so the caller doesn't need separate init-time logic.
+        so the caller doesn't need separate init-time logic. During
+        ``connect()`` on another thread, waits for it and then replays.
 
         Args:
             callback: Called with (region_id, page_count), or None to unregister.
         """
         self._on_region_added = callback
+        if callback is not None and not self._connected:
+            with self._connect_lock:
+                pass
         if callback is not None and self._owned is not None:
             for rid in self._owned.get_region_ids():
                 region = self._owned.get_owned_region(rid)
@@ -397,16 +405,19 @@ class MaruHandler:
         if self._connected:
             return True
 
+        # Accessors see the mapper and the regions only once connected.
+        mapper: DaxMapper | None = None
+        owned: OwnedRegionManager | None = None
         region_id: int | None = None
         try:
             # 1. Connect RPC client
             self._rpc.connect()
 
-            self._mapper = self._connect_mapper()
+            mapper = self._connect_mapper()
 
             # 2. Initialize managers
-            self._owned = OwnedRegionManager(
-                mapper=self._mapper,
+            owned = OwnedRegionManager(
+                mapper=mapper,
                 chunk_size=self._config.chunk_size_bytes,
             )
 
@@ -431,14 +442,14 @@ class MaruHandler:
             handle = response.handle
             region_id = handle.region_id
             try:
-                self._owned.add_region(handle)
+                owned.add_region(handle)
             except Exception:
                 logger.error("Failed to init region", exc_info=True)
                 return False
 
             # 5. Pre-map shared regions (eager mapping)
             if self._config.eager_map:
-                self._premap_shared_regions()
+                self._premap_shared_regions(mapper)
 
             # 6. Start stats flush thread with dedicated RPC connection
             if self._config.enable_stats:
@@ -456,6 +467,8 @@ class MaruHandler:
                 )
                 self._stats_flusher.start()
 
+            self._mapper = mapper
+            self._owned = owned
             self._connected = True
             logger.info(
                 "Connected: chunk_size=%d",
@@ -469,15 +482,22 @@ class MaruHandler:
 
         finally:
             if not self._connected:
-                self._rollback_connect(region_id)
+                self._rollback_connect(mapper, owned, region_id)
 
-    def _rollback_connect(self, region_id: int | None) -> None:
+    def _rollback_connect(
+        self,
+        mapper: DaxMapper | None,
+        owned: OwnedRegionManager | None,
+        region_id: int | None,
+    ) -> None:
         """Undo a ``connect()`` that did not finish.
 
         A step that fails is logged and the others still run. ``_closing``
         stays clear so that the handler can connect again.
 
         Args:
+            mapper: The mapper of this attempt, if any.
+            owned: The region manager of this attempt, if any.
             region_id: The region granted to this attempt, if any.
         """
 
@@ -487,7 +507,6 @@ class MaruHandler:
 
         stats_rpc, self._stats_rpc = self._stats_rpc, None
         flusher, self._stats_flusher = self._stats_flusher, None
-        owned, self._owned = self._owned, None
 
         self._stats_stop.set()
         steps: list[tuple[str, Callable[[], object]]] = []
@@ -501,8 +520,8 @@ class MaruHandler:
             steps.append(
                 (f"return region {region_id}", partial(return_region, region_id))
             )
-        if self._mapper is not None:
-            steps.append(("unmap regions", self._mapper.close))
+        if mapper is not None:
+            steps.append(("unmap regions", mapper.close))
         steps.append(("close the RPC connection", self._rpc.close))
 
         for step, undo in steps:
@@ -1848,7 +1867,7 @@ class MaruHandler:
                 )
             return False
 
-    def _premap_shared_regions(self) -> None:
+    def _premap_shared_regions(self, mapper: DaxMapper) -> None:
         """Pre-map all existing shared regions from other instances.
 
         Called during connect() to eliminate mmap from the retrieve hot path.
@@ -1877,9 +1896,9 @@ class MaruHandler:
         mapped_count = 0
         for handle in response.allocations:
             try:
-                if self._mapper.get_region_for_handle(handle) is not None:
+                if mapper.get_region_for_handle(handle) is not None:
                     continue
-                self._mapper.map_region(handle, prefault=False)
+                mapper.map_region(handle, prefault=False)
                 mapped_count += 1
             except Exception as e:
                 logger.warning(

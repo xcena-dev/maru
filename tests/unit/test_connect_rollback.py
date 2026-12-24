@@ -140,8 +140,26 @@ def test_same_handler_connects_after_a_failure(
     server.assert_clean()
 
 
+def _visible_state(handler, region):
+    return {
+        "connected": handler.connected,
+        "healthcheck": handler.healthcheck(),
+        "owned ids": handler.get_owned_region_ids(),
+        "owned manager": handler.owned_region_manager is not None,
+        "allocator": handler.allocator is not None,
+        "pool handle": handler.pool_handle is not None,
+        "mapper": handler.mapper is not None,
+        "mapped": handler.is_region_mapped(region),
+        "device": handler.get_region_dax_path(region) is not None,
+        "pages": handler.get_region_page_count(region),
+        "view": handler.get_buffer_view(region, 0, 4) is not None,
+    }
+
+
 def test_handler_refuses_work_until_setup_ends(server):
     handler = server.handler()
+    unconnected = _visible_state(handler, server.other)
+    assert not any(unconnected.values())
     seen = []
     start = threading.Thread.start
 
@@ -149,13 +167,16 @@ def test_handler_refuses_work_until_setup_ends(server):
         if thread.name == "stats-flusher":
             with pytest.raises(RuntimeError, match="Not connected"):
                 handler.alloc(4)
-            seen.append((handler.connected, handler.healthcheck()))
+            assert len(server.mapped) == 2
+            seen.extend(_visible_state(handler, region) for region in server.mapped)
         start(thread)
 
     with patch.object(threading.Thread, "start", observe):
         assert handler.connect()
-    assert seen == [(False, False)]
-    assert handler.connected
+    assert seen == [unconnected] * 2
+    (region,) = handler.get_owned_region_ids()
+    for mapped in (region, server.other):
+        assert all(_visible_state(handler, mapped).values())
     handler.close()
     server.assert_clean()
 
@@ -207,6 +228,25 @@ def test_concurrent_connects_make_one_connection(server):
     assert sorted(server.regions()) == sorted([server.other, region])
     handler.close()
     assert server.returned == [region]
+    server.assert_clean()
+
+
+def test_region_callback_registered_during_connect_hears_the_region(server):
+    handler = server.handler()
+    heard = []
+    with _connecting(server, handler) as (pool, connecting, proceed):
+        registering = pool.submit(
+            handler.set_on_region_added, lambda *region: heard.append(region)
+        )
+        with pytest.raises(TimeoutError):
+            registering.result(timeout=0.3)
+        assert heard == []
+        proceed.set()
+        assert connecting.result(timeout=10)
+        registering.result(timeout=10)
+    (region,) = handler.get_owned_region_ids()
+    assert heard == [(region, 1)]
+    handler.close()
     server.assert_clean()
 
 
