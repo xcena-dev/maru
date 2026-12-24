@@ -15,8 +15,8 @@ namespace maru
 
 static constexpr uint64_t kMaxChunkRegionBytes = 1ULL << 48;
 
-int PoolManager::allocChunk(const std::string &owner, const std::string &epoch,
-                            uint64_t size, Handle &out)
+int PoolManager::allocChunk(const std::string &owner, uint64_t ownerStartTime,
+                            const std::string &epoch, uint64_t size, Handle &out)
 {
     if (size == 0 || size > kMaxChunkRegionBytes)
     {
@@ -51,8 +51,9 @@ int PoolManager::allocChunk(const std::string &owner, const std::string &epoch,
     {
         std::lock_guard<std::mutex> lock(mu_);
         NodeState *node = nodeId.empty() ? nullptr : currentNode(nodeId, epoch);
-        rc = !nodeId.empty() && !node ? -ESTALE
-                                      : addChunkRegionLocked(owner, node, size, chunk, out);
+        rc = !nodeId.empty() && !node
+                 ? -ESTALE
+                 : addChunkRegionLocked(owner, ownerStartTime, node, size, chunk, out);
     }
     if (rc != 0)
     {
@@ -62,8 +63,8 @@ int PoolManager::allocChunk(const std::string &owner, const std::string &epoch,
     return rc;
 }
 
-int PoolManager::addChunkRegionLocked(const std::string &owner, NodeState *node,
-                                      uint64_t size, Chunk &chunk, Handle &out)
+int PoolManager::addChunkRegionLocked(const std::string &owner, uint64_t ownerStartTime,
+                                      NodeState *node, uint64_t size, Chunk &chunk, Handle &out)
 {
     if (nextRegionId_ == UINT64_MAX)
     {
@@ -96,7 +97,7 @@ int PoolManager::addChunkRegionLocked(const std::string &owner, NodeState *node,
     allocations_[a.handle.regionId] = a;
     chunks_.emplace(a.handle.regionId, std::move(chunk));
     if (node) node->seen = SteadyClock::now();
-    else addClientRefLocked(owner);
+    else addClientRefLocked(a.handle.regionId, owner, ownerStartTime);
     out = a.handle;
     if (++opCount_ % checkpointInterval_ == 0)
     {

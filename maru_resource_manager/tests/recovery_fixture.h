@@ -11,6 +11,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <ostream>
 #include <string>
@@ -182,6 +183,64 @@ protected:
     }
     // The client ID of a local process that does not exist.
     std::string exitedLocalClient() { return localClient(2147483647); }
+    static void writeProcessStat(pid_t pid, const std::string &stat) {
+        const std::string dir = fakeRoot + "/proc/" + std::to_string(pid);
+        fs::create_directories(dir);
+        std::ofstream(dir + "/stat") << stat;
+    }
+    static void setProcessStartTime(pid_t pid, uint64_t start) {
+        std::string stat = std::to_string(pid) + " (fake) S";
+        for (int field = 4; field < 22; ++field) stat += " 0";
+        writeProcessStat(pid, stat + " " + std::to_string(start));
+        ASSERT_EQ(getPidStartTime(pid), start);
+    }
+    static void hideProcessStartTime(pid_t pid) {
+        writeProcessStat(pid, "");
+        ASSERT_EQ(getPidStartTime(pid), 0u);
+    }
+    static void pretendEarlierProcessOwns(PoolManager &pm, const Handle &h) {
+        const uint64_t start = getPidStartTime(::getpid());
+        ASSERT_GT(start, 1u);
+        PoolManagerTestPeer::setOwnerStartTime(pm, h.regionId, start - 1);
+    }
+    void expectNewOwnerSurvivesEarlierDisconnect(
+        PoolManager &pm, const std::string &client,
+        const std::function<int(Handle &)> &allocateRegion,
+        const std::function<int(const Handle &)> &accessRegion) {
+        ASSERT_EQ(pm.gracePeriodSec(), 0);
+        enum class Disconnect { BeforeNewOwner, AfterNewOwner, ReapFailedBeforeNewOwner };
+        for (const auto order : {Disconnect::BeforeNewOwner, Disconnect::AfterNewOwner,
+                                 Disconnect::ReapFailedBeforeNewOwner}) {
+            SCOPED_TRACE(static_cast<int>(order));
+            Handle old{}, current{};
+            uint64_t reaped = 0;
+            pm.clientConnected(client);
+            ASSERT_EQ(allocateRegion(old), 0);
+            pretendEarlierProcessOwns(pm, old);
+            if (order != Disconnect::AfterNewOwner) pm.clientDisconnected(client);
+            if (order == Disconnect::ReapFailedBeforeNewOwner) {
+                checkpoint_fault::arm(state + "/maru-resource-manager.wal",
+                                      checkpoint_fault::Operation::Write, ENOSPC);
+                pm.reapExpired(reaped);
+                checkpoint_fault::clear();
+                ASSERT_EQ(reaped, 0u);
+            }
+            pm.clientConnected(client);
+            ASSERT_EQ(allocateRegion(current), 0);
+            if (order == Disconnect::AfterNewOwner) pm.clientDisconnected(client);
+
+            pm.reapExpired(reaped);
+            EXPECT_EQ(reaped, 1u);
+            EXPECT_EQ(accessRegion(old), -ENOENT);
+            EXPECT_EQ(accessRegion(current), 0);
+
+            pm.clientDisconnected(client);
+            pm.reapExpired(reaped);
+            EXPECT_EQ(reaped, 1u);
+            EXPECT_EQ(accessRegion(current), -ENOENT);
+            EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(pm), 0u);
+        }
+    }
     // Startup leaves the device unserved and refused, and changes neither
     // the device, its pool record nor the WAL. Returns the reason.
     std::string expectDeviceRefused(uint32_t id) {

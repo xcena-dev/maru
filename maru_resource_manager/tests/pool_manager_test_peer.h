@@ -52,14 +52,18 @@ public:
         static const char *names[] = {"refused", "skipped", "busy"};
         return std::string(names[static_cast<int>(it->second.state)]) + ": " + it->second.reason;
     }
-    static uint64_t pidStartTime(PoolManager &pm, pid_t pid) {
+    static uint64_t ownerStartTime(PoolManager &pm, uint64_t regionId) {
         std::lock_guard<std::mutex> lock(pm.mu_);
-        auto it = pm.pidStartTimes_.find(pid);
-        return it == pm.pidStartTimes_.end() ? 0 : it->second;
+        auto it = pm.ownerStartTimes_.find(regionId);
+        return it == pm.ownerStartTimes_.end() ? 0 : it->second;
     }
-    static void setPidStartTime(PoolManager &pm, pid_t pid, uint64_t start) {
+    static void setOwnerStartTime(PoolManager &pm, uint64_t regionId, uint64_t start) {
         std::lock_guard<std::mutex> lock(pm.mu_);
-        pm.pidStartTimes_[pid] = start;
+        pm.ownerStartTimes_[regionId] = start;
+    }
+    static size_t ownerStartTimeCount(PoolManager &pm) {
+        std::lock_guard<std::mutex> lock(pm.mu_);
+        return pm.ownerStartTimes_.size();
     }
     static bool slotHeld(PoolManager &pm, const std::string &path) {
         return pm.slots_->isHeld(path);

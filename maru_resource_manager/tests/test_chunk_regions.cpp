@@ -185,9 +185,9 @@ protected:
         bootFile = fakeRoot + "/boot_id";
         std::ofstream(bootFile) << kBoot << "\n";
     }
-    std::unique_ptr<PoolManager> start(bool withChunks = true) {
+    std::unique_ptr<PoolManager> start(bool withChunks = true, int gracePeriodSec = 30) {
         auto pm = std::make_unique<PoolManager>(
-            state, 30, 900, 5, withChunks ? std::make_unique<FakeChunkSource>(chunks) : nullptr);
+            state, gracePeriodSec, 900, 5, withChunks ? std::make_unique<FakeChunkSource>(chunks) : nullptr);
         PoolManagerTestPeer::setBootIdPath(*pm, bootFile);
         EXPECT_EQ(pm->loadPools(), 0);
         return pm;
@@ -345,12 +345,13 @@ TEST_F(ChunkRegionTest, ReusedOwnerPidDrainsOnlyOrdinaryChunks) {
     ASSERT_EQ(pm->mapHold(h, "p", worker(""), path, &fd), 0);
     const auto startTime = getPidStartTime(::getpid());
     ASSERT_NE(startTime, 0u);
-    ASSERT_EQ(PoolManagerTestPeer::pidStartTime(*pm, ::getpid()), startTime);
-    PoolManagerTestPeer::setPidStartTime(*pm, ::getpid(), startTime + 1);
+    ASSERT_EQ(PoolManagerTestPeer::ownerStartTime(*pm, h.regionId), startTime);
+    ASSERT_EQ(PoolManagerTestPeer::ownerStartTimeCount(*pm), 1u);
+    PoolManagerTestPeer::setOwnerStartTime(*pm, h.regionId, startTime + 1);
     uint64_t reaped = 0;
     pm->reapExpired(reaped);
     EXPECT_EQ(reaped, 1u);
-    EXPECT_EQ(PoolManagerTestPeer::pidStartTime(*pm, ::getpid()), 0u);
+    EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(*pm), 0u);
     EXPECT_EQ(pm->allocationCount(), 2u);
     UniqueFd other;
     EXPECT_EQ(pm->mapHold(h, "late", worker(""), path, &other), -ENOENT);
@@ -359,6 +360,75 @@ TEST_F(ChunkRegionTest, ReusedOwnerPidDrainsOnlyOrdinaryChunks) {
     pm->releaseRetiredChunks();
     EXPECT_EQ(chunks->released, std::vector<uint64_t>{2});
     EXPECT_EQ(hold(*pm, node.handle, "w", true, other), 0);
+}
+
+TEST_F(ChunkRegionTest, ReusedPidKeepsNewFdRegionBeforeReaperRuns) {
+    auto pm = start();
+    Handle old{}, current{};
+    std::string path;
+    UniqueFd oldFd, currentFd, refused;
+    ASSERT_EQ(allocFd(*pm, old), 0);
+    ASSERT_EQ(pm->mapHold(old, "p", worker(""), path, &oldFd), 0);
+    pretendEarlierProcessOwns(*pm, old);
+    ASSERT_EQ(allocFd(*pm, current), 0);
+    uint64_t reaped = 0;
+    pm->reapExpired(reaped);
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(pm->mapHold(old, "late", worker(""), path, &refused), -ENOENT);
+    ASSERT_EQ(pm->mapHold(current, "p", worker(""), path, &currentFd), 0);
+    EXPECT_EQ(inodeOf(currentFd), chunks->inodes.at(2));
+    pm->releaseRetiredChunks();
+    EXPECT_TRUE(chunks->released.empty());
+
+    ASSERT_EQ(pm->unhold(old, "p", "p"), 0);
+    pm->reapExpired(reaped);
+    EXPECT_EQ(reaped, 0u);
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released, std::vector<uint64_t>{1});
+    EXPECT_EQ(pm->allocationCount(), 1u);
+
+    ASSERT_EQ(pm->unhold(current, "p", "p"), 0);
+    pretendEarlierProcessOwns(*pm, current);
+    pm->reapExpired(reaped);
+    EXPECT_EQ(reaped, 1u);
+    pm->releaseRetiredChunks();
+    EXPECT_EQ(chunks->released, (std::vector<uint64_t>{1, 2}));
+    EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(*pm), 0u);
+}
+
+TEST_F(ChunkRegionTest, PidReusedDuringFdAllocationKeepsOnlyTheNewOwnersRegion) {
+    auto pm = start();
+    const pid_t pid = ::getpid();
+    Handle first{}, pending{}, current{};
+    setProcessStartTime(pid, 100);
+    ASSERT_EQ(allocFd(*pm, first), 0);
+    chunks->duringAllocate = [&] { setProcessStartTime(pid, 200); };
+    ASSERT_EQ(allocFd(*pm, pending), 0);
+    ASSERT_EQ(getPidStartTime(pid), 200u);
+    ASSERT_EQ(allocFd(*pm, current), 0);
+    uint64_t reaped = 0;
+    pm->reapExpired(reaped);
+    EXPECT_EQ(reaped, 2u);
+    std::string path;
+    UniqueFd fd;
+    EXPECT_EQ(pm->mapHold(first, "p", worker(""), path, &fd), -ENOENT);
+    EXPECT_EQ(pm->mapHold(pending, "p", worker(""), path, &fd), -ENOENT);
+    EXPECT_EQ(pm->mapHold(current, "p", worker(""), path, &fd), 0);
+}
+
+TEST_F(ChunkRegionTest, DisconnectOfEarlierOwnerKeepsNewFdRegion) {
+    auto pm = start(true, 0);
+    expectNewOwnerSurvivesEarlierDisconnect(
+        *pm, owner(), [&](Handle &h) { return allocFd(*pm, h); },
+        [&](const Handle &h) {
+            std::string path;
+            UniqueFd fd;
+            const int rc = pm->mapHold(h, "p", worker(""), path, &fd);
+            if (rc == 0) {
+                EXPECT_EQ(pm->unhold(h, "p", "p"), 0);
+            }
+            return rc;
+        });
 }
 
 TEST_F(ChunkRegionTest, NodeAllocGivesAChunkRegionWithoutAPath) {
