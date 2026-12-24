@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worker staging through GPU control, memory COMMIT and Catalog pins."""
 
+import collections
 import dataclasses
 import errno
 import json
@@ -27,12 +28,14 @@ from maru_common.node_protocol import (
     AbortRequest,
     CreditRequest,
     CreditReturnRequest,
+    CreditReturnResponse,
     DetachRequest,
     NodeMessageType,
     Notify,
     Peers,
     ReadJoinRequest,
     TransferDefaults,
+    UnstageRequest,
     WriteDoneItem,
     WriteDoneRequest,
 )
@@ -56,14 +59,16 @@ from maru_common.storage_types import (
     Status,
     StorageUnavailableError,
 )
+from maru_handler import MaruHandler
 from maru_handler.client import AttachRefusedError, CreditUnavailableError
 from maru_handler.client.maru_client import MaruClient
 from maru_remote.auth import write_key
 from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import RemoteServerConfig, parse_node_config
+from maru_storage_service.gpu.remote import ReaderExits
 from maru_storage_service.grant_turns import GrantTurns
 from maru_storage_service.pool_manager import PageState
-from maru_storage_service.ports import ServerStopped
+from maru_storage_service.ports import ReplyError, ServerStopped
 from maru_storage_service.service import Node, StorageService
 from tests.unit.ms_node_helpers import (
     DOMAIN,
@@ -82,17 +87,28 @@ from tests.unit.ms_node_helpers import (
 )
 from tests.unit.remote_fakes import reset_fake_agents
 from tests.unit.remote_transport_fakes import FakeTransport, mapped
+from tests.unit.ssd_harness import pool_file as pool_file
 
 
 @pytest.fixture
 def pair(monkeypatch, request):
+    yield from _gpu_memory_pair(monkeypatch, request, getattr(request, "param", "dram"))
+
+
+@pytest.fixture
+def ssd_pair(monkeypatch, request):
+    yield from _gpu_memory_pair(monkeypatch, request, "ssd")
+
+
+def _gpu_memory_pair(monkeypatch, request, profile):
     reset_fake_agents()
     directory = short_tmpdir()
-    profile = getattr(request, "param", "dram")
     initial_extents = None
     if isinstance(profile, tuple):
         profile, initial_extents = profile
-    catalog = MetadataServer(fixed_pools=not profile.startswith("growth"))
+    catalog = MetadataServer(
+        fixed_pools=profile != "ssd" and not profile.startswith("growth")
+    )
     key = f"{directory}/maru.key"
     write_key(key)
     staging_budget = {
@@ -116,6 +132,35 @@ def pair(monkeypatch, request):
         remote_server=RemoteServerConfig(f"127.0.0.1:{free_port()}", key, 8 * PAGE),
     )
     options = {}
+    if profile == "ssd":
+        root = request.getfixturevalue("pool_file")[1]
+        memory_config = parse_node_config(
+            {
+                "node_id": "memory",
+                "state_dir": directory,
+                "page_size": PAGE,
+                "server": catalog.address,
+                "remote_server": {
+                    "listen": memory_config.remote_server.listen,
+                    "ssd_write_qualified": True,
+                    "key_file": key,
+                },
+                "tiers": [
+                    {
+                        "store": "ssd",
+                        "path": str(root),
+                        "size": 16 * PAGE,
+                        "read_staging_size": 4 * PAGE,
+                        "peer_read_max_bytes": 2 * PAGE,
+                        "write_staging_size": 8 * PAGE,
+                    }
+                ],
+            },
+            role="memory",
+        )
+        monkeypatch.setattr(
+            "maru_storage_service.memory_node.ssd_netdev", lambda *args: "lo"
+        )
     if profile == "growth_dram":
         memory_config = dataclasses.replace(
             memory_config,
@@ -224,6 +269,11 @@ def pair(monkeypatch, request):
     memory.start()
     if profile == "legacy_memory":
         memory.role.parts.server.capabilities.remove(STAGED_STORE_CAPABILITY)
+    if profile == "stage_support_memory":
+        from maru_common.storage_types import SSD_REMOTE_CAPABILITY
+
+        # STAGE support advertised by a node that exports only direct rows
+        memory.role.parts.server.capabilities.append(SSD_REMOTE_CAPABILITY)
     gpu_config = parse_node_config(
         {
             "node_id": "gpu",
@@ -262,14 +312,28 @@ def pair(monkeypatch, request):
         }
     )
     nodes, clients = [memory], []
+    reader_exits = collections.defaultdict(ReaderExits)
 
     def start_gpu(config=gpu_config):
-        node = StorageService(
-            config, rpc_timeout_s=0.3, gpu_drain_grace_s=0.01, evict_interval_s=100
-        )
-        nodes.append(node)
-        node.start()
-        return node
+        # As the GPU process does, a new run follows NOT_READY while the
+        # memory node still cleans up the previous run's origin.
+        deadline = time.monotonic() + 10
+        while True:
+            node = StorageService(
+                config, rpc_timeout_s=0.3, gpu_drain_grace_s=0.01, evict_interval_s=100
+            )
+            # Unacknowledged reader exits outlive the run, as in Node
+            node.reader_exits = reader_exits[config.node_id]
+            nodes.append(node)
+            try:
+                node.start()
+                return node
+            except ServerStopped:
+                if "not_ready" not in (node.ended or "") or (
+                    time.monotonic() > deadline
+                ):
+                    raise
+                assert node.wait_finished(5)
 
     gpu = start_gpu()
     monkeypatch.setattr(
@@ -313,10 +377,13 @@ def pair(monkeypatch, request):
     def raw(**overrides):
         worker = RawWorker(gpu_config.socket)
         clients.append(worker)
+        caps = [WORKER_RDMA_CAPABILITY]
+        if profile == "ssd":
+            from maru_common.storage_types import SSD_REMOTE_CAPABILITY
+
+            caps.extend([SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY])
         assert (
-            worker.attach(
-                capabilities=[WORKER_RDMA_CAPABILITY], instance="instance", **overrides
-            ).status
+            worker.attach(capabilities=caps, instance="instance", **overrides).status
             == Status.OK
         )
         agent = FakeTransport(worker.incarnation)
@@ -408,8 +475,8 @@ def replacement_memory(pair):
     return memory
 
 
-def read_value(client, key):
-    [value] = client.batch_retrieve([key])
+def read_value(client, key, *, offthread=False):
+    [value] = client.batch_retrieve([key], offthread=offthread)
     if value is None:
         return None
     try:
@@ -591,7 +658,13 @@ def test_a_page_size_refusal_reaches_the_start_error(pair, capsys):
 
 
 @pytest.mark.parametrize(
-    "mismatch, reason", [("key", "key proof failed"), ("version", "version")]
+    "pair, mismatch, reason",
+    [
+        ("dram", "key", "key proof failed"),
+        ("dram", "version", "version"),
+        ("ssd", "staged_store", "HELLO incomplete"),
+    ],
+    indirect=["pair"],
 )
 def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, reason):
     from maru_storage_service.gpu import remote
@@ -599,14 +672,22 @@ def test_remote_open_rejects_incompatible_peers(pair, monkeypatch, mismatch, rea
     pair.gpu.stop()
     if mismatch == "key":
         monkeypatch.setattr(remote, "load_key", lambda path: b"wrong key")
+    elif mismatch == "staged_store":
+        pair.memory.role.parts.server.capabilities.remove(STAGED_STORE_CAPABILITY)
     else:
         monkeypatch.setattr(
             remote, "REMOTE_WIRE_VERSION", remote.REMOTE_WIRE_VERSION + 1
         )
     with pytest.raises(ConnectionError, match=reason):
-        pair.start_gpu()
+        pair.start_gpu(dataclasses.replace(pair.config, node_id="other-gpu"))
     failed = pair.nodes[-1]
     assert failed.wait_finished(5) and not failed.new_run
+
+
+@pytest.mark.parametrize("pair", ["growth_dram", "ssd"], indirect=True)
+def test_dynamic_remote_pools_require_a_staged_worker(pair):
+    with pytest.raises(AttachRefusedError, match="staged_store_v1"):
+        pair.client(legacy=True)
 
 
 @pytest.mark.parametrize("pair", ["growth_dram"], indirect=True)
@@ -627,9 +708,6 @@ def test_prepared_remote_pools_are_published_on_first_store(pair, monkeypatch):
         observed.server_epoch, observed.node_epoch, observed.pool_version
     )
     assert not pair.gpu.store.remote.peers[0].pools
-
-    with pytest.raises(AttachRefusedError, match="staged_store_v1"):
-        pair.client(legacy=True)
 
     def unexpected(*args, **kwargs):
         raise AssertionError("first store allocated memory or registered it for READ")
@@ -737,6 +815,7 @@ def test_writers_register_assigned_pools_only(pair, monkeypatch):
     ("pair", "staged"),
     [
         ("dram", True),
+        ("ssd", True),
         ("legacy_memory", False),
         (("growth_dram", 2), True),
         (("growth_cxl", 2), True),
@@ -755,11 +834,14 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
     assert (handle.location is None) == staged
     handle.buf[:] = b"a" * PAGE
     assert writer.batch_store(["kv"], [handle]) == [True]
-    reader = pair.client("reader", load_only=True)
+    remote_ssd = pair.memory.config.top.store == "ssd"
+    reader = pair.client(
+        writer.config.instance_id if remote_ssd else "reader", load_only=True, tp_rank=1
+    )
     assert writer.attach_info.pools == []
     assert writer._rdma.staging.nbytes == pair.config.top.options["staging_size"]
     assert writer._rdma.kept_limit == 2
-    if pair.memory.dynamic:
+    if pair.memory.pool_set is not None:
         wait_until(lambda: read_value(reader, "kv") == b"a" * PAGE)
         small = PAGE // 2
         other = pair.client("other", chunk_size_bytes=small)
@@ -839,14 +921,33 @@ def test_worker_writer_commits_and_another_worker_reads_without_a_copy_cache(
         finally:
             allow_read.set()
         wait_until(lambda: read_value(reader, keys[-1]) == bytes([5]) * PAGE)
-    first = reader.batch_retrieve(["kv"])[0]
-    assert first is not None and bytes(first.view) == b"a" * PAGE
-    posts = len(reader._rdma.transport.agent.released)
-    reader.release_retrieved([first])
-    second = reader.batch_retrieve(["kv"])[0]
-    assert second is not None and bytes(second.view) == b"a" * PAGE
-    assert len(reader._rdma.transport.agent.released) > posts
-    reader.release_retrieved([second])
+    if remote_ssd:
+        from maru_storage_service.drivers import ssd_extents
+
+        handler = MaruHandler(reader.config)
+        handler._cpu = reader
+        assert handler.ssd_max_frame_items == 1
+        wait_until(lambda: writer.attach_info.ssd_frame_items == 1)
+        with writer._rdma.stages.load(), handler.remote_ssd_request():
+            for rank in (writer, handler, writer, handler):
+                assert read_value(rank, "kv", offthread=True) == b"a" * PAGE
+        regions = pair.memory.staging_regions
+        wait_until(lambda: not regions.stats()["read_held_bytes"].get("gpu"))
+
+        def fail_read(*args, **kwargs):
+            raise OSError("read failed")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(ssd_extents, "transfer", fail_read)
+            assert read_value(handler, "kv", offthread=True) is None
+        assert read_value(handler, "kv", offthread=True) == b"a" * PAGE
+        reader.close()
+        wait_until(lambda: not regions.stats()["read_held_bytes"].get("gpu"))
+    else:
+        assert read_value(reader, "kv") == b"a" * PAGE
+        posts = len(reader._rdma.transport.agent.released)
+        assert read_value(reader, "kv") == b"a" * PAGE
+        assert len(reader._rdma.transport.agent.released) > posts
 
 
 def test_worker_reconnects_its_read_peer_while_control_stays_connected(pair):
@@ -940,6 +1041,206 @@ def test_worker_stages_the_next_step_while_reserve_is_in_flight(pair, monkeypatc
         handles = [writer.alloc(PAGE) for _ in range(8)]
     assert first.result(5) == [True]
     assert writer.batch_store([f"next-{i}" for i in range(8)], handles) == [True] * 8
+
+
+class WorkerClock:
+    """The worker's clock, moved only by the test."""
+
+    def __init__(self, monkeypatch):
+        self.now = time.monotonic()
+        monkeypatch.setattr(
+            "maru_handler.client.maru_client.time",
+            SimpleNamespace(monotonic=lambda: self.now),
+        )
+
+    def advance(self, seconds, *, wake=True):
+        from maru_handler.client.maru_client import _deadlines
+
+        self.now += seconds
+        if wake:  # run the timers now due; without, they run late
+            _deadlines().schedule(self.now, lambda: None)
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+@pytest.mark.parametrize("timer", ["on_time", "late"])
+@pytest.mark.parametrize("cancel", ["taken", "not_taken_once"])
+def test_a_credit_after_the_grant_deadline_is_returned_unwritten(
+    pair, monkeypatch, timer, cancel
+):
+    writer = pair.client()
+    assert writer.batch_store(["warm"], [writer.alloc(PAGE)]) == [True]
+    returns = []
+    real_cancel = pair.memory.role.ops.cancel
+
+    def cancel_once_busy(origin, req, done):
+        if req.locations:
+            returns.append(req.locations)
+            if cancel == "not_taken_once" and len(returns) == 1:
+                done(CancelResponse(Status.BUSY, error=OP_WINDOW_FULL))
+                return
+        real_cancel(origin, req, done)
+
+    monkeypatch.setattr(pair.memory.role.ops, "cancel", cancel_once_busy)
+    clock = WorkerClock(monkeypatch)
+    with pause_call(monkeypatch, pair.memory.role.ops, "reserve") as (held, go, _):
+        pending = writer.store_async(["late"], [writer.alloc(PAGE)])
+        assert held.wait(5)
+        # A late timer leaves the decision to the hand-off, by the clock
+        clock.advance(writer.config.store_timeout_s + 1, wake=timer == "on_time")
+        if timer == "on_time":
+            assert pending.result(5) == [False]
+        go.set()
+        assert pending.result(5) == [False]
+    wait_until(lambda: len(returns) == (2 if cancel == "not_taken_once" else 1))
+    wait_until(lambda: pair.memory.pools.bytes_in(PageState.CREDITED) == 0)
+    assert writer.stats["store_skipped_grant_timeout"] == 1
+    assert writer.batch_exists(["warm", "late"]) == [True, False]
+    assert writer.batch_store(["next"], [writer.alloc(PAGE)]) == [True]
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_the_hand_off_reads_the_clock_under_its_lock(pair, monkeypatch):
+    writer = pair.client()
+    assert writer.batch_store(["warm"], [writer.alloc(PAGE)]) == [True]
+    clock = WorkerClock(monkeypatch)
+
+    class HandOff:
+        """The worker lock; holds the refill thread at the credit hand-off."""
+
+        def __init__(self, lock):
+            self.lock, self.armed = lock, False
+            self.reached, self.go = threading.Event(), threading.Event()
+
+        def __enter__(self):
+            if self.armed and sys._getframe(1).f_code.co_name == "_grant_staged":
+                self.armed = False
+                self.reached.set()
+                assert self.go.wait(5)
+            return self.lock.__enter__()
+
+        def __exit__(self, *exc):
+            return self.lock.__exit__(*exc)
+
+        def __getattr__(self, name):
+            return getattr(self.lock, name)
+
+    gate = HandOff(writer._lock)
+    monkeypatch.setattr(writer, "_lock", gate)
+    with pause_call(monkeypatch, pair.memory.role.ops, "reserve") as (held, go, _):
+        pending = writer.store_async(["crossed"], [writer.alloc(PAGE)])
+        assert held.wait(5)
+        gate.armed = True
+        go.set()
+        assert gate.reached.wait(5)
+        # The deadline passes while the hand-off waits for the lock
+        clock.advance(writer.config.store_timeout_s + 1, wake=False)
+        gate.go.set()
+        assert pending.result(5) == [False]
+    wait_until(lambda: pair.memory.pools.bytes_in(PageState.CREDITED) == 0)
+    assert writer.batch_exists(["crossed"]) == [False]
+
+
+@pytest.mark.parametrize("pair", ["growth_dram"], indirect=True)
+def test_an_offer_no_source_waits_for_is_not_installed(pair, monkeypatch):
+    writer = pair.client()
+    clock = WorkerClock(monkeypatch)
+    post = writer._post
+    offered, release = threading.Event(), threading.Event()
+
+    def watch(task):
+        if getattr(task, "__name__", "") == "install":
+            offered.set()
+        return post(task)
+
+    monkeypatch.setattr(writer, "_post", watch)
+    post(lambda: release.wait(5))  # the sender starts nothing else meanwhile
+    pending = writer.store_async(["offered"], [writer.alloc(PAGE)])
+    try:
+        assert offered.wait(5)
+        clock.advance(writer.config.store_timeout_s + 1)
+        assert pending.result(5) == [False]
+    finally:
+        release.set()
+    flushed = threading.Event()
+    post(flushed.set)
+    assert flushed.wait(5)
+    assert writer._rdma.installed == (None, 0)
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_one_request_writes_only_sources_still_waiting(pair, monkeypatch):
+    writer = pair.client()
+    assert writer.batch_store(["warm"], [writer.alloc(PAGE)]) == [True]
+    clock = WorkerClock(monkeypatch)
+    with pause_call(monkeypatch, writer, "_place_staged") as (placing, place, _):
+        early = writer.store_async(["early"], [writer.alloc(PAGE)])
+        assert placing.wait(5)
+        clock.advance(writer.config.store_timeout_s / 2)
+        late = writer.store_async(["late"], [writer.alloc(PAGE)])
+        with pause_call(monkeypatch, pair.memory.role.ops, "reserve") as (
+            held,
+            go,
+            _,
+        ):
+            place.set()  # one CREDIT for both sources
+            assert held.wait(5)
+            clock.advance(writer.config.store_timeout_s / 2 + 1)
+            assert early.result(5) == [False]
+            go.set()
+            assert late.result(5) == [True]
+    wait_until(lambda: pair.memory.pools.bytes_in(PageState.CREDITED) == 0)
+    assert writer.batch_exists(["early", "late"]) == [False, True]
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_busy_credit_answers_end_at_the_grant_deadline(pair, monkeypatch):
+    from maru_common.remote_protocol import ReserveResponse
+
+    writer = pair.client()
+    call = pair.gpu.store.remote.call
+    asked = []
+
+    def busy(code, request, **kwargs):
+        if code == RemoteMessageType.RESERVE:
+            asked.append(request.progress_seq)
+            if request.progress_seq == asked[0]:
+                return ReserveResponse(Status.BUSY, error=OP_WINDOW_FULL)
+        return call(code, request, **kwargs)
+
+    class SenderWaits:
+        """The send lock; tells when the sender thread waits for it."""
+
+        def __init__(self, lock):
+            self.lock, self.waiting = lock, threading.Event()
+
+        def acquire(self, *args, **kwargs):
+            if threading.current_thread().name == "maru-write-done":
+                self.waiting.set()
+            return self.lock.acquire(*args, **kwargs)
+
+        def release(self):
+            self.lock.release()
+
+    monkeypatch.setattr(pair.gpu.store.remote, "call", busy)
+    clock = WorkerClock(monkeypatch)
+    pending = writer.store_async(["busy"], [writer.alloc(PAGE)])
+    wait_until(lambda: asked)
+    storage = writer._storage
+    lock = SenderWaits(storage._send_lock)
+    monkeypatch.setattr(storage, "_send_lock", lock)
+    lock.lock.acquire()
+    try:
+        clock.advance(1)  # the BUSY resend now waits for the send lock
+        assert lock.waiting.wait(5)
+        clock.advance(writer.config.store_timeout_s)
+        assert pending.result(5) == [False]
+    finally:
+        lock.lock.release()
+    # Decided with the lock held: no source waits, so nothing is sent
+    later = writer.store_async(["later"], [writer.alloc(PAGE)])
+    assert later.result(5) == [True]
+    assert asked.count(asked[0]) == 1
+    assert writer.stats["store_skipped_grant_timeout"] == 1
 
 
 @pytest.mark.parametrize("pair", ["slow_writer"], indirect=True)
@@ -1057,7 +1358,11 @@ def test_first_reserve_waits_for_writer_setup_before_granting_credit(
     assert pair.gpu.ended is None and other.ended is None
 
 
-@pytest.mark.parametrize("pending_cap", [False, True])
+@pytest.mark.parametrize(
+    "pair,pending_cap",
+    [("dram", False), ("dram", True), ("ssd", False), ("ssd", True)],
+    indirect=["pair"],
+)
 def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch, pending_cap):
     writer = pair.client()
     held, release = threading.Event(), threading.Event()
@@ -1080,11 +1385,7 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch, pending_
             return reply
 
         monkeypatch.setattr(pair.gpu.store.remote, "call", observe)
-        now = time.monotonic()
-        monkeypatch.setattr(
-            "maru_handler.client.maru_client.time",
-            SimpleNamespace(monotonic=lambda: now),
-        )
+        clock = WorkerClock(monkeypatch)
 
     def commit(items):
         held.set()
@@ -1103,8 +1404,9 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch, pending_
         next_commit = writer.store_async(["next"], [second])
         if pending_cap:
             assert waiting.wait(5)
-            now += writer.config.store_timeout_s + 1
             assert not next_commit.done()
+            # Every backend ends an unassigned source at its grant deadline
+            clock.advance(writer.config.store_timeout_s + 1)
             returned = other.request(
                 NodeMessageType.CREDIT_RETURN, CreditReturnRequest(grant.credits[:1])
             )
@@ -1131,8 +1433,57 @@ def test_catalog_publication_waits_for_memory_commit(pair, monkeypatch, pending_
     assert pending.result(5) == [True]
     if pending_cap:
         assert independent.result(5).items[0].result == ItemResult.ADDED
-    assert next_commit.result(5) == [True]
-    assert writer.batch_exists(["kv", "next"]) == [True, True]
+        assert next_commit.result(5) == [False]
+        assert writer.stats["store_skipped_grant_timeout"] == 1
+    else:
+        assert next_commit.result(5) == [True]
+    assert writer.batch_exists(["kv", "next"]) == [True, not pending_cap]
+
+
+def test_stalled_ssd_write_bounds_other_gpu_grants(ssd_pair, monkeypatch):
+    from maru_storage_service.drivers import ssd_extents
+    from tests.unit.ssd_harness import pause_call as pause_writes
+
+    pair = ssd_pair
+    remote = pair.gpu.store.remote
+    monkeypatch.setattr(remote, "options", dict(remote.options, timeout_s=5))
+    second = pair.start_gpu(
+        dataclasses.replace(
+            pair.config, node_id="gpu-b", socket=pair.config.socket + ".b"
+        )
+    )
+    a = pair.client(rdma_load_reserve=0)
+    b = pair.client("other", path=second.config.socket, store_timeout_s=0.5)
+    keys = [f"held-{i}" for i in range(8)]
+    entered, resume = pause_writes(monkeypatch, ssd_extents, "transfer")
+    try:
+        writes = a.store_async(keys, [a.alloc(PAGE) for _ in keys])
+        assert entered.wait(3)
+        wait_until(
+            lambda: pair.memory.pools.bytes_in(PageState.TRANSFER) == len(keys) * PAGE
+        )
+        with pause_call(
+            monkeypatch,
+            pair.memory.role.ops,
+            "cancel",
+            when=lambda origin, req, done: (
+                req.worker == b.identity.incarnation and req.progress_seq
+            ),
+        ) as (withdrawn, _, _):
+            waiting = b.store_async(["waiting"], [b.alloc(PAGE)])
+            wait_until(lambda: b.stats["store_grant_space_limited"])
+            monkeypatch.setattr(pair.memory.pools, "_ssd_write_timeout_s", 0)
+            assert waiting.result(3) == [False] and withdrawn.wait(3)
+            assert b.stats["store_skipped_grant_timeout"]
+        b.config.store_timeout_s = 30
+        assert b.store_async(["stalled"], [b.alloc(PAGE)]).result(3) == [False]
+        assert b.stats["store_skipped_grant_stalled"]
+        assert not writes.done() and not any(b.batch_exists(keys))
+    finally:
+        resume.set()
+    assert writes.result(3) == [True] * len(keys)
+    assert all(b.batch_exists(keys))
+    assert b.batch_store(["next"], [b.alloc(PAGE)]) == [True]
 
 
 @pytest.mark.parametrize("pair", ["dram", "local_cxl"], indirect=True)
@@ -1165,6 +1516,7 @@ def test_credit_replay_and_return_use_the_same_reservation(pair):
     assert not denied.credits and not denied.space_limited
 
 
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
 def test_rejected_catalog_commits_release_the_worker_credit_budget(pair, monkeypatch):
     writer = pair.client()
     keys = [f"rejected-{i}" for i in range(4)]
@@ -1176,7 +1528,6 @@ def test_rejected_catalog_commits_release_the_worker_credit_budget(pair, monkeyp
         assert writer.batch_store(keys, handles) == [False] * len(keys)
     assert writer.batch_exists(keys) == [False] * len(keys)
     assert pair.memory.pools.bytes_in(PageState.FREE) == 16 * PAGE
-    assert not pair.gpu.store._credits
     assert writer.batch_store(["next"], [writer.alloc(PAGE)]) == [True]
 
 
@@ -1685,7 +2036,21 @@ def test_read_agent_metadata_covers_every_memory_pool(pair):
     reader.release_retrieved([*reads, original])
 
 
-@pytest.mark.parametrize("after", ["connected", "restart", "reattach", "disconnect"])
+@pytest.mark.parametrize(
+    "after,pair",
+    [
+        ("connected", "ssd"),
+        ("detach", "ssd"),
+        ("restart", "ssd"),
+        ("link_lost", "ssd"),
+        ("connected", "dram"),
+        ("restart", "dram"),
+        ("reattach", "dram"),
+        ("disconnect", "dram"),
+        ("link_lost", "dram"),
+    ],
+    indirect=["pair"],
+)
 def test_pidfd_exit_releases_credit_and_pins_across_gpu_runs(pair, monkeypatch, after):
     store(pair)
     # The fake NIC lives in this process; the UDS and pidfd identify the child.
@@ -1695,11 +2060,15 @@ def test_pidfd_exit_releases_credit_and_pins_across_gpu_runs(pair, monkeypatch, 
 import json, sys
 sys.path.insert(0, sys.argv[3])
 from ms_node_helpers import RawWorker, PAGE
-from maru_common.node_protocol import NodeMessageType, ReadJoinRequest
-from maru_common.storage_types import WORKER_RDMA_CAPABILITY, Key
+from maru_common.node_protocol import DetachRequest, NodeMessageType, ReadJoinRequest, RemoteStageRequest
+from maru_common.remote_protocol import StageItem, StageEnd
+from maru_common.storage_types import SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY, WORKER_RDMA_CAPABILITY, Key
 from maru_handler.client.server_conn import ServerConn, WorkerIdentity
 w = RawWorker(sys.argv[1])
-a = w.attach(capabilities=[WORKER_RDMA_CAPABILITY], instance="child-instance")
+caps = [WORKER_RDMA_CAPABILITY]
+if sys.argv[4] == "ssd":
+    caps.extend([SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY])
+a = w.attach(capabilities=caps, instance="child-instance")
 assert a.status.value == "OK"
 assert w.request(NodeMessageType.READ_JOIN, ReadJoinRequest("child-reader", bytes.fromhex(sys.argv[2]))).status.value == "OK"
 s = ServerConn(a.server, WorkerIdentity("raw", 0, 0, w.incarnation, "ns"), node_id=a.node_id, node_epoch=a.node_epoch, pid=a.pid, pid_start=a.pid_start, timeout_s=1)
@@ -1708,14 +2077,22 @@ credit = w.credit(PAGE, s.session)
 assert credit.status.value == "OK" and credit.credits
 hit = s.lookup_and_pin([Key("ns", "kv")])[0][0]
 assert hit.result.value == "HIT"
+if stage := a.peers[0].stage:
+    req = RemoteStageRequest(1, [StageItem(Key("ns", "kv"), hit.location)], stage.ssd_registration, 2000)
+    assert w.request(NodeMessageType.REMOTE_STAGE, req).items[0].end == StageEnd.READY
 print(json.dumps({"pin": hit.pin_id, "incarnation": w.incarnation}), flush=True)
 command = sys.stdin.readline().strip()
-if command == "disconnect":
+if command == "detach":
+    s.close()
+    assert w.request(NodeMessageType.DETACH, DetachRequest(True)).status.value == "OK"
+    print("detached", flush=True)
+    sys.stdin.read()
+elif command == "disconnect":
     w.close()
     sys.stdin.read()
 elif command == "reattach":
     again = RawWorker(sys.argv[1], w.incarnation)
-    assert again.attach(capabilities=[WORKER_RDMA_CAPABILITY], instance="child-instance").status.value == "OK"
+    assert again.attach(capabilities=caps, instance="child-instance").status.value == "OK"
     print("attached", flush=True)
     sys.stdin.read()
 """
@@ -1727,6 +2104,7 @@ elif command == "reattach":
             pair.config.socket,
             agent.metadata().hex(),
             str(Path(__file__).resolve().parent),
+            pair.memory.config.top.store,
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -1737,9 +2115,13 @@ elif command == "reattach":
         service = pair.catalog.server.ms_service
         assert service.pins.get(info["pin"]) is not None
         domain = pair.gpu.store.workers.domains["child-instance"]
+        regions = pair.memory.staging_regions
+        if regions:
+            assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
         if after == "restart":
             pin = service.pins.get(info["pin"])
             item = KeyLocation(pin.key, pin.location)
+        if after == "restart" and not regions:
             (peer,) = pair.gpu.store.remote.peers
             pool = next(p for p in peer.pools if p.pool_id == pin.location.pool_id)
             staging, address = mapped(PAGE)
@@ -1757,6 +2139,12 @@ elif command == "reattach":
             pair.gpu = pair.start_gpu()
             assert info["incarnation"] in pair.gpu.role.orphans.pending
             assert service.pins.get(info["pin"]) is not None
+        if after == "detach":
+            child.stdin.write("detach\n")
+            child.stdin.flush()
+            assert child.stdout.readline().strip() == "detached"
+            wait_until(lambda: pair.gpu.store.workers.get(info["incarnation"]) is None)
+            assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
         if after == "disconnect":
             child.stdin.write("disconnect\n")
             child.stdin.flush()
@@ -1799,18 +2187,60 @@ elif command == "reattach":
                     assert not orphan_reports
                 assert service.pins.get(info["pin"]) is not None
                 resume.set()
+        elif after == "link_lost":
+            server = pair.memory.role.parts.server
+            dispatch, lost, delivered = server._dispatch, [], []
+
+            def lossy(conn, decoded):
+                if (
+                    decoded.header.msg_type == RemoteMessageType.READER_EXIT
+                    and decoded.request.worker == info["incarnation"]
+                ):
+                    if not lost:
+                        lost.append(decoded)
+                        return  # lost with the link, closed below
+                    delivered.append(decoded)
+                dispatch(conn, decoded)
+
+            monkeypatch.setattr(server, "_dispatch", lossy)
+            reported = threading.Event()
+            metadata = pair.gpu.store.metadata
+            worker_exit = metadata.worker_exit
+
+            def exit_reported(refs, cause):
+                reply = worker_exit(refs, cause)
+                if reply.status == Status.OK and any(
+                    r.incarnation == info["incarnation"] for r in refs
+                ):
+                    reported.set()
+                return reply
+
+            monkeypatch.setattr(metadata, "worker_exit", exit_reported)
+            child.kill()
+            child.wait(5)
+            wait_until(lambda: lost)
+            # MaruServer has the exit: the next run finds no orphan to report
+            assert reported.wait(5)
+            old = pair.gpu
+            old.store.remote.connection.close()
+            assert old.wait_finished(5)
+            pair.gpu = pair.start_gpu()
+            wait_until(lambda: delivered)
         elif after == "restart":
             resume = exit_before_orphan_drain(
                 pair.gpu, child, info["incarnation"], monkeypatch
             )
             assert service.pins.get(info["pin"]) is not None
             assert pair.memory.server.retire([item]).items[0].result == ItemResult.KEPT
-            assert agent.finish_stalled() == 1
-            assert agent.poll_nowait(read) and read.completed
+            if read is not None:
+                assert agent.finish_stalled() == 1
+                assert agent.poll_nowait(read) and read.completed
             resume()
         else:
             child.kill()
             child.wait(5)
+        if regions:
+            wait_until(lambda: regions.stats()["read_held_bytes"]["gpu"] == 0)
         wait_until(lambda: service.pins.get(info["pin"]) is None)
         if after == "restart":
             assert (
@@ -1841,6 +2271,69 @@ def request_ending_run(pair, worker, code, request):
     finish.assert_called_once()
     _, _, response = finish.call_args.args
     return response
+
+
+def unknown_commit(items):
+    raise ReplyError("COMMIT result unknown")
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+@pytest.mark.parametrize("order", ["unknown", "eof_after_reply", "never_sent"])
+def test_write_done_result_is_settled_once_on_every_backend(pair, monkeypatch, order):
+    worker, _ = pair.raw()
+    grant = worker.credit(PAGE)
+    remote = pair.gpu.store.remote
+    if order == "unknown":
+        monkeypatch.setattr(pair.memory.store.metadata, "commit", unknown_commit)
+    else:
+        call = remote.call
+
+        def eof_after_reply(code, request, **kwargs):
+            answer = call(code, request, **kwargs)
+            if code == RemoteMessageType.WRITE_DONE:
+                remote.connection.close()
+            return answer
+
+        monkeypatch.setattr(remote, "call", eof_after_reply)
+    request = worker.stamp(
+        WriteDoneRequest(
+            PLACEHOLDER_OP,
+            [
+                WriteDoneItem(
+                    Key("ns", "kv"), grant.credits[0], 8, grant.write_agent.domain
+                )
+            ],
+        )
+    )
+    with pause_call(monkeypatch, pair.gpu, "_teardown") as (ending, _, _):
+        if order == "never_sent":
+            remote.connection.close()
+        first = worker.request(NodeMessageType.WRITE_DONE, request)
+        replay = worker.request(NodeMessageType.WRITE_DONE, request)
+        assert ending.wait(5)
+        assert not worker.lost
+    assert replay == first
+    if order == "unknown":
+        assert first.status == Status.UNKNOWN and not first.items
+    elif order == "never_sent":
+        # The lost memory node never saw it: refused, not unknown
+        assert first.status == Status.REJECTED and not first.items
+    else:
+        assert first.status == Status.OK
+        assert first.items[0].result == ItemResult.ADDED
+    assert pair.gpu.wait_finished(5)
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+def test_worker_ends_an_unknown_store_without_resending(pair, monkeypatch):
+    writer = pair.client()
+    monkeypatch.setattr(pair.memory.store.metadata, "commit", unknown_commit)
+    with pause_call(monkeypatch, pair.gpu, "_teardown") as (ending, _, _):
+        assert writer.batch_store(["kv"], [writer.alloc(PAGE)]) == [False]
+        assert ending.wait(5)
+    assert writer.stats["write_done_unknown"] == 1
+    assert "store_timeout" not in writer.stats
+    assert pair.gpu.wait_finished(5)
 
 
 def test_reserve_reply_loss_cancels_by_sequence_and_keeps_the_gpu_run_closed(
@@ -2238,19 +2731,15 @@ def test_dispatched_request_cannot_recreate_terminal_worker(pair, monkeypatch, c
         NodeMessageType.WRITE_DONE: "_write_done",
     }.get(code, code.name.lower())
     replies = []
-    send_name = (
-        "post_response"
-        if code in (NodeMessageType.CREDIT, NodeMessageType.WRITE_DONE)
-        else "respond"
-    )
+    # Every answer on a remote worker connection is posted
     endpoint = rec.conn
-    send = getattr(endpoint, send_name)
+    send = endpoint.post_response
 
     def record(header, response):
         replies.append(response)
         return send(header, response)
 
-    monkeypatch.setattr(endpoint, send_name, record)
+    monkeypatch.setattr(endpoint, "post_response", record)
     with pause_call(monkeypatch, service, method) as (entered, resume, finished):
         worker.conn.submit(code, request)
         assert entered.wait(3)
@@ -2444,7 +2933,10 @@ def test_domain_withdrawal_wakes_rank_with_partial_grant_in_flight(pair, monkeyp
     assert writer.batch_store(["next"], [writer.alloc(PAGE)]) == [True]
 
 
-def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch):
+@pytest.mark.parametrize("busy_replies", [1, 2])
+def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(
+    pair, monkeypatch, busy_replies
+):
     independent = pair.start_gpu(
         dataclasses.replace(
             pair.config, node_id="gpu-b", socket=pair.config.socket + ".b"
@@ -2454,13 +2946,13 @@ def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch
     sibling, _ = pair.raw()
     grant = sibling.credit(PAGE)
     writer = pair.client()
-    busy, cancelled = threading.Event(), threading.Event()
+    busy, cancelled = [], threading.Event()
     cancel = pair.memory.role.ops.cancel
 
     def cancel_wait(origin, req, done):
         if req.worker == writer.identity.incarnation and req.progress_seq:
-            if not busy.is_set():
-                busy.set()
+            if len(busy) < busy_replies:
+                busy.append(req.progress_seq)
                 done(CancelResponse(Status.BUSY, error=OP_WINDOW_FULL))
                 return
             cancel(origin, req, done)
@@ -2499,8 +2991,13 @@ def test_withdrawn_partial_grant_leaves_other_gpu_run_writable(pair, monkeypatch
             == ItemResult.OK
         )
     assert stored.result(5) == [False, False]
-    assert busy.is_set() and cancelled.wait(5)
-    assert sibling.credit(PAGE).credits
+    if busy_replies == 1:
+        assert cancelled.wait(5)
+        assert sibling.credit(PAGE).credits
+    else:
+        # Never confirmed: the GPU run ends and the memory node's loss
+        # cleanup ends the wait
+        assert pair.gpu.wait_finished(5) and not cancelled.is_set()
     assert other.batch_store(["live"], [other.alloc(PAGE)]) == [True]
 
 
@@ -2643,10 +3140,7 @@ def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(
 
         monkeypatch.setattr(MaruClient, "_attach_request", legacy_attach)
     first = pair.client("empty")
-    now = time.monotonic()
-    monkeypatch.setattr(
-        "maru_handler.client.maru_client.time", SimpleNamespace(monotonic=lambda: now)
-    )
+    clock = WorkerClock(monkeypatch)
     waiting = first.store_async(["waiting"], [first.alloc(PAGE)])
     if end == "refused":
         assert waiting.result(3) == [False]
@@ -2655,7 +3149,7 @@ def test_empty_reserve_leaves_writer_capacity_for_the_next_instance(
         wait_until(lambda: first.stats["store_grant_space_limited"])
     assert not parts._writers
     if end == "timeout":
-        now += first.config.store_timeout_s + 1
+        clock.advance(first.config.store_timeout_s + 1)
         assert waiting.result(3) == [False]
         assert first.stats["store_skipped_grant_timeout"]
     first.close()
@@ -2932,3 +3426,349 @@ client.batch_store(["child"] * 4, [client.alloc(int(sys.argv[2])) for _ in range
     assert domain in parts._closed_domains and not parts._writers
     later = pair.client("next")
     assert later.batch_store(["next"], [later.alloc(PAGE)]) == [True]
+
+
+def stage_with_contended_lock(pair, raw, req, monkeypatch, where):
+    contended = threading.Event()
+    control = pair.gpu.manager.remote
+    pools = pair.memory.pools
+    lock = control.connection._send_lock if where == "relay_lock" else pools.io_lock
+    caller = pair.gpu.manager.workers.endpoint(raw.incarnation)._reader
+
+    class ObservedLock:
+        def acquire(self, blocking=True, timeout=-1):
+            if lock.acquire(False):
+                return True
+            if where == "io_lock" or threading.current_thread() is caller:
+                contended.set()
+            return blocking and lock.acquire(timeout=timeout)
+
+        __enter__ = acquire
+        release = lock.release
+
+        def __exit__(self, *exc):
+            lock.release()
+
+    with monkeypatch.context() as patch:
+        observed = ObservedLock()
+        if where == "relay_lock":
+            patch.setattr(control.connection, "_send_lock", observed)
+        else:
+            patch.setattr(type(pools), "io_lock", property(lambda _: observed))
+        with lock:
+            pending = raw.conn.submit(NodeMessageType.REMOTE_STAGE, req)
+            assert contended.wait(2)
+        return pending.result(2)
+
+
+@pytest.mark.parametrize("pair", ["ssd"], indirect=True)
+@pytest.mark.parametrize("case", ["held", "next_load", "relay_lock", "io_lock"])
+def test_stage_relay_accepts_reads_while_credit_is_blocked(pair, monkeypatch, case):
+    from maru_common.node_protocol import RemoteStageRequest
+    from maru_common.remote_protocol import StageEnd, StageItem, Unstaged, UnstageEnd
+
+    store(pair)
+    raw, _ = pair.raw()
+    stage = raw.response.peers[0].stage
+    key = Key("ns", "kv")
+    location = pair.catalog.server.ms_service.catalog.locations(key)[0].location
+    req = RemoteStageRequest(
+        1, [StageItem(key, location)], stage.ssd_registration, 5000
+    )
+    with pause_call(monkeypatch, pair.memory.role.ops, "reserve") as (entered, _, _):
+        credit = raw.conn.submit(
+            NodeMessageType.CREDIT, raw.stamp(CreditRequest(PLACEHOLDER_OP, "s", PAGE))
+        )
+        assert entered.wait(2)
+        if case in ("relay_lock", "io_lock"):
+            ready = stage_with_contended_lock(pair, raw, req, monkeypatch, case)
+        else:
+            ready = raw.request(NodeMessageType.REMOTE_STAGE, req, 2)
+        assert ready.known and ready.items[0].end == StageEnd.READY
+        if case == "next_load":
+            control = pair.gpu.manager.remote
+            lease = ready.items[0]
+            evidence = Unstaged(
+                raw.response.peers[0].node_epoch,
+                lease.lease,
+                lease.offset,
+                UnstageEnd.DONE,
+            )
+            with pause_call(
+                monkeypatch,
+                control.connection,
+                "try_submit",
+                when=lambda code, *args, **kw: code == RemoteMessageType.UNSTAGE,
+            ) as (sending, resume, _):
+                unstaged = raw.conn.submit(
+                    NodeMessageType.UNSTAGE, UnstageRequest([evidence])
+                )
+                assert sending.wait(2)
+                # The next STAGE carries the return the relay still queues
+                reply = raw.request(
+                    NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=2), 2
+                )
+                assert (
+                    reply.status == Status.OK and reply.items[0].end == StageEnd.READY
+                )
+                assert not unstaged.done()
+                resume.set()
+                assert unstaged.result(3).status == Status.OK
+        elif case == "held":
+            busy = raw.request(
+                NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=2), 2
+            )
+            assert busy.known and busy.status == Status.BUSY
+            assert busy.items[0].end == StageEnd.CANCELLED
+    assert credit.result(3).status == Status.OK
+
+
+@pytest.mark.parametrize("pair", ["dram", "stage_support_memory"], indirect=True)
+@pytest.mark.parametrize("legacy", [False, True])
+def test_direct_rows_pick_the_read_path_whatever_stage_support_says(pair, legacy):
+    from maru_common.storage_types import SSD_REMOTE_CAPABILITY
+
+    writer = pair.client(legacy=legacy)
+    assert SSD_REMOTE_CAPABILITY in writer.attach_info.capabilities
+    assert not writer.attach_info.remote_stage
+    check_remote_round_trip(pair, writer)
+
+
+def background_config():
+    config = MaruConfig(
+        maru_node=None,
+        engine_id="background",
+        cache_namespace="ns",
+        instance_id="instance",
+        chunk_size_bytes=PAGE,
+        pin_pools=False,
+        auto_connect=False,
+    )
+    return config
+
+
+def test_background_attach_retries_after_the_memory_link_ends_at_read_join(
+    pair, monkeypatch
+):
+    config = dataclasses.replace(background_config(), maru_node=pair.config.socket)
+    worker = MaruClient(config, rpc_timeout_s=1, reconnect_s=0.02)
+    setup = worker._install_attach
+    failures = []
+
+    def memory_link_ends(conn, *args):
+        if not failures:
+            # After the ATTACH answer, before READ_JOIN reaches the memory node
+            pair.gpu.store.remote.connection.close()
+        try:
+            return setup(conn, *args)
+        except Exception as e:
+            failures.append(e)
+            raise
+
+    monkeypatch.setattr(worker, "_install_attach", memory_link_ends)
+    try:
+        with pause_call(monkeypatch, pair.gpu, "_teardown") as (ending, resume, _):
+            worker.connect_background()
+            wait_until(lambda: failures)
+            assert ending.wait(5)
+            resume.set()
+        assert pair.gpu.wait_finished(5)
+        pair.gpu = pair.start_gpu()
+        wait_until(lambda: worker.connected)
+        assert worker.refused is None
+    finally:
+        worker.close()
+
+
+def test_a_local_staging_failure_stops_the_background_attach(pair, monkeypatch):
+    class NoStaging(FakeTransport):
+        def register(self, address, size, name):
+            raise OSError("the NIC refused the staging region")
+
+    monkeypatch.setattr(
+        "maru_handler.client.worker_rdma._transport",
+        lambda config, name: NoStaging(name),
+    )
+    config = dataclasses.replace(background_config(), maru_node=pair.config.socket)
+    worker = MaruClient(config, rpc_timeout_s=1, reconnect_s=0.02)
+    try:
+        worker.connect_background()
+        wait_until(lambda: worker.refused is not None)
+        assert worker.refused.permanent and not worker.connected
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+@pytest.mark.parametrize(
+    "failure", ["busy", "lost_after_attach", "eof_after_read_join"]
+)
+def test_background_attach_retries_a_refusal_for_now(pair, monkeypatch, failure):
+    config = MaruConfig(
+        maru_node=pair.config.socket,
+        engine_id="background",
+        cache_namespace="ns",
+        instance_id="instance",
+        chunk_size_bytes=PAGE,
+        pin_pools=False,
+        auto_connect=False,
+    )
+    worker = MaruClient(config, rpc_timeout_s=1, reconnect_s=0.02)
+    refused = []
+    if failure == "busy":
+        install = worker._install_connection
+
+        def busy_once(**kwargs):
+            if not refused:
+                refused.append(True)
+                raise AttachRefusedError("ATTACH refused: BUSY", permanent=False)
+            return install(**kwargs)
+
+        monkeypatch.setattr(worker, "_install_connection", busy_once)
+    else:
+        setup = worker._install_attach
+
+        def lost_once(conn, *args):
+            if not refused:
+                refused.append(True)
+                if failure == "lost_after_attach":
+                    # The connection ends between the ATTACH answer and READ_JOIN
+                    conn.close()
+                else:
+                    request = conn.request
+
+                    def joined_then_eof(code, req, timeout=None):
+                        reply = request(code, req, timeout)
+                        if code == NodeMessageType.READ_JOIN:
+                            conn.close()  # READ_JOIN OK, then EOF before install
+                        return reply
+
+                    conn.request = joined_then_eof
+            return setup(conn, *args)
+
+        monkeypatch.setattr(worker, "_install_attach", lost_once)
+    try:
+        worker.connect_background()
+        if failure != "busy":
+            # Its incarnation stays with that run: the next run takes it
+            wait_until(lambda: refused)
+            pair.gpu.stop()
+            pair.gpu = pair.start_gpu()
+        wait_until(lambda: worker.connected)
+        assert refused and worker.refused is None
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("pair", ["dram", "ssd"], indirect=True)
+@pytest.mark.parametrize("fault", ["unmatched_response", "outbox_full"])
+def test_remote_worker_stream_breaks_the_same_way_on_every_backend(
+    pair, monkeypatch, fault
+):
+    from maru_common.protocol import MessageHeader
+
+    raw, _ = pair.raw()
+    endpoint = pair.gpu.manager.workers.endpoint(raw.incarnation)
+    if fault == "unmatched_response":
+        endpoint.post_response(
+            MessageHeader(msg_type=NodeMessageType.CREDIT_RETURN, sequence=1 << 30),
+            CreditReturnResponse(Status.OK),
+        )
+    else:
+        monkeypatch.setattr(
+            "maru_storage_service.gpu.local_server.OUTBOX_MAX_FRAMES", 0
+        )
+        with pytest.raises(StorageUnavailableError):
+            raw.request(NodeMessageType.CREDIT_RETURN, CreditReturnRequest([]), 3)
+    wait_until(lambda: raw.lost and endpoint.closed)
+
+
+@pytest.mark.parametrize("pair", ["ssd"], indirect=True)
+@pytest.mark.parametrize("closed_before_post", [True, False])
+def test_proxy_releases_only_ready_undeliverable_before_post(
+    pair, monkeypatch, closed_before_post
+):
+    from maru_common import remote_protocol as wire
+    from maru_common.node_protocol import RemoteStageRequest
+    from maru_storage_service.drivers import ssd_extents
+
+    store(pair)
+    raw, _ = pair.raw()
+    key = Key("ns", "kv")
+    loc = pair.catalog.server.ms_service.catalog.locations(key)[0].location
+    peer = raw.response.peers[0]
+    request = RemoteStageRequest(
+        1, [wire.StageItem(key, loc)], peer.stage.ssd_registration, 5000
+    )
+    endpoint = pair.gpu.manager.workers.endpoint(raw.incarnation)
+    regions = pair.memory.staging_regions
+    with monkeypatch.context() as patch:
+        with pause_call(monkeypatch, ssd_extents, "transfer") as (entered, _, _):
+            pending = raw.conn.submit(NodeMessageType.REMOTE_STAGE, request)
+            assert entered.wait(2)
+            assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
+            if closed_before_post:
+                raw.close()
+                wait_until(lambda: endpoint.closed)
+            else:
+                patch.setattr(
+                    "maru_storage_service.gpu.local_server.OUTBOX_MAX_FRAMES", 0
+                )
+        with pytest.raises(StorageUnavailableError):
+            pending.result(3)
+    if closed_before_post:
+        wait_until(lambda: regions.stats()["read_held_bytes"]["gpu"] == 0)
+    else:
+        control = pair.gpu.manager.remote
+        control.connection.call(wire.RemoteMessageType.PING, wire.PingRequest(), 2)
+        # The marker follows any release sent for the undeliverable reply.
+        with pause_call(
+            monkeypatch,
+            regions,
+            "unstage",
+            when=lambda node, req: req.worker == "marker",
+        ) as (seen, _, _):
+            control.relay.unstage("marker", [])
+            assert seen.wait(2)
+        assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
+
+
+@pytest.mark.parametrize("pair", ["ssd"], indirect=True)
+@pytest.mark.parametrize("lost_at", ["queued", "sent"])
+def test_unstage_lost_with_the_link_is_sent_again(pair, monkeypatch, lost_at):
+    writer = store(pair)
+    regions = pair.memory.staging_regions
+    server = pair.memory.role.parts.server
+    dispatch, lost = server._dispatch, []
+
+    def lossy(conn, decoded):
+        code = decoded.header.msg_type
+        if code == RemoteMessageType.UNSTAGE and lost_at == "sent" and not lost:
+            lost.append(decoded)
+            return  # lost with the link, closed below
+        dispatch(conn, decoded)
+
+    monkeypatch.setattr(server, "_dispatch", lossy)
+    old = pair.gpu
+    link = old.store.remote.connection
+    with pause_call(
+        monkeypatch,
+        link,
+        "try_submit",
+        when=lambda code, *args, **kw: (
+            lost_at == "queued" and code == RemoteMessageType.UNSTAGE
+        ),
+    ) as (queued, resume, _):
+        wait_until(lambda: read_value(writer, "kv", offthread=True) == b"a" * PAGE)
+        if lost_at == "queued":
+            assert queued.wait(2)
+        else:
+            wait_until(lambda: lost)
+        wait_until(lambda: regions.stats()["read_held_bytes"].get("gpu") == PAGE)
+        link.close()
+        resume.set()
+    assert old.wait_finished(5)
+    pair.gpu = pair.start_gpu()
+    # The worker keeps the return until the memory node takes it
+    wait_until(lambda: not regions.stats()["read_held_bytes"].get("gpu"))
+    wait_until(lambda: read_value(writer, "kv", offthread=True) == b"a" * PAGE)

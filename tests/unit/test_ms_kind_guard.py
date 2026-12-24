@@ -25,6 +25,10 @@ NAMES = frozenset(k.value for k in PoolKind)
 
 # (file, function): (branches, why they stay)
 ALLOWED: dict[tuple[str, str], tuple[int, str]] = {
+    ("maru_common/storage_types.py", "StagePeer.valid"): (
+        1,
+        "HELLO and ATTACH require a DRAM region for remote SSD read staging",
+    ),
     ("maru_server/node_registry.py", "NodeRegistry._pool_error"): (
         1,
         "NODE_OPEN check: each wire kind has its own pool id rule",

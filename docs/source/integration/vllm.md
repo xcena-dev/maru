@@ -22,7 +22,7 @@ See [vLLM installation docs](https://docs.vllm.ai/en/latest/getting_started/inst
 
 ## Model support
 
-{doc}`supported_models` lists the KV cache structures and models the connector stores and the structures it refuses at startup. Node remote stores use chunkwise objects and reject layerwise format and overlap.
+{doc}`supported_models` lists the KV cache structures and models the connector stores and the structures it refuses at startup. Node remote and SSD stores use chunkwise objects and reject layerwise format and overlap.
 
 ## Integration Architecture
 
@@ -225,7 +225,7 @@ Check both engines' `/health` endpoints before sending requests. See {ref}`Verif
 
 ### Node backend
 
-Set `maru_node` in `kv_connector_extra_config` to the socket of the GPU StorageService (`maru-storage --role gpu`). Each GPU node serves one `dram`, `local_cxl` or `remote` store. A memory StorageService (`maru-storage --role memory`) owns a `dram` or `local_cxl` store. MaruServer (`maru-server --backend node`) tracks keys for the node backend.
+Set `maru_node` in `kv_connector_extra_config` to the socket of the GPU StorageService (`maru-storage --role gpu`). Each GPU node serves one `dram`, `local_cxl`, `remote` or `ssd` store. A memory StorageService (`maru-storage --role memory`) owns a `dram`, `local_cxl` or `ssd` store. MaruServer (`maru-server --backend node`) tracks keys for the node backend.
 
 For a `local_cxl` tier, omit `rm` and `dax_path` to let StorageService select TCP for DAX or the default Unix socket for FD regions. An explicit `local_cxl.rm` disables selection. For older FD-aware releases, multiple RMs or a different TCP or socket address, set `"rm": "unix:/absolute/path/to/rm.sock"` in the tier. See {ref}`allocator-plugin-deployment` for version requirements.
 
@@ -279,7 +279,9 @@ The node namespace uses stored KV format v2. After an upgrade, lookups for objec
 
 For remote storage, start `maru-storage --role memory --config memory.json` on the memory host and configure GPU `remote.url` and `key_file`. Workers READ and WRITE directly through their own registered staging. ATTACH sizes staging from the worker’s step estimate and load share. Write-behind includes the longest prompt for packed full-attention groups. Without an estimate, the worker requests the larger of 64 pages and 1 GiB rounded up to whole pages. For workers without grant progress, the default request is capped at 8 GiB rounded down to whole pages. An explicit `staging_size` sets the requested size. The node checks host and cgroup headroom and any configured `staging_max_bytes` across workers. With grant progress, the worker confirms its registered size and write slots at READ_JOIN. Remote nodes reject layerwise format and overlapped loads. Workers and the GPU service must share a PID namespace.
 
-Remote nodes default to async loads. They also default to async stores when the memory node supports staged stores. Set `maru_async_store=false` to use synchronous stores. DRAM and local CXL nodes default to synchronous transfers. With async stores, each worker can hold up to 256 MiB of device slabs outside vLLM's memory profile while waiting for a staging slot or local credit. When prefill completes and remote write staging is full, these device slabs hold extra chunks separately from staging. With grant progress support, a background thread waits for a submitted write or a pending read release to make a write slot available. If neither tier has room or no work can free a slot, the worker counts `store_skipped_no_staging`. Skips caused by the device buffer limit also count toward `store_skipped_device_buffer_full`. Older peers retain the one-second wait. For many concurrent long prompts, raise `staging_size`. Async scheduling automatically enables async loads. An explicit `maru_async_load=false` requires `--no-async-scheduling`. TP > 1 or multiple KV groups require async loads. Store credit waits default to zero (`maru_credit_wait_ms`), and lookup timeout defaults to 2,000 ms (`maru_lookup_timeout_ms`). `maru_load_read_depth` defaults to 2 and must be at least 1.
+For a local NVMe SSD, configure the GPU tier `{"store": "ssd", "path": "/mnt/nvme/maru", "size": "1TiB"}` on a directory that meets the {ref}`SSD requirements <ssd-requirements>`. The GPU service performs all SSD I/O between `pool.data` and each worker's staging, and workers copy between staging and the GPU. An explicit `staging_max_bytes` limits the sum of all workers’ buffers. SSD staging also supports huge pages. SSD nodes reject layerwise format and overlapped loads.
+
+Remote nodes, including those backed by a memory-node SSD, default to async loads. They also default to async stores when the memory node supports staged stores. Set `maru_async_store=false` to use synchronous stores. GPU-local SSD nodes default to async loads and synchronous stores. DRAM and local CXL nodes default to synchronous transfers. With packed async stores, each worker can hold up to 256 MiB of device slabs outside vLLM's memory profile while waiting for a worker staging slot on any remote tier, including memory-node SSD, or for local DRAM/CXL credit. GPU-local SSD stores skip a chunk when no write credit or staging page is available. When prefill completes and remote write staging is full, these device slabs hold extra chunks separately from staging. With grant progress support, a background thread waits for a submitted write or a pending read release to make a write slot available. If neither tier has room or no work can free a slot, the worker counts `store_skipped_no_staging`. Skips caused by the device buffer limit also count toward `store_skipped_device_buffer_full`. Older peers retain the one-second wait. For many concurrent long prompts, raise `staging_size`. Async scheduling automatically enables async loads. An explicit `maru_async_load=false` requires `--no-async-scheduling`. TP > 1 or multiple KV groups require async loads. Store credit waits default to zero (`maru_credit_wait_ms`), and lookup timeout defaults to 2,000 ms (`maru_lookup_timeout_ms`). `maru_load_read_depth` defaults to 2 and must be at least 1.
 
 Remote keys become visible after memory-node COMMIT. Workers discard read copies after use. See {doc}`../getting_started/deployments/memory_node` for setup and {doc}`../design_doc/node_storage_service` for service configuration, capacity and recovery.
 
@@ -301,16 +303,17 @@ Remote keys become visible after memory-node COMMIT. Workers discard read copies
 | TP, DP, multiple KV groups | Yes; TP > 1 or multiple groups require async loads |
 | Synchronous load | Yes with one group and TP=1, with async scheduling off |
 | Async load and async store | Yes; async load requires vLLM 0.16+ |
-| Layerwise format and overlapped load | `dram` and `local_cxl` only; remote rejects both at startup |
+| Layerwise format and overlapped load | `dram` and `local_cxl` only; remote and SSD reject both at startup |
 | CUDA graphs | Yes |
 | Pipeline or context parallelism | Rejected |
-| Model layouts | See {doc}`supported_models`; remote uses chunkwise format |
+| Model layouts | See {doc}`supported_models`; remote and SSD use chunkwise format |
 | Quantized (FP8) KV cache | Yes, except scales calculated at runtime (`calculate_kv_scales`), which are rejected at startup |
 | Multimodal, LoRA, salted or embedding requests | Computed without Maru caching |
 | Read hints and promote | Remote memory-node extension |
 | Write hint and bounded write wait | Remote reservation; configured on GPU service |
 | Region extension and memory generation | Memory-node `local_cxl` lifecycle |
-| Several stores on one node, SSD | Unsupported |
+| GPU `ssd` | Yes; local NVMe SSD through service I/O and worker staging |
+| Several stores on one node | Unsupported |
 | Usage monitoring | `marutop usage` describes `cxl`; inspect service errors and worker read/store outcome logs for node stores |
 
 ### Connector settings
@@ -333,7 +336,7 @@ Asynchronous transfer settings
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `maru_async_load` | bool | `false` (`true` for remote nodes, async scheduling on node stores, multiple KV groups and TP>1) | Load cache hits on a background thread between steps instead of inside the forward pass |
+| `maru_async_load` | bool | `false` (`true` for remote and SSD nodes, async scheduling on node stores, multiple KV groups and TP>1) | Load cache hits on a background thread between steps instead of inside the forward pass |
 | `maru_async_store` | bool | `true` for remote nodes with staged store support, `false` otherwise | Allow stores to complete after the forward pass |
 | `maru_overlap_load_with_compute` | bool | `false` | Overlap an async load's per-layer transfers with attention compute (either storage format) |
 | `maru_overlap_release_after_layers` | int | `1` | Layers that must be copied before an overlapped load is reported complete and vLLM may schedule the request; requires `maru_overlap_load_with_compute` |
@@ -430,7 +433,8 @@ several KV cache groups, see {ref}`vllm-hybrid-models`.
 
 `maru_load_admission_window` bounds how many asynchronous loads may be in
 flight at once. The default `0` submits every load immediately. Set a
-positive value only if you need request-level backpressure.
+positive value to limit outstanding loads. When the window is full, SSD
+stores recompute the new load. For other stores the loader waits.
 
 ### Storage granularity and overlap
 

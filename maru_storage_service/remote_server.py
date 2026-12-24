@@ -19,6 +19,7 @@ from typing import Any, Protocol
 from maru_common.node_protocol import FrameHeaderError, recv_frame, send_frame
 from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
 from maru_common.remote_protocol import (
+    DEFAULT_WRITER_SETUP_TIMEOUT_S,
     LEDGER_CODES,
     LEGACY_FRAME_VERSION,
     OP_WINDOW_FULL,
@@ -33,6 +34,7 @@ from maru_common.remote_protocol import (
     HelloRequest,
     HelloResponse,
     PingResponse,
+    ReaderExitResponse,
     RemoteHintResponse,
     RemoteMessageType,
     RemotePool,
@@ -41,6 +43,10 @@ from maru_common.remote_protocol import (
     ReserveRequest,
     ReserveResponse,
     RoomLimit,
+    StageAnswer,
+    StageEnd,
+    StageResponse,
+    UnstageResponse,
     peer_origin,
 )
 from maru_common.serializer import (
@@ -56,6 +62,8 @@ from maru_common.storage_types import (
     MAX_POOLS_PER_NODE,
     POOL_GROWTH_CAPABILITY,
     REMOTE_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
+    STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -82,6 +90,8 @@ from .op_ledger import LedgerEntry, OpLedger, Verdict
 
 logger = logging.getLogger(__name__)
 _JOIN_TIMEOUT_S = 2.0
+# Cleanup lanes may wait for writer revocations already running
+_DRAIN_TIMEOUT_S = DEFAULT_WRITER_SETUP_TIMEOUT_S
 _ACCEPT_POLL_S = 0.05
 _MAX_PENDING_HINTS = 64
 _MAX_WRITE_WAIT_MS = 10_000
@@ -107,9 +117,10 @@ class RemoteOps(Protocol):
         self,
         origin: str,
         request: RemoteWriteDoneRequest,
-        done: Callable[[RemoteWriteDoneResponse], None],
+        done: Callable[[RemoteWriteDoneResponse | None], None],
     ) -> None:
-        """Commit completed writes and quarantine uncertain ones."""
+        """Commit completed writes and quarantine uncertain ones. ``done(None)``:
+        a COMMIT or persist result is unknown and the run ends unanswered."""
         ...
 
     def cancel(
@@ -133,14 +144,13 @@ class RemoteOps(Protocol):
         """An authenticated peer sent a control request."""
         ...
 
-    def forget_grant_waits(self, origin: str) -> None: ...
-
     def peer_lost(self, origin: str) -> None:
         """The peer run has no live connection; outstanding pages need fencing."""
         ...
 
     def peer_retired(self, origin: str) -> None:
-        """A new epoch or GOODBYE ended this origin permanently."""
+        """A new epoch or GOODBYE ended this origin permanently; returns once
+        its cleanup, agent removal included, has finished."""
         ...
 
 
@@ -172,9 +182,13 @@ class _Connection:
         self.origin = ""
         self.closed = threading.Event()
         self.draining = False
-        self._outbox: collections.deque[tuple[bytes, bool]] = collections.deque()
+        # A GOODBYE was taken: later requests are not
+        self.goodbye = False
+        self._outbox: collections.deque[tuple[bytes, bool, Any]] = collections.deque()
         self._hints: collections.deque[DecodedRequest] = collections.deque()
         self._cv = threading.Condition()
+        self._control = collections.deque()
+        self._control_thread = None
         self._reader = threading.Thread(
             target=self._read_loop, name="maru-remote-read", daemon=True
         )
@@ -187,15 +201,56 @@ class _Connection:
         self._reader.start()
 
     def post_response(
-        self, header: MessageHeader, response: Any, *, close: bool = False
+        self,
+        header: MessageHeader,
+        response: Any,
+        *,
+        close: bool = False,
+        discarded: Callable[[], None] | None = None,
     ) -> None:
+        """``discarded`` runs if the answer never goes out: the connection
+        closed before the writer took it."""
         frame = self.server.serializer.encode_response(header, response)
         with self._cv:
-            if self.closed.is_set() or self.draining:
-                return
-            self.draining = close
-            self._outbox.append((frame, close))
+            taken = not (self.closed.is_set() or self.draining)
+            if taken:
+                self.draining = close
+                self._outbox.append((frame, close, discarded))
+                self._cv.notify_all()
+        if not taken and discarded is not None:
+            discarded()
+
+    def enqueue_control(self, task, *, cleanup=False):
+        with self._cv:
+            if not cleanup and (
+                self.closed.is_set()
+                or self.draining
+                or len(self._control) >= _MAX_PENDING_HINTS
+            ):
+                return False
+            self._control.append(task)
+            if self._control_thread is None:
+                self._control_thread = threading.Thread(
+                    target=self._control_loop, name="maru-peer-control", daemon=True
+                )
+                self._control_thread.start()
             self._cv.notify_all()
+            return True
+
+    def _control_loop(self):
+        while True:
+            with self._cv:
+                self._cv.wait_for(lambda: self._control)
+                task = self._control.popleft()
+            if task is None:
+                with self.server._cv:
+                    self.server._connections.discard(self)
+                return
+            try:
+                task()
+            except Exception:
+                logger.exception("peer control failed")
+                self.close()
 
     def enqueue_hint(self, decoded: DecodedRequest) -> None:
         with self._cv:
@@ -220,9 +275,13 @@ class _Connection:
             if self.closed.is_set():
                 return
             self.closed.set()
+            # A frame the writer took may have gone out; the rest never do
+            discarded = [d for _, _, d in self._outbox if d is not None]
             self._outbox.clear()
             self._hints.clear()
             self._cv.notify_all()
+        for callback in discarded:
+            callback()
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -231,7 +290,12 @@ class _Connection:
         self.server._connection_closed(self)
 
     def join(self, deadline: float) -> None:
-        for thread in (self._reader, self._writer, self._hint_thread):
+        for thread in (
+            self._reader,
+            self._writer,
+            self._hint_thread,
+            self._control_thread,
+        ):
             if (
                 thread is not None
                 and thread.is_alive()
@@ -271,7 +335,8 @@ class _Connection:
                 target=self._write_loop, name="maru-remote-write", daemon=True
             )
             self._writer.start()
-            while not self.closed.is_set() and not self.draining:
+            # After a GOODBYE is taken the writer closes, after its ACK
+            while not self.closed.is_set() and not self.draining and not self.goodbye:
                 try:
                     got = recv_frame(self.sock)
                 except FrameHeaderError as exc:
@@ -311,7 +376,7 @@ class _Connection:
         except Exception:
             logger.debug("remote connection ended", exc_info=True)
         finally:
-            if not self.draining:
+            if not self.draining and not self.goodbye:
                 self.close()
 
     def _write_loop(self) -> None:
@@ -321,7 +386,7 @@ class _Connection:
                     self._cv.wait_for(lambda: self._outbox or self.closed.is_set())
                     if self.closed.is_set():
                         return
-                    frame, close = self._outbox.popleft()
+                    frame, close, _ = self._outbox.popleft()
                 send_frame(self.sock, frame)
                 if close:
                     return
@@ -351,6 +416,7 @@ class _Peer:
     epoch: str
     origin: str
     connection: _Connection | None
+    retire_after_loss: bool = False
 
 
 class TcpRemoteServer(RemoteServer):
@@ -369,6 +435,7 @@ class TcpRemoteServer(RemoteServer):
         progress: ConnectProgress,
         ops: RemoteOps,
         boot: str = "",
+        netdev: str | None = None,
         agent_metadata: Callable[[], bytes] = lambda: b"",
         op_window: int = 4096,
         check_memory: Callable[[], bool] = lambda: True,
@@ -377,6 +444,7 @@ class TcpRemoteServer(RemoteServer):
         extension_reserve_hint: Callable | None = None,
         extension_write_end: Callable | None = None,
         connection_closed: Callable[[int], None] | None = None,
+        ssd: bool = False,
     ):
         if not key:
             raise ValueError("a remote server requires a key")
@@ -389,6 +457,14 @@ class TcpRemoteServer(RemoteServer):
         self.serializer = Serializer(REMOTE_MESSAGE_CLASSES)
         self.ledger = OpLedger(op_window)
         self.boot = boot
+        self.netdev = netdev
+        self.write_pinned = False
+        # The configured store, not an advertised bit, makes an SSD node
+        self.ssd = ssd
+        self.reads = None
+        self._metadata = b""
+        self._rooms = {}
+        self._cleaning = set()
         self.check_memory = check_memory
         self.hint_actions = hint_actions or []
         self.extension_hint = extension_hint
@@ -415,7 +491,24 @@ class TcpRemoteServer(RemoteServer):
                 raise RuntimeError("remote server is stopped")
             if self._sock is not None:
                 return
-            sock = socket.create_server(parse_address(self._listen), reuse_port=False)
+            address = parse_address(self._listen)
+            if self.netdev:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    sock.setsockopt(
+                        socket.SOL_SOCKET,
+                        socket.SO_BINDTODEVICE,
+                        self.netdev.encode() + bytes(1),
+                    )
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind(address)
+                    sock.listen()
+                    self.write_pinned = True
+                except OSError:
+                    sock.close()
+                    sock = socket.create_server(address)
+            else:
+                sock = socket.create_server(address)
             sock.settimeout(_ACCEPT_POLL_S)
             self._sock = sock
             self.address = sock.getsockname()[:2]
@@ -430,6 +523,8 @@ class TcpRemoteServer(RemoteServer):
                 self._pools.append(pool)
 
     def ready(self, server_epoch: str, pools: list[RemotePool]) -> None:
+        if self.ssd:
+            self._metadata = self.agent_metadata()
         with self._cv:
             if not self._stopped.is_set():
                 self._server_epoch, self._pools = server_epoch, list(pools)
@@ -451,8 +546,14 @@ class TcpRemoteServer(RemoteServer):
         for thread in threads:
             if thread is not None and thread is not threading.current_thread():
                 thread.join(max(0, deadline - time.monotonic()))
+        drain = time.monotonic() + _DRAIN_TIMEOUT_S
         for conn in connections:
             conn.join(deadline)
+            control = conn._control_thread
+            if control is not None and control.is_alive():
+                control.join(max(0, drain - time.monotonic()))
+                if control.is_alive():
+                    raise TimeoutError("peer control failed to drain")
 
     def _accept_loop(self) -> None:
         assert self._sock is not None
@@ -498,27 +599,64 @@ class TcpRemoteServer(RemoteServer):
 
     def _connection_closed(self, conn: _Connection) -> None:
         with self._cv:
-            self._connections.discard(conn)
             if conn.hello is not None:
                 self.ledger.forget_waiter(conn.origin, conn)
-                peer = self._peers.get(conn.hello.node_id)
+                node = conn.hello.node_id
+                peer = self._peers.get(node)
                 if peer is not None and peer.connection is conn:
                     peer.connection = None
                     logger.info("remote peer lost: %s", peer.origin)
-                    self.ops.peer_lost(peer.origin)
+                    # After this connection's earlier control ops
+                    self._cleaning.add(node)
+                    conn.enqueue_control(
+                        partial(self._lost, node, peer, conn), cleanup=True
+                    )
+            if conn._control_thread:
+                conn.enqueue_control(None, cleanup=True)
+            else:
+                self._connections.discard(conn)
         if conn.auth.proved and self.connection_closed is not None:
             self.connection_closed(conn.extension_id)
 
-    def _retire(self, node_id: str, peer: _Peer, *, goodbye: bool = False) -> None:
-        self._retired.add((node_id, peer.epoch))
-        self._peers.pop(node_id, None)
-        if peer.connection is not None:
-            self.ledger.forget_waiter(peer.origin, peer.connection)
-            if not goodbye:
-                peer.connection.close()
-        logger.info("remote peer retired: %s", peer.origin)
+    def _lost(self, node, peer, conn):
+        # Control ops the reader took finish before the cleanup
+        if conn._reader is not threading.current_thread():
+            conn._reader.join()
+        with self._cv:
+            retire = peer.retire_after_loss
+        if not retire:
+            self.ops.peer_lost(peer.origin)
+            with self._cv:
+                if not peer.retire_after_loss:
+                    self._cleaning.discard(node)
+                    return
+        self._retire_origin(node, peer)
+
+    def _retire_origin(self, node, peer):
+        """End a run's origin; a later HELLO of the node waits for this."""
         self.ops.peer_retired(peer.origin)
         self.ledger.drop(peer.origin)
+        logger.info("remote peer retired: %s", peer.origin)
+        with self._cv:
+            self._retired.add((node, peer.epoch))
+            if self._peers.get(node) is peer:
+                del self._peers[node]
+            self._rooms.pop(peer.origin, None)
+            self._cleaning.discard(node)
+
+    def _goodbye(self, conn, header):
+        """The ACK means no new op of this origin; its cleanup follows."""
+        node = conn.hello.node_id
+        with self._cv:
+            self._retired.add((node, conn.hello.node_epoch))
+            peer = self._peers.get(node)
+            if peer is not None and peer.connection is conn:
+                peer.connection = None
+                self._cleaning.add(node)
+                conn.enqueue_control(
+                    partial(self._retire_origin, node, peer), cleanup=True
+                )
+        conn.post_response(header, GoodbyeResponse(Status.OK), close=True)
 
     def _ack(self, origin: str, ack: int) -> None:
         # A seq at its own ack is STALE and applies the watermark without an entry.
@@ -531,44 +669,72 @@ class TcpRemoteServer(RemoteServer):
         status, error = Status.REJECTED, ""
         if req.version != REMOTE_WIRE_VERSION:
             refusal = HelloRefusal.VERSION
-        elif self._server_epoch is None:
+        elif self._server_epoch is None or (self.ssd and self.reads is None):
             status, refusal = Status.BUSY, HelloRefusal.NOT_READY
         elif req.server_epoch != self._server_epoch:
             status, refusal = Status.BUSY, HelloRefusal.SERVER_EPOCH
-        elif dynamic != (POOL_GROWTH_CAPABILITY in req.capabilities):
+        elif not self.ssd and dynamic != (POOL_GROWTH_CAPABILITY in req.capabilities):
             error = "incompatible pool protocol"
         elif not dynamic and req.page_size != self.page_size:
             refusal = HelloRefusal.PAGE_SIZE
         elif (req.node_id, req.node_epoch) in self._retired:
             refusal = HelloRefusal.RETIRED
-        elif not {REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY} <= set(
-            req.capabilities
-        ) or set(req.capabilities) - {
-            REMOTE_CAPABILITY,
-            WORKER_RDMA_CAPABILITY,
-            POOL_GROWTH_CAPABILITY,
-        }:
+        elif (
+            not {REMOTE_CAPABILITY, WORKER_RDMA_CAPABILITY} <= set(req.capabilities)
+            or set(req.capabilities)
+            - {
+                REMOTE_CAPABILITY,
+                WORKER_RDMA_CAPABILITY,
+                POOL_GROWTH_CAPABILITY,
+                STAGED_STORE_CAPABILITY,
+                SSD_REMOTE_CAPABILITY,
+            }
+            or (
+                self.ssd
+                and not {SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY}
+                <= set(req.capabilities)
+            )
+        ):
             error = "incompatible capabilities"
         else:
             origin = peer_origin(req.node_id, req.node_epoch)
             old = self._peers.get(req.node_id)
-            if old is not None and old.epoch != req.node_epoch:
-                self._retire(req.node_id, old)
-            conn.hello, conn.origin = req, origin
-            self._peers[req.node_id] = _Peer(req.node_epoch, origin, conn)
-            if old is not None and old.epoch == req.node_epoch:
+            if old and old.epoch == req.node_epoch and old.connection is not None:
+                # The live connection stays; this one is a duplicate
+                logger.info("remote HELLO refused: %s: duplicate", origin)
+                conn.post_response(
+                    decoded.header,
+                    HelloResponse(
+                        Status.REJECTED,
+                        error="this GPU run is already connected",
+                        refusal=HelloRefusal.DUPLICATE,
+                        node_id=self.node_id,
+                    ),
+                    close=True,
+                )
+                return
+            if old and (req.node_id in self._cleaning or old.epoch != req.node_epoch):
+                # A new run waits until the old one's cleanup has finished
+                if old.epoch != req.node_epoch:
+                    old.retire_after_loss = True
                 if old.connection is not None:
                     old.connection.close()
-                    if (
-                        old.connection.hello.grant_progress
-                        and GRANT_PROGRESS_CAPABILITY in self.capabilities
-                    ):
-                        self.ops.forget_grant_waits(origin)
+                elif req.node_id not in self._cleaning:
+                    self._cleaning.add(req.node_id)
+                    conn.enqueue_control(
+                        partial(self._retire_origin, req.node_id, old), cleanup=True
+                    )
+                conn.post_response(
+                    decoded.header,
+                    HelloResponse(Status.BUSY, refusal=HelloRefusal.NOT_READY),
+                    close=True,
+                )
+                return
+            conn.hello, conn.origin = req, origin
+            self._peers[req.node_id] = _Peer(req.node_epoch, origin, conn)
             self._ack(origin, req.ack)
             self.ops.peer_received(origin)
-            if not dynamic:
-                self.progress.drain()
-            room, limit = self.ops.room(origin)
+            room, limit = self._peer_room(origin)
             conn.post_response(
                 decoded.header,
                 HelloResponse(
@@ -582,7 +748,10 @@ class TcpRemoteServer(RemoteServer):
                         if c != GRANT_PROGRESS_CAPABILITY or req.grant_progress
                     ],
                     agent_name=self.agent_name,
-                    agent_metadata=self.agent_metadata(),
+                    agent_metadata=self._metadata
+                    if self.ssd
+                    else self.agent_metadata(),
+                    stage=self.reads.peer if self.reads else None,
                     pools=[] if dynamic else self._pools,
                     pool_version=len(self._pools) if dynamic else 0,
                     room=room,
@@ -603,10 +772,35 @@ class TcpRemoteServer(RemoteServer):
             close=True,
         )
 
-    def _ping(self, origin, req):
-        room, limit = self.ops.room(origin)
+    def _peer_room(self, origin):
+        if self.ssd:
+            return self._rooms.get(origin, (0, None))
         if POOL_GROWTH_CAPABILITY not in self.capabilities:
             self.progress.drain()
+        return self.ops.room(origin)
+
+    def _ssd_control(self, conn, decoded):
+        code, header, req = decoded.header.msg_type, decoded.header, decoded.request
+        if code == RemoteMessageType.RESERVE and conn.closed.is_set():
+            return
+        done = partial(conn.post_response, header)
+        if code in LEDGER_CODES:
+            invoke = self._op(conn, decoded)
+            if invoke:
+                self._invoke(*invoke)
+        elif code == RemoteMessageType.GOODBYE:
+            self._goodbye(conn, header)
+            return
+        else:
+            method = getattr(self.ops, RemoteMessageType(code).name.lower())
+            self._invoke(
+                method, (conn.origin, req, done), REMOTE_MESSAGE_CLASSES[code][1], done
+            )
+        self._rooms[conn.origin] = self.ops.room(conn.origin)
+
+    def _ping(self, origin, req):
+        room, limit = self._peer_room(origin)
+        if POOL_GROWTH_CAPABILITY not in self.capabilities:
             return PingResponse(Status.OK, room=room, limit=limit)
         with self._cv:
             version = len(self._pools) if req.version is None else req.version
@@ -637,6 +831,47 @@ class TcpRemoteServer(RemoteServer):
                 return
             if conn.hello is not None:
                 self.ops.peer_received(conn.origin)
+        if conn.hello and code in (
+            RemoteMessageType.STAGE,
+            RemoteMessageType.UNSTAGE,
+            RemoteMessageType.READER_EXIT,
+        ):
+            req = decoded.request
+            if self.reads is None:
+                if code == RemoteMessageType.STAGE:
+                    reply = StageResponse(
+                        Status.REJECTED,
+                        items=[StageAnswer(StageEnd.CANCELLED)] * len(req.items),
+                    )
+                elif code == RemoteMessageType.READER_EXIT:
+                    reply = ReaderExitResponse(Status.OK)  # no read lease here
+                else:
+                    reply = response_cls(Status.REJECTED)
+            elif code == RemoteMessageType.STAGE:
+                self.reads.stage(conn.origin, req, partial(conn.post_response, header))
+                return
+            elif code == RemoteMessageType.UNSTAGE:
+                self.reads.regions.unstage(conn.hello.node_id, req)
+                reply = UnstageResponse(Status.OK)
+            else:
+                self.reads.regions.reader_exit(conn.hello.node_id, req.worker)
+                reply = ReaderExitResponse(Status.OK)
+            conn.post_response(header, reply)
+            return
+        extension_hint = code == RemoteMessageType.HINT and self.extension_hint
+        if (
+            self.ssd
+            and conn.hello
+            and code not in (RemoteMessageType.HELLO, RemoteMessageType.PING)
+            and not extension_hint
+        ):
+            if not conn.enqueue_control(partial(self._ssd_control, conn, decoded)):
+                # Not taken: a ledger op is sent again, AGENTS stays unapplied
+                error = OP_WINDOW_FULL if code in LEDGER_CODES else "control lane full"
+                conn.post_response(header, response_cls(Status.BUSY, error=error))
+            elif code == RemoteMessageType.GOODBYE:
+                conn.goodbye = True
+            return
         if not self.check_memory():
             fields = {"boot": self.boot} if code == RemoteMessageType.HELLO else {}
             conn.post_response(
@@ -681,9 +916,7 @@ class TcpRemoteServer(RemoteServer):
                     HelloResponse(status=Status.REJECTED, error="already greeted"),
                 )
             elif code == RemoteMessageType.GOODBYE:
-                conn.post_response(header, GoodbyeResponse(Status.OK), close=True)
-                node_id = conn.hello.node_id
-                self._retire(node_id, self._peers[node_id], goodbye=True)
+                self._goodbye(conn, header)
             elif code == RemoteMessageType.AGENTS:
                 self._invoke(
                     self.ops.agents,
@@ -769,8 +1002,18 @@ class TcpRemoteServer(RemoteServer):
             )
         if verdict == Verdict.REPLAY:
             return
-        done = self._completion(origin, entry)
+        finish_entry = self._completion(origin, entry)
+
+        def done(response):
+            if response is None:
+                conn.close()
+            else:
+                finish_entry(response)
+
         method = getattr(self.ops, RemoteMessageType(code).name.lower())
+        if code == RemoteMessageType.RESERVE:
+            # Run after its connection was lost, it grants nothing
+            method = partial(method, is_closed=conn.closed.is_set)
         if (
             code == RemoteMessageType.RESERVE
             and req.progress_seq
@@ -791,7 +1034,7 @@ class TcpRemoteServer(RemoteServer):
                 )
 
             entry.grant_connection = conn.extension_id
-            method = partial(method, progress=progress, is_closed=conn.closed.is_set)
+            method = partial(method, progress=progress)
         if (
             code == RemoteMessageType.RESERVE
             and req.hint in self.hint_actions

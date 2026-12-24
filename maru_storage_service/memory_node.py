@@ -4,15 +4,21 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import logging
 import mmap
 import os
+import re
+import socket
+import struct
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from maru_common.remote_protocol import DEFAULT_WRITER_SETUP_TIMEOUT_S, AgentsRequest
@@ -53,12 +59,6 @@ def agent_name(node_id: str, node_epoch: str) -> str:
 class RunOps:
     def __init__(self) -> None:
         self.target: Any = None
-
-    def peer_lost(self, origin):
-        self.target.end_peer(origin, retired=False, background=True)
-
-    def peer_retired(self, origin):
-        self.target.end_peer(origin, retired=True, background=True)
 
     def __getattr__(self, name: str) -> Any:
         if self.target is None:
@@ -110,6 +110,8 @@ class RemoteParts:
         self._published = {}
         # Keeps attach and publish from sharing the registration flags.
         self._registration_lock = threading.Lock()
+        self._read_stage_id = None
+        self._write_stage = None
         self.exporter = NixlExporter(self.transport)
         self.progress = ConnectProgress(self.transport)
         self.server: TcpRemoteServer | None = None
@@ -149,6 +151,7 @@ class RemoteParts:
             finally:
                 with self._lock:
                     self._registering = self._read_registering = False
+                    self._lock.notify_all()
                     if self._closed:
                         self._revoke()
                     else:
@@ -230,6 +233,15 @@ class RemoteParts:
         with self._lock:
             self._check_domain(domain)
             return self._writers[domain].pools[pool_id]
+
+    def register_staging(self, info, memory, registration, *, write):
+        if write:
+            self._write_stage = info, registration
+            self._writable.append((info.pool_id, memory))
+            return
+        self._read_stage_id = info.pool_id
+        self._attach_range(self.exporter, info.pool_id, memory)
+        return self._descriptor(info, registration, self.exporter)
 
     def remote_pools(self) -> list[RemotePool]:
         with self._lock:
@@ -437,7 +449,9 @@ class RemoteParts:
             domain,
             entry.name,
             entry.transport.metadata(),
-            [
+            [self._descriptor(*self._write_stage, entry.exporter)]
+            if self._write_stage
+            else [
                 self._descriptor(p, p.pool_registration, entry.exporter)
                 for p in self.remote_pools()
             ],
@@ -477,7 +491,7 @@ class RemoteParts:
         return True
 
     def _close_writer(self, entry):
-        for pool_id in list(self._maps):
+        for pool_id, _ in list(self._writable):
             entry.exporter.detach(pool_id)
         entry.progress.close()
         entry.transport.close()
@@ -590,6 +604,8 @@ class RemoteParts:
 
     def forget_agents(self, origin: str) -> None:
         with self._lock:
+            # Removed now, not deferred behind a registration
+            self._lock.wait_for(lambda: not self._registering or self._closed)
             if self._closed:
                 return
             names = [n for n, (o, _) in self._agents.items() if o == origin]
@@ -632,6 +648,8 @@ class RemoteParts:
             return
         for pool_id in self._maps:
             self.exporter.detach(pool_id)
+        if self._read_stage_id:
+            self.exporter.detach(self._read_stage_id)
         self.progress.close()
         self.transport.close()
         if self._registering:
@@ -653,18 +671,61 @@ class RemoteParts:
             self._revoke_writer(domain)
 
 
+def ssd_netdev(listen, device):
+    """Resolve an IPv4 listener to the single physical RDMA port's netdev."""
+    match = re.fullmatch(r"([a-zA-Z0-9_.-]+):([1-9][0-9]*)", device)
+    if not match:
+        return None
+    try:
+        device_dir = Path("/sys/class/infiniband") / match[1]
+        function = (device_dir / "device").resolve(strict=True)
+        if (function / "subsystem").resolve().name != "pci":
+            return None
+        port = device_dir / "ports" / match[2]
+        ndevs = set()
+        for entry in (port / "gid_attrs/ndevs").iterdir():
+            try:
+                name = entry.read_text().strip()
+            except OSError as exc:
+                if exc.errno == errno.EINVAL:
+                    continue
+                raise
+            if name:
+                ndevs.add(name)
+        if len(ndevs) != 1:
+            return None
+        name = ndevs.pop()
+        if (Path("/sys/class/net") / name / "device").resolve() != function:
+            return None
+        addr = socket.gethostbyname(listen.rpartition(":")[0])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            info = fcntl.ioctl(probe, 0x8915, struct.pack("256s", name.encode()))
+        return name if socket.inet_ntoa(info[20:24]) == addr else None
+    except (OSError, ValueError):
+        return None
+
+
 def make_remote_parts(run) -> RemoteParts:
     config = run.config
     rs = config.remote_server
     assert rs is not None
     key = load_key(rs.key_file)
     if run.make_transport is None:
-        require_checked_transport(os.environ)
+        require_checked_transport(os.environ, ordered_writes=run.role.ssd)
+
+    netdev = ssd_netdev(rs.listen, rs.rdma_device) if run.role.ssd else None
+    if netdev and run.make_transport is None:
+        # SSD write visibility is qualified on RC.
+        tls = [t.strip().split(":")[0] for t in os.environ["UCX_TLS"].split(",")]
+        if not any(t.startswith("rc") for t in tls) or any(
+            t.startswith("dc") for t in tls
+        ):
+            netdev = None
 
     def make(name):
         if run.make_transport is not None:
             return run.make_transport(name, rs.rdma_device)
-        require_checked_transport(os.environ)
+        require_checked_transport(os.environ, ordered_writes=run.role.ssd)
         return NixlTransport(name, ucx_device=rs.rdma_device)
 
     parts = RemoteParts(
@@ -678,10 +739,11 @@ def make_remote_parts(run) -> RemoteParts:
         node_id=config.node_id,
         node_epoch=run.node_epoch,
         capabilities=[
-            *run.capabilities(),
+            *run.role.capabilities(),
             STAGED_STORE_CAPABILITY,
             GRANT_PROGRESS_CAPABILITY,
         ],
+        netdev=netdev,
         page_size=config.page_size,
         agent_name=parts.name,
         agent_metadata=parts.transport.metadata,
@@ -693,5 +755,6 @@ def make_remote_parts(run) -> RemoteParts:
         extension_reserve_hint=run.role.reserve_hint,
         extension_write_end=run.role.write_end if run.role.write_ends else None,
         connection_closed=run.role.connection_closed,
+        ssd=bool(run.role.ssd),
     )
     return parts

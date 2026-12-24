@@ -34,6 +34,7 @@ from .drivers.cxl import (
 )
 from .drivers.dram import DramPoolError
 from .drivers.registry import TIERS
+from .drivers.ssd import SsdFile, SsdTier
 from .node_store import DEFAULT_EVICT_INTERVAL_S, NodeStore
 from .op_ledger import OP_WINDOW
 from .ownership import NodeOwnership
@@ -57,8 +58,8 @@ DRAM_LOG_S = 30.0
 
 
 SERVED_TIERS = {
-    "gpu": (["dram"], ["local_cxl"], ["remote"]),
-    "memory": (["dram"], ["local_cxl"]),
+    "gpu": (["dram"], ["local_cxl"], ["remote"], ["ssd"]),
+    "memory": (["dram"], ["local_cxl"], ["ssd"]),
 }
 
 
@@ -142,6 +143,10 @@ class NodeRun:
             config.socket if config.role == "gpu" else None,
         )
         self._owns_ownership = True
+        self.ssd_file = SsdFile(self._ownership)
+        self.staging_ledger = None
+        self.staging_regions = None
+        self.reader_exits = None
         # Pools taken over from the run before: adopted or claimed from the RM
         self.adopted: list[str] = []
         self._credit_tiers: set[str] = set()
@@ -286,9 +291,16 @@ class NodeRun:
                 self._open(tier)
         # In the order they started: the order pools are announced and logged
         tiers = self._tiers
+        self.pools = PoolManager(
+            config.budgets,
+            config.page_size,
+            ssd_write_timeout_s=top.options.get("timeout_s", 30),
+        )
+        ssd = tiers.get("ssd")
+        if isinstance(ssd, SsdTier):
+            ssd.open_run(self.ssd_file, self.pools)
         traits = config.traits()
-        self.pools = PoolManager(config.budgets, config.page_size)
-        if self.dynamic and top.store != "remote":
+        if self.dynamic and isinstance(tiers[top.store], L1Tier):
             tier = tiers[top.store]
             self.pool_set = PoolSet(self, tier)
             self.pools.growth = self.pool_set
@@ -456,8 +468,10 @@ class NodeRun:
         )
 
     def interrupt(self) -> None:
-        """Stop a start still waiting for the RM or MaruServer."""
+        """Interrupt startup waits for storage or MaruServer."""
         self._interrupted.set()
+        if self.config.top.store == "ssd":
+            self.ssd_file.wake_drain_waiters()
         if self.server is not None:
             self.server.stop()
 
@@ -490,7 +504,11 @@ class NodeRun:
         try:
             with self._lifecycle:  # a start still running gives up first
                 self._teardown(mode)
-                if self._owns_ownership:
+                if self._owns_ownership and self.ssd_file.close():
+                    if self.staging_regions is not None:
+                        self.staging_regions.close()
+                    if self.staging_ledger:
+                        self.staging_ledger.close()
                     self._ownership.close()
         except Exception as e:
             self.teardown_failed = f"{type(e).__name__}: {e}"
@@ -507,6 +525,8 @@ class NodeRun:
             self.pool_set.stop()
         tiers = self._closing_order()
         leases = self._leases()
+        if self.config.role != "memory" and self.config.top.store == "ssd":
+            self.role.stop_workers()
         for tier in tiers:
             tier.stop()
         # On leave workers unmap these before they go back
@@ -528,7 +548,7 @@ class NodeRun:
                         tier.name,
                         sorted(still),
                     )
-        if self.config.role != "memory":
+        if self.config.role != "memory" and self.config.top.store != "ssd":
             self.role.stop_workers()
         if self.server is not None:
             self.server.stop()

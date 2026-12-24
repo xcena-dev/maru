@@ -21,6 +21,7 @@ from maru_common.node_protocol import (
     PeerClosedError,
     recv_frame,
     send_frame,
+    send_frame_nowait,
     send_frame_until,
 )
 from maru_common.protocol import PROTOCOL_VERSION, MessageHeader
@@ -32,6 +33,7 @@ from maru_common.remote_protocol import (
     RemoteMessageType,
 )
 from maru_common.serializer import RESPONSE_BIT, Serializer
+from maru_common.storage_types import Status
 from maru_remote.auth import NONCE_BYTES, prove, set_keepalive
 from maru_remote.framing import parse_address
 from maru_remote.framing import recv_frame as recv_proof
@@ -44,6 +46,10 @@ Reply = Callable[[Any], None]
 
 
 _STOP_POLL_S = 0.05
+
+
+class NotSentError(ConnectionError):
+    """The stream had closed before the request: nothing of it was sent."""
 
 
 def _startup_io[T](
@@ -191,9 +197,12 @@ class RemoteConnection:
 
     def __init__(self, sock: socket.socket, serializer: Serializer):
         self._sock, self._serializer = sock, serializer
-        self._send_lock = threading.Lock()
+        self._send_lock = threading.Condition(threading.Lock())
+        self._sending_tail = False
         self._lock = threading.Lock()
         self._pending: dict[int, tuple[int, Reply]] = {}
+        # Seqs a close took over: their callers get its error
+        self._lost: set[int] = set()
         self._closed = threading.Event()
         self.on_grant_ready = None
         self._on_close: list[Callable[[], None]] = []
@@ -230,6 +239,30 @@ class RemoteConnection:
     def closed(self) -> bool:
         return self._closed.is_set()
 
+    def _send_reliable(self, frame, deadline=None):
+        """Keep the stream reserved while a full socket drains outside the lock."""
+        if deadline is not None and time.monotonic() >= deadline:
+            raise NotSentError("remote send timed out")
+        sent = send_frame_nowait(self._sock, frame)
+        if sent == len(frame):
+            return
+        self._sending_tail = True
+        self._send_lock.release()
+        try:
+            if deadline is None:
+                self._sock.sendall(memoryview(frame)[sent:])
+            else:
+                try:
+                    send_frame_until(self._sock, frame, deadline, sent=sent)
+                except TimeoutError as exc:
+                    if not getattr(exc, "sent", 1):
+                        raise NotSentError(str(exc)) from exc
+                    raise
+        finally:
+            self._send_lock.acquire()
+            self._sending_tail = False
+            self._send_lock.notify_all()
+
     def submit(
         self,
         msg_type: int,
@@ -238,7 +271,8 @@ class RemoteConnection:
         *,
         deadline: float | None = None,
     ) -> int:
-        """Answer the callback once. An expired send deadline also raises TimeoutError."""
+        """Answer the callback once. An expired send deadline also raises:
+        NotSentError before any byte of the request went out, else TimeoutError."""
         frame = self._serializer.encode(msg_type, request)
         seq = MessageHeader.unpack(frame).sequence
         with self._lock:
@@ -246,30 +280,70 @@ class RemoteConnection:
             if not closed:
                 self._pending[seq] = (msg_type | RESPONSE_BIT, callback)
         if closed:
-            self._reply(callback, ConnectionError("remote connection is closed"))
+            self._reply(callback, NotSentError("remote connection is closed"))
             return seq
 
         wait = -1 if deadline is None else max(0.0, deadline - time.monotonic())
         acquired = self._send_lock.acquire(timeout=wait)
         try:
             if not acquired:
-                raise TimeoutError("remote send lock timed out")
-            if deadline is None:
-                send_frame(self._sock, frame)
-            else:
-                send_frame_until(self._sock, frame, deadline)
+                raise NotSentError("remote send lock timed out")
+            if self._sending_tail and not self._send_lock.wait_for(
+                lambda: not self._sending_tail,
+                None if deadline is None else max(0.0, deadline - time.monotonic()),
+            ):
+                raise NotSentError("remote send timed out")
+            self._send_reliable(frame, deadline)
         except (OSError, ValueError) as exc:
             # The reader closes the stream and runs the callbacks.
             try:
                 self._sock.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-            if deadline is not None and isinstance(exc, TimeoutError):
+            if isinstance(exc, NotSentError) or (
+                deadline is not None and isinstance(exc, TimeoutError)
+            ):
                 raise
         finally:
             if acquired:
                 self._send_lock.release()
         return seq
+
+    def try_submit(self, msg_type, make_request, callback, *, nowait=True):
+        """Return an unsent status, or None when the pending callback owns the reply."""
+        with self._send_lock:
+            if self._sending_tail and not nowait:
+                self._send_lock.wait_for(lambda: not self._sending_tail)
+            if self.closed:
+                return Status.REJECTED
+            if self._sending_tail:
+                return Status.BUSY
+            request = make_request()
+            if request is None:
+                return Status.REJECTED
+            frame = self._serializer.encode(msg_type, request)
+            seq = MessageHeader.unpack(frame).sequence
+            with self._lock:
+                if self.closed:
+                    return Status.REJECTED
+                self._pending[seq] = msg_type | RESPONSE_BIT, callback
+            try:
+                if not nowait:
+                    self._send_reliable(frame)
+                    return None
+                sent = send_frame_nowait(self._sock, frame)
+                if sent == 0:
+                    with self._lock:
+                        return Status.BUSY if self._pending.pop(seq, None) else None
+                if sent == len(frame):
+                    return None
+            except OSError:
+                pass
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return None
 
     def call(self, msg_type: int, request: Any, timeout_s: float) -> Any:
         """Wait for one seq-matched response; raise on timeout or connection failure."""
@@ -284,8 +358,14 @@ class RemoteConnection:
         seq = self.submit(msg_type, request, done, deadline=deadline)
         if not answered.wait(deadline - time.monotonic()):
             with self._lock:
-                self._pending.pop(seq, None)
-            raise TimeoutError("remote request timed out")
+                timed_out = self._pending.pop(seq, None) is not None
+                lost = seq in self._lost
+            if timed_out:
+                raise TimeoutError("remote request timed out")
+            if lost:
+                raise ConnectionError("remote connection closed")
+            # The reader took the answer first: it settles this call
+            answered.wait()
         response = result.pop()
         if isinstance(response, ConnectionError):
             # Its traceback holds this frame: neither may hold it then
@@ -330,6 +410,7 @@ class RemoteConnection:
                 return
             self._closed.set()
             pending, self._pending = self._pending, {}
+            self._lost = set(pending)
             closing, self._on_close = self._on_close, []
         try:
             self._sock.shutdown(socket.SHUT_RDWR)

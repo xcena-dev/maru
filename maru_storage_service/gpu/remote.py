@@ -38,6 +38,7 @@ from maru_common.remote_protocol import (
     HelloRefusal,
     HelloRequest,
     PingRequest,
+    ReaderExitRequest,
     RemoteHintRequest,
     RemoteWriteDoneRequest,
     ReserveRequest,
@@ -55,6 +56,7 @@ from maru_common.storage_types import (
     MAX_POOLS_PER_NODE,
     MEMORY_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     HintAction,
     ItemOutcome,
@@ -65,11 +67,13 @@ from maru_common.storage_types import (
 )
 from maru_handler.hints import MAX_HINT_RANGES, MemoryHints
 from maru_remote.auth import load_key
+from maru_remote.checked import require_checked_transport
 
 from ..grant_turns import GrantTurns
 from ..op_ledger import LedgerEntry
 from ..ports import ServerStopped
-from ..remote_client import RemoteConnection
+from ..remote_client import NotSentError, RemoteConnection
+from .remote_stage import StageRelay
 from .remote_workers import RemoteWorkers
 from .workers import WorkerOps
 
@@ -92,6 +96,57 @@ class MemoryNodeBusyError(ConnectionError):
     """The memory node cannot accept this run's HELLO yet."""
 
 
+class ReaderExits:
+    """Worker exits the memory peer has not acknowledged. They outlive the
+    run: each new link to the peer sends them again."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        # Incarnation -> the link it last went out on
+        self._pending = {}
+        self._link = None
+
+    def link(self, conn, post):
+        """Send the pending exits on ``conn``; ``post`` runs a send off the
+        caller's thread."""
+        with self._lock:
+            self._link = conn, post
+        conn.on_close(partial(self._unlink, conn))
+        self._flush()
+
+    def _unlink(self, conn):
+        with self._lock:
+            if self._link is not None and self._link[0] is conn:
+                self._link = None
+
+    def add(self, incarnation):
+        with self._lock:
+            self._pending.setdefault(incarnation, None)
+        self._flush()
+
+    def _flush(self):
+        with self._lock:
+            if self._link is None:
+                return
+            conn, post = self._link
+            due = [i for i, sent in self._pending.items() if sent is not conn]
+            for incarnation in due:
+                self._pending[incarnation] = conn
+        for incarnation in due:
+            try:
+                post(self._send, conn, incarnation)
+            except RuntimeError:  # the run is stopping: the next link sends it
+                pass
+
+    def _send(self, conn, incarnation):
+        def answered(reply):
+            if not isinstance(reply, ConnectionError) and reply.status == Status.OK:
+                with self._lock:
+                    self._pending.pop(incarnation, None)
+
+        conn.submit(Code.READER_EXIT, ReaderExitRequest(incarnation), answered)
+
+
 class RemoteControl:
     def __init__(self, run, notify):
         self.run, self.notify = run, notify
@@ -100,6 +155,7 @@ class RemoteControl:
             self.options["timeout_s"], self.options["writer_setup_timeout_s"]
         )
         self.origin = OpOrigin(peer_origin(run.config.node_id, run.node_epoch))
+        self.relay = None
         self.peers = []
         self.grant_progress = False
         self.staged_store = False
@@ -111,6 +167,7 @@ class RemoteControl:
         self.thread = None
 
     def open(self):
+        require_checked_transport(os.environ)
         run = self.run
         request = HelloRequest(
             REMOTE_WIRE_VERSION,
@@ -123,7 +180,7 @@ class RemoteControl:
             b"",
             run.config.page_size,
             1,
-            run.capabilities(),
+            [*run.capabilities(), STAGED_STORE_CAPABILITY],
             grant_progress=True,
         )
         conn, hello = RemoteConnection.open(
@@ -139,6 +196,8 @@ class RemoteControl:
             why = hello.refusal or hello.error or "no reason given"
             if hello.refusal == HelloRefusal.PAGE_SIZE:
                 why += f" (this node's page_size is {run.config.page_size})"
+            elif hello.refusal == HelloRefusal.DUPLICATE:
+                why += f" (memory node {hello.node_id} already serves this run)"
             elif hello.refusal == HelloRefusal.SERVER_EPOCH:
                 why += (
                     " (check that both StorageServices use the same MaruServer, "
@@ -148,13 +207,29 @@ class RemoteControl:
             if hello.status == Status.BUSY:
                 raise MemoryNodeBusyError(reason)
             raise ConnectionError(reason)
+        self.dynamic = POOL_GROWTH_CAPABILITY in hello.capabilities
+        # The exported location, not a capability bit, picks the read path
+        stage = hello.stage
+        page = run.config.page_size
         if (
             hello.server_epoch != run.server.server_epoch
             or not hello.node_id
             or not hello.node_epoch
             or MEMORY_CAPABILITY not in hello.capabilities
-            or run.dynamic != (POOL_GROWTH_CAPABILITY in hello.capabilities)
-            or (not run.dynamic and not hello.pools)
+            or (not stage and run.dynamic != self.dynamic)
+            or (not self.dynamic and not hello.pools and not stage)
+            or (
+                stage
+                and (
+                    SSD_REMOTE_CAPABILITY not in hello.capabilities
+                    or STAGED_STORE_CAPABILITY not in hello.capabilities
+                    or self.dynamic
+                    or hello.pools
+                    or not hello.agent_metadata
+                    or not hello.agent_name
+                    or not stage.valid(page)
+                )
+            )
             or not hello.boot
             or any(p.pool_registration <= 0 for p in hello.pools)
         ):
@@ -171,16 +246,21 @@ class RemoteControl:
                 hello.node_epoch,
                 hello.agent_name,
                 hello.agent_metadata
-                if run.dynamic
+                if self.dynamic or stage
                 else (hello.agent_metadata or hello.pools[0].metadata),
                 hello.pools,
                 hello.boot,
                 1,
                 True,
-                run.dynamic,
+                self.dynamic,
+                stage,
             )
         ]
-        if run.dynamic and hello.pool_version:
+        if stage:
+            self.relay = StageRelay(conn, self.peers[0], page)
+            run.local.relay = self.relay
+            run.local.transfer_defaults.async_load = True
+        if self.dynamic and hello.pool_version:
             self._sync_pools(hello.pool_version)
         run.server.memory_peer = (hello.node_id, hello.node_epoch)
         conn.on_close(self.lost)
@@ -201,7 +281,7 @@ class RemoteControl:
 
     def call(self, code, request, *, op=False):
         if self.connection is None or self.stopping.is_set():
-            raise ConnectionError("memory node control unavailable")
+            raise NotSentError("memory node control unavailable")
         if op:
             request = self.origin.stamp(request)
         try:
@@ -249,7 +329,7 @@ class RemoteControl:
     def _ping(self):
         while not self.stopping.wait(min(1.0, self.options["timeout_s"])):
             try:
-                if self.run.dynamic:
+                if self.dynamic:
                     self._sync_pools()
                 elif self.call(Code.PING, PingRequest()).status != Status.OK:
                     self.connection.close()
@@ -337,6 +417,8 @@ class RemoteControl:
         self.stopping.set()
         if self.connection is not None:
             self.connection.close()
+        if self.relay is not None:
+            self.relay.close()
         if self.thread is not None:
             self.thread.join(timeout=self.options["timeout_s"] + 1)
 
@@ -344,6 +426,9 @@ class RemoteControl:
 class RemoteWorkerOps(WorkerOps):
     def __init__(self, *, run, **kwargs):
         self.remote = RemoteControl(run, self._notify)
+        if run.reader_exits is None:
+            run.reader_exits = ReaderExits()
+        self._reader_exits = run.reader_exits
         cap = self.remote.options.get("staging_max_bytes")
         self._turns = GrantTurns.for_budget(
             run.config.page_size, run.config.budgets.credit_total_max_bytes
@@ -356,6 +441,7 @@ class RemoteWorkerOps(WorkerOps):
                 node_id=run.config.node_id,
                 on_terminal=self._queue_cleanup,
                 on_withdraw=self._end_domain_turns,
+                on_reader_exit=self._reader_exit,
             ),
         )
         self._hints = MemoryHints(lambda keys: [], self._hint_send)
@@ -389,6 +475,7 @@ class RemoteWorkerOps(WorkerOps):
                 raise
             self.end_run(f"memory node unavailable: {exc}")
             raise ServerStopped(self.ended) from exc
+        self._reader_exits.link(self.remote.connection, self._control_tasks.submit)
         for attempt in range(2):
             try:
                 response = self.remote.run.server.heartbeat([])
@@ -533,6 +620,9 @@ class RemoteWorkerOps(WorkerOps):
                     write_slots=request.write_slots,
                 )
             except (ConnectionError, TimeoutError):
+                # The run ends with its memory node: the worker attaches again
+                if rec.conn is not None:
+                    rec.conn.close()
                 return ReadJoinResponse(
                     Status.REJECTED, error="memory node unavailable"
                 )
@@ -565,8 +655,6 @@ class RemoteWorkerOps(WorkerOps):
             return
         stride = rec.ident.page_size or self.pools.page_size
         want = min(MAX_BATCH, (req.want_bytes + stride - 1) // stride)
-        allowed = want
-        demand = None
         conn = rec.conn
 
         def wake(error=None):
@@ -575,34 +663,32 @@ class RemoteWorkerOps(WorkerOps):
                     Notify(NotifyKind.GRANT_READY, grant_seq=req.op.seq, error=error)
                 )
 
-        if {STAGED_STORE_CAPABILITY, GRANT_PROGRESS_CAPABILITY} <= rec.capabilities:
-            selected = self.workers.while_attached(
-                rec,
-                lambda: self._turns.request(
-                    rec.ident.instance, rec.incarnation, stride, want, req.op.seq, wake
-                ),
-            )
-            if selected is None:
-                reply(
-                    self._finish_op(
-                        rec,
-                        entry,
-                        CreditResponse(Status.REJECTED, error="worker has ended"),
-                    )
-                )
-                return
-            demand, allowed = selected
-            if not allowed:
-                reply(
-                    self._finish_op(
-                        rec,
-                        entry,
-                        CreditResponse(Status.OK, waiting=True, short_reason="turn"),
-                    )
-                )
-                return
-
         def grant():
+            # Turn, grant and charge run in order with every other RESERVE
+            allowed, demand = want, None
+            if {STAGED_STORE_CAPABILITY, GRANT_PROGRESS_CAPABILITY} <= rec.capabilities:
+                selected = self.workers.while_attached(
+                    rec,
+                    lambda: self._turns.request(
+                        rec.ident.instance,
+                        rec.incarnation,
+                        stride,
+                        want,
+                        req.op.seq,
+                        wake,
+                    ),
+                )
+                if selected is None:
+                    answer = CreditResponse(Status.REJECTED, error="worker has ended")
+                    reply(self._finish_op(rec, entry, answer))
+                    return
+                demand, allowed = selected
+                if not allowed:
+                    answer = CreditResponse(
+                        Status.OK, waiting=True, short_reason="turn"
+                    )
+                    reply(self._finish_op(rec, entry, answer))
+                    return
             answer = self._credit(rec, req, allowed)
             if demand:
                 issued = len(answer.credits)
@@ -643,7 +729,7 @@ class RemoteWorkerOps(WorkerOps):
         conn = rec.conn
         domain = self.workers.reserve_domain(
             rec,
-            preparing=self.remote.run.dynamic
+            preparing=self.remote.dynamic
             or {GRANT_PROGRESS_CAPABILITY, STAGED_STORE_CAPABILITY} <= rec.capabilities,
         )
         if domain is None:
@@ -656,11 +742,11 @@ class RemoteWorkerOps(WorkerOps):
                 PLACEHOLDER_OP,
                 pages,
                 unmapped_pools=unmapped,
-                stride=rec.ident.page_size if self.remote.run.dynamic else 0,
+                stride=rec.ident.page_size if self.remote.dynamic else 0,
                 worker=rec.incarnation
                 if GRANT_PROGRESS_CAPABILITY in rec.capabilities
                 else conn.writer_id
-                if self.remote.run.dynamic
+                if self.remote.dynamic
                 else "",
                 progress_seq=seq
                 if GRANT_PROGRESS_CAPABILITY in rec.capabilities
@@ -710,7 +796,7 @@ class RemoteWorkerOps(WorkerOps):
         so its credit is granted after the list is synced; otherwise the first
         read of a key committed there finds no read peer.
         """
-        if not self.remote.run.dynamic:
+        if not self.remote.dynamic:
             return True
 
         def known():
@@ -758,6 +844,7 @@ class RemoteWorkerOps(WorkerOps):
                         write_agent=got.write_agent,
                         short_reason=got.short_reason,
                         waiting=got.waiting,
+                        space_limited=got.space_limited,
                     )
             self._cancel(rec, got.credits)
             with self.remote.lock:
@@ -806,16 +893,15 @@ class RemoteWorkerOps(WorkerOps):
                 ):
                     outcomes.append(ItemOutcome(ItemResult.REJECTED))
                     continue
+            request = CancelRequest(PLACEHOLDER_OP, locations=[credit], domain=owner[1])
             try:
-                got = self.remote.call(
-                    Code.CANCEL,
-                    CancelRequest(
-                        PLACEHOLDER_OP,
-                        locations=[credit],
-                        domain=owner[1],
-                    ),
-                    op=True,
-                )
+                # Not taken is sent once more; never taken, the loss cleanup ends it
+                for _ in range(2):
+                    got = self.remote.call(Code.CANCEL, request, op=True)
+                    if got.status != Status.BUSY or got.error != OP_WINDOW_FULL:
+                        break
+                else:
+                    self.remote.connection.close()
                 ok = got.status == Status.OK and got.freed == 1
             except (ConnectionError, TimeoutError):
                 ok = False
@@ -828,22 +914,35 @@ class RemoteWorkerOps(WorkerOps):
         return outcomes
 
     def _cancel_wait(self, rec, seq=0):
-        if GRANT_PROGRESS_CAPABILITY in rec.capabilities:
-            self._turns.cancel(rec.ident.instance, rec.incarnation)
-            request = CancelRequest(
-                PLACEHOLDER_OP, worker=rec.incarnation, progress_seq=seq
-            )
-            for _ in range(2):
-                answer = self.remote.call(Code.CANCEL, request, op=True)
-                if answer.status == Status.OK:
-                    return
-                if answer.status != Status.BUSY or answer.error != OP_WINDOW_FULL:
-                    self.remote.connection.close()
-                    return
+        """End one negotiation's grant wait, or all of the worker's for seq 0.
+        Unconfirmed, it closes the memory connection: only the peer's loss
+        cleanup ends the wait then."""
+        if GRANT_PROGRESS_CAPABILITY not in rec.capabilities:
+            return True
+        self._turns.cancel(rec.ident.instance, rec.incarnation, seq=seq or None)
+        request = CancelRequest(
+            PLACEHOLDER_OP, worker=rec.incarnation, progress_seq=seq
+        )
+        for _ in range(2):
+            answer = self.remote.call(Code.CANCEL, request, op=True)
+            if answer.status == Status.OK:
+                return True
+            if answer.status != Status.BUSY or answer.error != OP_WINDOW_FULL:
+                break
+        self.remote.connection.close()
+        return False
 
     def credit_return(self, rec, req):
-        if req.grant_seq:
-            self._cancel_wait(rec, req.grant_seq)
+        try:
+            confirmed = not req.grant_seq or self._cancel_wait(rec, req.grant_seq)
+        except (ConnectionError, TimeoutError):
+            confirmed = False
+        if not confirmed:
+            return CreditReturnResponse(
+                Status.REJECTED,
+                error="grant wait cancel unconfirmed",
+                items=self._cancel(rec, req.credits),
+            )
         return CreditReturnResponse(Status.OK, items=self._cancel(rec, req.credits))
 
     def abort(self, rec, decoded):
@@ -866,9 +965,9 @@ class RemoteWorkerOps(WorkerOps):
 
     def write_done(self, rec, decoded, reply, waiter=None):
         # COMMIT may block. The UDS reader remains available for DETACH.
-        self._writes.submit(self._write_done, rec, decoded, reply)
+        self._writes.submit(self._write_done, rec, decoded, reply, waiter)
 
-    def _write_done(self, rec, decoded, reply):
+    def _write_done(self, rec, decoded, reply, waiter):
         req = decoded.request
         entry = self._begin_sync(
             rec,
@@ -880,6 +979,8 @@ class RemoteWorkerOps(WorkerOps):
         if not isinstance(entry, LedgerEntry):
             reply(entry)
             return
+        # The first result answers this request and every replay of it.
+        self.ledger.attach(entry, reply, waiter or reply)
         outcomes = [ItemOutcome(ItemResult.REJECTED)] * len(req.items)
         group = []
         try:
@@ -900,9 +1001,17 @@ class RemoteWorkerOps(WorkerOps):
                 answer = WriteDoneResponse(Status.BUSY, error=OP_WINDOW_FULL)
             else:
                 answer = WriteDoneResponse(Status.OK, items=outcomes)
+        except NotSentError:
+            # Never sent: the lost memory node took none of it
+            answer = WriteDoneResponse(
+                Status.REJECTED, error="memory node control unavailable"
+            )
         except (ConnectionError, TimeoutError):
-            answer = WriteDoneResponse(Status.BUSY, error="WRITE_DONE result unknown")
-        reply(self._finish_op(rec, entry, answer))
+            # Its delivery or result stays unknown: a terminal answer.
+            answer = WriteDoneResponse(
+                Status.UNKNOWN, error="WRITE_DONE result unknown"
+            )
+        self._finish_op(rec, entry, answer)
 
     def _write_group(self, domain, group, outcomes):
         got = self.remote.call(
@@ -973,6 +1082,19 @@ class RemoteWorkerOps(WorkerOps):
         for notify in self._turns.cancel(domain.instance):
             notify("domain")
 
+    def _reader_exit(self, incarnation):
+        # Every store: a node without read leases answers OK
+        self._reader_exits.add(incarnation)
+
+    def queue_control(self, conn, header, method, rec, request):
+        def run():
+            try:
+                conn.post_response(header, method(rec, request))
+            except Exception:
+                conn.close()
+
+        self._control_tasks.submit(run)
+
     def _queue_cleanup(self, rec, domains):
         self._control_tasks.submit(self._end_worker, rec, domains)
 
@@ -996,6 +1118,8 @@ class RemoteWorkerOps(WorkerOps):
             answer,
             retryable=answer.status == Status.BUSY and answer.error == OP_WINDOW_FULL,
         )
+        # A later result never replaces the first one
+        answer = entry.response
         for reply in waiting:
             reply(answer)
         self._forget_released(rec)
@@ -1026,6 +1150,8 @@ class RemoteWorkerOps(WorkerOps):
                 orphan_unknown=len(self.orphans.unknown),
                 orphan_watched=len(self.orphans.pending),
             )
+        if self.remote.relay:
+            result["remote_stage"] = dict(self.remote.relay.metrics)
         result["pending_exits"] = self.pending_exits()
         return result
 
