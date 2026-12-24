@@ -364,9 +364,11 @@ class PeersAck:
 
 @dataclass
 class DetachRequest:
-    """DETACH (0x02) - Sent after every credit is back and copies are done."""
+    """DETACH (0x02) - Sent after every credit is back and copies are done.
+    ``ssd_unmapped``: local SSD staging ids this worker has unmapped."""
 
     staging_released: bool = False
+    ssd_unmapped: list[str] = field(default_factory=list)
 
 
 @dataclass

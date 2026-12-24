@@ -1215,7 +1215,7 @@ class MaruClient:
                 if storage is not None and not storage.closed:
                     storage.request(
                         NodeMessageType.DETACH,
-                        DetachRequest(staging_released),
+                        DetachRequest(staging_released, self._ssd_unmapped()),
                         CLOSE_TIMEOUT_S,
                     )
             except Exception as e:
@@ -1230,6 +1230,14 @@ class MaruClient:
             logger.info(
                 "maru_node worker %s reads: %s", self.identity.incarnation, reads_seen
             )
+
+    def _ssd_unmapped(self) -> list[str]:
+        """Ids of retired SSD stagings whose mapping is gone, after waiting
+        for each that no view exports to unmap."""
+        for ssd in self._ssd_mappings:
+            if not ssd.staging.has_exports():
+                ssd.unmapped.wait(CLOSE_TIMEOUT_S)
+        return [s.desc.staging_id for s in self._ssd_mappings if s.unmapped.is_set()]
 
     def _teardown(
         self,

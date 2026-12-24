@@ -386,7 +386,7 @@ Each stored object takes one page-sized slot, and I/O transfers only the object'
 
 ATTACH sizes local SSD staging from the worker’s store and load slots at the file stride. The per-worker cap is 8 GiB rounded down to whole pages, or the no-estimate fallback if larger. The fallback is the larger of 64 pages and 1 GiB rounded up to whole pages. With `hugepage` enabled, sizing also respects the default huge-page alignment. An explicit `staging_size` takes precedence.
 
-An explicit `staging_max_bytes` caps the sum of live and retired mappings. By default workers may attach while host and cgroup memory allow. Each buffer must contain at least two whole pages. With `hugepage` enabled it must also contain whole default huge pages. A worker whose attachment exceeds the budget computes misses while it reconnects in the background.
+An explicit `staging_max_bytes` caps the sum of live and retired mappings. A clean close lists in DETACH the mappings the worker has unmapped; each stops counting once the service has released its side too. A mapping a view still exports counts until the worker process exits. By default workers may attach while host and cgroup memory allow. Each buffer must contain at least two whole pages. With `hugepage` enabled it must also contain whole default huge pages. A worker whose attachment exceeds the budget computes misses while it reconnects in the background.
 
 ### Loads and stores
 

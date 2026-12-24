@@ -174,6 +174,17 @@ class StagingLedger:
             if not entry.worker:
                 del self._entries[ident]
 
+    def worker_unmapped(self, incarnation: str, idents: list[str]) -> None:
+        """The worker unmapped these stagings for good: each charge goes once
+        the service has released its side too."""
+        with self._lock:
+            for ident in idents:
+                entry = self._entries.get(ident)
+                if entry is not None and entry.owner.incarnation == incarnation:
+                    entry.worker = False
+                    if not entry.service:
+                        del self._entries[ident]
+
     def _exited(self, incarnation: str) -> None:
         retired = []
         with self._reports, self._lock:

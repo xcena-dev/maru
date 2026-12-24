@@ -754,9 +754,12 @@ class LocalServer:
             )
         elif code == NodeMessageType.DETACH:
             self._remove_ssd_reader(conn)
-            conn.respond(
-                header, manager.workers.detach(rec, conn, request.staging_released)
-            )
+            response = manager.workers.detach(rec, conn, request.staging_released)
+            if response.status == Status.OK and self.staging_ledger:
+                self.staging_ledger.worker_unmapped(
+                    rec.incarnation, request.ssd_unmapped
+                )
+            conn.respond(header, response)
             manager.workers.after_detach_reply(rec)
         else:  # every code of the table is handled above
             conn.respond(header, response_cls(status=Status.REJECTED, error="unknown"))

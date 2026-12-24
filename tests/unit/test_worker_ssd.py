@@ -772,6 +772,34 @@ def test_external_export_holds_mapping_and_budget(attached, consumer):
     assert a.reader.desc.staging_id != a.client.attach_info.ssd.staging_id
 
 
+@pytest.mark.parametrize("exported", [False, True])
+def test_clean_close_releases_unmapped_staging_charge(attached, exported):
+    a = attached
+    ledger = a.node.staging_ledger
+    a.store()
+    (lease,) = a.read().result()
+    view = lease.view if exported else None
+    lease.release()
+    a.handler.close()
+    if exported:
+        # A view still exported keeps its mapping charged
+        assert not a.reader.unmapped.is_set()
+        assert ledger.used == 4 * PAGE and bytes(view[:5]) == b"hello"
+        return
+    assert a.reader.unmapped.is_set()
+    wait_until(lambda: ledger.used == 0)
+    fresh = MaruClient(replace(a.client.config, engine_id="fresh"))
+    try:
+        fresh.connect()
+        (lease,) = fresh.start_retrieve(["k"]).result()
+        try:
+            assert bytes(lease.view) == b"hello"
+        finally:
+            fresh.release_retrieved([lease])
+    finally:
+        fresh.close()
+
+
 @pytest.mark.parametrize("attached", [{"staging_max_bytes": 8 * PAGE}], indirect=True)
 def test_reattach_after_unmap_uses_one_staging_share(attached, monkeypatch):
     a = attached
