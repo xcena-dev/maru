@@ -12,12 +12,16 @@ from maru_handler.rpc_client import RpcClient
 
 
 @contextmanager
-def stats_rpc_fails():
-    """The statistics connection fails after it opened its socket."""
+def stats_rpc_fails(observe=lambda: None):
+    """The statistics connection fails after it opened its socket.
+
+    ``observe`` runs just before the failure.
+    """
 
     class RefusedClient(RpcClient):
         def connect(self):
             super().connect()
+            observe()
             raise ConnectionError("no statistics connection")
 
     # The main RPC client exists since construction, so only the statistics
@@ -27,12 +31,13 @@ def stats_rpc_fails():
 
 
 @contextmanager
-def stats_thread_fails():
-    """The statistics thread cannot be started."""
+def stats_thread_fails(observe=lambda: None):
+    """The statistics thread cannot be started. ``observe`` as above."""
     start = threading.Thread.start
 
     def refuse(thread):
         if thread.name == "stats-flusher":
+            observe()
             raise RuntimeError("can't start new thread")
         start(thread)
 

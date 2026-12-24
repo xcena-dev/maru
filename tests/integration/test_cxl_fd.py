@@ -5,6 +5,7 @@
 import mmap
 import multiprocessing
 import os
+import re
 import sys
 import threading
 import time
@@ -520,6 +521,16 @@ def test_failed_connect_returns_the_region_and_its_holds(
         lines = [x for x in status.splitlines() if "holds=" in x or "chunks=" in x]
         return lines, rm.stats()
 
+    def holders():
+        code, listing = rm.ctl("allocations")
+        assert code == 0, listing
+        return {
+            int(re.search(r"region=(\d+)", line)[1]): set(
+                re.findall(r"([^ ,=]+)\[epoch=", line)
+            )
+            for line in listing.splitlines()
+        }
+
     def handler(instance, **options):
         return closing(
             MaruHandler(
@@ -548,14 +559,22 @@ def test_failed_connect_returns_the_region_and_its_holds(
         assert owner.connect()
         assert _store(owner, "one", b"data")
         before, others = used(), set(open_rpcs)
+        (shared,) = owner.get_owned_region_ids()
+        (owner_hold,) = holders()[shared]
+        at_fault = []
 
-        with fault():
+        with fault(lambda: at_fault.append(holders())):
             assert worker.connect() is False
+        (held,) = at_fault
+        (worker_hold,) = held[shared] - {owner_hold}
+        (granted,) = held.keys() - {shared}
+        assert held == {shared: {owner_hold, worker_hold}, granted: {worker_hold}}
         assert not worker.connected and worker.get_owned_region_ids() == []
         assert open_rpcs == others
         grants = observer.list_allocations().allocations
-        assert [h.region_id for h in grants] == owner.get_owned_region_ids()
+        assert [h.region_id for h in grants] == [shared]
         _wait_for(used, before)
+        assert holders() == {shared: {owner_hold}}
         worker.close()
         worker.close()
 
