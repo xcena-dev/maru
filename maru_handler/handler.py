@@ -73,8 +73,8 @@ class MaruHandler:
       outside ``_write_lock`` but may wait on RPC, mapping and other locks.
     - Write operations (store, batch_store, delete) are serialized by
       ``_write_lock``. Callers must complete payload writes before store.
-    - ``connect()`` and ``close()`` run one at a time: a ``close()`` during
-      ``connect()`` waits for it and then closes.
+    - With a handler that maps data (not ``metadata_only``), ``close()`` during
+      ``connect()`` on another thread waits for it and then closes.
     - ``close()`` sets ``_closing`` event to reject new operations, then
       acquires ``_write_lock`` to wait for in-flight writes before teardown.
 
@@ -372,7 +372,8 @@ class MaruHandler:
         """Connect to the server and request a memory allocation.
 
         With cxl, ``connected`` turns True once every step is done. A failed
-        attempt releases what it set up, and the handler can connect again.
+        attempt tries to release what it set up, and the handler can connect
+        again. A region whose return is not confirmed is logged as a warning.
 
         Args:
             wait: maru_node only: False connects in the background, retrying
