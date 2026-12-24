@@ -432,7 +432,7 @@ class MaruHandler:
             # 6. Start stats flush thread with dedicated RPC connection
             if self._config.enable_stats:
                 self._stats_rpc = RpcClient(
-                    server_url=self._config.server_url,
+                    server_url=self._config.server_url.strip(),
                     timeout_ms=self._config.timeout_ms,
                 )
                 self._stats_rpc.connect()

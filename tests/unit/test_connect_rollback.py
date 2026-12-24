@@ -268,3 +268,12 @@ def test_plugins_hear_on_close_only_for_a_finished_connect(server):
     assert handler.connect()
     handler.close()
     assert plugin.closed == 1
+
+
+def test_statistics_use_the_trimmed_server_url(server):
+    handler = server.handler(server_url=f" {server.url} ")
+    assert handler.connect()
+    handler.alloc(4).buf.release()
+    assert server.reported.wait(10)
+    handler.close()
+    server.assert_clean()
