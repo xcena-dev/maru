@@ -90,6 +90,13 @@ static pid_t pidFromClientId(const char *clientId) {
     return pidFromClientId(std::string(clientId));
 }
 
+static uint64_t localOwnerStartTime(const std::string &clientId)
+{
+    if (!isLocalClient(clientId)) return 0;
+    const pid_t pid = pidFromClientId(clientId);
+    return pid > 0 ? getPidStartTime(pid) : 0;
+}
+
 static void setClientId(char *dest, size_t maxLen, const std::string &src) {
     std::strncpy(dest, src.c_str(), maxLen - 1);
     dest[maxLen - 1] = '\0';
@@ -940,10 +947,11 @@ int PoolManager::alloc(uint64_t size, const std::string &clientId, Handle &out,
         return -EINVAL;
     }
     if (fdRequired != usesChunks()) return -EOPNOTSUPP;
+    const uint64_t ownerStartTime = localOwnerStartTime(clientId);
     if (fdRequired)
     {
         if (!daxPath.empty()) return -EINVAL;
-        const int rc = allocChunk(clientId, {}, size, out);
+        const int rc = allocChunk(clientId, ownerStartTime, {}, size, out);
         if (rc != 0) return rc;
         devPath.clear();
         deviceUuid.clear();
@@ -951,11 +959,12 @@ int PoolManager::alloc(uint64_t size, const std::string &clientId, Handle &out,
         return 0;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    return allocLocked(size, clientId, out, devPath, deviceUuid, daxPath, requestedSizeOut);
+    return allocLocked(size, clientId, ownerStartTime, out, devPath, deviceUuid, daxPath,
+                       requestedSizeOut);
 }
 
-int PoolManager::allocLocked(uint64_t size, const std::string &clientId, Handle &out,
-                             std::string &devPath, std::string &deviceUuid,
+int PoolManager::allocLocked(uint64_t size, const std::string &clientId, uint64_t ownerStartTime,
+                             Handle &out, std::string &devPath, std::string &deviceUuid,
                              const std::string &daxPath, uint64_t &requestedSizeOut)
 {
     // Reject zero or unreasonably large sizes to prevent alignUp() overflow
@@ -1033,7 +1042,7 @@ int PoolManager::allocLocked(uint64_t size, const std::string &clientId, Handle 
     }
 
     if (nodeIdOfOwner(clientId.c_str()).empty())
-        addClientRefLocked(alloc.handle.regionId, clientId);
+        addClientRefLocked(alloc.handle.regionId, clientId, ownerStartTime);
 
     allocations_[alloc.handle.regionId] = alloc;
 
@@ -1385,14 +1394,11 @@ int PoolManager::doFreeAllocation(uint64_t regionId)
     return syncRc;
 }
 
-void PoolManager::addClientRefLocked(uint64_t regionId, const std::string &clientId)
+void PoolManager::addClientRefLocked(uint64_t regionId, const std::string &clientId,
+                                     uint64_t ownerStartTime)
 {
     ++clientAllocCounts_[clientId];
-    if (!isLocalClient(clientId)) return;
-    const pid_t pid = pidFromClientId(clientId);
-    if (pid <= 0) return;
-    const uint64_t start = getPidStartTime(pid);
-    if (start != 0) ownerStartTimes_[regionId] = start;
+    if (ownerStartTime != 0) ownerStartTimes_[regionId] = ownerStartTime;
 }
 
 void PoolManager::dropClientRef(uint64_t regionId, const char *clientId)

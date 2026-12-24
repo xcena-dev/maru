@@ -183,6 +183,21 @@ protected:
     }
     // The client ID of a local process that does not exist.
     std::string exitedLocalClient() { return localClient(2147483647); }
+    static void writeProcessStat(pid_t pid, const std::string &stat) {
+        const std::string dir = fakeRoot + "/proc/" + std::to_string(pid);
+        fs::create_directories(dir);
+        std::ofstream(dir + "/stat") << stat;
+    }
+    static void setProcessStartTime(pid_t pid, uint64_t start) {
+        std::string stat = std::to_string(pid) + " (fake) S";
+        for (int field = 4; field < 22; ++field) stat += " 0";
+        writeProcessStat(pid, stat + " " + std::to_string(start));
+        ASSERT_EQ(getPidStartTime(pid), start);
+    }
+    static void hideProcessStartTime(pid_t pid) {
+        writeProcessStat(pid, "");
+        ASSERT_EQ(getPidStartTime(pid), 0u);
+    }
     static void pretendEarlierProcessOwns(PoolManager &pm, const Handle &h) {
         const uint64_t start = getPidStartTime(::getpid());
         ASSERT_GT(start, 1u);

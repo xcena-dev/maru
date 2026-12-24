@@ -396,6 +396,26 @@ TEST_F(ChunkRegionTest, ReusedPidKeepsNewFdRegionBeforeReaperRuns) {
     EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(*pm), 0u);
 }
 
+TEST_F(ChunkRegionTest, PidReusedDuringFdAllocationKeepsOnlyTheNewOwnersRegion) {
+    auto pm = start();
+    const pid_t pid = ::getpid();
+    Handle first{}, pending{}, current{};
+    setProcessStartTime(pid, 100);
+    ASSERT_EQ(allocFd(*pm, first), 0);
+    chunks->duringAllocate = [&] { setProcessStartTime(pid, 200); };
+    ASSERT_EQ(allocFd(*pm, pending), 0);
+    ASSERT_EQ(getPidStartTime(pid), 200u);
+    ASSERT_EQ(allocFd(*pm, current), 0);
+    uint64_t reaped = 0;
+    pm->reapExpired(reaped);
+    EXPECT_EQ(reaped, 2u);
+    std::string path;
+    UniqueFd fd;
+    EXPECT_EQ(pm->mapHold(first, "p", worker(""), path, &fd), -ENOENT);
+    EXPECT_EQ(pm->mapHold(pending, "p", worker(""), path, &fd), -ENOENT);
+    EXPECT_EQ(pm->mapHold(current, "p", worker(""), path, &fd), 0);
+}
+
 TEST_F(ChunkRegionTest, DisconnectOfEarlierOwnerKeepsNewFdRegion) {
     auto pm = start(true, 0);
     expectNewOwnerSurvivesEarlierDisconnect(

@@ -177,6 +177,57 @@ TEST_F(RegionHoldTest, ReusedPidKeepsNewDaxRegionBeforeReaperRuns) {
     EXPECT_EQ(PoolManagerTestPeer::ownerStartTimeCount(pm), 0u);
 }
 
+TEST_F(RegionHoldTest, PidReusedDuringDaxAllocationKeepsOnlyTheNewOwnersRegion) {
+    addDevice(0);
+    PoolManager pm(state);
+    ASSERT_EQ(pm.loadPools(), 0);
+    const pid_t pid = ::getpid();
+    const auto me = localClient(pid);
+    Handle first{}, pending{}, current{};
+    setProcessStartTime(pid, 100);
+    ASSERT_EQ(allocate(pm, first, 0, me), 0);
+    ASSERT_EQ(pm.checkpoint(), 0);
+    bool reused = false;
+    onOpen = [&](const std::string &path) {
+        if (reused || path != state + "/maru-resource-manager.wal") return;
+        reused = true;
+        setProcessStartTime(pid, 200);
+    };
+    fakeOpenHook = openHook;
+    const int rc = allocate(pm, pending, 0, me);
+    onOpen = nullptr;
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(reused);
+    ASSERT_EQ(allocate(pm, current, 0, me), 0);
+    uint64_t reaped = 0;
+    pm.reapExpired(reaped);
+    EXPECT_EQ(reaped, 2u);
+    EXPECT_EQ(access(pm, first), "error " + std::to_string(-ENOENT));
+    EXPECT_EQ(access(pm, pending), "error " + std::to_string(-ENOENT));
+    EXPECT_EQ(access(pm, current), dev(0));
+}
+
+TEST_F(RegionHoldTest, LiveOwnerWithUnreadableStartTimeKeepsItsDaxRegion) {
+    addDevice(0);
+    PoolManager pm(state);
+    ASSERT_EQ(pm.loadPools(), 0);
+    const pid_t pid = ::getpid();
+    const auto me = localClient(pid);
+    Handle known{}, unknown{};
+    setProcessStartTime(pid, 100);
+    ASSERT_EQ(allocate(pm, known, 0, me), 0);
+    hideProcessStartTime(pid);
+    ASSERT_EQ(allocate(pm, unknown, 0, me), 0);
+    uint64_t reaped = 0;
+    pm.reapExpired(reaped);
+    EXPECT_EQ(reaped, 0u);
+    setProcessStartTime(pid, 200);
+    pm.reapExpired(reaped);
+    EXPECT_EQ(reaped, 1u);
+    EXPECT_EQ(access(pm, known), "error " + std::to_string(-ENOENT));
+    EXPECT_EQ(access(pm, unknown), dev(0));
+}
+
 TEST_F(RegionHoldTest, ReusedPidDrainsOnlyTheEarlierOwnersHeldRegion) {
     addDevice(0);
     PoolManager pm(state);
