@@ -46,6 +46,7 @@ REQUEST_S = 30
 STOP_S = 30
 # Below the RM's 30 s socket timeouts, so that waiting one out is a failure.
 STUCK_CLIENT_STOP_S = 15
+UNREAD_REQUESTS = 4000
 
 
 def local_client_id():
@@ -2030,19 +2031,57 @@ class ProcessRecoveryTest(unittest.TestCase):
         for name in ("rm.sock", "admin.sock"):
             self.assertFalse((self.state / name).exists(), name)
 
-    def client(self, family, receive_buffer=1 << 16):
-        """Another connection; the receive buffer is set over TCP only. A client
-        that keeps sending needs more than 4 KiB: below that it drops ACKs too,
-        and the RM can end up waiting for half a request."""
+    def client(self, family):
+        """Another connection. Over TCP its receive buffer soon fills up."""
         client = socket.socket(family, socket.SOCK_STREAM)
         self.addCleanup(client.close)
         client.settimeout(REQUEST_S)
         if family == socket.AF_UNIX:
             client.connect(str(self.state / "rm.sock"))
         else:
-            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
             client.connect(self.connection.getpeername())
         return client
+
+    def wait_until(self, ready, message):
+        deadline = time.monotonic() + 10
+        while not ready():
+            self.assertLess(
+                time.monotonic(), deadline, f"{message}: {self.log.read_text()}"
+            )
+            time.sleep(0.01)
+
+    @staticmethod
+    def queued(client, request):
+        return struct.unpack("i", fcntl.ioctl(client, request, bytes(4)))[0]
+
+    def rm_end(self, client):
+        """What /proc/net/tcp calls the RM's end of a TCP connection."""
+        return [
+            f"{struct.unpack('=I', socket.inet_aton(host))[0]:08X}:{port:04X}"
+            for host, port in (client.getpeername(), client.getsockname())
+        ]
+
+    @staticmethod
+    def rm_receive_queue(rm_end):
+        """Bytes the RM has not read yet; None if it closed the connection."""
+        for row in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+            fields = row.split()
+            if fields[1:4] == [*rm_end, "01"]:
+                return int(fields[4].split(":")[1], 16)
+        return None
+
+    def unread_by_rm(self, client):
+        in_flight = self.queued(client, termios.TIOCOUTQ)
+        if client.family == socket.AF_UNIX or in_flight:
+            return in_flight
+        return self.rm_receive_queue(self.rm_end(client))
+
+    @staticmethod
+    def send_unread_requests(client):
+        """Ask for many replies and read none. The requests are whole and fit in
+        the RM's receive buffer: it never waits for one, only to send."""
+        client.sendall(WIRE_HEADER.pack(0x4D415255, 2, 5, 0) * UNREAD_REQUESTS)
 
     def stop_with_stuck_client(self):
         self.process.send_signal(signal.SIGTERM)
@@ -2058,20 +2097,17 @@ class ProcessRecoveryTest(unittest.TestCase):
     def stop_with_unread_replies(self, family):
         self.start(socket_name="state/rm.sock", small_send_buffer=True)
         reply_size = WIRE_HEADER.size + len(self.request(5))
-        client = self.client(family, receive_buffer=4096)
-        # Whole requests that fit in the RM's receive buffer: it never waits for
-        # the rest of one, only to send.
-        requests = 4000
-        client.sendall(WIRE_HEADER.pack(0x4D415255, 2, 5, 0) * requests)
-        unread, seen = 0, -1
+        client = self.client(family)
+        self.send_unread_requests(client)
+        self.wait_until(
+            lambda: self.queued(client, termios.FIONREAD) > 0, "RM sent no reply"
+        )
+        unread, seen = self.queued(client, termios.FIONREAD), 0
         while unread != seen:
             seen = unread
             time.sleep(0.5)
-            unread = struct.unpack(
-                "i", fcntl.ioctl(client, termios.FIONREAD, b"0" * 4)
-            )[0]
-        self.assertGreater(unread, 0)
-        self.assertLess(unread, requests * reply_size, "RM sent every reply")
+            unread = self.queued(client, termios.FIONREAD)
+        self.assertLess(unread, UNREAD_REQUESTS * reply_size, "RM sent every reply")
         self.stop_with_stuck_client()
 
     def test_sigterm_with_unread_replies_over_tcp(self):
@@ -2082,10 +2118,16 @@ class ProcessRecoveryTest(unittest.TestCase):
 
     def test_sigterm_with_partial_requests(self):
         self.start(socket_name="state/rm.sock")
-        self.client(socket.AF_INET).sendall(WIRE_HEADER.pack(0x4D415255, 2, 5, 0)[:4])
-        self.client(socket.AF_UNIX).sendall(
-            WIRE_HEADER.pack(0x4D415255, 2, 1, 64) + bytes(8)
-        )
+        for family, part in (
+            (socket.AF_INET, WIRE_HEADER.pack(0x4D415255, 2, 5, 0)[:4]),
+            (socket.AF_UNIX, WIRE_HEADER.pack(0x4D415255, 2, 1, 64) + bytes(8)),
+        ):
+            client = self.client(family)
+            client.sendall(part)
+            self.wait_until(
+                lambda client=client: self.unread_by_rm(client) == 0,
+                "no worker is reading the partial request",
+            )
         self.stop_with_stuck_client()
 
     def test_sigterm_waits_for_a_slow_allocation_reply(self):
@@ -2094,6 +2136,10 @@ class ProcessRecoveryTest(unittest.TestCase):
         client = self.client(socket.AF_UNIX)
         payload = struct.pack("<QII", ALIGN, 0, 1) + self.client_id
         client.sendall(WIRE_HEADER.pack(0x4D415255, 2, 1, len(payload)) + payload)
+        self.wait_until(
+            lambda: "test plugin: allocating" in self.log.read_text(),
+            "the allocation did not start",
+        )
         self.process.send_signal(signal.SIGTERM)
         self.connection.close()
         self.connection = client
@@ -2103,10 +2149,12 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertEqual(self.process.wait(timeout=STOP_S), 0, self.log.read_text())
         self.assertIn("shutting down", self.log.read_text())
 
-    def assert_unread_client_is_dropped(self, name, family, kind, payload):
-        """Send one request over and over and read no reply until the RM closes
-        the connection. Only the last reply may be cut short."""
-        client = self.client(family)
+    def assert_unread_client_is_dropped(self, name, kind, payload):
+        """Send one request over and over on a Unix socket and read no reply until
+        the RM closes the connection. Only the last reply may be cut short.
+        Returns the kind and payload of every complete reply, and how many fds
+        came with them."""
+        client = self.client(socket.AF_UNIX)
         client.setblocking(False)
         request = WIRE_HEADER.pack(0x4D415255, 2, kind, len(payload)) + payload
         poll = select.poll()
@@ -2125,19 +2173,33 @@ class ProcessRecoveryTest(unittest.TestCase):
                     except (BlockingIOError, BrokenPipeError, ConnectionResetError):
                         pass
         received = bytearray()
+        passed = 0
         try:
-            while part := client.recv(1 << 16):
+            while True:
+                part, fds, flags, _ = socket.recv_fds(client, 1 << 16, 1)
+                for fd in fds:
+                    os.close(fd)
+                if not part:
+                    break
+                self.assertFalse(flags & socket.MSG_CTRUNC, name)
                 received += part
+                passed += len(fds)
         except ConnectionResetError:
             pass
-        offset = replies = 0
+        offset = 0
+        replies = []
         while offset + WIRE_HEADER.size <= len(received):
             magic, version, reply_kind, size = WIRE_HEADER.unpack_from(received, offset)
-            self.assertEqual((magic, version), (0x4D415255, 2), f"{name}: {replies}")
+            self.assertEqual(
+                (magic, version), (0x4D415255, 2), f"{name}: {len(replies)}"
+            )
             self.assertIn(reply_kind, (kind + 1, 255), name)
-            offset += WIRE_HEADER.size + size
-            replies += 1
-        self.assertGreater(replies, 10, name)
+            offset += WIRE_HEADER.size
+            if offset + size <= len(received):
+                replies.append((reply_kind, bytes(received[offset : offset + size])))
+            offset += size
+        self.assertGreater(len(replies), 10, name)
+        return replies, passed
 
     def test_unread_replies_do_not_hold_a_worker(self):
         self.start(socket_name="state/rm.sock", send_timeout_divisor=300)
@@ -2164,9 +2226,24 @@ class ProcessRecoveryTest(unittest.TestCase):
             ("map hold without a client ID", 31, map_hold),
             ("node claim without a client ID", 17, struct.pack("<II", 1, 1) + b"ne"),
         ):
-            self.assert_unread_client_is_dropped(name, socket.AF_UNIX, kind, payload)
-        self.assert_unread_client_is_dropped("stats over TCP", socket.AF_INET, 5, b"")
+            self.assert_unread_client_is_dropped(name, kind, payload)
         self.check_stats({"/dev/dax0.0": 1})
+        self.stop()
+
+    def test_unread_replies_over_tcp_do_not_hold_a_worker(self):
+        self.start(send_timeout_divisor=300, small_send_buffer=True)
+        client = self.client(socket.AF_INET)
+        rm_end = self.rm_end(client)
+        self.wait_until(
+            lambda: self.rm_receive_queue(rm_end) is not None,
+            "the connection is not in /proc/net/tcp",
+        )
+        self.send_unread_requests(client)
+        self.wait_until(
+            lambda: self.rm_receive_queue(rm_end) is None,
+            "RM kept a client that never reads",
+        )
+        self.check_stats({"/dev/dax0.0": 0})
         self.stop()
 
     def test_unread_fd_replies_do_not_hold_a_worker(self):
@@ -2188,9 +2265,16 @@ class ProcessRecoveryTest(unittest.TestCase):
             os.stat("/proc/self/ns/pid").st_ino,
         )
         payload += b"h" + boot + self.client_id
-        self.assert_unread_client_is_dropped(
-            "map hold with an fd", socket.AF_UNIX, 31, payload
+        replies, fds = self.assert_unread_client_is_dropped(
+            "map hold with an fd", 31, payload
         )
+        granted = [
+            reply
+            for reply_kind, reply in replies
+            if reply_kind == 32 and struct.unpack_from("<i", reply)[0] == 0
+        ]
+        self.assertGreater(len(granted), 10)
+        self.assertGreaterEqual(fds, len(granted), "a grant came without its fd")
         self.stop()
 
     def test_second_instance_is_refused(self):
