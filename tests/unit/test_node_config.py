@@ -818,20 +818,26 @@ def test_ssd_staging_rules_match_remote(page, fallback, slots, expected_slots):
 
 
 @pytest.mark.parametrize(
-    "page,size,credit_total",
+    "page,size,credit_total,pending",
     [
-        ("4K", "64G", 512 * M),  # 512 MiB above 16 pages
-        ("32M", "64G", 512 * M),
-        ("64M", "64G", G),  # 16 pages above 512 MiB
-        ("32M", "1G", 256 * M),  # a quarter of the SSD
-        ("32M", "64M", 32 * M),  # never under one page
+        ("4K", "64G", 128 << 10, 512 * M),  # credit within the 32 persist slots
+        ("32M", "64G", 512 * M, 512 * M),
+        ("64M", "64G", G, G),  # 16 pages above 512 MiB
+        ("32M", "1G", 256 * M, 256 * M),  # a quarter of the SSD
+        ("32M", "64M", 32 * M, 32 * M),  # never under one page
     ],
 )
-def test_ssd_budget_defaults(page, size, credit_total):
+def test_ssd_budget_defaults(page, size, credit_total, pending):
     config = parse_node_config(edit(with_tier(SSD_NODE, 0, size=size), page_size=page))
     assert config.budgets.credit_total_max_bytes == credit_total
+    assert config.budgets.commit_pending_max_bytes == pending
     opts = config.top.options
     assert opts["instance_inflight_max_bytes"] == opts["io_inflight_max_bytes"]
+    total = {"credit_total_max_bytes": opts["io_inflight_max_bytes"] + 1}
+    rejects(
+        edit(with_tier(SSD_NODE, 0, size=size), page_size=page, budgets=total),
+        "io_inflight",
+    )
     raw = with_tier(SSD_NODE, 0, staging_max_bytes="32G")
     assert parse_node_config(raw).top.options["instance_inflight_max_bytes"] == 32 * G
 

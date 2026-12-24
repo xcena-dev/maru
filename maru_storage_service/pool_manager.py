@@ -492,12 +492,14 @@ class PoolManager:
             if self._write_pending() >= self.budgets.commit_pending_max_bytes:
                 self._short("pending", want * ps)
                 return [], "pending"
-            rooms, space, worker_room, node_room = self._rooms(
+            rooms, space, unheld, worker_room, node_room = self._rooms(
                 holder, tiers, unmapped_pools, ps, allowed, remote=remote
             )
             held = self._held[holder]
-            uncapped = min(want, worker_room, space)
-            granted = max(min(uncapped, node_room), 0)
+            # What the node cap or others' credit on SSD persist slots
+            # withholds is owed; writes in flight free their slots themselves
+            uncapped = min(want, worker_room, unheld)
+            granted = max(min(uncapped, node_room, space), 0)
             if probe and granted > 0:
                 return [], None
             if not local and not remote:
@@ -582,7 +584,7 @@ class PoolManager:
                 or self._write_pending() >= self.budgets.commit_pending_max_bytes
             ):
                 return 0
-            _, space, worker_room, node_room = self._rooms(
+            _, space, _, worker_room, node_room = self._rooms(
                 holder, tiers, frozenset(), self.page_size
             )
             return max(0, min(space, worker_room, node_room)) * self.page_size
@@ -596,10 +598,12 @@ class PoolManager:
         allowed: Set[str] | None = None,
         *,
         remote: bool = False,
-    ) -> tuple[list[tuple[list[PageTable], int]], int, int, int]:
+    ) -> tuple[list[tuple[list[PageTable], int]], int, int, int, int]:
         """Caller holds the lock. The credit tiers' rooms, and the pages
-        ``holder`` may get by space, by its own cap and by the node cap."""
+        ``holder`` may get by space, by space if others returned their
+        credit, by its own cap and by the node cap."""
         rooms = self._credit_tiers(tiers, unmapped_pools, ps, allowed)
+        unheld = self._credit_tiers(tiers, unmapped_pools, ps, allowed, holder=holder)
         now = time.monotonic()
         self._waiting = {
             h: w for h, w in self._waiting.items() if now - w[1] < CREDIT_WAIT_S
@@ -612,7 +616,13 @@ class PoolManager:
         node_room = (
             self.budgets.credit_total_max_bytes - self._bytes(PageState.CREDITED) - owed
         ) // ps
-        return rooms, sum(room for _, room in rooms), worker_room, node_room
+        return (
+            rooms,
+            sum(room for _, room in rooms),
+            sum(room for _, room in unheld),
+            worker_room,
+            node_room,
+        )
 
     def _credit_tiers(
         self,
@@ -620,9 +630,13 @@ class PoolManager:
         unmapped_pools: Set[str],
         ps: int,
         allowed: Set[str] | None = None,
+        *,
+        holder: str | None = None,
     ) -> list[tuple[list[PageTable], int]]:
         """Caller holds the lock. Per tier in credit order: its creditable
-        pools and the pages it may give (FREE less its transfer reserve)."""
+        pools and the pages it may give (FREE less its transfer reserve; on
+        SSD also within the persist slots that writes in flight and credit
+        leave, counting only ``holder``'s credit if given)."""
         if tiers is None:
             order = list(
                 dict.fromkeys(
@@ -646,7 +660,10 @@ class PoolManager:
             free = sum(t.bytes[PageState.FREE] for t in tables)
             room = max(0, (free - reserve) // ps)
             if tier == "ssd" and self.ssd_persist_slots is not None:
-                credited = sum(t.bytes[PageState.CREDITED] for t in tables) // ps
+                if holder is None:
+                    credited = sum(t.bytes[PageState.CREDITED] for t in tables) // ps
+                else:  # SSD is the only credit tier
+                    credited = self._held[holder] // ps
                 room = min(
                     room,
                     max(0, self.ssd_persist_slots - credited - len(self._ssd_writes)),

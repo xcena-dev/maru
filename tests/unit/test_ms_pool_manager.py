@@ -591,6 +591,29 @@ class TestServiceIoPools:
         assert pm.page(ref).state == PageState.READY
         pm.check()
 
+    def test_writes_in_flight_owe_no_persist_slot(self):
+        pm = PoolManager(
+            budgets(credit_total_max_bytes=4 * PS, commit_pending_max_bytes=8 * PS),
+            PS,
+        )
+        pm.add_pool(ssd_pool(16), tier="ssd")
+        pm.set_epoch_seq(1)
+        pm.ssd_persist_slots = 4
+        refs = []
+        for i, credit in enumerate(pm.credit("a", 3 * PS)):
+            key = Key("ns", f"k{i}")
+            with pm.io_lock:
+                ref = pm.check_ssd_slot("a", credit, key, write=True)
+                pm.acquire_io(ref, dataclasses.replace(credit, length=9), key)
+            refs.append(ref)
+        # B gets the slot A's writes leave and is owed none of theirs or its own
+        assert len(pm.credit("b", 4 * PS)) == 1
+        assert pm.credit("b", 4 * PS) == []
+        for ref in refs:
+            pm.finish_io(ref, write=True, success=True)
+        assert len(pm.credit("a", 4 * PS)) == 3
+        pm.check()
+
     def test_transfer_counts_as_write_pending(self):
         pm = PoolManager(budgets(commit_pending_max_bytes=2 * PS), PS)
         pm.add_pool(ssd_pool(), tier="ssd")

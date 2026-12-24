@@ -1595,6 +1595,47 @@ def test_two_instances_read_same_location(attached, monkeypatch):
     assert pools.bytes_in(PageState.READY) == PAGE
 
 
+@pytest.mark.parametrize(
+    "attached",
+    [{"io_inflight_max_bytes": 4 * PAGE, "staging_max_bytes": 8 * PAGE}],
+    indirect=True,
+)
+def test_idle_writer_shares_persist_slots_and_keeps_its_write(attached, monkeypatch):
+    a = attached
+    # The credit total fits in the four persist slots: A takes it all
+    wait_until(lambda: a.client.credits.unused_bytes == 4 * PAGE)
+    a.handler.want_credit(0, idle=True)
+    entered, resume = pause_call(monkeypatch, ssd_extents, "transfer")
+    handle = a.client.alloc(4)
+    handle.buf[:4] = b"kept"
+    stored = a.client.store_async(["kept"], [handle])
+    other = MaruClient(
+        replace(a.client.config, engine_id="other", instance_id="other-instance")
+    )
+    try:
+        assert entered.wait(2)
+        other.connect()
+        # A gives back unused credit; its write in flight keeps its slot
+        wait_until(lambda: other.credits.unused_bytes >= PAGE)
+        resume.set()
+        assert stored.result(3) == [True]
+        theirs = other.alloc(6)
+        theirs.buf[:6] = b"theirs"
+        assert other.batch_store(["theirs"], [theirs]) == [True]
+        for client, key, value in (
+            (other, "kept", b"kept"),
+            (a.client, "theirs", b"theirs"),
+        ):
+            (lease,) = client.start_retrieve([key]).result()
+            try:
+                assert bytes(lease.view) == value
+            finally:
+                client.release_retrieved([lease])
+    finally:
+        resume.set()
+        other.close()
+
+
 def test_adopted_ssd_frees_unlisted_pages_at_once(attached):
     a = attached
     stored = a.store("k", b"kept")

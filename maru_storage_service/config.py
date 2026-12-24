@@ -259,6 +259,10 @@ def _parse_budgets(
         default_total,
         no_size,
     )
+    # Writes waiting for their commit come from credit: as much may wait
+    pending_default = credit_total
+    if top.store == "ssd" and role == "gpu" and "credit_total_max_bytes" not in raw:
+        credit_total = min(credit_total, top.options["io_inflight_max_bytes"])
     # A worker may hold up to the node total: it asks for each step's stores
     # when the step starts. What it keeps at hand between steps is 16 pages
     # or 512 MiB, whichever is more, in whole pages and within its cap
@@ -278,8 +282,7 @@ def _parse_budgets(
         else CREDIT_REFILL_LOW_FRACTION
     )
     refill_low = size_or("credit_refill_low", int(refill_high * low_fraction))
-    # Writes waiting for their commit come from credit: as much may wait
-    commit_pending = size_or("commit_pending_max_bytes", credit_total)
+    commit_pending = size_or("commit_pending_max_bytes", pending_default)
 
     memory_tiers = [t for t in tiers if t.is_memory]
     reserve_raw = raw.get("transfer_reserve_bytes")
@@ -313,10 +316,13 @@ def _parse_budgets(
             f"{credit_total} (values not set in budgets are defaults; a top tier this "
             "small cannot give one page of credit)"
         )
-    if role == "memory" and top.store == "ssd":
-        if credit_total > top.options["write_staging_size"]:
-            raise NodeConfigError("credit_total_max_bytes exceeds write_staging_size")
-    elif top.size is not None:
+    if top.store == "ssd":
+        # Credit held on every persist slot then uses up the node credit
+        # total, so a waiting worker asks holders above their share for it
+        persist = "write_staging_size" if role == "memory" else "io_inflight_max_bytes"
+        if credit_total > top.options[persist]:
+            raise NodeConfigError(f"credit_total_max_bytes exceeds {persist}")
+    if top.size is not None and not (role == "memory" and top.store == "ssd"):
         # Credit and pending writes leave the transfer reserve free
         capacity = sum(t.size or 0 for t in sized)
         used = (
