@@ -41,6 +41,7 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 The Maru source code for released versions can be obtained from our GitHub repository: [https://github.com/xcena-dev/maru](https://github.com/xcena-dev/maru)
 ```bash
 git clone https://github.com/xcena-dev/maru
+cd maru
 ```
 
 <br/>
@@ -199,7 +200,7 @@ After installation, follow the {doc}`quick_start` to share KV cache on one GPU n
 
 ## 3. Multi-Node Configuration
 
-In a multi-node deployment, the Resource Manager, MaruServer, and MaruHandler communicate over the network.
+On the `cxl` backend, every host that maps the shared CXL pool reaches the Resource Manager and MaruServer over the network, as below. On the node backend, a GPU node keeps KV in its own DRAM or CXL, or reaches a memory node over RDMA with a `remote` tier, and only a node that owns local CXL regions needs CXL and a Resource Manager; see {doc}`deployments/memory_node`.
 
 ```
    Node A (Orchestrator)             Node B
@@ -220,12 +221,18 @@ In a multi-node deployment, the Resource Manager, MaruServer, and MaruHandler co
 
 ### Configuration
 
-Multi-node requires changing default bind addresses from `127.0.0.1` to a network-accessible address:
+Multi-node requires changing default bind addresses from `127.0.0.1` to a network-accessible address.
+
+On the `cxl` backend:
 
 - **Resource Manager**: change `--host` to accept remote connections
 - **The `cxl` MaruServer**: change `--host` and set `--rm-address` to the Resource Manager's externally reachable address
 - **MaruHandler**: set `server_url` to the MaruServer address. The Resource Manager address is received automatically via handshake.
-- **Node services**: set `server` to the node MaruServer URL, GPU `remote.url` to the memory endpoint and memory `remote_server.listen` to its reachable bind address. Set `local_cxl.rm` to the Resource Manager of that store. Workers and their GPU service must share a PID namespace.
+
+On the node backend:
+
+- **Node MaruServer**: change `--host` (`maru-server --backend node --host <address>`) so that node services and engines on other hosts can reach it
+- **Node services**: set `server` to the node MaruServer URL. A `local_cxl` tier finds a Resource Manager at the default local endpoints by itself; set `local_cxl.rm` for any other address. With a `remote` tier, also set GPU `remote.url` to the memory endpoint and memory `remote_server.listen` to its reachable bind address; workers and their GPU service must then share a PID namespace.
 
 To run the Resource Manager as the systemd service on a network address, override its command line:
 

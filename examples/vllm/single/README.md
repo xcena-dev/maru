@@ -53,9 +53,16 @@ connector's store/load paths would never run.
 ```
 
 This starts `maru-server` + one vLLM instance and sends the same prompt twice.
-`Cache Hit: Yes` with a TTFT speedup confirms both the store and load paths. The
-script exits non-zero on a cache miss — check `single.log` for connector errors
-(a missing `Maru: loaded N layers` message means the worker load path failed).
+`Cache Hit: Yes` means the printed `TTFT Speedup`, rounded to two decimals, is
+above 1.50x; the script exits non-zero otherwise. To confirm the restore, find
+the worker's load line for the second request in `single.log`. With the default
+model and settings it is
+`Maru: packed-loaded L layers x M chunks (T tokens) for req …`; other models and
+load modes log other lines. vLLM configures only its own `vllm` logger, so
+enable the `maru_vllm` logger first, for example in a logging config passed
+through `VLLM_LOGGING_CONFIG_PATH`, which replaces vLLM's default config. To
+check the restored KV, compare greedy output with `run_simple_query.sh` as in
+the manual steps below.
 
 ## Step-by-Step (Manual)
 
@@ -68,9 +75,14 @@ maru-server --port $MARU_SERVER_PORT
 ./single_vllm_launcher.sh Qwen/Qwen2.5-0.5B
 
 # 3. Verify
-./run_simple_query.sh                       # prompt + output (same query twice)
+# Greedy output (temperature 0). Each call sends one request.
+./run_simple_query.sh                       # 1st: computes and stores, if the prompt is not in Maru yet
+./run_simple_query.sh                       # 2nd: loads from Maru; compare its output with the 1st
 ./run_benchmark.sh --model Qwen/Qwen2.5-0.5B # TTFT: cold vs warm speedup
 ```
+
+Both calls use the default model. Confirm that the second one loaded KV with the
+worker's load line described above, in the instance's own output.
 
 ## Configuration
 
@@ -91,6 +103,6 @@ All settings are in `env.sh`:
 | `env.sh` | Environment variables (ports, pool size, chunk tokens) |
 | `single_vllm_launcher.sh` | Launch one vLLM instance with MaruKVConnector, prefix cache OFF |
 | `single_example.sh` | Full automated example (server + 1x vLLM + verification) |
-| `run_simple_query.sh` | Simple query test: same prompt twice (store then reuse) |
+| `run_simple_query.sh` | Simple query test: one greedy request per call; run it twice to store, then reuse |
 | `run_benchmark.sh` | Benchmark wrapper (around run_benchmark.py) |
 | `run_benchmark.py` | TTFT measurement: cold store vs warm Maru reuse |

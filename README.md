@@ -148,7 +148,7 @@ from maru import MaruConfig, MaruHandler
 
 config = MaruConfig(
     server_url="tcp://localhost:5555",
-    pool_size=1024 * 1024 * 100,  # 100MB
+    pool_size=1024 * 1024 * 100,  # 100 MiB
 )
 
 with MaruHandler(config) as handler:

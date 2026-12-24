@@ -26,7 +26,7 @@ The table gives, for each structure, whether the connector stores it under tenso
 
 The storage columns are checked with [`tests/e2e/kv`](https://github.com/xcena-dev/maru/tree/main/tests/e2e/kv), which runs a model of each listed family on every store at TP=1 and TP=2 (DeepSeek-V4.1-Flash at TP=4) and compares the KV cache and Mamba-type state that Maru loads with the bytes the model computed. It has no case for Qwen3.8-Flash-Next yet: that row comes from the runs described in {ref}`vllm-qwen38-flash-next`.
 
-On vLLM 0.32.1 and later, run Gated DeltaNet models with `--gdn-prefill-backend triton`. These versions can pick FlashInfer's prefill kernel by default, and with that kernel Maru stores no Mamba-type state, so later requests load nothing ([#139](https://github.com/xcena-dev/maru/issues/139)).
+On vLLM 0.32.1 and later, run Gated DeltaNet models with `--gdn-prefill-backend triton`. These versions can pick FlashInfer's prefill kernel by default, and with that kernel Maru stores no Mamba-type state, so later requests load nothing.
 
 Pipeline parallelism and decode or prefill context parallelism are refused at startup. See {ref}`vllm-tensor-parallelism` for how each rank stores its part of the KV cache.
 
