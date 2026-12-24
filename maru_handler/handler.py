@@ -386,6 +386,10 @@ class MaruHandler:
                 self._rpc.connect()
                 self._connected = True
             return True
+        # A region-added callback holds _write_lock, which close() takes after
+        # _connect_lock: a connected handler must not wait here.
+        if self._connected:
+            return True
         with self._connect_lock:
             return self._connect_cxl()
 

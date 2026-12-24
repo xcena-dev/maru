@@ -210,6 +210,36 @@ def test_concurrent_connects_make_one_connection(server):
     server.assert_clean()
 
 
+def test_region_callback_can_call_connect_while_another_thread_closes(server):
+    handler = server.handler()
+    assert handler.connect()
+    initial = handler.get_owned_region_ids()
+    handler.alloc(4).buf.release()
+    results = []
+
+    def on_region_added(region, pages):
+        if region in initial:
+            return
+        closing.start()
+        while handler.healthcheck():  # False once close() has begun
+            assert closing.is_alive()
+        results.append(handler.connect())
+
+    # Daemon threads, so that a deadlock fails this test and not the whole run.
+    closing = threading.Thread(target=handler.close, daemon=True)
+    allocating = threading.Thread(
+        target=lambda: handler.alloc(4).buf.release(), daemon=True
+    )
+    handler.set_on_region_added(on_region_added)
+    allocating.start()
+    allocating.join(10)
+    assert results == [True]
+    closing.join(10)
+    assert not closing.is_alive() and not handler.connected
+    assert len(server.returned) == 2
+    server.assert_clean()
+
+
 @contextmanager
 def _interrupt_eager_mapping(server):
     mmap = mapper.MaruShmClient.mmap
