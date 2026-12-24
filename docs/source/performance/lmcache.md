@@ -4,11 +4,22 @@
 
 This benchmark compares Maru's directly mapped **`cxl` backend** with the LMCache P2P backend in the **single-node** configuration listed below. The P2P baseline is configured with NIXL/UCX and TCP loopback (`UCX_TLS=cuda_ipc,cuda_copy,tcp`). It is not an RDMA P2P comparison or a measurement of Maru's node remote storage backend.
 
+Both configurations run vLLM with LMCache. In the Maru configuration, LMCache reaches the CXL pool through its remote backend (`remote_url: "maru://..."`). The {doc}`vLLM connector <../integration/vllm>` and LMCache's current `maru_path` setting are not measured here.
+
 The two configurations use different storage tiers and payload paths: CPU DRAM with P2P transfers, and a directly mapped CXL pool with Maru metadata RPC. GPU loads and stores still copy bytes in the CXL configuration. Maru's node remote store uses worker-side DRAM staging and RDMA; its transport, buffer and registration costs require their own measurements. All "Maru" results on this page refer to the reported `cxl` configuration and software versions, not every Maru backend or current connector version.
 
 ![Figure 1: TTFT P50 comparison](image/ttft_p50_comparison.png) *Figure 1: TTFT (P50) comparison between Maru and the LMCache p2p backend across context sizes during warmup (first KV transfer) and query (KV reuse). Maru consistently achieves lower latency, with larger gains for bigger KV cache sizes.*
 
 Figure 1 shows the TTFT (Time To First Token) P50 during the warmup phase (first KV transfer) and the query phase (subsequent KV reuse). The reported `cxl` configuration has lower TTFT across the plotted context sizes. The figure compares those complete configurations; it does not isolate a transport-only effect or evaluate node remote storage.
+
+| Context | Warmup: Maru (ms) | Warmup: LMCache P2P (ms) | Query: Maru (ms) | Query: LMCache P2P (ms) |
+|---------|------|------|------|------|
+| 16K     | 118  | 335  | 118  | 316  |
+| 32K     | 207  | 775  | 207  | 705  |
+| 64K     | 407  | 1,591 | 405 | 1,546 |
+| 128K    | 803  | 3,124 | 784 | 3,032 |
+
+*TTFT P50, transcribed from the labels in Figure 1.*
 
 ## Concurrency Scaling
 
@@ -69,11 +80,11 @@ In these measurements, Maru `cxl` rises from 59.8 to 173.7 tokens/J and the P2P 
 - **NIXL Version**: 0.10.1
 - **Transfer Methods**:
   - **Maru (`cxl` backend)**:
-    - CXL shared memory pool (200 GB, /dev/dax)
+    - CXL shared memory pool on /dev/dax. The original summary lists 200 GB; the configuration below allocates 64 GB per instance (`pool_size=64G`).
     - Each instance maps the shared pool; GPU transfers copy bytes to/from that mapping, while MaruServer (`maru-server --backend cxl`) records keys and locations
   - **LMCache P2P backend (NIXL)**:
     - UCX transport (cuda_ipc,cuda_copy,tcp) over TCP loopback
-    - CPU DRAM storage (200 GB)
+    - CPU DRAM storage. The original summary lists 200 GB; the configuration below sets 64 GB per instance (`max_local_cpu_size: 64.0`).
 - **OS**: Ubuntu 24.04.3 LTS, Kernel 6.17.0-14-generic
 - **CUDA**: 12.8.0, Driver 580.126.09
 
@@ -135,10 +146,10 @@ enable_controller: true
 lmcache_instance_id: "lmcache_instance_{1|2}"
 
 extra_config:
-lookup_backoff_time: 0.001
-p2p_socket_recv_timeout_ms: 30000
-p2p_socket_send_timeout_ms: 10000
-use_cxl: false
+  lookup_backoff_time: 0.001
+  p2p_socket_recv_timeout_ms: 30000
+  p2p_socket_send_timeout_ms: 10000
+  use_cxl: false
 ```
 
 **Maru P2P**
