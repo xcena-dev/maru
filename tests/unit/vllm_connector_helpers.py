@@ -143,22 +143,25 @@ _TINY_MODEL_CONFIG = {
 }
 
 
-def full_attention_group(layer_names: list[str], **spec: Any) -> Any:
+def full_attention_group(layer_names: list[str], mla: bool = False, **spec: Any) -> Any:
     """A full-attention KV cache group, as the installed vLLM builds one.
 
     Args:
         layer_names: The group's layers.
+        mla: Whether the layers hold MLA latents.
         **spec: Fields of the spec the layers share.
     """
     from vllm.v1 import kv_cache_interface
 
     if not hasattr(kv_cache_interface, "KVCacheGroup"):  # vLLM 0.34 and older
+        name = "MLAAttentionSpec" if mla else "FullAttentionSpec"
         return kv_cache_interface.KVCacheGroupSpec(
-            layer_names, kv_cache_interface.FullAttentionSpec(**spec)
+            layer_names, getattr(kv_cache_interface, name)(**spec)
         )
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 
-    layer = FullAttentionManager.layer_config(kv_cache_interface.AttentionSpec(**spec))
+    name = "MLAAttentionSpec" if mla else "AttentionSpec"
+    layer = FullAttentionManager.layer_config(getattr(kv_cache_interface, name)(**spec))
     return kv_cache_interface.KVCacheGroup.from_layers(
         dict.fromkeys(layer_names, layer)
     )

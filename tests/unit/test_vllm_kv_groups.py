@@ -26,19 +26,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 )
 from vllm.v1 import kv_cache_interface
 
-if not hasattr(kv_cache_interface, "KVCacheGroupSpec"):
-    # test_vllm_managed_groups.py covers the groups of vLLM 0.35 and later.
-    pytest.skip("needs vLLM 0.34 or older", allow_module_level=True)
-
-from vllm.v1.kv_cache_interface import (
-    FullAttentionSpec,
-    KVCacheGroupSpec,
-    MambaSpec,
-    MLAAttentionSpec,
-    SlidingWindowSpec,
-    UniformTypeKVCacheSpecs,
-)
-
 import maru_vllm.connector as connector_module
 from maru_common.kv_shard import WHOLE_MODEL, tp_kv_shard, tp_part_shard
 from maru_vllm.connector import (
@@ -84,6 +71,32 @@ from tests.unit.vllm_connector_helpers import (
     make_worker,
     namespace_suffix,
     tp_model_config,
+)
+
+if hasattr(kv_cache_interface, "KVCacheGroupSpec"):
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        KVCacheGroupSpec,
+        MambaSpec,
+        MLAAttentionSpec,
+        SlidingWindowSpec,
+        UniformTypeKVCacheSpecs,
+    )
+else:
+    # vLLM 0.35 replaced or changed these classes; test_vllm_managed_groups.py
+    # covers its groups. This module still has to import there, for the test
+    # files that use its helpers: a test that builds one of these specs skips.
+    from vllm.v1.kv_cache_interface import MLAAttentionSpec
+
+    def _replaced_spec(*args, **kwargs):
+        pytest.skip("needs vLLM 0.34 or older")
+
+    FullAttentionSpec = KVCacheGroupSpec = MambaSpec = _replaced_spec
+    SlidingWindowSpec = UniformTypeKVCacheSpecs = _replaced_spec
+
+pytestmark = pytest.mark.skipif(
+    not hasattr(kv_cache_interface, "KVCacheGroupSpec"),
+    reason="needs vLLM 0.34 or older",
 )
 
 QWEN35_BLOCK = 544
