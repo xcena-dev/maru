@@ -73,6 +73,8 @@ class MaruHandler:
       outside ``_write_lock`` but may wait on RPC, mapping and other locks.
     - Write operations (store, batch_store, delete) are serialized by
       ``_write_lock``. Callers must complete payload writes before store.
+    - ``connect()`` and ``close()`` run one at a time: a ``close()`` during
+      ``connect()`` waits for it and then closes.
     - ``close()`` sets ``_closing`` event to reject new operations, then
       acquires ``_write_lock`` to wait for in-flight writes before teardown.
 
@@ -110,6 +112,7 @@ class MaruHandler:
         self._owned: OwnedRegionManager | None = None
 
         # Thread-safety
+        self._connect_lock = threading.RLock()  # taken before _write_lock
         self._write_lock = threading.Lock()
         self._closing = threading.Event()
 
@@ -383,6 +386,10 @@ class MaruHandler:
                 self._rpc.connect()
                 self._connected = True
             return True
+        with self._connect_lock:
+            return self._connect_cxl()
+
+    def _connect_cxl(self) -> bool:
         if self._connected:
             return True
 
@@ -574,6 +581,10 @@ class MaruHandler:
                 self._rpc.close()
             self._connected = False
             return
+        with self._connect_lock:
+            self._close_cxl()
+
+    def _close_cxl(self) -> None:
         if not self._connected:
             return
 

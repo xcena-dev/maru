@@ -42,7 +42,7 @@ The following behaviors describe the default `cxl` backend:
 - **Auto-expand**: Automatically allocates new memory regions when current ones are full
 - **Deduplication**: A single `store()` skips registration if the key exists. If the existence check times out, fails or returns an invalid reply, `store()` returns `False` and keeps the original page. It frees the unused new page. Only a confirmed miss lets it replace the original page.
 - **Zero-copy retrieve**: Returns memoryview pointing directly into mmap region
-- **Concurrency**: The `cxl` write lock serializes store/delete. Reads can still perform RPC, mapping and synchronization; this is not a promise of lock-free execution.
+- **Concurrency**: The `cxl` write lock serializes store/delete. Reads can still perform RPC, mapping and synchronization; this is not a promise of lock-free execution. A `close()` during `connect()` on another thread waits for it and then closes.
 
 For node reads, retain each result until its final CPU read or GPU copy completes, then call `handler.release_retrieved([result])`.
 

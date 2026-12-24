@@ -5,6 +5,7 @@
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from unittest.mock import patch
 
@@ -156,6 +157,56 @@ def test_handler_refuses_work_until_setup_ends(server):
     assert seen == [(False, False)]
     assert handler.connected
     handler.close()
+    server.assert_clean()
+
+
+@contextmanager
+def _connecting(server, handler):
+    """``connect()`` on another thread, waiting inside its eager mapping."""
+    mapping, proceed = threading.Event(), threading.Event()
+    mmap = mapper.MaruShmClient.mmap
+
+    def pause(client, handle, prot):
+        if handle.region_id == server.other:
+            mapping.set()
+            assert proceed.wait(10)
+        return mmap(client, handle, prot)
+
+    with (
+        patch.object(mapper.MaruShmClient, "mmap", pause),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        connecting = pool.submit(handler.connect)
+        assert mapping.wait(10)
+        yield pool, connecting, proceed
+
+
+def test_close_during_connect_waits_and_closes(server):
+    handler = server.handler()
+    with _connecting(server, handler) as (pool, connecting, proceed):
+        closing = pool.submit(handler.close)
+        with pytest.raises(TimeoutError):
+            closing.result(timeout=0.3)
+        proceed.set()
+        assert connecting.result(timeout=10)
+        closing.result(timeout=10)
+    assert not handler.connected
+    assert len(server.returned) == 1
+    server.assert_clean()
+
+
+def test_concurrent_connects_make_one_connection(server):
+    handler = server.handler()
+    with _connecting(server, handler) as (pool, connecting, proceed):
+        second = pool.submit(handler.connect)
+        with pytest.raises(TimeoutError):
+            second.result(timeout=0.3)
+        proceed.set()
+        assert connecting.result(timeout=10) and second.result(timeout=10)
+    (region,) = handler.get_owned_region_ids()
+    assert sorted(server.regions()) == sorted([server.other, region])
+    handler.close()
+    assert server.returned == [region]
     server.assert_clean()
 
 
