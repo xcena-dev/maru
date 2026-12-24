@@ -195,7 +195,7 @@ def _connecting(server, handler):
 
     with (
         patch.object(mapper.MaruShmClient, "mmap", pause),
-        ThreadPoolExecutor(max_workers=2) as pool,
+        ThreadPoolExecutor(max_workers=3) as pool,
     ):
         connecting = pool.submit(handler.connect)
         assert mapping.wait(10)
@@ -246,6 +246,35 @@ def test_region_callback_registered_during_connect_hears_the_region(server):
         registering.result(timeout=10)
     (region,) = handler.get_owned_region_ids()
     assert heard == [(region, 1)]
+    handler.close()
+    server.assert_clean()
+
+
+@pytest.mark.parametrize("replaced", [False, True], ids=["unregistered", "replaced"])
+def test_region_callback_dropped_during_connect_stays_silent(server, replaced):
+    handler = server.handler()
+    heard = []
+
+    def register(pool, name):
+        def callback(region, pages):
+            heard.append(name)
+
+        registering = pool.submit(handler.set_on_region_added, callback)
+        while handler._on_region_added is not callback:
+            assert not registering.done()
+        return registering
+
+    with _connecting(server, handler) as (pool, connecting, proceed):
+        registering = [register(pool, "first")]
+        if replaced:
+            registering.append(register(pool, "second"))
+        else:
+            handler.set_on_region_added(None)
+        proceed.set()
+        assert connecting.result(timeout=10)
+        for registered in registering:
+            registered.result(timeout=10)
+    assert heard == (["second"] if replaced else [])
     handler.close()
     server.assert_clean()
 
