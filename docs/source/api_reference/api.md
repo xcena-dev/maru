@@ -38,6 +38,7 @@ with MaruHandler(config) as handler:
 The following behaviors describe the default `cxl` backend:
 
 - **Context-manager connection**: Entering `with MaruHandler(config)` connects when `auto_connect=True` (default). Construction alone does not connect; outside a context manager call `connect()` explicitly.
+- **Failed connection**: If any setup step fails, including handler statistics, `connect()` logs the cause, releases what that attempt set up and returns `False`. `connected` stays `False`, and the same Handler can call `connect()` again. Entering the context manager does not raise on this failure, so check `handler.connected` before using the Handler.
 - **Auto-expand**: Automatically allocates new memory regions when current ones are full
 - **Deduplication**: A single `store()` skips registration if the key exists. If the existence check times out, fails or returns an invalid reply, `store()` returns `False` and keeps the original page. It frees the unused new page. Only a confirmed miss lets it replace the original page.
 - **Zero-copy retrieve**: Returns memoryview pointing directly into mmap region

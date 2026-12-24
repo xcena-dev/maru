@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from connect_faults import STATS_FAULTS, open_rpc_clients
 
 from maru import MaruConfig, MaruHandler
 from maru_common import MessageType
@@ -22,6 +23,7 @@ from maru_handler.rpc_client import RpcClient
 from maru_resource_manager.tests import process_recovery_test as recovery
 from maru_server import MaruServer, RpcServer
 from maru_shm import AccessType, MaruShmClient
+from maru_shm.device_scanner import uuid_to_string
 from maru_shm.ipc import AllocReq, MsgType
 
 pytestmark = pytest.mark.integration
@@ -488,3 +490,79 @@ def test_lost_expansion_reply_replays_the_granted_region(
         assert grants == [page.region_id, page.region_id]
         assert len(handler._rpc.list_allocations().allocations) == 2
     rm.wait_for_status("live_chunks=0")
+
+
+def _wait_for(probe, expected):
+    deadline = time.monotonic() + recovery.REQUEST_S
+    while (seen := probe()) != expected and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert seen == expected
+
+
+@pytest.mark.parametrize("use_async_rpc", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("fault", STATS_FAULTS)
+@pytest.mark.parametrize("regions", ["fd", "dax"])
+def test_failed_connect_returns_the_region_and_its_holds(
+    start_rm, server_port, regions, fault, use_async_rpc
+):
+    rm, address = start_rm("capacity=2" if regions == "fd" else None)
+    size, devices = PAGE, []
+    if regions == "dax":
+        size = recovery.ALIGN
+        address = f"127.0.0.1:{int((rm.root / 'port').read_text())}"
+        uuid = uuid_to_string(rm.identity()[0][12:28])
+        devices = [(uuid, str(rm.root / "dev/dax0.0"))]
+    no_device = AssertionError("host DAX device")
+
+    def used():
+        code, status = rm.ctl("status")
+        assert code == 0, status
+        lines = [x for x in status.splitlines() if "holds=" in x or "chunks=" in x]
+        return lines, rm.stats()
+
+    def handler(instance, **options):
+        return closing(
+            MaruHandler(
+                MaruConfig(
+                    server_url=url,
+                    instance_id=instance,
+                    rm_address=address,
+                    pool_size=size,
+                    chunk_size_bytes=PAGE,
+                    **options,
+                )
+            )
+        )
+
+    with (
+        patch.dict(sys.modules, torch=None),
+        patch("maru_shm.device_scanner.scan_dax_devices", return_value=devices),
+        patch("maru_shm.client.scan_dax_devices", side_effect=no_device),
+        patch("maru_shm.client.read_device_uuid", side_effect=no_device),
+        _server(address, server_port) as url,
+        open_rpc_clients() as open_rpcs,
+        RpcClient(url) as observer,
+        handler("owner", eager_map=False) as owner,
+        handler("worker", enable_stats=True, use_async_rpc=use_async_rpc) as worker,
+    ):
+        assert owner.connect()
+        assert _store(owner, "one", b"data")
+        before, others = used(), set(open_rpcs)
+
+        with fault():
+            assert worker.connect() is False
+        assert not worker.connected and worker.get_owned_region_ids() == []
+        assert open_rpcs == others
+        grants = observer.list_allocations().allocations
+        assert [h.region_id for h in grants] == owner.get_owned_region_ids()
+        _wait_for(used, before)
+        worker.close()
+        worker.close()
+
+        assert worker.connect() and worker.healthcheck()
+        assert used() != before
+        assert _read(worker.retrieve("one")) == b"data"
+        _wait_for(lambda: "worker" in repr(observer.get_stats().stats_manager), True)
+        worker.close()
+        _wait_for(used, before)
+        assert _read(owner.retrieve("one")) == b"data"

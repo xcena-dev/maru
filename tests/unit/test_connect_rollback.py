@@ -1,0 +1,270 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 XCENA Inc.
+"""A failed MaruHandler.connect() against a local ZMQ server."""
+
+import logging
+import threading
+import time
+from contextlib import contextmanager
+from unittest.mock import patch
+
+import pytest
+from connect_faults import STATS_FAULTS, open_rpc_clients, stats_thread_fails
+
+from maru import MaruConfig, MaruHandler
+from maru_handler.memory import DaxMapper, OwnedRegionManager, mapper
+from maru_handler.rpc_client import RpcClient
+from maru_handler.rpc_client_base import RpcClientBase
+from maru_server import MaruServer
+
+CHUNK = 4096
+
+
+class Server:
+    """A MaruServer, one region of another owner, and what handlers did."""
+
+    def __init__(self, url, observer, open_rpcs):
+        self.url = url
+        self.open_rpcs = open_rpcs
+        self._observer = observer
+        self.other = observer.request_alloc("other", CHUNK).handle.region_id
+        self.returned = []
+        self.reported = threading.Event()
+        self.mapped = set()
+        self._threads = set(threading.enumerate())
+
+    def handler(self, **options):
+        options = {"server_url": self.url, "enable_stats": True, **options}
+        return MaruHandler(
+            MaruConfig(
+                instance_id="worker",
+                pool_size=CHUNK,
+                chunk_size_bytes=CHUNK,
+                **options,
+            )
+        )
+
+    def regions(self):
+        reply = self._observer.list_allocations()
+        assert reply.success
+        return [handle.region_id for handle in reply.allocations]
+
+    def assert_clean(self):
+        assert self.regions() == [self.other]
+        assert self.mapped == set()
+        assert self.open_rpcs == set()
+        started = set(threading.enumerate()) - self._threads
+        names = {thread.name for thread in started}
+        assert not names & {"stats-flusher", "rpc-asyncio"}
+
+
+@pytest.fixture
+def server(server_thread, monkeypatch):
+    monkeypatch.delenv("MARU_STAT", raising=False)
+    monkeypatch.delenv("MARU_EAGER_MAP", raising=False)
+    url = server_thread.address
+    with RpcClient(url) as observer, open_rpc_clients() as open_rpcs:
+        server = Server(url, observer, open_rpcs)
+
+        def spy(cls, name, note):
+            original = getattr(cls, name)
+
+            def call(self, *args, **kwargs):
+                note(self, *args, **kwargs)
+                return original(self, *args, **kwargs)
+
+            monkeypatch.setattr(cls, name, call)
+
+        spy(
+            MaruServer,
+            "return_alloc",
+            lambda _, instance_id, region_id: server.returned.append(region_id),
+        )
+        spy(MaruServer, "report_stats", lambda *_: server.reported.set())
+        shm = mapper.MaruShmClient
+        spy(shm, "mmap", lambda _, handle, prot: server.mapped.add(handle.region_id))
+        spy(shm, "munmap", lambda _, handle: server.mapped.remove(handle.region_id))
+        yield server
+
+
+each_rpc = pytest.mark.parametrize(
+    "use_async_rpc", [False, True], ids=["sync", "async"]
+)
+each_fault = pytest.mark.parametrize("fault", STATS_FAULTS)
+
+
+@each_rpc
+@each_fault
+def test_failed_connect_leaves_nothing_behind(server, use_async_rpc, fault):
+    handler = server.handler(use_async_rpc=use_async_rpc)
+    with fault():
+        assert handler.connect() is False
+    assert not handler.connected
+    assert not handler.healthcheck()
+    assert handler.get_owned_region_ids() == []
+    with pytest.raises(RuntimeError, match="Not connected"):
+        handler.alloc(4)
+    server.assert_clean()
+
+    handler.close()
+    handler.close()
+    assert len(server.returned) == 1
+    server.assert_clean()
+
+
+@each_rpc
+@each_fault
+@pytest.mark.parametrize("close_first", [False, True])
+def test_same_handler_connects_after_a_failure(
+    server, use_async_rpc, fault, close_first
+):
+    handler = server.handler(use_async_rpc=use_async_rpc)
+    with fault():
+        assert not handler.connect()
+    if close_first:
+        handler.close()
+
+    assert handler.connect()
+    assert handler.connected
+    assert handler.healthcheck()
+    (region,) = handler.get_owned_region_ids()
+    assert sorted(server.regions()) == sorted([server.other, region])
+    assert server.mapped == {server.other, region}
+    handler.alloc(4).buf.release()
+    assert server.reported.wait(10)
+
+    handler.close()
+    assert server.returned[1:] == [region]
+    assert server.returned[0] != region
+    server.assert_clean()
+
+
+def test_handler_refuses_work_until_setup_ends(server):
+    handler = server.handler()
+    seen = []
+    start = threading.Thread.start
+
+    def observe(thread):
+        if thread.name == "stats-flusher":
+            with pytest.raises(RuntimeError, match="Not connected"):
+                handler.alloc(4)
+            seen.append((handler.connected, handler.healthcheck()))
+        start(thread)
+
+    with patch.object(threading.Thread, "start", observe):
+        assert handler.connect()
+    assert seen == [(False, False)]
+    assert handler.connected
+    handler.close()
+    server.assert_clean()
+
+
+@contextmanager
+def _interrupt_eager_mapping(server):
+    mmap = mapper.MaruShmClient.mmap
+
+    def interrupt(client, handle, prot):
+        if handle.region_id == server.other:
+            raise KeyboardInterrupt
+        return mmap(client, handle, prot)
+
+    with patch.object(mapper.MaruShmClient, "mmap", interrupt):
+        yield
+
+
+@contextmanager
+def _interrupt_running_stats_thread(server):
+    start = threading.Thread.start
+
+    def interrupt(thread):
+        start(thread)
+        if thread.name == "stats-flusher":
+            raise KeyboardInterrupt
+
+    with patch.object(threading.Thread, "start", interrupt):
+        yield
+
+
+@each_rpc
+@pytest.mark.parametrize(
+    "interrupt", [_interrupt_eager_mapping, _interrupt_running_stats_thread]
+)
+def test_interrupted_connect_leaves_nothing_behind(server, use_async_rpc, interrupt):
+    handler = server.handler(use_async_rpc=use_async_rpc)
+    with interrupt(server), pytest.raises(KeyboardInterrupt):
+        handler.connect()
+    assert not handler.connected
+    assert len(server.returned) == 1
+    server.assert_clean()
+
+    assert handler.connect()
+    assert handler.healthcheck()
+    handler.close()
+    assert len(server.returned) == 2
+    server.assert_clean()
+
+
+@pytest.mark.parametrize(
+    ("owner", "step", "left"),
+    [
+        (OwnedRegionManager, "close", None),
+        (RpcClientBase, "return_alloc", "region"),
+        (DaxMapper, "close", "mapping"),
+    ],
+)
+def test_cleanup_continues_after_a_failed_step(
+    server, monkeypatch, caplog, owner, step, left
+):
+    monkeypatch.setattr(logging.getLogger("maru_handler"), "propagate", True)
+    handler = server.handler()
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("broken step")
+
+    with stats_thread_fails(), patch.object(owner, step, broken):
+        assert handler.connect() is False
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(r.exc_info and "broken step" in str(r.exc_info[1]) for r in warnings)
+    assert not handler.connected
+    assert server.open_rpcs == set()
+    assert (server.regions() != [server.other]) == (left == "region")
+    assert (server.mapped != set()) == (left == "mapping")
+    handler.close()
+
+
+def test_unanswered_return_is_reported_and_not_repeated(server, monkeypatch, caplog):
+    monkeypatch.setattr(logging.getLogger("maru_handler"), "propagate", True)
+    return_alloc = MaruServer.return_alloc
+
+    def slow(self, instance_id, region_id):
+        time.sleep(1.5)
+        return return_alloc(self, instance_id, region_id)
+
+    monkeypatch.setattr(MaruServer, "return_alloc", slow)
+    handler = server.handler(timeout_ms=1000)
+    with stats_thread_fails():
+        assert handler.connect() is False
+    handler.close()
+    server.assert_clean()
+    (region,) = server.returned
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(f"region {region}" in text for text in warnings)
+
+
+def test_plugins_hear_on_close_only_for_a_finished_connect(server):
+    class Plugin:
+        closed = 0
+
+        def on_close(self, handler):
+            self.closed += 1
+
+    plugin = Plugin()
+    with patch("maru_handler.handler.load_handler_plugins", return_value=[plugin]):
+        handler = server.handler()
+    with stats_thread_fails():
+        assert not handler.connect()
+    handler.close()
+    assert plugin.closed == 0
+    assert handler.connect()
+    handler.close()
+    assert plugin.closed == 1

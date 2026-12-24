@@ -2,7 +2,6 @@
 # Copyright 2026 XCENA Inc.
 """Unit tests for MaruHandler with mocked RPC or a local ZMQ server."""
 
-import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -206,40 +205,6 @@ def _make_mock_handler(
     handler.connect()
 
     return handler
-
-
-def test_connect_after_stats_thread_start_failure_has_a_live_rpc(
-    server_thread, monkeypatch
-):
-    monkeypatch.delenv("MARU_STAT", raising=False)
-    handler = MaruHandler(
-        MaruConfig(
-            server_url=server_thread.address,
-            pool_size=4096,
-            chunk_size_bytes=4096,
-            enable_stats=True,
-            eager_map=False,
-            use_async_rpc=False,
-        )
-    )
-    start = threading.Thread.start
-
-    def fail_stats(thread):
-        if thread.name == "stats-flusher":
-            raise RuntimeError("no thread")
-        return start(thread)
-
-    try:
-        with patch("threading.Thread.start", fail_stats):
-            assert not handler.connect()
-            assert handler._stats_flusher is not None
-        assert handler.connect()
-        assert handler.healthcheck()
-    finally:
-        # An unstarted thread cannot be joined by close().
-        if handler._stats_flusher is not None and handler._stats_flusher.ident is None:
-            handler._stats_flusher = None
-        handler.close()
 
 
 class TestMaruHandlerCoverage:

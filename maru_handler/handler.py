@@ -23,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from functools import partial
 from typing import cast
 from uuid import uuid4
 
@@ -117,6 +118,7 @@ class MaruHandler:
         self._stats_lock = threading.Lock()
         self._stats_rpc: RpcClient | None = None  # dedicated connection for flush
         self._stats_flusher: threading.Thread | None = None
+        self._stats_stop = threading.Event()  # ends the flusher of a failed connect
 
         # Connection state
         self._key_to_location: dict[str, tuple[int, int]] = {}
@@ -358,6 +360,9 @@ class MaruHandler:
     def connect(self, wait: bool = True) -> bool:
         """Connect to the server and request a memory allocation.
 
+        With cxl, ``connected`` turns True once every step is done. A failed
+        attempt releases what it set up, and the handler can connect again.
+
         Args:
             wait: maru_node only: False connects in the background, retrying
                 until ``close()``; ``connected`` turns True once done.
@@ -381,6 +386,7 @@ class MaruHandler:
         if self._connected:
             return True
 
+        region_id: int | None = None
         try:
             # 1. Connect RPC client
             self._rpc.connect()
@@ -401,7 +407,6 @@ class MaruHandler:
                     "RPC request_alloc failed during connect",
                     exc_info=True,
                 )
-                self._rpc.close()
                 return False
 
             if not response.success or response.handle is None:
@@ -409,33 +414,16 @@ class MaruHandler:
                     "Initial allocation failed: %s",
                     getattr(response, "error", "unknown"),
                 )
-                if self._owned is not None:
-                    self._owned.close()
-                self._owned = None
-                self._rpc.close()
                 return False
 
             # 4. Add region to OwnedRegionManager (mmap + allocator)
             handle = response.handle
+            region_id = handle.region_id
             try:
                 self._owned.add_region(handle)
             except Exception:
                 logger.error("Failed to init region", exc_info=True)
-                self._mapper.close()
-                try:
-                    self._rpc.return_alloc(self._config.instance_id, handle.region_id)
-                except Exception:
-                    logger.debug(
-                        "Failed to return allocation during cleanup",
-                        exc_info=True,
-                    )
-                if self._owned is not None:
-                    self._owned.close()
-                self._owned = None
-                self._rpc.close()
                 return False
-
-            self._connected = True
 
             # 5. Pre-map shared regions (eager mapping)
             if self._config.eager_map:
@@ -448,13 +436,16 @@ class MaruHandler:
                     timeout_ms=self._config.timeout_ms,
                 )
                 self._stats_rpc.connect()
+                self._stats_stop = threading.Event()
                 self._stats_flusher = threading.Thread(
                     target=self._stats_flush_loop,
+                    args=(self._stats_stop,),
                     name="stats-flusher",
                     daemon=True,
                 )
                 self._stats_flusher.start()
 
+            self._connected = True
             logger.info(
                 "Connected: chunk_size=%d",
                 self._config.chunk_size_bytes,
@@ -463,9 +454,53 @@ class MaruHandler:
 
         except Exception:
             logger.error("Failed to connect", exc_info=True)
-            if not self._connected:
-                self._rpc.close()
             return False
+
+        finally:
+            if not self._connected:
+                self._rollback_connect(region_id)
+
+    def _rollback_connect(self, region_id: int | None) -> None:
+        """Undo a ``connect()`` that did not finish.
+
+        A step that fails is logged and the others still run. ``_closing``
+        stays clear so that the handler can connect again.
+
+        Args:
+            region_id: The region granted to this attempt, if any.
+        """
+
+        def return_region(granted: int) -> None:
+            if not self._rpc.return_alloc(self._config.instance_id, granted):
+                raise ConnectionError("RETURN_ALLOC was not confirmed")
+
+        stats_rpc, self._stats_rpc = self._stats_rpc, None
+        flusher, self._stats_flusher = self._stats_flusher, None
+        owned, self._owned = self._owned, None
+
+        self._stats_stop.set()
+        steps: list[tuple[str, Callable[[], object]]] = []
+        if stats_rpc is not None:
+            steps.append(("close the stats RPC", stats_rpc.close))
+        if flusher is not None and flusher.is_alive():
+            steps.append(("stop the stats thread", partial(flusher.join, timeout=2.0)))
+        if owned is not None:
+            steps.append(("close the owned region", owned.close))
+        if region_id is not None:
+            steps.append(
+                (f"return region {region_id}", partial(return_region, region_id))
+            )
+        if self._mapper is not None:
+            steps.append(("unmap regions", self._mapper.close))
+        steps.append(("close the RPC connection", self._rpc.close))
+
+        for step, undo in steps:
+            try:
+                undo()
+            except Exception:
+                logger.warning(
+                    "Failed to %s after a failed connect", step, exc_info=True
+                )
 
     # =========================================================================
     # Timing
@@ -500,9 +535,9 @@ class MaruHandler:
                 # affect interval accuracy, not application correctness.
                 logger.warning("Failed to flush %d stats entries (dropped)", len(buf))
 
-    def _stats_flush_loop(self) -> None:
+    def _stats_flush_loop(self, stop: threading.Event) -> None:
         """Background loop: flush stats buffer every 1s."""
-        while self._connected and not self._closing.is_set():
+        while not self._closing.is_set() and not stop.is_set():
             self._closing.wait(timeout=1.0)
             self._flush_stats()
 
