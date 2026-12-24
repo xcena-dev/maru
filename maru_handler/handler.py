@@ -301,10 +301,11 @@ class MaruHandler:
         if callback is not None and not self._connected:
             with self._connect_lock:
                 pass
-            # Another thread may have unregistered or replaced it meanwhile.
-            if self._on_region_added is not callback:
-                return
-        if callback is not None and self._owned is not None:
+        if (
+            callback is not None
+            and self._on_region_added is callback
+            and self._owned is not None
+        ):
             for rid in self._owned.get_region_ids():
                 region = self._owned.get_owned_region(rid)
                 if region is not None:
