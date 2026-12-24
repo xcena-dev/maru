@@ -3,12 +3,15 @@
 #include <pthread.h>
 
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
 #include <mutex>
+#include <system_error>
+#include <thread>
 #include <utility>
 
 #include "mutex_probe.h"
@@ -43,6 +46,7 @@ public:
 };
 
 thread_local std::condition_variable *notifyProbe{nullptr};
+thread_local int threadsUntilFailure{-1};
 
 class TcpServerStopTest : public HeaderRecoveryTest {};
 
@@ -51,6 +55,9 @@ class TcpServerStopTest : public HeaderRecoveryTest {};
 extern "C" void __real__ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE(
     std::condition_variable *cv, std::unique_lock<std::mutex> &lock);
 extern "C" void __real__ZNSt18condition_variable10notify_allEv(std::condition_variable *cv);
+// INTENTIONAL: the state is a unique_ptr of a private type; the C++ ABI passes its address.
+extern "C" void __real__ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE(
+    std::thread *thread, void *state, void (*depend)());
 
 extern "C" void __wrap__ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE(
     std::condition_variable *cv, std::unique_lock<std::mutex> &lock) {
@@ -63,6 +70,14 @@ extern "C" void __wrap__ZNSt18condition_variable10notify_allEv(std::condition_va
     __real__ZNSt18condition_variable10notify_allEv(cv);
     if (notifyProbe == cv && mutexProbe.reached)
         std::exchange(mutexProbe.reached, nullptr)->set_value();
+}
+
+extern "C" void __wrap__ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE(
+    std::thread *thread, void *state, void (*depend)()) {
+    if (threadsUntilFailure >= 0 && threadsUntilFailure-- == 0)
+        throw std::system_error(EAGAIN, std::generic_category(), "injected");
+    __real__ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE(
+        thread, state, depend);
 }
 
 TEST_F(TcpServerStopTest, WakesAWorkerThatCheckedForStopButIsNotYetAsleep) {
@@ -90,6 +105,20 @@ TEST_F(TcpServerStopTest, WakesAWorkerThatCheckedForStopButIsNotYetAsleep) {
             std::abort();
         }
         worker.cv->notify_all();
+    }
+    stopped.get();
+}
+
+TEST_F(TcpServerStopTest, DoesNotWaitForAWorkerThatCouldNotBeCreated) {
+    PoolManager pm(state);
+    TcpServer server(pm, "127.0.0.1", 0, 2);
+    threadsUntilFailure = 1;
+    ASSERT_THROW(server.start(), std::system_error);
+
+    auto stopped = std::async(std::launch::async, [&] { server.stop(); });
+    if (stopped.wait_for(kLimit) != std::future_status::ready) {
+        std::fprintf(stderr, "stop() is waiting for a worker that was never created\n");
+        std::abort();
     }
     stopped.get();
 }

@@ -139,7 +139,6 @@ int TcpServer::start() {
     stop_ = false;
 
     // Start worker threads
-    runningWorkers_ = numWorkers_;
     for (int i = 0; i < numWorkers_; ++i) {
         workers_.emplace_back(&TcpServer::workerLoop, this);
     }
@@ -155,6 +154,7 @@ void TcpServer::stop() {
     {
         std::lock_guard<std::mutex> lk(queueMutex_);
         stop_ = true;
+        runningWorkers_ = workers_.size();
     }
 
     // Wake up event loop by closing listen fd

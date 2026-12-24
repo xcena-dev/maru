@@ -140,7 +140,8 @@ if(MARU_BUILD_TESTS)
     target_link_options(maru_rm_recovery_tests PRIVATE ${TEST_SYSCALL_WRAPS}
         -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_unlock
         -Wl,--wrap=_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE
-        -Wl,--wrap=_ZNSt18condition_variable10notify_allEv)
+        -Wl,--wrap=_ZNSt18condition_variable10notify_allEv
+        -Wl,--wrap=_ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE)
     target_link_libraries(maru_rm_recovery_tests PRIVATE GTest::gtest_main pthread
         OpenSSL::Crypto ${CMAKE_DL_LIBS})
     gtest_discover_tests(maru_rm_recovery_tests)

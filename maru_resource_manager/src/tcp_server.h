@@ -72,7 +72,7 @@ private:
     std::queue<int> taskQueue_;
     std::mutex queueMutex_;
     std::condition_variable queueCv_;
-    int runningWorkers_{0};
+    size_t runningWorkers_{0};
 
     // Track all connected client fds for graceful shutdown cleanup
     std::mutex fdSetMutex_;
