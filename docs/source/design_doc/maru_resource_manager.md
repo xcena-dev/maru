@@ -350,6 +350,8 @@ On one host, omit `maru-server --rm-address` or the StorageService tier's `local
 
 Both default endpoints must belong to the same RM. `STATS` reports the mode but carries no RM identifier. If several RMs run on the host or either endpoint differs, specify the intended RM directly. Explicit addresses disable selection. For FD regions, pass `--rm-address unix:/absolute/path/to/rm.sock` or set `local_cxl.rm` to that address. MaruServer sends the FD address in its handshake. StorageService sends the selected address with each pool.
 
+StorageService retries `NODE_CLAIM` at the configured or selected address while the RM is down, restarting or busy. A missing Unix socket stops the `STATS` query during selection but allows a retry during `NODE_CLAIM`. A wrong socket type, denied access or a malformed reply stops startup at either step.
+
 For multi-host DAX, specify a TCP address reachable from every host.
 
 ```bash
