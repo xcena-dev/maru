@@ -83,9 +83,10 @@ class StageRelay:
             budget = req.budget_ms - int((time.monotonic() - start) * 1000)
             if budget < 1:
                 return None
-            carried.extend(
-                self._take_returns(rec.incarnation, MAX_BATCH - len(req.unstage))
+            moved, copied = self._take_returns(
+                rec.incarnation, MAX_BATCH - len(req.unstage)
             )
+            carried.extend(moved)
             self.seq += 1
             return peer.StageRequest(
                 self.seq,
@@ -93,7 +94,7 @@ class StageRelay:
                 req.registration,
                 req.items,
                 budget,
-                req.unstage + carried,
+                req.unstage + moved + copied,
                 conn.ssd_frame_items,
             )
 
@@ -138,24 +139,26 @@ class StageRelay:
             self.refuse(conn, header, req, status, "unsent")
 
     def _take_returns(self, worker, limit):
-        items = []
+        """Queued returns of ``worker`` for its next STAGE: moved out of the
+        relay's own notices, copied from worker UNSTAGEs, which stay queued
+        until the memory node answers them."""
+        moved, copied = [], []
         with self._cv:
             for notice in tuple(self._notices):
-                if len(items) >= limit:
+                left = limit - len(moved) - len(copied)
+                if left <= 0:
                     break
                 code, req, reply = notice
-                if (
-                    reply
-                    or req.worker != worker
-                    or code != peer.RemoteMessageType.UNSTAGE
-                ):
+                if req.worker != worker or code != peer.RemoteMessageType.UNSTAGE:
                     continue
-                n = min(limit - len(items), len(req.items))
-                items.extend(req.items[:n])
-                del req.items[:n]
+                if reply:
+                    copied.extend(req.items[:left])
+                    continue
+                moved.extend(req.items[:left])
+                del req.items[:left]
                 if not req.items:
                     self._notices.remove(notice)
-        return items
+        return moved, copied
 
     def unstage(self, worker, items, reply=None):
         """Queue returns for the memory node; ``reply(status)``, if given, gets

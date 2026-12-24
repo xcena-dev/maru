@@ -35,6 +35,7 @@ from maru_common.node_protocol import (
     Peers,
     ReadJoinRequest,
     TransferDefaults,
+    UnstageRequest,
     WriteDoneItem,
     WriteDoneRequest,
 )
@@ -3498,15 +3499,21 @@ def test_stage_relay_accepts_reads_while_credit_is_blocked(pair, monkeypatch, ca
                 control.connection,
                 "try_submit",
                 when=lambda code, *args, **kw: code == RemoteMessageType.UNSTAGE,
-            ) as (sending, _, _):
-                control.relay.unstage(raw.incarnation, [evidence])
+            ) as (sending, resume, _):
+                unstaged = raw.conn.submit(
+                    NodeMessageType.UNSTAGE, UnstageRequest([evidence])
+                )
                 assert sending.wait(2)
+                # The next STAGE carries the return the relay still queues
                 reply = raw.request(
                     NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=2), 2
                 )
                 assert (
                     reply.status == Status.OK and reply.items[0].end == StageEnd.READY
                 )
+                assert not unstaged.done()
+                resume.set()
+                assert unstaged.result(3).status == Status.OK
         elif case == "held":
             busy = raw.request(
                 NodeMessageType.REMOTE_STAGE, dataclasses.replace(req, seq=2), 2
