@@ -91,4 +91,5 @@ TEST_F(TcpServerStopTest, WakesAWorkerThatCheckedForStopButIsNotYetAsleep) {
         }
         worker.cv->notify_all();
     }
+    stopped.get();
 }
