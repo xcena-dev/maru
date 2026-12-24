@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -23,6 +24,7 @@
 
 extern "C" int __real_bind(int, const struct sockaddr *, socklen_t);
 extern "C" int __real_connect(int, const struct sockaddr *, socklen_t);
+extern "C" int __real_setsockopt(int, int, int, const void *, socklen_t);
 
 extern "C" int __wrap_main(int, char **) {
     const char *root = std::getenv("MARU_TEST_DAX_ROOT");
@@ -159,4 +161,14 @@ extern "C" int __wrap_connect(int fd, const struct sockaddr *address, socklen_t 
         return -1;
     }
     return __real_connect(fd, address, size);
+}
+
+extern "C" int __wrap_setsockopt(int fd, int level, int name, const void *value, socklen_t size) {
+    const char *divisor = std::getenv("MARU_TEST_SEND_TIMEOUT_DIVISOR");
+    if (!divisor || level != SOL_SOCKET || name != SO_SNDTIMEO)
+        return __real_setsockopt(fd, level, name, value, size);
+    const auto *requested = static_cast<const timeval *>(value);
+    const long micros = (requested->tv_sec * 1000000L + requested->tv_usec) / std::atol(divisor);
+    const timeval shortened{micros / 1000000, micros % 1000000};
+    return __real_setsockopt(fd, level, name, &shortened, sizeof(shortened));
 }

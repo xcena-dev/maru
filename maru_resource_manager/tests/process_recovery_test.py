@@ -12,6 +12,7 @@ import multiprocessing
 import os
 import re
 import resource
+import select
 import shutil
 import signal
 import socket
@@ -133,6 +134,7 @@ class ProcessRecoveryTest(unittest.TestCase):
         allocator_plugin=None,
         allocator_plugin_config=None,
         allocator_plugin_directory=None,
+        send_timeout_divisor=None,
     ):
         self.assertTrue(self.process is None or self.process.poll() is not None)
         self.starts += 1
@@ -175,6 +177,9 @@ class ProcessRecoveryTest(unittest.TestCase):
             env["MARU_TEST_ALLOCATOR_PLUGIN_CONFIG"] = allocator_plugin_config
         if allocator_plugin_directory is not None:
             env["MARU_TEST_ALLOCATOR_PLUGIN_DIRECTORY"] = allocator_plugin_directory
+        env.pop("MARU_TEST_SEND_TIMEOUT_DIVISOR", None)
+        if send_timeout_divisor is not None:
+            env["MARU_TEST_SEND_TIMEOUT_DIVISOR"] = str(send_timeout_divisor)
         with self.log.open("wb") as log:
             self.process = subprocess.Popen(
                 [str(DAEMON)],
@@ -2017,6 +2022,110 @@ class ProcessRecoveryTest(unittest.TestCase):
         self.assertIn("shutdown checkpoint not written", self.log.read_text())
         for name in ("rm.sock", "admin.sock"):
             self.assertFalse((self.state / name).exists(), name)
+
+    def client(self, family):
+        """Another connection. Over TCP, its receive buffer is small enough to
+        fill soon and large enough that the RM stalls in a send: with 4 KiB the
+        client drops ACKs too, and the RM may wait for half a request instead."""
+        client = socket.socket(family, socket.SOCK_STREAM)
+        self.addCleanup(client.close)
+        client.settimeout(REQUEST_S)
+        if family == socket.AF_UNIX:
+            client.connect(str(self.state / "rm.sock"))
+        else:
+            client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 16)
+            client.connect(self.connection.getpeername())
+        return client
+
+    def assert_unread_client_is_dropped(self, name, family, kind, payload):
+        """Send one request over and over and read no reply until the RM closes
+        the connection. Only the last reply may be cut short."""
+        client = self.client(family)
+        client.setblocking(False)
+        request = WIRE_HEADER.pack(0x4D415255, 2, kind, len(payload)) + payload
+        poll = select.poll()
+        poll.register(client, select.POLLOUT)
+        deadline = time.monotonic() + 5
+        closed = False
+        while not closed:
+            self.assertLess(
+                time.monotonic(), deadline, f"{name}: RM kept a client that never reads"
+            )
+            for _, events in poll.poll(100):
+                closed = bool(events & select.POLLHUP)
+                if not closed:
+                    try:
+                        client.send(request)
+                    except (BlockingIOError, BrokenPipeError, ConnectionResetError):
+                        pass
+        received = bytearray()
+        try:
+            while part := client.recv(1 << 16):
+                received += part
+        except ConnectionResetError:
+            pass
+        offset = replies = 0
+        while offset + WIRE_HEADER.size <= len(received):
+            magic, version, reply_kind, size = WIRE_HEADER.unpack_from(received, offset)
+            self.assertEqual((magic, version), (0x4D415255, 2), f"{name}: {replies}")
+            self.assertIn(reply_kind, (kind + 1, 255), name)
+            offset += WIRE_HEADER.size + size
+            replies += 1
+        self.assertGreater(replies, 10, name)
+
+    def test_unread_replies_do_not_hold_a_worker(self):
+        self.start(socket_name="state/rm.sock", send_timeout_divisor=300)
+        path = b"/dev/dax0.0"
+        alloc = struct.pack("<QII", ALIGN, len(path), 0) + path + self.client_id
+        alloc += struct.pack("<Q", 1)
+        handle = HANDLE.unpack_from(self.request(1, alloc), 8)
+        freed = HANDLE.pack(*self.allocate()) + self.client_id + struct.pack("<Q", 2)
+        self.request(3, freed)
+        bad = HANDLE.pack(*handle[:3], handle[3] ^ 1)
+        names = struct.pack("<II", 1, 1) + b"hi" + self.client_id
+        map_hold = bad + struct.pack("<IIIIQQ", 1, 1, 0, 0, 0, 0) + b"hb"
+        for name, kind, payload in (
+            ("stats", 5, b""),
+            ("alloc resent", 1, alloc),
+            ("alloc without a client ID", 1, struct.pack("<QII", ALIGN, 0, 0)),
+            ("free resent", 3, freed),
+            ("free with a bad token", 3, bad + self.client_id),
+            ("free without a client ID", 3, bad),
+            ("access with a bad token", 9, bad + self.client_id),
+            ("hold with a bad token", 11, bad + names),
+            ("unhold with a bad token", 13, bad + names),
+            ("map hold with a bad token", 31, map_hold + self.client_id),
+            ("map hold without a client ID", 31, map_hold),
+            ("node claim without a client ID", 17, struct.pack("<II", 1, 1) + b"ne"),
+        ):
+            self.assert_unread_client_is_dropped(name, socket.AF_UNIX, kind, payload)
+        self.assert_unread_client_is_dropped("stats over TCP", socket.AF_INET, 5, b"")
+        self.check_stats({"/dev/dax0.0": 1})
+        self.stop()
+
+    def test_unread_fd_replies_do_not_hold_a_worker(self):
+        self.install_test_plugin()
+        self.start(send_timeout_divisor=300)
+        tcp = self.connect_unix(self.state / "rm.sock")
+        handle = self.fd_alloc(1)
+        self.connection.close()
+        self.connection = tcp
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip().encode()
+        pid = os.getpid()
+        payload = HANDLE.pack(*handle) + struct.pack(
+            "<IIIIQQ",
+            1,
+            len(boot),
+            pid,
+            1,
+            self.pid_start(pid),
+            os.stat("/proc/self/ns/pid").st_ino,
+        )
+        payload += b"h" + boot + self.client_id
+        self.assert_unread_client_is_dropped(
+            "map hold with an fd", socket.AF_UNIX, 31, payload
+        )
+        self.stop()
 
     def test_second_instance_is_refused(self):
         self.start()

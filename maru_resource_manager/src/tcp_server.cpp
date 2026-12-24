@@ -23,6 +23,8 @@
 
 namespace maru {
 
+static constexpr time_t kClientIoTimeoutSec = 30;
+
 TcpServer::TcpServer(PoolManager &pm, const std::string &host, uint16_t port,
                      int numWorkers, int maxClients, std::string unixPath,
                      std::optional<gid_t> unixGroup)
@@ -297,11 +299,9 @@ void TcpServer::eventLoop() {
                         setsockopt(cfd, IPPROTO_TCP, TCP_KEEPCNT, &probeCount, sizeof(probeCount));
                     }
 
-                    // Safety timeout for partial reads in workers
-                    struct timeval tv{};
-                    tv.tv_sec = 30;
-                    tv.tv_usec = 0;
-                    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                    const timeval ioTimeout{kClientIoTimeoutSec, 0};
+                    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &ioTimeout, sizeof(ioTimeout));
+                    setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &ioTimeout, sizeof(ioTimeout));
 
                     if (activeClients_.load() >= maxClients_) {
                         logf(LogLevel::Warn,
@@ -455,14 +455,6 @@ bool TcpServer::cacheFind(const std::string &key, uint64_t requestId, CachedResp
         return false;
     }
     out = it->second;
-    return true;
-}
-
-bool TcpServer::cacheLookup(const std::string &key, uint64_t requestId, int clientFd) {
-    CachedResponse cached;
-    if (!cacheFind(key, requestId, cached)) return false;
-    sendResp(clientFd, static_cast<MsgType>(cached.type), cached.payload.data(),
-             cached.payload.size());
     return true;
 }
 
@@ -648,8 +640,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
         size_t cidEnd = 0;
         std::string cid = parseClientId(payload, daxPathEnd, cidEnd);
         if (cid.empty()) {
-            sendError(clientFd, -EINVAL, "missing client_id");
-            return true;
+            return sendError(clientFd, -EINVAL, "missing client_id") == 0;
         }
         if (!trackClientId(clientFd, cid)) {
             sendError(clientFd, -EPERM, "client_id mismatch on connection");
@@ -678,8 +669,10 @@ bool TcpServer::handleOneRequest(int clientFd) {
                 [] { return 0; });
             return sendResp(clientFd, MsgType::ALLOC_RESP, response.data(), response.size()) == 0;
         }
-        if (cacheLookup(key, requestId, clientFd)) {
-            return true;
+        CachedResponse cached;
+        if (cacheFind(key, requestId, cached)) {
+            return sendResp(clientFd, static_cast<MsgType>(cached.type), cached.payload.data(),
+                            cached.payload.size()) == 0;
         }
 
         RequestContext ctx{cid, daxPath};
@@ -703,8 +696,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
         size_t cidEnd = 0;
         std::string cid = parseClientId(payload, sizeof(FreeReq), cidEnd);
         if (cid.empty()) {
-            sendError(clientFd, -EINVAL, "missing client_id");
-            return true;
+            return sendError(clientFd, -EINVAL, "missing client_id") == 0;
         }
         if (!trackClientId(clientFd, cid)) {
             sendError(clientFd, -EPERM, "client_id mismatch on connection");
@@ -714,15 +706,16 @@ bool TcpServer::handleOneRequest(int clientFd) {
 
         // Check idempotency cache
         const std::string key = cacheKey(type, cid, requestId);
-        if (cacheLookup(key, requestId, clientFd)) {
-            return true;
+        CachedResponse cached;
+        if (cacheFind(key, requestId, cached)) {
+            return sendResp(clientFd, static_cast<MsgType>(cached.type), cached.payload.data(),
+                            cached.payload.size()) == 0;
         }
 
         RequestContext ctx{cid, {}};
         auto result = handler_.handleFree(req, ctx);
         if (result.resp.status == -EACCES) {
-            sendError(clientFd, -EACCES, "invalid authToken");
-            return true;  // protocol error, but keep connection open
+            return sendError(clientFd, -EACCES, "invalid authToken") == 0;
         }
         cacheInsert(key, requestId, static_cast<uint16_t>(MsgType::FREE_RESP),
                     &result.resp, sizeof(result.resp));
@@ -763,8 +756,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
         RequestContext ctx{cid, {}};
         auto result = handler_.handleGetAccess(req, ctx);
         if (result.status == -EACCES) {
-            sendError(clientFd, -EACCES, "invalid auth token");
-            return true;  // protocol error, but keep connection open
+            return sendError(clientFd, -EACCES, "invalid auth token") == 0;
         }
 
         auto respPayload = serializeGetAccessResp(
@@ -825,8 +817,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
         if (type == MsgType::HOLD_REQ) {
             auto result = handler_.handleHold(hold, holder, instance);
             if (result.status == -EACCES) {
-                sendError(clientFd, -EACCES, "invalid auth token");
-                return true;  // protocol error, but keep connection open
+                return sendError(clientFd, -EACCES, "invalid auth token") == 0;
             }
             auto respPayload = serializeGetAccessResp(
                 result.status, result.devicePath, result.offset, result.length,
@@ -838,8 +829,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
         } else if (type == MsgType::UNHOLD_REQ) {
             auto resp = handler_.handleUnhold(unhold, holder, instance);
             if (resp.status == -EACCES) {
-                sendError(clientFd, -EACCES, "invalid auth token");
-                return true;  // protocol error, but keep connection open
+                return sendError(clientFd, -EACCES, "invalid auth token") == 0;
             }
             if (sendResp(clientFd, MsgType::UNHOLD_RESP, &resp, sizeof(resp)) != 0) {
                 return false;
@@ -867,8 +857,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
         size_t cidEnd = 0;
         std::string cid = parseClientId(payload, namesEnd, cidEnd);
         if (cid.empty()) {
-            sendError(clientFd, -EINVAL, "missing client_id");
-            return true;
+            return sendError(clientFd, -EINVAL, "missing client_id") == 0;
         }
         if (!trackClientId(clientFd, cid)) {
             sendError(clientFd, -EPERM, "client_id mismatch on connection");
@@ -877,8 +866,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
         auto result = handler_.handleMapHold(req, holder, bootId, cid,
                                              req.reserved == kFdRequired && passesFds(clientFd));
         if (result.status == -EACCES) {
-            sendError(clientFd, -EACCES, "invalid auth token");
-            return true;
+            return sendError(clientFd, -EACCES, "invalid auth token") == 0;
         }
         auto respPayload = serializeGetAccessResp(
             result.status, result.devicePath, result.offset, result.length,
@@ -954,8 +942,7 @@ bool TcpServer::handleOneRequest(int clientFd) {
         size_t cidEnd = 0;
         std::string cid = parseClientId(payload, namesEnd, cidEnd);
         if (cid.empty()) {
-            sendError(clientFd, -EINVAL, "missing client_id");
-            return true;
+            return sendError(clientFd, -EINVAL, "missing client_id") == 0;
         }
         if (!trackClientId(clientFd, cid)) {
             sendError(clientFd, -EPERM, "client_id mismatch on connection");
