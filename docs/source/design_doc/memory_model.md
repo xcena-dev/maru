@@ -175,7 +175,7 @@ The following summarizes `cxl` allocation cleanup. Node-store cleanup follows th
 | **Normal shutdown** | Client calls `close()`: returns all owned regions via RPC, server decrements ref counts, immediate or deferred free |
 | **Client crash** | MaruServer marks the worker's regions owner-disconnected; the RM reaps its allocation owner, usually MaruServer, using local liveness or remote disconnect/grace rules |
 | **Stale metadata** | Server holds KV entries pointing to deferred regions until last ref is removed; then region is freed |
-| **PID reuse defense** | Reaper caches process start time; detects recycled PIDs by comparing current vs cached start time |
+| **PID reuse defense** | Reaper records the owner's process start time with each allocation; detects recycled PIDs by comparing current vs recorded start time |
 | **Crash recovery** | Resource Manager replays write-ahead log on restart to reconstruct allocation state |
 
 > See also: [MaruServer — Allocation Management](maru_server.md#2-allocation-management), [MaruResourceManager — Reaper](maru_resource_manager.md#5-reaper)

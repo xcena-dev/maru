@@ -292,8 +292,8 @@ private:
     PoolState *findPoolForRegion(uint64_t regionId);
     // The path a client opens for the region (FS_DAX: its file).
     std::string regionPath(const PoolState &pool, uint64_t regionId) const;
-    int allocLocked(uint64_t size, const std::string &owner, Handle &out, std::string &devPath,
-                    std::string &deviceUuid, const std::string &daxPath,
+    int allocLocked(uint64_t size, const std::string &owner, uint64_t ownerStartTime, Handle &out,
+                    std::string &devPath, std::string &deviceUuid, const std::string &daxPath,
                     uint64_t &requestedSizeOut);
     /// Free without auth token verification (internal use only).
     int free(const Handle &handle, const std::string &clientId);
@@ -302,8 +302,9 @@ private:
     int doFreeAllocation(uint64_t regionId);
     /// Log the free and return the range. Caller MUST hold mu_.
     int releaseAllocation(uint64_t regionId);
-    void addClientRefLocked(const std::string &clientId);
-    void dropClientRef(const char *clientId);
+    void addClientRefLocked(uint64_t regionId, const std::string &clientId,
+                            uint64_t ownerStartTime);
+    void dropClientRef(uint64_t regionId, const char *clientId);
 
     int verifyMappingLocked(const Handle &handle, std::string &outPath, UniqueFd *outFd);
 
@@ -379,9 +380,9 @@ private:
     std::vector<std::string> endedRunsOf(const std::string &nodeId) const;
     void restoreEndedLocked(const std::string &nodeId, std::vector<std::string> runs);
 
-    int allocChunk(const std::string &owner, const std::string &epoch, uint64_t size,
-                   Handle &out);
-    int addChunkRegionLocked(const std::string &owner, NodeState *node,
+    int allocChunk(const std::string &owner, uint64_t ownerStartTime, const std::string &epoch,
+                   uint64_t size, Handle &out);
+    int addChunkRegionLocked(const std::string &owner, uint64_t ownerStartTime, NodeState *node,
                              uint64_t size, Chunk &chunk, Handle &out);
     int dupChunkFdLocked(uint64_t regionId, UniqueFd &out);
     void retireChunkLocked(uint64_t regionId);
@@ -456,9 +457,7 @@ private:
     std::mutex retiredChunkReleaseMutex_;
     uint64_t nextRegionId_{1};
 
-    // client_id → {pid, start_time} for reaper PID-reuse detection (in-memory only)
-    // Only tracked for local clients (same hostname)
-    std::map<pid_t, uint64_t> pidStartTimes_;
+    std::map<uint64_t, uint64_t> ownerStartTimes_;
     // client_id allocation refcount for O(1) reaper cleanup
     std::map<std::string, uint32_t> clientAllocCounts_;
 
