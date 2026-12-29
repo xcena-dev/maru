@@ -7,7 +7,7 @@ On one host, the `cxl` backend can map regions from an {ref}`allocator plugin <c
 | {ref}`Single node <quickstart-single-host>` | One x86 node with a CXL DEV_DAX device and two NVIDIA GPUs | Both on the same node |
 | {ref}`Multiple nodes <quickstart-multi-host>` | Two x86 nodes connected to shared CXL memory through a CXL switch/fabric, each with an NVIDIA GPU | Engine 1 on Node A, engine 2 on Node B |
 
-For DAX, complete {doc}`../bios_setup`. On each GPU node, install vLLM 0.16 or later for async loads before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>` and {doc}`../installation`. Activate the Maru environment in each terminal. Install one Resource Manager on the node that owns the shared CXL pool. In DAX mode, both clients reach that Resource Manager on port `9850` and MaruServer (`maru-server --backend cxl`) on port `5555`.
+For DAX, complete {doc}`../bios_setup`. On each GPU node, install vLLM 0.16 to 0.33 for async loads before installing Maru. The connector does not run on vLLM 0.34 or later yet ([#199](https://github.com/xcena-dev/maru/issues/199)). See the {ref}`vLLM prerequisites <vllm-prerequisites>` and {doc}`../installation`. Activate the Maru environment in each terminal. Install one Resource Manager on the node that owns the shared CXL pool. In DAX mode, both clients reach that Resource Manager on port `9850` and MaruServer (`maru-server --backend cxl`) on port `5555`.
 
 ## 1. Start the services
 
@@ -220,9 +220,12 @@ CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-0.6B --port 8000 --kv-transfer-conf
   "kv_connector": "MaruKVConnector",
   "kv_connector_module_path": "maru_vllm",
   "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
   "kv_connector_extra_config": {
     "maru_server_url": "tcp://127.0.0.1:5555",
-    "maru_pool_size": "4G"
+    "maru_pool_size": "4G",
+    "maru_async_load": true,
+    "maru_log_timing": true
   }
 }'
 ```
@@ -232,14 +235,25 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-0.6B --port 8001 --kv-transfer-conf
   "kv_connector": "MaruKVConnector",
   "kv_connector_module_path": "maru_vllm",
   "kv_role": "kv_both",
+  "kv_load_failure_policy": "recompute",
   "kv_connector_extra_config": {
     "maru_server_url": "tcp://127.0.0.1:5555",
-    "maru_pool_size": "4G"
+    "maru_pool_size": "4G",
+    "maru_async_load": true,
+    "maru_log_timing": true
   }
 }'
 ```
 
 With two nodes, run engine 1 on Node A and engine 2 on Node B. On nodes with one GPU each, set `CUDA_VISIBLE_DEVICES=0` on both. Point both engines at `"maru_server_url": "tcp://192.0.2.10:5555"` and keep port `8001` for engine 2.
+
+With `kv_load_failure_policy` set to `recompute`, vLLM computes a request again when its load fails; vLLM's default, `fail`, ends the request with an error. `maru_log_timing` makes the worker write a line when an async load finishes, which step 4 checks.
+
+### When the pool is full
+
+Each engine takes `maru_pool_size` of CXL memory at startup and another allocation of that size when it fills. When the device has no space left, the connector logs `Maru store failed: <key>` and does not store the chunk. Keys already in the pool stay readable. The `cxl` backend does not evict keys, and KV stays in the pool after the engine that stored it exits.
+
+To empty the pool, stop every engine, restart MaruServer, then start the engines. Restarting only MaruServer loses the keys but does not free the memory: the Resource Manager keeps a region out of use while an engine maps it.
 
 (quickstart-cxl-verify)=
 
@@ -290,7 +304,7 @@ python3 send.py "$engine_b"
 metrics
 ```
 
-A rise in `vllm:external_prefix_cache_hits_total` counts tokens matched by the lookup. Check that `vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}` also increases and that the worker reports a completed load. If the hit counter stays at zero, check the Resource Manager pool's state and free capacity first.
+A rise in `vllm:external_prefix_cache_hits_total` counts tokens matched by the lookup. Check that `vllm:prompt_tokens_by_source_total{source="external_kv_transfer"}` also increases. Then check engine B's log for a `REQ-TRACE recv_reported` line with `success=1`, which the worker writes when the load has finished. If the hit counter stays at zero, check the Resource Manager pool's state and free capacity first.
 
 ## 5. Stop
 

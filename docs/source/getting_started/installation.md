@@ -71,7 +71,7 @@ Run `./install.sh` to install the Python package and the Resource Manager. Use `
 | Memory | `dram` | `./install.sh --no-rm` |
 | Memory | `local_cxl` | `./install.sh` |
 
-On each GPU node, install vLLM 0.16 or later for async loads before installing Maru. See the {ref}`vLLM prerequisites <vllm-prerequisites>`. For a `remote` store, install the {ref}`NIXL stack <nixl-stack>` on both GPU and memory nodes. The GPU node can use the remote pool without a CXL device.
+On each GPU node, install vLLM 0.16 to 0.33 for async loads before installing Maru. The connector does not run on vLLM 0.34 or later yet ([#199](https://github.com/xcena-dev/maru/issues/199)). See the {ref}`vLLM prerequisites <vllm-prerequisites>`. For a `remote` store, install the {ref}`NIXL stack <nixl-stack>` on both GPU and memory nodes. The GPU node can use the remote pool without a CXL device.
 
 **Locked memory for RDMA.** With a `remote` store, the memory StorageService registers its pool and each vLLM worker registers its staging buffer with the NIC. Give the accounts running the memory StorageService and vLLM a sufficient memlock limit; with the common 8 MiB default, registration fails with `Out of memory`. For example, a `<user> - memlock unlimited` entry in `/etc/security/limits.d/maru.conf` sets both limits for login sessions. For systemd services, set `LimitMEMLOCK=infinity` in the `[Service]` section.
 
@@ -116,6 +116,12 @@ Installing by hand needs that flag passed explicitly. An isolated build gets onl
 ```bash
 uv pip install setuptools wheel          # the build backend, in this environment
 uv pip install -e . --no-build-isolation
+```
+
+`nvcc` must have the same CUDA major version as the one PyTorch was built with (`python -c "import torch; print(torch.version.cuda)"`). With another major version, the install completes without the kernels. If the host has several toolkits, point `CUDA_HOME` at the matching one and install again:
+
+```bash
+CUDA_HOME=/usr/local/cuda-13.0 ./install.sh --no-rm
 ```
 
 Check the result at any time:

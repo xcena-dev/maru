@@ -135,7 +135,7 @@ bash run_benchmark.sh     # TTFT measurement
 ```
 
 **Success criteria:**
-- Instance 2 logs show `batch_get_v1 result: N/N hits` (100% cache hit)
+- Instance 2 logs show `batch_get_v1 result: N/N hits` (100% cache hit). Maru writes this line at the `DEBUG` level, so start the instances with `MARU_LOG_LEVEL=DEBUG bash p2p_example.sh` to see it.
 - Compare outputs with a recompute baseline and record TTFT under the actual model, prompt and hardware configuration. A fixed speedup is not a correctness condition.
 
 See [examples/sglang/p2p_sharing/README.md](https://github.com/xcena-dev/maru/blob/main/examples/sglang/p2p_sharing/README.md) for details on the write-through flush mechanism.
