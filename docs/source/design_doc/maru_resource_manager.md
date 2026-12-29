@@ -255,6 +255,8 @@ The server tracks both TCP and Unix socket connections. For a **remote client** 
 
 Local vs. remote is determined by comparing the client's hostname (from `client_id`) against the server's hostname. TCP keepalive (idle 10s, interval 5s, count 3) detects dead connections in ~25 seconds, after which the grace period starts — so a crashed remote client's allocations are reclaimed after ~55 seconds total.
 
+The RM also closes a connection, TCP or Unix, when it cannot send a reply for 30 seconds. Usually the client has left so many replies unread that the socket buffers are full. If it was the client's last connection, the grace period starts.
+
 **Held regions.** A node service or worker holds CXL regions while mappings or NIC registrations can access them. Returning an allocation does not override a hold: the region becomes *draining*, `GET_ACCESS` refuses it, and its range stays out of the free list until the final hold ends. Services remove NIC registrations before releasing their holds, so late RDMA writes cannot target reused ranges. Node ownership and process identity protect restart adoption; a live old worker can keep an earlier run's range held. Holds survive Resource Manager restart. If a holder is gone permanently, `maru-rm-ctl drop-holds HOLDER --confirm` removes its holds. See {doc}`node_storage_service` for source pins and write-domain fencing.
 
 **Mapped regions.** A `cxl` Handler can still access a region after MaruServer returns it. `MaruShmClient.mmap()` takes a durable `MAP_HOLD` before opening the device. Each client in a process has its own holder name (`mmap:<host>:<pid>:<id>`). `munmap()`, `free()` and `close()` drop the hold after the mapping closes. If exported buffers prevent closure, the hold stays until process exit. A Handler keeps mappings it opened to read other instances' regions until it closes. A forked child inherits the mapping, but its protection ends when the parent's hold ends. A child needs its own client for new mappings.
@@ -357,5 +359,7 @@ For multi-host DAX, specify a TCP address reachable from every host.
 ```bash
 maru-server --port 5555 --rm-address 192.168.1.100:9850
 ```
+
+MaruHandler takes the address from MaruServer's handshake. For FD regions it always uses the server's `unix:/path`. In DAX mode it uses `MaruConfig.rm_address` instead when that is a `unix:/path` address, or when the server sends a `unix:/path` address or none. `connect()` fails if the handshake fails twice.
 
 When a client socket moves, update every affected `unix:/path` address before restarting those clients. Check `maru-server --rm-address`, local `MaruConfig.rm_address`, addresses passed directly to `MaruShmClient`, and the StorageService tier's `local_cxl.rm` setting. Recreate clients or restart the affected services and workers so they use the new address. When the state directory moves, use `maru-rm-ctl --state-dir` with the new directory or pass the new admin socket path with `--socket`.

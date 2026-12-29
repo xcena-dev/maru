@@ -1,6 +1,6 @@
 # Maru KV Cache Management
 
-Maru stores KV cache data as fixed-size units called **KV cache chunks**. Each chunk occupies exactly one page in shared memory and corresponds to a single key. The chunk size is determined by Maru's `chunk_size_bytes` configuration, which must match the caller's KV chunk size.
+Maru stores KV cache data as objects in fixed-size pages of shared memory. Each stored object occupies one page and is registered under one key. On `cxl`, MaruConfig's `chunk_size_bytes` sets the page size, so it must hold the largest object the caller stores; node stores size their pages in the StorageService. How a caller's KV chunk maps to objects is up to the caller: the vLLM connector's default chunkwise layout stores one object per chunk holding every layer, while layerwise storage, models with several KV cache groups and tensor parallelism that splits KV heads across ranks store several objects, and so several keys and pages, per chunk. Every rank of an MLA model holds the same KV, so the ranks share one object, which the first of them stores. Some other models replicate KV across ranks but name it by rank, and then every rank stores its own copy; see {ref}`vllm-tensor-parallelism`.
 
 ## Backend, identity and sharing
 
@@ -21,7 +21,7 @@ Maru treats keys as **opaque identifiers** — it does not interpret or validate
 | Key type | `str` |
 | Uniqueness | Caller-guaranteed |
 | Duplicate handling | Idempotent — first writer wins, subsequent registrations are no-ops |
-| Deletion | Explicit `delete` by the owning client |
+| Deletion | Explicit `delete` from any client. MaruServer checks only that the key exists and is not pinned, not which client registered it |
 
 **Write-once semantics**: When a key is registered for the first time, its location is recorded. If the same key is registered again, the second registration is silently ignored. The caller must explicitly delete a key before re-registering it at a new location.
 
@@ -31,7 +31,7 @@ Maru treats keys as **opaque identifiers** — it does not interpret or validate
 
 ## 2. Location Model
 
-Each KV cache chunk is located by a triple stored in the server's `KVEntry` metadata record: **(region_id, kv_offset, kv_length)**. This is the information a client needs to read data directly from shared memory, without server involvement.
+Each stored object is located by a triple stored in the server's `KVEntry` metadata record: **(region_id, kv_offset, kv_length)**. This is the information a client needs to read data directly from shared memory, without server involvement.
 
 - `region_id` (int): identifier unique within the allocating Resource Manager, not across independent RMs.
 - `kv_offset` (int): byte offset within the region, computed as `page_index * chunk_size_bytes`.

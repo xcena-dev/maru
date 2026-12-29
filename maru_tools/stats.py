@@ -6,7 +6,7 @@ Connects to MaruServer via RPC and displays real-time operation metrics
 with per-operation sparkline latency graphs and interactive detail panel.
 
     marutop stats -p 11008
-    marutop stats --host 10.0.0.1 -p 5556
+    marutop stats --host 10.0.0.1 -p 5555
     marutop stats -i 0.5
 """
 
