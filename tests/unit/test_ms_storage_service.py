@@ -10,6 +10,7 @@ import stat
 import threading
 import time
 import weakref
+from concurrent.futures import Future
 
 import pytest
 
@@ -17,6 +18,7 @@ from maru_common.config import MaruConfig
 from maru_common.ms_rpc import PLACEHOLDER_OP, MsRpcClient
 from maru_common.node_protocol import (
     CreditRequest,
+    CreditResponse,
     CreditReturnRequest,
     DetachRequest,
     NodeMessageType,
@@ -395,6 +397,36 @@ class TestRepliesAndResults:
         assert len(got) == 1  # the replay's reply is dropped
         keys = [(c.pool_id, c.offset, c.generation) for c in client.credits.take_all()]
         assert len(keys) == len(set(keys)) == len(got[0].credits)
+
+    def test_an_op_reply_ends_after_its_result_is_handled(
+        self, nodes, handlers, monkeypatch
+    ):
+        # connect() and the refill use the credit on_result puts once the reply ends
+        client = handlers(nodes())._cpu
+        ops = client._ops
+        request = ops.origin.stamp(
+            CreditRequest(
+                op=PLACEHOLDER_OP,
+                worker_session=client.server_conn.session,
+                want_bytes=PAGE,
+            )
+        )
+        answer = Future()
+        submit = client._storage.submit
+        monkeypatch.setattr(
+            client._storage,
+            "submit",
+            lambda code, req, **kw: (
+                answer if req is request else submit(code, req, **kw)
+            ),
+        )
+        seen = []
+        reply = client._send_op(
+            NodeMessageType.CREDIT, request, lambda *_: seen.append(reply.done()), ops
+        )
+        answer.set_result(CreditResponse(Status.OK))
+        assert seen == [False]
+        assert reply.result(0).status == Status.OK
 
     def test_credit_cache_never_holds_a_page_twice(self):
         from maru_handler.client.credit_cache import CreditCache
@@ -1099,6 +1131,23 @@ def test_whole_request_rejected_commit_frees_the_pages(fake, raw):
     assert answer.items[0].result is ItemResult.REJECTED
     assert node.pools.transitions[(PageState.PENDING, PageState.FREE)] == 1
     node.pools.check()
+
+
+def test_dram_commit_apply_error_rejects_only_the_write(raw, monkeypatch):
+    node, worker = raw
+
+    def fail(*args):
+        raise RuntimeError("cannot apply outcome")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(node.pools, "commit_added", fail)
+        answer = worker.write_done(worker.credit(PAGE).credits, ["first"])
+    assert answer.items[0].result == ItemResult.REJECTED
+    assert node.pools.bytes_in(PageState.PENDING) == PAGE
+    assert (
+        worker.write_done(worker.credit(PAGE).credits, ["next"]).items[0].result
+        == ItemResult.ADDED
+    )
 
 
 @pytest.mark.parametrize("wrong_count", [False, True])

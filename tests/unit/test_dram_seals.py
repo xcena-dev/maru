@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 XCENA Inc.
-"""Shared DRAM stays size-sealed even when Python omits Linux constants."""
+"""Shared memfds stay size-sealed even when Python omits Linux constants."""
 
 import errno
 import os
@@ -51,6 +51,46 @@ def test_missing_python_constants_still_enforce_kernel_seals():
                     assert b[:3] == b'kv!'
             finally:
                 pool.close()
+            """),
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_missing_python_constants_still_check_ssd_staging_seals():
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            textwrap.dedent("""\
+            import fcntl
+            import os
+
+            for name in tuple(vars(fcntl)):
+                if name in ('F_ADD_SEALS', 'F_GET_SEALS') or name.startswith('F_SEAL_'):
+                    delattr(fcntl, name)
+
+            from maru_handler.storage.staging import SharedStaging
+
+            def memfd(seals):
+                fd = os.memfd_create('staging', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+                os.ftruncate(fd, 8192)
+                if seals:
+                    fcntl.fcntl(fd, 1033, seals)
+                return fd
+
+            staging = SharedStaging(memfd(0x0007), 8192, 4096)
+            assert staging.count == 2
+            try:
+                SharedStaging(memfd(0x0002), 8192, 4096)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError('a staging that can still grow was accepted')
             """),
         ],
         cwd=Path(__file__).resolve().parents[2],

@@ -136,10 +136,14 @@ class GrantTurns:
         if wake:
             wake()
 
-    def resume(self, demand, notify):
+    def resume(self, demand, seq, notify):
         with self._lock:
             row = self._groups.get(demand.group)
-            if row is None or row.workers.get(demand.worker) is not demand:
+            if (
+                row is None
+                or row.workers.get(demand.worker) is not demand
+                or demand.seq != seq
+            ):
                 return
             demand.notify = notify
             demand.ready = True
