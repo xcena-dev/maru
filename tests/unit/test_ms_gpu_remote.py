@@ -915,38 +915,57 @@ def test_a_starved_stride_takes_over_a_region_of_another(pair, monkeypatch):
     assert read_value(other, "b2") is None
 
 
+@pytest.mark.parametrize("ready", [False, True])
 @pytest.mark.parametrize("pair", ["growth_handover"], indirect=True)
-def test_a_region_is_handed_over_after_the_commits_in_it(pair, monkeypatch):
-    """A region whose last COMMIT is still being applied does not go yet; it
-    goes and comes back once that is over."""
+def test_a_region_is_handed_over_around_the_last_commit_in_it(pair, monkeypatch, ready):
+    """The region stays until the COMMIT made its page ``ready``. Then it may
+    go before the COMMIT is fully applied, which ends well all the same."""
     assert pair.prepared.wait(5)
     memory, small = pair.memory, PAGE // 2
     placement, claims = memory.store.placement, []
-    claim = placement.claim
+    claim, on_ready = placement.claim, placement.on_ready
+    applying, resume = threading.Event(), threading.Event()
 
     def observed(*args):
         claims.append(claim(*args))
         return claims[-1]
 
-    monkeypatch.setattr(placement, "claim", observed)
+    def paused(ref):
+        if ready:
+            on_ready(ref)
+        applying.set()
+        assert resume.wait(5)
+        if not ready:
+            on_ready(ref)
 
     def put(client, key, size):
         handle = client.alloc(size)
         handle.buf[:] = b"x" * size
         return client.batch_store([key], [handle]) == [True]
 
+    monkeypatch.setattr(placement, "claim", observed)
+    monkeypatch.setattr(placement, "on_ready", paused)
     a, b = pair.client("a"), pair.client("b", chunk_size_bytes=small)
     with (
         ThreadPoolExecutor(max_workers=1) as threads,
-        pause_call(monkeypatch, placement, "on_ready") as (applying, resume, _),
+        pause_call(
+            monkeypatch,
+            memory.pools,
+            "add_pool",
+            when=lambda info, **kwargs: info.page_size == small,
+        ) as (removed, register, _),
     ):
         stored = threads.submit(put, a, "a0", PAGE)
         assert applying.wait(5)
         assert not put(b, "b0", small)
-        wait_until(lambda: claims)
-        assert not any(claims)
+        if ready:
+            assert removed.wait(5)
+        else:
+            wait_until(lambda: claims)
+            assert not any(claims)
         resume.set()
         assert stored.result(5)
+        register.set()
     wait_until(lambda: put(b, "b1", small))
     wait_until(lambda: put(a, "a1", PAGE))
 

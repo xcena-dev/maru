@@ -1210,9 +1210,11 @@ class PoolManager:
             return self._tables[pool_id].pages_in(state)
 
     def bytes_in(self, state: PageState, pool_id: str | None = None) -> int:
+        """0 for a pool this node no longer has."""
         with self._lock:
             if pool_id is not None:
-                return self._tables[pool_id].bytes[state]
+                table = self._tables.get(pool_id)
+                return table.bytes[state] if table else 0
             return self._bytes(state)
 
     def usage(self, *, page: bool = False) -> list[PoolUsage]:

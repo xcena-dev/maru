@@ -352,13 +352,12 @@ class NodeStore:
         """Move the page by its COMMIT result; returns (answer, added)."""
         result = outcome.result if outcome is not None else None
         if result == ItemResult.ADDED:
+            # Read first: a READY page may leave with its region
+            stride = self.pools.pool_info(ticket.ref.pool_id).page_size
             self.pools.commit_added(ticket.ref)
             self.placement.on_ready(ticket.ref)
             if self.pools.grant_changes.enabled:
-                self.pools.grant_changes.changed(
-                    "pending",
-                    ("space", self.pools.pool_info(ticket.ref.pool_id).page_size),
-                )
+                self.pools.grant_changes.changed("pending", ("space", stride))
             return outcome, True
         if result in (ItemResult.DUPLICATE, ItemResult.REJECTED):
             self.pools.commit_freed(ticket.ref)
