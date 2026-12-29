@@ -82,10 +82,9 @@ def _write_done(end: TransferEnd = TransferEnd.DONE) -> RemoteWriteDoneRequest:
 
 
 def test_codes_are_unique_and_below_the_response_bit():
-    assert len(set(CODES)) == len(CODES) == len(RemoteMessageType) == 10
+    assert len(set(CODES)) == len(CODES) == len(RemoteMessageType) == 13
     assert all(code & RESPONSE_BIT == 0 for code in CODES)
-    # reserved (DROP, STAGE, UNSTAGE): never reused
-    assert not {0x13, 0x18, 0x19} & set(CODES)
+    assert 0x13 not in CODES
     assert RemoteMessageType.FENCE_DOMAIN == 0x14
 
 
@@ -294,6 +293,7 @@ def test_refusals_and_limits():
         "page_size",
         "retired",
         "not_ready",
+        "duplicate",
     ]
     assert [r.value for r in RoomLimit] == ["quarantine"]
     assert [e.value for e in TransferEnd] == ["done", "not_posted", "unknown"]

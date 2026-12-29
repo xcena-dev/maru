@@ -31,9 +31,9 @@ class MaruServer:
         rm_address: str | None = None,
         dax_paths: list[str] | None = None,
     ):
-        self._rm_address = rm_address or "127.0.0.1:9850"
         self._dax_paths = dax_paths
         self._allocation_manager = AllocationManager(rm_address=rm_address)
+        self._rm_address = self._allocation_manager.rm_address
         self.cxl_fd = self._allocation_manager.cxl_fd
         if self.cxl_fd and dax_paths:
             self._allocation_manager.close()
@@ -478,8 +478,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "--rm-address",
         type=str,
-        default="127.0.0.1:9850",
-        help="Resource manager address (host:port or unix:/path, default: 127.0.0.1:9850). FD requires a local unix:/path and no --dax-path.",
+        help=(
+            "Resource Manager address (host:port or unix:/path). If omitted, "
+            "query 127.0.0.1:9850 and switch to unix:/var/lib/maru-resourced/rm.sock "
+            "for FD regions. For a different FD socket, specify unix:/path. "
+            "Omit --dax-path for FD regions."
+        ),
     )
     parser.add_argument(
         "--dax-path",

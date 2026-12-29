@@ -19,6 +19,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import ExitStack, closing, contextmanager
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -101,8 +102,8 @@ def rm_address():
             yield address
 
 
-@pytest.fixture
-def fd_node_config():
+@pytest.fixture(params=["explicit", "auto"])
+def fd_node_config(request, monkeypatch):
     from tests.unit.ms_node_helpers import MetadataServer, node_config
 
     with tempfile.TemporaryDirectory(prefix="maru-fd-", dir="/tmp") as directory:
@@ -111,6 +112,15 @@ def fd_node_config():
             running_rm(root, fd_regions=True) as address,
             closing(MetadataServer()) as metadata,
         ):
+            if request.param == "auto":
+                tcp = f"127.0.0.1:{int((root / 'port').read_text())}"
+                monkeypatch.setattr(
+                    client_module,
+                    "select_local_rm",
+                    partial(
+                        client_module.select_local_rm, tcp, str(root / "state/rm.sock")
+                    ),
+                )
 
             def config(role):
                 socket_path = root / "node" / "worker.sock"
@@ -122,6 +132,9 @@ def fd_node_config():
                     cxl_pages=16,
                     region_pages=16,
                 )
+                if request.param == "auto":
+                    assert options.top.rm is None
+                    return options
                 return dataclasses.replace(
                     options, tiers=[dataclasses.replace(options.top, rm=address)]
                 )
@@ -150,18 +163,24 @@ def test_fd_region_worker_maps_twice_and_reads_adopted_data(fd_node_config):
     )
 
     def region_holders(rm, run):
-        (region,) = rm.node_holds(options.node_id, run.node_epoch)
+        regions = rm.node_holds(options.node_id, run.node_epoch)
+        if not regions:
+            return None
+        (region,) = regions
         assert region.access_type == AccessType.FD and region.dax_path == ""
         return sorted(holder.holder for holder in region.holders)
 
     with ExitStack() as cleanup, closing(MaruShmClient(address=address)) as rm:
         first = start_node(options)
         cleanup.callback(first.stop)
+        wait_until(
+            lambda: region_holders(rm, first) == [first.own_holder],
+            what="the node to map its FD region before worker attach",
+        )
         with closing(MaruHandler(worker_options)) as worker:
             worker.connect()
             client = worker._cpu
             assert not client.attach_info.pools
-            assert rm.node_holds(options.node_id, first.node_epoch) == []
             handle = worker.alloc(5, wait_s=10)
             assert handle.location is not None
             pool_id = handle.location.pool_id
@@ -202,6 +221,7 @@ def test_fd_region_worker_maps_twice_and_reads_adopted_data(fd_node_config):
                 lambda: worker._cpu.pools.get(pool_id) is not None,
                 what="worker to map the adopted FD pool",
             )
+            assert worker._cpu.pools.get(pool_id).mapping._dax.rm_address == address
             read = worker.retrieve("key")
             assert read is not None
             with read:
@@ -243,14 +263,17 @@ def test_fd_region_memory_node_registers_again_after_adopt(fd_node_config, tmp_p
     with ExitStack() as cleanup, closing(MaruShmClient(address=address)) as rm:
         first = start_node(options, make_transport=make_transport)
         cleanup.callback(first.stop)
-        assert not first.role.parts.exporter.exports()
-        assert rm.node_holds(options.node_id, first.node_epoch) == []
+        (prepared,) = wait_until(
+            first.role.parts.exporter.exports, what="FD region registered for READ"
+        )
+        assert not first.role.parts.remote_pools()
         assert first.pool_set.request(PAGE, 1)
         wait_until(
             lambda: first.pools.grade_room("local_cxl", PAGE) > 0,
             what="FD pool published after registration",
         )
         pool_id, mapping = assert_registered(first)
+        assert pool_id == prepared.pool_id
         mapping[:4] = b"keep"
         assert publish(first, "key").result is ItemResult.ADDED
         first.stop()

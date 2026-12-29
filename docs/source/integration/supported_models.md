@@ -26,13 +26,13 @@ The table gives, for each structure, whether the connector stores it under tenso
 
 The storage columns are checked with [`tests/e2e/kv`](https://github.com/xcena-dev/maru/tree/main/tests/e2e/kv), which runs a model of each listed family on every store at TP=1 and TP=2 (DeepSeek-V4.1-Flash at TP=4) and compares the KV cache and Mamba-type state that Maru loads with the bytes the model computed. It has no case for Qwen3.8-Flash-Next yet: that row comes from the runs described in {ref}`vllm-qwen38-flash-next`.
 
-On vLLM 0.32.1 and later, run Gated DeltaNet models with `--gdn-prefill-backend triton`. These versions can pick FlashInfer's prefill kernel by default, and with that kernel Maru stores no Mamba-type state, so later requests load nothing ([#139](https://github.com/xcena-dev/maru/issues/139)).
+On vLLM 0.32.1 and later, run Gated DeltaNet models with `--gdn-prefill-backend triton`. These versions can pick FlashInfer's prefill kernel by default, and with that kernel Maru stores no Mamba-type state, so later requests load nothing.
 
 Pipeline parallelism and decode or prefill context parallelism are refused at startup. See {ref}`vllm-tensor-parallelism` for how each rank stores its part of the KV cache.
 
 ## Storage backends
 
-The directly mapped `cxl` backend and local `dram` or `local_cxl` on the node backend (selected by `maru_node`) use the connector's mapped-pool transfer modes. Remote nodes use worker-owned registered staging and direct RDMA, and accept chunkwise storage only: layerwise format and overlapped loads are rejected. Node engines at different TP sizes can share attention objects with the same model namespace, head range, chunk length and byte layout. Each Mamba state is specific to its TP size and rank. On a `remote` store above TP=1, raise the GPU node's `budgets.credit_total_max_bytes` so that every rank gets store credit, for example to 1 GiB at TP=2: with the default a rank can be left with none, and its stores are skipped ({doc}`../design_doc/node_storage_service`).
+The directly mapped `cxl` backend and local `dram` or `local_cxl` on the node backend (selected by `maru_node`) use the connector's mapped-pool transfer modes. Remote workers use direct RDMA with registered worker staging. For a memory-node SSD, they read from the memory node’s SSD staging region. For a GPU-local SSD, the GPU service fills worker staging from the file. Remote and SSD stores require chunkwise storage and reject layerwise format and overlapped loads. Node engines at different TP sizes can share attention objects with the same model namespace, head range, chunk length and byte layout. Each Mamba state is specific to its TP size and rank.
 
 TP > 1 or multiple KV groups require async loads. Requests containing multimodal inputs, LoRA adapters, cache salts or prompt embeddings are computed without Maru caching. These requests can still run in the engine. See {ref}`vllm-hybrid-models` for group and MLA format restrictions and {ref}`vllm-node-support` for store restrictions.
 

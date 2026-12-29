@@ -4,7 +4,7 @@
 
 This guide describes LMCache's directly mapped `cxl` integration. Its allocator and memoryview diagrams show mapped CXL pages. The native {doc}`vLLM connector <vllm>` also supports the node backend (selected by `maru_node`) for node-owned pools and worker RDMA.
 
-For {ref}`FD regions on one host <cxl-fd-setup>`, start MaruServer with `--rm-address unix:/var/lib/maru-resourced/rm.sock`. Use the RM's absolute socket path and keep `maru_path` pointing to MaruServer. If the log shows `ALLOC -EAGAIN`, retry once the allocator is ready. Multi-host CXL switch deployments use DAX.
+For {ref}`FD regions on one host <cxl-fd-setup>`, run `maru-server` to select the default RM socket automatically. For multiple RMs or a different TCP or socket address, pass `--rm-address unix:/absolute/path/to/rm.sock`. Keep `maru_path` pointing to MaruServer. If the log shows `ALLOC -EAGAIN`, retry once the allocator is ready. Multi-host CXL switch deployments use DAX.
 
 The full stack from inference engine to shared memory:
 
@@ -120,7 +120,7 @@ extra_config:
   lookup_backoff_time: 0.001
   # maru_instance_id: "my-id"       # Unique client ID (default: auto UUID)
   # maru_timeout_ms: 5000           # ZMQ socket timeout (ms)
-  # maru_use_async_rpc: true        # Async DEALER-ROUTER RPC
+  # maru_use_async_rpc: true        # Async DEALER client (false: REQ)
   # maru_max_inflight: 64           # Max in-flight async requests
   # maru_eager_map: true            # Pre-map shared regions on connect
 ```
@@ -138,7 +138,7 @@ extra_config:
 | --- | --- | --- |
 | `maru_instance_id` | auto-generated UUID | Unique client instance identifier |
 | `maru_timeout_ms` | `5000` | ZMQ socket timeout in milliseconds for RPC communication |
-| `maru_use_async_rpc` | `true` | Use async DEALER-ROUTER pattern for higher throughput |
+| `maru_use_async_rpc` | `true` | Use the async DEALER client, which keeps several requests in flight; `false` uses a blocking REQ client |
 | `maru_max_inflight` | `64` | Max concurrent in-flight async RPC requests |
 | `maru_eager_map` | `true` | Pre-map all shared regions on connect |
 

@@ -11,7 +11,7 @@
 
 **Maru** is a KV cache storage engine for LLM inference, built on shared memory pools. One engine computes the KV of a prompt and stores it in a shared pool. Other engines load that KV instead of recomputing the prefix.
 
-Maru supports two kinds of pool. A **CXL memory pool** is CXL memory that CXL-attached nodes reach through a CXL switch and map directly. An **RDMA memory pool** is the DRAM or CXL memory of a memory node, which GPU nodes without CXL reach over one-sided RDMA. Engines on one GPU node can also share a DRAM or CXL store that the node owns.
+Maru supports two kinds of pool. A **CXL memory pool** is CXL memory that CXL-attached nodes reach through a CXL switch and map directly. An **RDMA memory pool** is the DRAM, CXL memory or NVMe SSD store of a memory node, which GPU nodes without CXL reach over one-sided RDMA. Engines on one GPU node can also share a DRAM, CXL or local NVMe SSD store that the node owns.
 
 <p align="center">
   <img src="docs/source/image/maru_shared_kv_cache.png" alt="Engine A stores the KV of request 1 in a shared KV cache, and engines B and C load it for requests 2 and 3. The shared KV cache is one of three pools: a CXL memory pool that CXL-attached nodes map directly (cxl), a local memory pool of DRAM or CXL that the engines on one GPU node share (node), or an RDMA memory pool of memory nodes' DRAM or CXL that GPU nodes reach over one-sided RDMA (node with a remote store)">
@@ -112,11 +112,11 @@ sudo maru-resource-manager --log-level debug
 sudo maru-resource-manager --host <ip> --port <port> --log-level debug
 ```
 
-The RM listens on TCP by default. Use `--socket PATH` with an absolute path to open a client Unix socket. When an allocator plugin is selected, the RM also opens `<state-dir>/rm.sock` unless a path was given. For the `cxl` backend, configure this socket on MaruServer only.
+The RM listens on TCP by default. Use `--socket PATH` with an absolute path to open a client Unix socket. When an allocator plugin is selected, the RM also opens `<state-dir>/rm.sock` unless a path was given. For the `cxl` backend, MaruServer passes the selected address to workers.
 
 The [RM protocol for FD regions](docs/source/design_doc/maru_resource_manager.md#region-fds) requires an FD-aware client on the same host. In plugin mode, ordinary `ALLOC` requests over TCP or without the FD flag now return `-EOPNOTSUPP` instead of `-ENODEV`. Keep multi-host Shared CXL deployments in DAX mode.
 
-> If you change the RM port, pass the same address to MaruServer: `maru-server --rm-address 127.0.0.1:9851`
+> If you change the RM port, pass the new address to MaruServer with `--rm-address`. For FD regions, give the absolute Unix socket address.
 
 <a id="2-start-the-metadata-server"></a>
 
@@ -125,21 +125,21 @@ The [RM protocol for FD regions](docs/source/design_doc/maru_resource_manager.md
 `maru-server` without `--backend` runs the `cxl` backend.
 
 ```bash
-# Default (127.0.0.1:5555, connects to resource manager at 127.0.0.1:9850)
+# Default (127.0.0.1:5555, checks the Resource Manager at 127.0.0.1:9850)
 maru-server
 
 # With custom host/port
 maru-server --host <ip> --port <port>
 
-# With custom resource manager address (default: 127.0.0.1:9850)
+# With a remote DAX Resource Manager
 maru-server --rm-address <rm-ip>:<rm-port>
 ```
 
-For a local allocator plugin, start MaruServer with the RM's absolute socket path and omit `--dax-path`.
+On one host, run `maru-server --backend cxl` without an RM address. MaruServer asks `127.0.0.1:9850` for the allocation mode. It keeps TCP for DAX or an older RM that omits the mode. For allocator-plugin FD regions it switches to `unix:/var/lib/maru-resourced/rm.sock`. Omit `--dax-path` for FD regions.
 
-```bash
-maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock
-```
+StorageService makes the same choice when a `local_cxl` tier omits both `rm` and `dax_path`. An explicit address always wins, even `127.0.0.1:9850`. Automatic FD selection requires both default endpoints to belong to the same RM and report `FD`. If either address differs or several RMs share the host, use `maru-server --rm-address unix:/absolute/path/to/rm.sock` or set the tier's `rm` to that Unix address. Keep an explicit Unix address for earlier FD-aware StorageService or node RM releases.
+
+StorageService retries `NODE_CLAIM` while the RM is down, restarting or busy, including when the configured or selected Unix socket is missing. A missing socket during automatic selection stops startup. Wrong socket types, permission errors and incompatible replies stop startup at either step.
 
 Use FD-aware versions of the RM, MaruServer and MaruHandler on the same host and in the same PID namespace. Workers must also share the RM's hostname for automatic hold cleanup after a crash. LMCache, the native vLLM connector and SGLang keep their existing engine settings. See [Single-host FD setup and errors](docs/source/getting_started/deployments/shared_cxl.md#allocator-plugin-on-one-host).
 
@@ -150,7 +150,7 @@ from maru import MaruConfig, MaruHandler
 
 config = MaruConfig(
     server_url="tcp://localhost:5555",
-    pool_size=1024 * 1024 * 100,  # 100MB
+    pool_size=1024 * 1024 * 100,  # 100 MiB
 )
 
 with MaruHandler(config) as handler:
@@ -216,7 +216,7 @@ maru_pool_size: 4
 
 For details on LMCache integration, see the [documentation](https://xcena-dev.github.io/maru/source/integration/lmcache.html).
 
-LMCache uses directly mapped `cxl`. GPU nodes without CXL use the native vLLM connector with `maru_node` and a `dram` or `remote` store.
+LMCache uses directly mapped `cxl`. GPU nodes without CXL use the native vLLM connector with `maru_node` and a `dram`, `remote` or `ssd` store.
 
 ## Plugins
 

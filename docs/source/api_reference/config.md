@@ -28,19 +28,34 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | Configuration | Required | Main optional settings |
 |---|---|---|
 | Common | `node_id`, `server`, `page_size`, exactly one `tiers` entry | `state_dir` (`/run/maru`), `budgets` |
-| GPU service | Store `dram`, `local_cxl` or `remote` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
-| Memory service | Store `dram` or `local_cxl` | `remote_server`, `region_extension` |
+| GPU service | Store `dram`, `local_cxl`, `remote` or `ssd` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
+| Memory service | Store `dram`, `local_cxl` or `ssd` | `remote_server`, `region_extension` |
 | `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
-| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (`host:port` or `unix:/path`, default `127.0.0.1:9850`), `visibility` (only `coherent`), `dax_path` (any device; one path or a list, used in order) |
+| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (automatic, or specify `host:port` or `unix:/path`), `visibility` (only `coherent`), `dax_path` (any device; one path or a list, used in order) |
+| `ssd` (both roles) | Absolute `path` and file `size` of at least two pages | `hugepage` (false), `io_threads` (8), `io_inflight_max_bytes` (4 pages per I/O thread), `timeout_s` (30) |
+| GPU `ssd` | Worker staging | `staging_size` (derived at ATTACH at the file stride), `staging_max_bytes` (unlimited by default), `instance_inflight_max_bytes` (explicit staging cap or I/O budget) |
+| Memory `ssd` | `remote_server` | `read_staging_size` (twice the I/O budget, rounded up to whole pages), `peer_read_max_bytes` (the I/O budget), `write_staging_size` (`min(32 GiB, MemTotal / 4)` rounded down to whole pages, subject to the minimum below) |
 | `remote` | One `url`, `key_file` | `rdma_device` (empty), `timeout_s` (`30`), `staging_size`, `staging_max_bytes`, `quarantine_max`, `write_hints` (`false`), `write_wait_ms` (`50`) |
-| `remote_server` | `listen`, `key_file` | `rdma_device`, `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
+| `remote_server` | `listen`, `key_file` | `rdma_device`, `ssd_write_qualified` (`false`), `reserve_ttl_s` (`60`), `peer_quarantine_max`, `quarantine_max` |
 | `region_extension` | `name`; memory `local_cxl` only | `config` (empty), `generation_poll_s` (`0.1`), `generation_grace_s` (`2.0`), `hint_requests_max` (`4096`) |
+
+With `local_cxl.rm` omitted, StorageService selects the RM at startup as described under [Direct CXL configuration](#direct-cxl-configuration). A tier with `dax_path` skips selection and uses `127.0.0.1:9850` unless you specify `rm`. Automatic FD selection needs a StorageService that supports it and the same RM reporting `FD` at both default endpoints. For earlier FD-aware releases, multiple RMs or a different TCP or socket address, set `"rm": "unix:/absolute/path/to/rm.sock"` and omit `dax_path`. Workers receive the selected address with each pool. `--check` leaves an omitted `rm` out of its output.
+
+At a configured or selected address, StorageService retries `NODE_CLAIM` while the RM is down, restarting or busy. A missing Unix socket stops automatic selection but is retried during `NODE_CLAIM`. Other failures, including a wrong socket type, denied access or an incompatible reply, stop startup with the address and cause.
 
 GPU-local and memory-node DRAM and CXL prepare whole regions in the background at startup, up to the tier’s `size` and the limit of 4,096 owned regions per node. DRAM uses this memory from startup, and CXL requests it from the RM at startup. The first store for an object size takes a prepared region. Workers with that object size can share the pool. DRAM accepts an optional `region_size` and defaults to the smaller of its tier size and 1 GiB.
 
-`high_watermark` (`0.9`) and `low_watermark` (`0.8`) are memory-store options only.
+`high_watermark` (`0.9`) and `low_watermark` (`0.8`) apply only to DRAM and CXL memory stores.
 
-ATTACH derives remote staging from the step estimate, load share and negotiated stride. Write-behind includes the longest prompt for packed full-attention groups. Without an estimate, sizing starts from the larger of 64 slots and 1 GiB rounded up to whole slots. Only workers without negotiated `grant_progress_v1` have an 8 GiB cap on this derived request, rounded down to whole slots. An explicit `staging_size` overrides the derived request. Dynamic pools round it down to whole strides and require at least two. Admission checks host and cgroup headroom and any node-wide `staging_max_bytes`.
+For every GPU `remote` tier, including one backed by a memory-node SSD, ATTACH derives worker staging from the step estimate, load share and negotiated stride. Write-behind includes the longest prompt for packed full-attention groups. Without an estimate, sizing starts from the larger of 64 slots and 1 GiB rounded up to whole slots. Only workers without negotiated `grant_progress_v1` have an 8 GiB cap on this derived request, rounded down to whole slots. An explicit `staging_size` overrides the derived request. Dynamic pools round it down to whole strides and require at least two. Admission checks host and cgroup headroom and any node-wide `staging_max_bytes`.
+
+GPU-local SSD uses the same per-worker cap and fallback at the file stride. With `hugepage` enabled, both sizes use whole huge pages as well. An explicit `staging_size` takes precedence.
+
+For a memory-node SSD, the default write staging minimum is `4 × max(16, ceil(512 MiB / page_size))` pages. If `MemTotal` is unavailable in `/proc/meminfo`, the service logs a warning and uses this minimum. With `hugepage` enabled, staging must also contain whole huge pages. An explicit `write_staging_size` takes precedence.
+
+The memory-node persist queue holds one write per page of `write_staging_size`. `io_inflight_max_bytes` sets the read queue capacity on both roles and the persist queue capacity on GPU nodes.
+
+`credit_total_max_bytes` defaults to and is bounded by `write_staging_size`. The global `remote_server.quarantine_max` defaults to that same size. Set `remote_server.ssd_write_qualified` to `true` only after verifying that file I/O sees completed RDMA writes on this hardware and configuration. SSD writes also require a single RC path, relaxed ordering off on the SSD memory node and a listener bound to the physical netdev of the configured `rdma_device` port. With writes closed, read staging remains available and RESERVE grants zero credits.
 
 See {doc}`../design_doc/node_storage_service` for every store and budget validation rule, derived defaults and complete JSON examples. See {doc}`../design_doc/read_hints` for extension hooks and memory generations.
 
@@ -69,8 +84,8 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_engine_id` | Required | Engine identity; ranks share it |
 | `maru_cache_namespace` | Required | Immutable target weights revision. The connector also identifies the stored KV format and geometry, weight and KV dtypes, quantization, dummy weights and any draft model. |
 | `maru_kv_chunk_tokens` | `256` | Tokens per stored chunk, aligned to vLLM blocks |
-| `maru_async_load` | `true` for `remote`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
-| `maru_async_store` | `true` for `remote` when the memory node supports staged stores, `false` otherwise | Asynchronous store completion |
+| `maru_async_load` | `true` for `remote` and `ssd`, `false` for `dram` and `local_cxl` | Async load; required for async scheduling, TP > 1 or multiple KV groups |
+| `maru_async_store` | `true` for `remote` when the memory node supports staged stores (required for memory-node SSD), `false` otherwise | Asynchronous store completion |
 | `maru_lookup_timeout_ms` | `2000` | Foreground Catalog lookup timeout |
 | `maru_credit_wait_ms` | `0` | Engine-thread credit wait per step for directly mapped stores |
 | `maru_load_read_depth` | `2` | Maximum live chunk READ batches per loader across async loads (minimum `1`). Cancelled READs leave the window but keep their slots until completion. |
@@ -78,7 +93,7 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | `maru_read_hint_on_arrival` | `false` | Hint on request arrival with the compatible vLLM hook |
 | `maru_read_batch_hints` | `false` | Workers hint each READ batch (`read_batch_hint`) to remote extensions that take it |
 
-`kv_load_failure_policy` must be `recompute`. Remote stores reject `maru_use_layerwise` and `maru_overlap_load_with_compute`. Synchronous loads require TP=1, one KV group and async scheduling off. See {doc}`../integration/vllm` for transfer modes and model restrictions.
+`kv_load_failure_policy` must be `recompute`. Remote and SSD stores reject `maru_use_layerwise` and `maru_overlap_load_with_compute`. Synchronous loads require TP=1, one KV group and async scheduling off. See {doc}`../integration/vllm` for transfer modes and model restrictions.
 
 | Configuration | Keys the connector rejects with `maru_node` |
 |---|---|
@@ -87,6 +102,8 @@ See {doc}`../design_doc/node_storage_service` for every store and budget validat
 | Server, identity and backend | `maru_server_url`, `maru_node_id`, `maru_instance_id`, `maru_storage_backend` |
 | Remote credentials and write hints | `maru_remote_cxl_agent_key_file`, `maru_write_hints`, `maru_write_wait_ms` |
 | Remote staging and RDMA | `maru_rdma_device`, `maru_rdma_staging_size`, `maru_rdma_timeout_s` |
+
+A GPU-local SSD read frame misses if it does not complete within the GPU node SSD tier's `timeout_s` (30 s by default) from when the worker queues it. Both SSD paths advise async loads. A remote SSD synchronous load returns MISS before LOOKUP. One GPU remote timeout covers the async load, including its frames. Each memory-node read also observes the SSD I/O timeout.
 
 ATTACH supplies the RDMA device, timeout and registered staging size. Remote workers stage the GPU copy before requesting destination pages in the background.
 
@@ -116,7 +133,7 @@ config = MaruConfig(
 | `auto_expand` | `True` | Expand `cxl` allocation when full |
 | `timeout_ms` | `2000` | Metadata socket timeout in ms. Only FD initial and expansion `REQUEST_ALLOC` replies wait `max(timeout_ms, 25000)`. This allows 10 seconds each for the RM request and its retry, plus 5 seconds for overhead. This limit applies per attempt. An FD server advertising `alloc_replay` allows one automatic retry after timeout, so the default total reply wait can reach 50 seconds. |
 | `lookup_timeout_ms` | `2000` | Node foreground lookup timeout |
-| `use_async_rpc` | `True` | Async DEALER/ROUTER RPC |
+| `use_async_rpc` | `True` | Async DEALER client to the `cxl` MaruServer's ROUTER socket; `False` uses a blocking REQ client |
 | `max_inflight` | `64` | Maximum in-flight async RPCs |
 | `eager_map` | `True` | Premap shared `cxl` regions |
 | `rm_address` | `127.0.0.1:9850` | DAX address (`host:port` or local `unix:/path`). For FD, the server supplies the Unix address. |
@@ -136,10 +153,10 @@ Running `maru-server` without `--backend` selects `cxl`. MaruServer accepts thes
 | `--host` | `127.0.0.1` | Bind address |
 | `--port` | `5555` | Bind port |
 | `--log-level` | `INFO` | Logging level |
-| `--rm-address` | `127.0.0.1:9850` | Resource Manager address as `host:port` or `unix:/path` |
+| `--rm-address` | Automatic | Resource Manager address as `host:port` or `unix:/path` |
 | `--dax-path` | Any pool | Repeat for multiple DAX pools |
 
-For {ref}`single-host FD regions <cxl-fd-setup>`, use `maru-server --rm-address unix:/var/lib/maru-resourced/rm.sock` with the RM's absolute socket path. A plugin RM requires this Unix transport and rejects device selection. A malformed mode reply or a failed startup query stops MaruServer.
+With no address, MaruServer queries `127.0.0.1:9850` and keeps TCP for DAX or an RM that omits the mode. For {ref}`single-host FD regions <cxl-fd-setup>`, it switches to `unix:/var/lib/maru-resourced/rm.sock`. Omit `--dax-path` for FD regions. If either endpoint differs or multiple RMs share the host, pass `--rm-address unix:/absolute/path/to/rm.sock`. Explicit addresses always disable selection, even `127.0.0.1:9850`. A malformed mode reply or a failed startup query stops MaruServer. StorageService repeats the query while the RM is down, restarting or busy, and stops on any other failure.
 
 Before scanning devices or requesting memory, a data Handler needs a successful handshake. On timeout, transport error or an invalid or failed reply, it tries once more immediately. Each attempt uses `timeout_ms`. If both fail, `connect()` returns `False` without allocating.
 

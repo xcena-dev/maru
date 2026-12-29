@@ -12,12 +12,18 @@ import mmap as mmap_module
 import os
 import re
 import socket
+import stat
 import struct
 import threading
 import time
 from dataclasses import replace
 
-from .constants import DEFAULT_ADDRESS, FD_ALLOC_ATTEMPTS, RM_RPC_TIMEOUT_S
+from .constants import (
+    DEFAULT_ADDRESS,
+    DEFAULT_STATE_DIR,
+    FD_ALLOC_ATTEMPTS,
+    RM_RPC_TIMEOUT_S,
+)
 from .device_scanner import read_device_uuid, scan_dax_devices
 from .ipc import (
     FD_REQUIRED,
@@ -65,6 +71,10 @@ from .uds_helpers import close_fds, read_full, read_full_with_fds, write_full
 logger = logging.getLogger(__name__)
 
 
+class _InvalidHeaderError(ConnectionError):
+    """The endpoint replied with an incompatible protocol header."""
+
+
 class _AllocNotSentError(ConnectionError):
     """The connection failed before a complete FD ALLOC reached the socket."""
 
@@ -110,6 +120,17 @@ _NOT_RETRYABLE = (
     -errno.EPERM,
     -errno.ENOENT,
     -errno.EOPNOTSUPP,
+)
+
+# After a signal interrupts the wait for a full accept queue, sending gets ENOTCONN.
+_RM_UNAVAILABLE = (
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.ECONNABORTED,
+    errno.EPIPE,
+    errno.ENOTCONN,
+    errno.EAGAIN,
+    errno.ETIMEDOUT,
 )
 
 _UNIX_PREFIX = "unix:"
@@ -371,10 +392,11 @@ class MaruShmClient:
         except OSError as e:
             sock.close()
             raise ConnectionError(
+                e.errno or errno.ETIMEDOUT,
                 f"Resource manager is not running "
                 f"(address: {self._address}).\n"
                 f"Start it first: maru-resource-manager "
-                f"--host {host} --port {port}"
+                f"--host {host} --port {port}",
             ) from e
 
         # Warn when connecting to a remote host over plaintext TCP
@@ -465,6 +487,11 @@ class MaruShmClient:
                         or fd_alloc
                         or (self._fd_required and msg_type == MsgType.MAP_HOLD_REQ)
                         or not isinstance(error, OSError)
+                        or (
+                            msg_type == MsgType.NODE_CLAIM_REQ
+                            and rm_failure_reason(self._address, error, claiming=True)
+                            is not None
+                        )
                     ):
                         raise
 
@@ -489,12 +516,25 @@ class MaruShmClient:
                 data = read_full(sock, HEADER_SIZE)
             reply = MsgHeader.unpack(data)
             if not reply.validate():
-                raise ConnectionError(
-                    f"Invalid response header: magic=0x{reply.magic:08X}"
+                raise _InvalidHeaderError(
+                    f"Invalid response header: magic=0x{reply.magic:08X}, "
+                    f"version={reply.version}"
                 )
-            if sock.family == socket.AF_UNIX and msg_type == MsgType.MAP_HOLD_REQ:
+            if msg_type == MsgType.NODE_CLAIM_REQ and reply.msg_type not in (
+                MsgType.NODE_CLAIM_RESP,
+                MsgType.ERROR_RESP,
+            ):
+                raise ValueError(
+                    f"unexpected response type {reply.msg_type} for NODE_CLAIM"
+                )
+            if sock.family == socket.AF_UNIX and msg_type in (
+                MsgType.MAP_HOLD_REQ,
+                MsgType.NODE_CLAIM_REQ,
+            ):
                 body, extra = read_full_with_fds(sock, reply.payload_len)
                 fds.extend(extra)
+                if msg_type == MsgType.NODE_CLAIM_REQ and fds:
+                    raise ValueError("unexpected fd in NODE_CLAIM reply")
             else:
                 body = read_full(sock, reply.payload_len)
             return reply, body, fds
@@ -1537,3 +1577,92 @@ class MaruShmClient:
             self.close()
         except BufferError:
             pass  # Exported buffers outlive the client; nothing to report to.
+
+
+def _is_not_a_socket(path: str) -> bool:
+    try:
+        return not stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def rm_failure_reason(
+    address: str, exc: OSError | RetryableNodeError, *, claiming: bool
+) -> str | None:
+    """Why startup must stop, or None if the RM may become available."""
+    if (
+        claiming
+        and isinstance(exc, ConnectionError)
+        and isinstance(exc.__cause__, OSError)
+    ):
+        exc = exc.__cause__
+    if isinstance(exc, (RetryableNodeError, ConnectionResetError, TimeoutError)):
+        return None
+    code = exc.errno
+    path = _unix_path(address)
+    if claiming and path and code == errno.ENOENT:
+        return None
+    # Linux refuses any other file just like the socket of a stopped RM.
+    if code == errno.ECONNREFUSED and path and _is_not_a_socket(path):
+        code = errno.ENOTSOCK
+    if code in _RM_UNAVAILABLE:
+        return None
+    if code in errno.errorcode:
+        return f"{errno.errorcode[code]}: {os.strerror(code)}"
+    return str(exc)
+
+
+def _query_mode(
+    client: MaruShmClient, address: str, remedy: str = ""
+) -> AccessType | None:
+    """The allocation mode for select_local_rm(). Errors name the address."""
+    try:
+        return client.allocation_mode()
+    except (ValueError, _InvalidHeaderError) as exc:
+        raise RuntimeError(f"Invalid STATS reply from {address}: {exc}") from exc
+    except RegionError as exc:
+        raise RuntimeError(f"RM {address}: {exc}") from exc
+    except OSError as exc:
+        reason = rm_failure_reason(address, exc, claiming=False)
+        if reason is None:
+            raise ConnectionError(f"RM {address} not answering STATS ({exc})") from exc
+        raise RuntimeError(
+            f"Cannot query STATS on {address} ({reason}){remedy}"
+        ) from exc
+
+
+def select_local_rm(
+    tcp_address: str = DEFAULT_ADDRESS,
+    socket_path: str = f"{DEFAULT_STATE_DIR}/rm.sock",
+) -> tuple[str, MaruShmClient]:
+    """When no address was given, return the selected address and its open client.
+
+    Raises:
+        ConnectionError: the RM is stopped, restarting or busy. The caller may retry.
+        RuntimeError: any other failure, which a retry would repeat.
+    """
+    tcp = MaruShmClient(address=tcp_address)
+    if _query_mode(tcp, tcp_address) != AccessType.FD:
+        return tcp_address, tcp
+    tcp.close()
+
+    address = f"unix:{socket_path}"
+    client = MaruShmClient(address=address, fd_required=True)
+    mode = _query_mode(
+        client,
+        address,
+        f" for FD regions reported by {tcp_address}. For EACCES, run as the RM "
+        "user or add the service account to the socket group set by "
+        "--socket-group. For a different --state-dir or --socket, set "
+        "--rm-address unix:/path or local_cxl.rm to unix:/path.",
+    )
+    if mode != AccessType.FD:
+        client.close()
+        raise RuntimeError(
+            f"RM at {tcp_address} uses allocator-plugin regions but {address} "
+            "does not report FD mode. Check --rm-address or local_cxl.rm."
+        )
+    logger.info(
+        "RM at %s uses allocator-plugin regions. Using %s", tcp_address, address
+    )
+    return address, client

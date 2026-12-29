@@ -23,6 +23,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from functools import partial
 from typing import cast
 from uuid import uuid4
 
@@ -32,6 +33,7 @@ from maru_common import (
     MaruConfig,
     RequestAllocResponse,
 )
+from maru_common.storage_types import SSD_STAGE_CAPABILITY
 from maru_shm import MaruHandle
 from maru_shm.client import is_unix_rm_address, validate_fd_address
 
@@ -72,6 +74,8 @@ class MaruHandler:
       outside ``_write_lock`` but may wait on RPC, mapping and other locks.
     - Write operations (store, batch_store, delete) are serialized by
       ``_write_lock``. Callers must complete payload writes before store.
+    - With a handler that maps data (not ``metadata_only``), ``close()`` during
+      ``connect()`` on another thread waits for it and then closes.
     - ``close()`` sets ``_closing`` event to reject new operations, then
       acquires ``_write_lock`` to wait for in-flight writes before teardown.
 
@@ -109,6 +113,7 @@ class MaruHandler:
         self._owned: OwnedRegionManager | None = None
 
         # Thread-safety
+        self._connect_lock = threading.RLock()  # taken before _write_lock
         self._write_lock = threading.Lock()
         self._closing = threading.Event()
 
@@ -117,6 +122,7 @@ class MaruHandler:
         self._stats_lock = threading.Lock()
         self._stats_rpc: RpcClient | None = None  # dedicated connection for flush
         self._stats_flusher: threading.Thread | None = None
+        self._stats_stop = threading.Event()  # ends the flusher of a failed connect
 
         # Connection state
         self._key_to_location: dict[str, tuple[int, int]] = {}
@@ -217,6 +223,8 @@ class MaruHandler:
         Returns:
             Writable memoryview, or None if region not mapped.
         """
+        if self._mapper is None:
+            return None
         return self._mapper.get_buffer_view(region_id, offset, size)
 
     def get_region_page_count(self, region_id: int) -> int | None:
@@ -232,6 +240,8 @@ class MaruHandler:
             region = self._owned.get_owned_region(region_id)
             if region is not None:
                 return region.allocator.page_count
+        if self._mapper is None:
+            return None
         mapped = self._mapper.get_region(region_id)
         if mapped is None:
             return None
@@ -282,13 +292,21 @@ class MaruHandler:
         """Register callback invoked with (region_id, page_count) after region added.
 
         On registration, replays callback for all existing owned regions
-        so the caller doesn't need separate init-time logic.
+        so the caller doesn't need separate init-time logic. During
+        ``connect()`` on another thread, waits for it and then replays.
 
         Args:
             callback: Called with (region_id, page_count), or None to unregister.
         """
         self._on_region_added = callback
-        if callback is not None and self._owned is not None:
+        if callback is not None and not self._connected:
+            with self._connect_lock:
+                pass
+        if (
+            callback is not None
+            and self._on_region_added is callback
+            and self._owned is not None
+        ):
             for rid in self._owned.get_region_ids():
                 region = self._owned.get_owned_region(rid)
                 if region is not None:
@@ -358,6 +376,10 @@ class MaruHandler:
     def connect(self, wait: bool = True) -> bool:
         """Connect to the server and request a memory allocation.
 
+        With cxl, ``connected`` turns True once every step is done. A failed
+        attempt tries to release what it set up, and the handler can connect
+        again. A region whose return is not confirmed is logged as a warning.
+
         Args:
             wait: maru_node only: False connects in the background, retrying
                 until ``close()``; ``connected`` turns True once done.
@@ -378,18 +400,30 @@ class MaruHandler:
                 self._rpc.connect()
                 self._connected = True
             return True
+        # A region-added callback holds _write_lock, which close() takes after
+        # _connect_lock: a connected handler must not wait here.
+        if self._connected:
+            return True
+        with self._connect_lock:
+            return self._connect_cxl()
+
+    def _connect_cxl(self) -> bool:
         if self._connected:
             return True
 
+        # Accessors see the mapper and the regions only once connected.
+        mapper: DaxMapper | None = None
+        owned: OwnedRegionManager | None = None
+        region_id: int | None = None
         try:
             # 1. Connect RPC client
             self._rpc.connect()
 
-            self._mapper = self._connect_mapper()
+            mapper = self._connect_mapper()
 
             # 2. Initialize managers
-            self._owned = OwnedRegionManager(
-                mapper=self._mapper,
+            owned = OwnedRegionManager(
+                mapper=mapper,
                 chunk_size=self._config.chunk_size_bytes,
             )
 
@@ -401,7 +435,6 @@ class MaruHandler:
                     "RPC request_alloc failed during connect",
                     exc_info=True,
                 )
-                self._rpc.close()
                 return False
 
             if not response.success or response.handle is None:
@@ -409,52 +442,40 @@ class MaruHandler:
                     "Initial allocation failed: %s",
                     getattr(response, "error", "unknown"),
                 )
-                if self._owned is not None:
-                    self._owned.close()
-                self._owned = None
-                self._rpc.close()
                 return False
 
             # 4. Add region to OwnedRegionManager (mmap + allocator)
             handle = response.handle
+            region_id = handle.region_id
             try:
-                self._owned.add_region(handle)
+                owned.add_region(handle)
             except Exception:
                 logger.error("Failed to init region", exc_info=True)
-                self._mapper.close()
-                try:
-                    self._rpc.return_alloc(self._config.instance_id, handle.region_id)
-                except Exception:
-                    logger.debug(
-                        "Failed to return allocation during cleanup",
-                        exc_info=True,
-                    )
-                if self._owned is not None:
-                    self._owned.close()
-                self._owned = None
-                self._rpc.close()
                 return False
-
-            self._connected = True
 
             # 5. Pre-map shared regions (eager mapping)
             if self._config.eager_map:
-                self._premap_shared_regions()
+                self._premap_shared_regions(mapper)
 
             # 6. Start stats flush thread with dedicated RPC connection
             if self._config.enable_stats:
                 self._stats_rpc = RpcClient(
-                    server_url=self._config.server_url,
+                    server_url=self._config.server_url.strip(),
                     timeout_ms=self._config.timeout_ms,
                 )
                 self._stats_rpc.connect()
+                self._stats_stop = threading.Event()
                 self._stats_flusher = threading.Thread(
                     target=self._stats_flush_loop,
+                    args=(self._stats_stop,),
                     name="stats-flusher",
                     daemon=True,
                 )
                 self._stats_flusher.start()
 
+            self._mapper = mapper
+            self._owned = owned
+            self._connected = True
             logger.info(
                 "Connected: chunk_size=%d",
                 self._config.chunk_size_bytes,
@@ -463,9 +484,59 @@ class MaruHandler:
 
         except Exception:
             logger.error("Failed to connect", exc_info=True)
-            if not self._connected:
-                self._rpc.close()
             return False
+
+        finally:
+            if not self._connected:
+                self._rollback_connect(mapper, owned, region_id)
+
+    def _rollback_connect(
+        self,
+        mapper: DaxMapper | None,
+        owned: OwnedRegionManager | None,
+        region_id: int | None,
+    ) -> None:
+        """Undo a ``connect()`` that did not finish.
+
+        A step that fails is logged and the others still run. ``_closing``
+        stays clear so that the handler can connect again.
+
+        Args:
+            mapper: The mapper of this attempt, if any.
+            owned: The region manager of this attempt, if any.
+            region_id: The region granted to this attempt, if any.
+        """
+
+        def return_region(granted: int) -> None:
+            if not self._rpc.return_alloc(self._config.instance_id, granted):
+                raise ConnectionError("RETURN_ALLOC was not confirmed")
+
+        stats_rpc, self._stats_rpc = self._stats_rpc, None
+        flusher, self._stats_flusher = self._stats_flusher, None
+
+        self._stats_stop.set()
+        steps: list[tuple[str, Callable[[], object]]] = []
+        if stats_rpc is not None:
+            steps.append(("close the stats RPC", stats_rpc.close))
+        if flusher is not None and flusher.is_alive():
+            steps.append(("stop the stats thread", partial(flusher.join, timeout=2.0)))
+        if owned is not None:
+            steps.append(("close the owned region", owned.close))
+        if region_id is not None:
+            steps.append(
+                (f"return region {region_id}", partial(return_region, region_id))
+            )
+        if mapper is not None:
+            steps.append(("unmap regions", mapper.close))
+        steps.append(("close the RPC connection", self._rpc.close))
+
+        for step, undo in steps:
+            try:
+                undo()
+            except Exception:
+                logger.warning(
+                    "Failed to %s after a failed connect", step, exc_info=True
+                )
 
     # =========================================================================
     # Timing
@@ -500,9 +571,9 @@ class MaruHandler:
                 # affect interval accuracy, not application correctness.
                 logger.warning("Failed to flush %d stats entries (dropped)", len(buf))
 
-    def _stats_flush_loop(self) -> None:
+    def _stats_flush_loop(self, stop: threading.Event) -> None:
         """Background loop: flush stats buffer every 1s."""
-        while self._connected and not self._closing.is_set():
+        while not self._closing.is_set() and not stop.is_set():
             self._closing.wait(timeout=1.0)
             self._flush_stats()
 
@@ -539,6 +610,10 @@ class MaruHandler:
                 self._rpc.close()
             self._connected = False
             return
+        with self._connect_lock:
+            self._close_cxl()
+
+    def _close_cxl(self) -> None:
         if not self._connected:
             return
 
@@ -599,6 +674,8 @@ class MaruHandler:
         route_key: str | None = None,
         wait_s: float | None = 0.0,
         retry_later: bool = False,
+        *,
+        offthread: bool = False,
     ) -> AllocHandle | CreditHandle:
         """Allocate a page and return a handle with a writable memoryview.
 
@@ -613,6 +690,7 @@ class MaruHandler:
                 hand (never on the engine thread); others ignore it.
             retry_later: maru_node: the caller retries a miss later, so it
                 counts as deferred, not skipped; others ignore it.
+            offthread: Allow a background store to wait briefly for the SSD staging lock.
 
         Returns:
             A backend-specific handle with a writable buffer
@@ -625,7 +703,11 @@ class MaruHandler:
             return cast(
                 "AllocHandle | CreditHandle",
                 self._cpu.alloc(
-                    size, route_key=route_key, wait_s=wait_s, retry_later=retry_later
+                    size,
+                    route_key=route_key,
+                    wait_s=wait_s,
+                    retry_later=retry_later,
+                    offthread=offthread,
                 ),
             )
         if self._config.metadata_only:
@@ -1100,7 +1182,11 @@ class MaruHandler:
     # =========================================================================
 
     def batch_retrieve(
-        self, keys: list[str], route_key: str | None = None
+        self,
+        keys: list[str],
+        route_key: str | None = None,
+        *,
+        offthread=False,
     ) -> list[MemoryInfo | ReadLease | None]:
         """Retrieve mapped views or node read buffers in batch.
 
@@ -1125,6 +1211,10 @@ class MaruHandler:
         if self._config.metadata_only:
             raise RuntimeError("A metadata-only handler cannot access stored buffers")
         if self._cpu is not None:
+            if self.ssd_load_timeout is not None:
+                return self._cpu.batch_retrieve(
+                    keys, route_key=route_key, offthread=offthread
+                )
             return self._cpu.batch_retrieve(keys, route_key=route_key)
         self._ensure_connected()
         t0 = time.monotonic()
@@ -1805,7 +1895,7 @@ class MaruHandler:
                 )
             return False
 
-    def _premap_shared_regions(self) -> None:
+    def _premap_shared_regions(self, mapper: DaxMapper) -> None:
         """Pre-map all existing shared regions from other instances.
 
         Called during connect() to eliminate mmap from the retrieve hot path.
@@ -1834,9 +1924,9 @@ class MaruHandler:
         mapped_count = 0
         for handle in response.allocations:
             try:
-                if self._mapper.get_region_for_handle(handle) is not None:
+                if mapper.get_region_for_handle(handle) is not None:
                     continue
-                self._mapper.map_region(handle, prefault=False)
+                mapper.map_region(handle, prefault=False)
                 mapped_count += 1
             except Exception as e:
                 logger.warning(
@@ -1851,24 +1941,72 @@ class MaruHandler:
             len(response.allocations),
         )
 
-    def retrieve_capacity(self, wanted: int | None = None) -> int | None:
+    def retrieve_capacity(
+        self, wanted: int | None = None, *, offthread=False
+    ) -> int | None:
         """How many keys the next ``batch_retrieve`` should ask for at most.
 
         Args:
             wanted: Keys the caller would read; a node worker reports its free staging slots (None: for all).
+            offthread: Allow a background load to wait briefly for the SSD staging lock.
 
         Returns:
             The read slots a load may use now (node direct reads), or None when retrieves are not bounded.
         """
         capacity = getattr(self._cpu, "retrieve_capacity", None)
-        return capacity(wanted) if capacity is not None else None
+        if capacity is None:
+            return None
+        if offthread:
+            return capacity(wanted, offthread=True)
+        return capacity(wanted)
 
-    def start_retrieve(self, keys: list[str], route_key: str | None = None):
+    @property
+    def ssd_staging_pages(self) -> int:
+        info = getattr(self._cpu, "attach_info", None)
+        staging = info.ssd_load_staging if info else None
+        return staging.size // info.page_size if staging else 0
+
+    @property
+    def local_ssd_store(self) -> bool:
+        info = getattr(self._cpu, "attach_info", None)
+        return info is not None and SSD_STAGE_CAPABILITY in info.capabilities
+
+    @property
+    def remote_ssd(self) -> bool:
+        info = getattr(self._cpu, "attach_info", None)
+        return bool(info and info.remote_stage)
+
+    def remote_ssd_request(self):
+        return self._cpu._rdma.stages.load()
+
+    @property
+    def ssd_max_frame_items(self) -> int:
+        info = getattr(self._cpu, "attach_info", None)
+        if info and info.remote_stage:
+            return info.ssd_frame_items
+        return info.ssd.max_frame_items if info and info.ssd else 1
+
+    @property
+    def ssd_load_timeout(self):
+        info = getattr(self._cpu, "attach_info", None)
+        if info and (staging := info.ssd_load_staging):
+            return staging.timeout_s
+        return 0.0 if getattr(self._cpu, "_ssd_drained", False) is True else None
+
+    def start_retrieve(
+        self,
+        keys: list[str],
+        route_key: str | None = None,
+        *,
+        offthread=False,
+    ):
         """Start a node retrieve; result() hands over its read ownership."""
         if self._config.metadata_only:
             raise RuntimeError("A metadata-only handler cannot access stored buffers")
         start = getattr(self._cpu, "start_retrieve", None)
         if start is not None:
+            if self.ssd_load_timeout is not None:
+                return start(keys, route_key=route_key, offthread=offthread)
             return start(keys, route_key=route_key)
         retrieved: Future = Future()
         retrieved.set_result(self.batch_retrieve(keys, route_key=route_key))

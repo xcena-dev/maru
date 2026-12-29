@@ -60,6 +60,7 @@ def config_to_dict(config: NodeConfig) -> dict[str, Any]:
                     f.name: getattr(t, f.name)
                     for f in dataclasses.fields(t)
                     if f.name != "options"
+                    and not (f.name == "rm" and t.rm is None)
                     and f.name in TIERS[t.store].keys
                     and (
                         config.role == "memory"

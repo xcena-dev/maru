@@ -31,10 +31,20 @@ class StagingAdmission:
 
 
 class RemoteWorkers(WorkerRegistry):
-    def __init__(self, *, staging_limit, on_terminal, on_withdraw, node_id, **kwargs):
+    def __init__(
+        self,
+        *,
+        staging_limit,
+        on_terminal,
+        on_withdraw,
+        node_id,
+        on_reader_exit=None,
+        **kwargs,
+    ):
         super().__init__(**kwargs)
         self._staging_limit = staging_limit
         self._host_budget = 0
+        self._on_reader_exit = on_reader_exit
         self._on_terminal = on_terminal
         self._on_withdraw = on_withdraw
         self._node_id = node_id
@@ -208,6 +218,16 @@ class RemoteWorkers(WorkerRegistry):
             if rec.conn is conn:
                 self._terminal(rec)
                 rec.conn = None
+
+    def _worker_exited(self, incarnation, key=None):
+        exited = super()._worker_exited(incarnation, key)
+        if key is not None and self._on_reader_exit:
+            self._on_reader_exit(incarnation)
+        return exited
+
+    def orphan_exited(self, incarnation):
+        if self._on_reader_exit:
+            self._on_reader_exit(incarnation)
 
     def _mark_exited(self, rec):
         super()._mark_exited(rec)

@@ -308,10 +308,10 @@ def test_a_late_or_malformed_lookup_unpins_without_reading():
         answers.append(LookupAndPinResponse.of([hit("a"), hit("b")]))
         assert conn.heartbeat_once()
         conn._resolve_lookup()
-        assert conn.late_hits == 2 and conn._unpins == ["a", "b"]
+        assert conn.late_hits == 2 and conn._unpins == [("old", "a"), ("old", "b")]
         conn._unpins.clear()
         answers.append(LookupAndPinResponse.of([hit("c")]))
         assert conn.lookup_and_pin(NAMES * 2) is None
-        assert conn._unpins == ["c"]
+        assert conn._unpins == [("old", "c")]
     finally:
         conn._rpc.close()
