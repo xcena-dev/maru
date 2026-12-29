@@ -122,8 +122,7 @@ _NOT_RETRYABLE = (
     -errno.EOPNOTSUPP,
 )
 
-# A stopped, restarting or busy RM: select_local_rm() may succeed later. After
-# a signal interrupts the wait for a full accept queue, sending gets ENOTCONN.
+# After a signal interrupts the wait for a full accept queue, sending gets ENOTCONN.
 _RM_UNAVAILABLE = (
     errno.ECONNREFUSED,
     errno.ECONNRESET,
@@ -488,6 +487,11 @@ class MaruShmClient:
                         or fd_alloc
                         or (self._fd_required and msg_type == MsgType.MAP_HOLD_REQ)
                         or not isinstance(error, OSError)
+                        or (
+                            msg_type == MsgType.NODE_CLAIM_REQ
+                            and rm_failure_reason(self._address, error, claiming=True)
+                            is not None
+                        )
                     ):
                         raise
 
@@ -516,9 +520,21 @@ class MaruShmClient:
                     f"Invalid response header: magic=0x{reply.magic:08X}, "
                     f"version={reply.version}"
                 )
-            if sock.family == socket.AF_UNIX and msg_type == MsgType.MAP_HOLD_REQ:
+            if msg_type == MsgType.NODE_CLAIM_REQ and reply.msg_type not in (
+                MsgType.NODE_CLAIM_RESP,
+                MsgType.ERROR_RESP,
+            ):
+                raise ValueError(
+                    f"unexpected response type {reply.msg_type} for NODE_CLAIM"
+                )
+            if sock.family == socket.AF_UNIX and msg_type in (
+                MsgType.MAP_HOLD_REQ,
+                MsgType.NODE_CLAIM_REQ,
+            ):
                 body, extra = read_full_with_fds(sock, reply.payload_len)
                 fds.extend(extra)
+                if msg_type == MsgType.NODE_CLAIM_REQ and fds:
+                    raise ValueError("unexpected fd in NODE_CLAIM reply")
             else:
                 body = read_full(sock, reply.payload_len)
             return reply, body, fds
@@ -1570,6 +1586,32 @@ def _is_not_a_socket(path: str) -> bool:
         return False
 
 
+def rm_failure_reason(
+    address: str, exc: OSError | RetryableNodeError, *, claiming: bool
+) -> str | None:
+    """Why startup must stop, or None if the RM may become available."""
+    if (
+        claiming
+        and isinstance(exc, ConnectionError)
+        and isinstance(exc.__cause__, OSError)
+    ):
+        exc = exc.__cause__
+    if isinstance(exc, (RetryableNodeError, ConnectionResetError, TimeoutError)):
+        return None
+    code = exc.errno
+    path = _unix_path(address)
+    if claiming and path and code == errno.ENOENT:
+        return None
+    # Linux refuses any other file just like the socket of a stopped RM.
+    if code == errno.ECONNREFUSED and path and _is_not_a_socket(path):
+        code = errno.ENOTSOCK
+    if code in _RM_UNAVAILABLE:
+        return None
+    if code in errno.errorcode:
+        return f"{errno.errorcode[code]}: {os.strerror(code)}"
+    return str(exc)
+
+
 def _query_mode(
     client: MaruShmClient, address: str, remedy: str = ""
 ) -> AccessType | None:
@@ -1581,19 +1623,9 @@ def _query_mode(
     except RegionError as exc:
         raise RuntimeError(f"RM {address}: {exc}") from exc
     except OSError as exc:
-        code = exc.errno
-        path = _unix_path(address)
-        # Linux refuses any other file just like the socket of a stopped RM.
-        if code == errno.ECONNREFUSED and path and _is_not_a_socket(path):
-            code = errno.ENOTSOCK
-        if (
-            isinstance(exc, (ConnectionResetError, TimeoutError))
-            or code in _RM_UNAVAILABLE
-        ):
+        reason = rm_failure_reason(address, exc, claiming=False)
+        if reason is None:
             raise ConnectionError(f"RM {address} not answering STATS ({exc})") from exc
-        reason = str(exc)
-        if code in errno.errorcode:
-            reason = f"{errno.errorcode[code]}: {os.strerror(code)}"
         raise RuntimeError(
             f"Cannot query STATS on {address} ({reason}){remedy}"
         ) from exc
