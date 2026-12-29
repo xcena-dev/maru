@@ -535,12 +535,10 @@ class NodeStore:
         """placement.colder_region for the next eviction batch of ``pools``."""
         if not pools or not donors:
             return None
-        return self.placement.colder_region(
-            name,
-            pools,
-            donors,
-            **self._pressure(name, pools, self.traits[name].credit, stride),
-        )
+        usage = self._pressure(name, pools, self.traits[name].credit, stride)
+        if usage is None:
+            return None
+        return self.placement.colder_region(name, usage["strides"], donors, **usage)
 
     def _stride_pools(self, name, stride, excluded) -> list[str]:
         """The evictable pools of ``stride`` in tier ``name``, not
@@ -683,14 +681,19 @@ class NodeStore:
             growth.release_row()
 
     def _eviction_batch(self, name, pools, credit, stride):
-        candidates = self.placement.candidates(
-            name, pools, limit=MAX_BATCH, **self._pressure(name, pools, credit, stride)
+        usage = self._pressure(name, pools, credit, stride)
+        if usage is None:
+            return [], []
+        return self._ready_items(
+            self.placement.candidates(name, usage["strides"], limit=MAX_BATCH, **usage)
         )
-        return self._ready_items(candidates)
 
-    def _pressure(self, name, pools, credit, stride) -> dict:
-        """The usage of ``pools`` as candidates() takes it."""
+    def _pressure(self, name, pools, credit, stride) -> dict | None:
+        """The usage of ``pools`` as candidates() takes it, without those
+        handed over meanwhile; None if all were."""
         capacity, free, retiring, strides = self._tier_usage(pools)
+        if not strides:
+            return None
         page_size = min(strides.values())
         reserve = self.pools.budgets.transfer_reserve_bytes.get(name, 0)
         if stride is not None and reserve:

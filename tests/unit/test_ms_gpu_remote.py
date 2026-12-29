@@ -970,6 +970,43 @@ def test_a_region_is_handed_over_around_the_last_commit_in_it(pair, monkeypatch,
     wait_until(lambda: put(a, "a1", PAGE))
 
 
+@pytest.mark.parametrize("pair", ["growth_handover"], indirect=True)
+def test_nothing_is_retired_for_a_stride_whose_last_region_just_left(pair, monkeypatch):
+    assert pair.prepared.wait(5)
+    memory, small = pair.memory, PAGE // 2
+
+    def put(client, key, size):
+        handle = client.alloc(size)
+        handle.buf[:] = b"x" * size
+        return client.batch_store([key], [handle]) == [True]
+
+    a, b = pair.client("a"), pair.client("b", chunk_size_bytes=small)
+    assert put(a, "a0", PAGE)
+    with (
+        ThreadPoolExecutor(1, "short-store") as threads,
+        pause_call(
+            monkeypatch,
+            memory.store,
+            "_tier_usage",
+            when=lambda pools: threading.current_thread().name.startswith("short"),
+        ) as (asking, answer, _),
+        pause_call(
+            monkeypatch,
+            memory.pools,
+            "add_pool",
+            when=lambda info, **kwargs: info.page_size == small,
+        ) as (removed, register, _),
+    ):
+        asked = threads.submit(memory.store.request_remote_retire, PAGE, set())
+        assert asking.wait(5)
+        assert not put(b, "b0", small)
+        assert removed.wait(5)
+        answer.set()
+        assert asked.result(5) == ""
+        register.set()
+    wait_until(lambda: put(b, "b1", small))
+
+
 @pytest.mark.parametrize("pair", ["growth_two_regions"], indirect=True)
 def test_a_starved_stride_passes_over_a_region_being_read(pair, monkeypatch):
     """A read key keeps the least recently used region with all its keys, and
