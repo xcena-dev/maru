@@ -255,6 +255,8 @@ The server tracks both TCP and Unix socket connections. For a **remote client** 
 
 Local vs. remote is determined by comparing the client's hostname (from `client_id`) against the server's hostname. TCP keepalive (idle 10s, interval 5s, count 3) detects dead connections in ~25 seconds, after which the grace period starts — so a crashed remote client's allocations are reclaimed after ~55 seconds total.
 
+The RM also closes a connection, TCP or Unix, when it cannot send a reply for 30 seconds. Usually the client has left so many replies unread that the socket buffers are full. If it was the client's last connection, the grace period starts.
+
 **Held regions.** A node service or worker holds CXL regions while mappings or NIC registrations can access them. Returning an allocation does not override a hold: the region becomes *draining*, `GET_ACCESS` refuses it, and its range stays out of the free list until the final hold ends. Services remove NIC registrations before releasing their holds, so late RDMA writes cannot target reused ranges. Node ownership and process identity protect restart adoption; a live old worker can keep an earlier run's range held. Holds survive Resource Manager restart. If a holder is gone permanently, `maru-rm-ctl drop-holds HOLDER --confirm` removes its holds. See {doc}`node_storage_service` for source pins and write-domain fencing.
 
 **Mapped regions.** A `cxl` Handler can still access a region after MaruServer returns it. `MaruShmClient.mmap()` takes a durable `MAP_HOLD` before opening the device. Each client in a process has its own holder name (`mmap:<host>:<pid>:<id>`). `munmap()`, `free()` and `close()` drop the hold after the mapping closes. If exported buffers prevent closure, the hold stays until process exit. A Handler keeps mappings it opened to read other instances' regions until it closes. A forked child inherits the mapping, but its protection ends when the parent's hold ends. A child needs its own client for new mappings.
@@ -349,6 +351,8 @@ maru-resource-manager --host 127.0.0.1 --port 9850 \
 On one host, omit `maru-server --rm-address` or the StorageService tier's `local_cxl.rm` to query `127.0.0.1:9850` with extended `STATS`. A `LOCAL` reply or a missing mode keeps the TCP connection. An `FD` reply selects `unix:/var/lib/maru-resourced/rm.sock`. The service checks that the socket also reports `FD` before using it. MaruServer exits if either query fails. StorageService repeats the query while the RM is down, restarting or busy, and stops on any other failure. A tier with `dax_path` skips discovery and defaults to TCP.
 
 Both default endpoints must belong to the same RM. `STATS` reports the mode but carries no RM identifier. If several RMs run on the host or either endpoint differs, specify the intended RM directly. Explicit addresses disable selection. For FD regions, pass `--rm-address unix:/absolute/path/to/rm.sock` or set `local_cxl.rm` to that address. MaruServer sends the FD address in its handshake. StorageService sends the selected address with each pool.
+
+StorageService retries `NODE_CLAIM` at the configured or selected address while the RM is down, restarting or busy. A missing Unix socket stops the `STATS` query during selection but allows a retry during `NODE_CLAIM`. A wrong socket type, denied access or a malformed reply stops startup at either step.
 
 For multi-host DAX, specify a TCP address reachable from every host.
 

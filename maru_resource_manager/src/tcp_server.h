@@ -42,6 +42,9 @@ private:
     /// Dispatches ready connections to the worker pool.
     void eventLoop();
     void workerLoop();
+    void waitForWorkers();
+    void disconnectBlockedClients(
+        std::unordered_map<int, std::chrono::steady_clock::time_point> &blockedSince);
     /// Handle one request on a persistent connection. Returns false on EOF/error.
     bool handleOneRequest(int clientFd);
     /// Remove a client fd from epoll, close it, and update tracking state.
@@ -69,6 +72,7 @@ private:
     std::queue<int> taskQueue_;
     std::mutex queueMutex_;
     std::condition_variable queueCv_;
+    size_t runningWorkers_{0};
 
     // Track all connected client fds for graceful shutdown cleanup
     std::mutex fdSetMutex_;
@@ -108,7 +112,6 @@ private:
     static std::string cacheKey(MsgType type, const std::string &clientId, uint64_t requestId,
                                 const std::string &nodeId = "", const std::string &epoch = "");
     bool cacheFind(const std::string &key, uint64_t requestId, CachedResponse &out);
-    bool cacheLookup(const std::string &key, uint64_t requestId, int clientFd);
     // Whether a live successful NODE_CLAIM reply is cached for the key;
     // answers nothing.
     bool cachedClaimSucceeded(const std::string &key, uint64_t requestId);

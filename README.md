@@ -139,6 +139,8 @@ On one host, run `maru-server --backend cxl` without an RM address. MaruServer a
 
 StorageService makes the same choice when a `local_cxl` tier omits both `rm` and `dax_path`. An explicit address always wins, even `127.0.0.1:9850`. Automatic FD selection requires both default endpoints to belong to the same RM and report `FD`. If either address differs or several RMs share the host, use `maru-server --rm-address unix:/absolute/path/to/rm.sock` or set the tier's `rm` to that Unix address. Keep an explicit Unix address for earlier FD-aware StorageService or node RM releases.
 
+StorageService retries `NODE_CLAIM` while the RM is down, restarting or busy, including when the configured or selected Unix socket is missing. A missing socket during automatic selection stops startup. Wrong socket types, permission errors and incompatible replies stop startup at either step.
+
 Use FD-aware versions of the RM, MaruServer and MaruHandler on the same host and in the same PID namespace. Workers must also share the RM's hostname for automatic hold cleanup after a crash. LMCache, the native vLLM connector and SGLang keep their existing engine settings. See [Single-host FD setup and errors](docs/source/getting_started/deployments/shared_cxl.md#allocator-plugin-on-one-host).
 
 #### 3. Store and retrieve
