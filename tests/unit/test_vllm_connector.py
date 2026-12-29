@@ -2221,6 +2221,24 @@ class TestBuildConnectorMetaStoreAccumulation:
         assert (store.num_computed_tokens, store.store_start_token) == (8, 0)
         assert "r1" not in sched._requests_need_store
 
+    def test_a_later_step_reads_vllms_own_cached_request_data(self):
+        """vLLM 0.34 dropped its ``resumed_req_ids``, which stopped the engine
+        at a request's second step (#199)."""
+        from vllm.v1.core.sched.output import CachedRequestData
+
+        sched = self._make_scheduler()
+        new = fake_new_request_data(list(range(64)), list(range(5)))
+        none = CachedRequestData.make_empty()
+        sched.build_connector_meta(self._output([new], none, {"r1": 20}))
+
+        cached = CachedRequestData.make_empty()
+        cached.req_ids.append("r1")
+        cached.new_block_ids.append((list(range(5, 16)),))
+        cached.num_computed_tokens.append(20)
+        meta = sched.build_connector_meta(self._output([], cached, {"r1": 44}))
+        (store,) = meta.requests
+        assert store.is_store and store.block_ids == list(range(16))
+
     def test_a_preempted_request_that_finishes_drops_its_entry(self):
         sched = self._make_scheduler()
         self._preempt_mid_prefill(sched, list(range(64)))
@@ -6682,6 +6700,9 @@ class TestRequestTrace:
             "maru_log_timing": timing,
         }
         engine = make_vllm_scheduler(tmp_path, 4, 8, config)
+        # vLLM 0.34 dropped its V1 model runner, the one a resumed request
+        # reaches as a cached one.
+        resumed_as_cached = preempted and hasattr(engine, "use_v2_model_runner")
         engine.use_v2_model_runner = False
         engine.connector._scheduler._count_matched_chunks = (
             lambda token_ids, keys=None: 1
@@ -6695,7 +6716,7 @@ class TestRequestTrace:
         assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
         engine._update_from_kv_xfer_finished(KVConnectorOutput(finished_recving={"r1"}))
         output = engine.schedule()
-        if preempted:
+        if resumed_as_cached:
             assert output.scheduled_cached_reqs.resumed_req_ids == {"r1"}
             assert output.scheduled_new_reqs == []
         else:

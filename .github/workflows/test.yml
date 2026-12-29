@@ -11,7 +11,7 @@ concurrency:
 
 jobs:
   unit-test-matrix:
-    name: unit-test (${{ matrix.python-version }})
+    name: unit-test (${{ matrix.label || matrix.python-version }})
     # maru_action is registered against this repository alone and lives on
     # 192.168.97.60 (xfusion-1288hv7), alongside the lab's Nexus mirror.
     runs-on: [self-hosted, maru_action]
@@ -40,7 +40,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.12", "3.13", "3.14"]
+        include:
+          # The vLLM release the connector targets, with the whole suite.
+          - python-version: "3.12"
+            vllm: "0.32.0"
+          - python-version: "3.13"
+          - python-version: "3.14"
+          # The newest vLLM release the connector supports. vLLM changes the
+          # classes the connector reads between releases (#199, #223), which
+          # only a run against the later release shows.
+          - python-version: "3.12"
+            vllm: "0.35.0"
+            label: "3.12-vllm-0.35"
+            pytest-args: "-k vllm"
     steps:
       - name: Install base packages
         run: |
@@ -93,12 +105,12 @@ jobs:
 
       - name: Install vLLM
         # The vLLM connector tests import torch and vLLM, and pytest skips
-        # their modules at collection when either is missing. One interpreter
-        # installs the vLLM release the connector targets so they run; 3.13
-        # and 3.14 keep covering an install without either. The container has
+        # their modules at collection when either is missing. The 3.12 jobs
+        # install a vLLM release each so they run; 3.13 and 3.14 keep
+        # covering an install without either. The container has
         # no GPU, so the tests that need CUDA or the maru_kv_ops kernels still
         # skip.
-        if: matrix.python-version == '3.12'
+        if: matrix.vllm
         env:
           # Nexus sends nothing for a wheel it has not cached until it has
           # fetched the whole file upstream. Over the lab link that outlasts
@@ -109,7 +121,7 @@ jobs:
         run: |
           # Resolved together with Maru's own requirements, so that neither set
           # silently replaces a version the other needs.
-          uv pip install -e ".[dev]" "vllm==0.32.0"
+          uv pip install -e ".[dev]" "vllm==${{ matrix.vllm }}"
           # An install that cannot be imported would turn those modules back
           # into collection skips and leave the job green.
           python -c "import torch, vllm; print(f'torch {torch.__version__}, vllm {vllm.__version__}')"
@@ -118,7 +130,7 @@ jobs:
         run: |
           # Most unit tests spend their time waiting on timeouts and retry
           # intervals, not on the CPU, so eight worker processes cut the run
-          # several-fold. The three matrix jobs share one host; nproc shows
+          # several-fold. The matrix jobs share one host; nproc shows
           # how many CPUs it has, for tuning -n.
           echo "CPUs: $(nproc)"
           pytest -x -n 8 --durations=20 -m "not integration" \
@@ -131,13 +143,13 @@ jobs:
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml \
             --junitxml=pytest.xml \
-            -v
+            -v ${{ matrix.pytest-args }}
       - name: Upload coverage artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           # Keep the baseline compatible with main and PRs predating the matrix.
-          name: ${{ matrix.python-version == '3.12' && 'coverage-report' || format('coverage-report-{0}', matrix.python-version) }}
+          name: ${{ matrix.vllm == '0.32.0' && 'coverage-report' || format('coverage-report-{0}', matrix.label || matrix.python-version) }}
           path: |
             coverage.xml
             pytest.xml

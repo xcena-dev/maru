@@ -80,8 +80,10 @@ from maru_vllm.kv_groups import (
     chunk_unit,
     describe_kv_groups,
     group_caches,
+    group_specs,
     hit_chunks,
     single_group_object_key,
+    spec_class_name,
     window_chunks,
 )
 from maru_vllm.kv_layout import (
@@ -960,6 +962,7 @@ def _namespace_digest(
     """Bind the node namespace to the model and its stored KV format."""
     model = config.model_config
     groups = getattr(kv_cache_config, "kv_cache_groups", ())
+    specs = group_specs(kv_cache_config) if groups else ()
     use_mla = bool(getattr(model, "use_mla", False))
     total_heads = (
         model.get_total_num_kv_heads()
@@ -993,8 +996,8 @@ def _namespace_digest(
         "use_mla": use_mla,
         "total_kv_heads": total_heads,
         "kv_groups": [
-            group_format(g, multi_group=len(groups) > 1, slice_heads=slice_heads)
-            for g in groups
+            group_format(g, spec, multi_group=len(groups) > 1, slice_heads=slice_heads)
+            for g, spec in zip(groups, specs, strict=True)
         ],
         "skip_layers": sorted(
             getattr(config.cache_config, "kv_cache_dtype_skip_layers", ()) or ()
@@ -1066,7 +1069,7 @@ def _spec_format(spec: Any) -> dict[str, Any]:
     size and its block size with the engine's setting, and the objects depend
     on neither. An MLA spec keeps the cache_dtype setting as given, and vLLM
     reads "fp8" as "fp8_e4m3" wherever it reads the setting."""
-    found: dict[str, Any] = {"kind": type(spec).__name__}
+    found: dict[str, Any] = {"kind": spec_class_name(spec)}
     for name in ("dtype", "dtypes", "kv_quant_mode", "cache_dtype_str"):
         value = getattr(spec, name, None)
         if isinstance(value, Enum):
@@ -1092,8 +1095,7 @@ def _kv_cache_format(kv_cache_config: Any) -> list[dict[str, Any]]:
     fp8_ds_mla), and a Mamba-type state's dtypes.
     """
     specs = []
-    for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
+    for spec in group_specs(kv_cache_config):
         members = getattr(spec, "kv_cache_specs", None)
         specs.append(next(iter(members.values())) if members else spec)
     return [_spec_format(spec) for spec in specs]
@@ -1486,8 +1488,27 @@ def _tp_rank() -> int:
     return get_tensor_model_parallel_rank()
 
 
+def _unnamed_sliding_window(
+    vllm_config: VllmConfig, kv_cache_config: KVCacheConfig | None
+) -> int | None:
+    """The model's sliding window where its KV cache groups cannot show it.
+
+    With its hybrid KV cache manager off, vLLM 0.34 and older keep the window
+    in the spec of the one group they merge sliding-window layers into. vLLM
+    0.35+ drops it there, so it is read from the model config, which cannot
+    tell whether the group holds such a layer. None on older vLLM.
+    """
+    groups = getattr(kv_cache_config, "kv_cache_groups", None) or ()
+    if all(hasattr(group, "kv_cache_spec") for group in groups):
+        return None
+    return vllm_config.model_config.get_sliding_window()
+
+
 def _names_attention_by_rank(
-    groups: list[KVGroup], tp_size: int, total_kv_heads: int
+    groups: list[KVGroup],
+    tp_size: int,
+    total_kv_heads: int,
+    model_window: int | None = None,
 ) -> bool:
     """Whether attention slices are named by rank rather than by KV heads.
 
@@ -1496,11 +1517,13 @@ def _names_attention_by_rank(
     count, which sliding-window and full-attention layers need not share
     (see ``maru_common.kv_shard``). Such layers fall into several groups,
     or, with vLLM's hybrid KV cache manager off, into one full-attention
-    group whose spec keeps the sliding window.
+    group whose spec keeps the sliding window. ``model_window`` stands in
+    for that window on vLLM 0.35+ (``_unnamed_sliding_window``).
     """
     attention = [g for g in groups if g.kind in (GROUP_FULL, GROUP_SLIDING_WINDOW)]
     merged = any(
-        g.kind == GROUP_FULL and g.sliding_window is not None for g in attention
+        g.kind == GROUP_FULL and (g.sliding_window or model_window) is not None
+        for g in attention
     )
     return (len(attention) > 1 or merged) and tp_size > total_kv_heads
 
@@ -1632,22 +1655,21 @@ def _group_admission(
     max_model_len = vllm_config.model_config.max_model_len
     in_flight = getattr(vllm_config, "max_in_flight_tokens", None)
     admission = []
-    for group in kv_cache_config.kv_cache_groups:
-        spec = group.kv_cache_spec
+    for spec in group_specs(kv_cache_config):
         members = getattr(spec, "kv_cache_specs", None)
         if isinstance(members, dict) and members:
             spec = next(iter(members.values()))
-        if type(spec).__name__ == "CircularBufferSpec":
+        if spec_class_name(spec) == "CircularBufferSpec":
             admission.append(GroupAdmission(int(spec.block_size), fixed=1))
             continue
-        cap = getattr(spec, "max_admission_blocks_per_request", None)
+        admission_cap = getattr(spec, "max_admission_blocks_per_request", None)
+        cap = (
+            admission_cap(in_flight, max_model_len)
+            if admission_cap is not None and in_flight
+            else None
+        )
         admission.append(
-            GroupAdmission(
-                int(spec.block_size),
-                cap=int(cap(in_flight, max_model_len))
-                if cap is not None and in_flight
-                else None,
-            )
+            GroupAdmission(int(spec.block_size), cap=None if cap is None else int(cap))
         )
     return tuple(admission)
 
@@ -2350,7 +2372,10 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
         # CXL workers take the scheduler's key suffix from each step's metadata.
         self._namespace_handshake = node and (tp_size > 1 or len(self._kv_groups) > 1)
         attention_by_rank = _names_attention_by_rank(
-            self._kv_groups, tp_size, total_kv_heads
+            self._kv_groups,
+            tp_size,
+            total_kv_heads,
+            _unnamed_sliding_window(vllm_config, kv_cache_config),
         )
         # The support checks first: a model they refuse gets no warning
         # about its chunk size.
@@ -2373,8 +2398,10 @@ class MaruKVConnector(KVConnectorBase_V1, *_HYBRID_SUPPORT):
             extra = _node_engine_config(
                 extra, vllm_config, kv_cache_config, groups=self._kv_groups
             )
-            node_specs = tuple(
-                g.kv_cache_spec for g in getattr(kv_cache_config, "kv_cache_groups", ())
+            node_specs = (
+                group_specs(kv_cache_config)
+                if getattr(kv_cache_config, "kv_cache_groups", ())
+                else ()
             )
             if len(node_specs) > 1:
                 self._kv_groups = [
@@ -4210,12 +4237,15 @@ class MaruSchedulerConnector:
         # Do NOT gate the store on ``resumed`` — chunked-prefill requests
         # reappear here every step un-resumed, so gating stored only the first
         # chunk. See design note 20260624_maru-vllm-direct-chunked-prefill-store-bug.
+        # vLLM 0.34 dropped ``resumed_req_ids``: a request resumed from
+        # preemption is always among the new requests above.
         cached_reqs = scheduler_output.scheduled_cached_reqs
+        resumed_req_ids = getattr(cached_reqs, "resumed_req_ids", ())
         for i, req_id in enumerate(cached_reqs.req_ids):
             num_new = scheduler_output.num_scheduled_tokens.get(req_id, 0)
             new_block_ids = cached_reqs.new_block_ids[i]
             num_computed = cached_reqs.num_computed_tokens[i]
-            resumed = req_id in cached_reqs.resumed_req_ids
+            resumed = req_id in resumed_req_ids
 
             if req_id in self._async_layerwise_ready:
                 meta.layerwise_load_req_ids.add(req_id)

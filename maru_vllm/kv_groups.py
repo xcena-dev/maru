@@ -10,6 +10,11 @@ of a prompt the stored objects of every group can resume, and maps the
 worker's registered tensors onto the groups. It holds no connector state and
 imports no vLLM class, so it is testable without a GPU.
 
+vLLM 0.35 replaced each group's ``kv_cache_spec`` with a spec per layer and
+an allocation policy (``manager_config``). :func:`group_specs` is the one
+place that reads either shape; everything else in the connector reads the
+older one, a spec per group.
+
 Storage unit: one Maru object per (chunk, group). vLLM gives every layer the
 same bytes per block slot in every group (Mamba state is padded up to it), so
 a group's object size is "layers in the group x slot bytes x blocks per
@@ -27,7 +32,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import torch
@@ -57,7 +62,8 @@ class KVGroup:
         kind: ``GROUP_FULL``, ``GROUP_SLIDING_WINDOW``, ``GROUP_MAMBA``,
             ``GROUP_MLA``, ``GROUP_SKIP`` or ``GROUP_UNSUPPORTED``. A model
             with one group does not depend on it.
-        spec_name: Class name of the group's ``kv_cache_spec``.
+        spec_name: Class name of the group's ``kv_cache_spec``, in the names
+            of vLLM 0.34 and older (:func:`spec_class_name`).
         layer_names: Layers in the group, in vLLM's order. The count can
             differ between groups.
         block_size: Tokens per block for this group.
@@ -160,6 +166,155 @@ class KVGroup:
         return len(self.layer_names) * self.slot_bytes * blocks
 
 
+# How vLLM 0.35+ writes the spec classes it dropped: the manager that allocates
+# a layer's blocks, and the class of the layer's own spec. Exact names, for the
+# reason given at _SUPPORTED_SPECS: DFlashSlidingWindowManager, for one, is a
+# SlidingWindowManager that leaves holes in the window. MambaManager is left
+# out on purpose (_UNCHECKED_MAMBA).
+_MANAGED_SPECS = {
+    ("FullAttentionManager", "AttentionSpec"): "FullAttentionSpec",
+    ("FullAttentionManager", "MLAAttentionSpec"): "MLAAttentionSpec",
+    ("SlidingWindowManager", "AttentionSpec"): "SlidingWindowSpec",
+    ("SlidingWindowManager", "MLAAttentionSpec"): "SlidingWindowMLASpec",
+    ("CircularBufferManager", "AttentionSpec"): "CircularBufferSpec",
+    ("CircularBufferManager", "MLAAttentionSpec"): "CircularBufferSpec",
+}
+
+# A Mamba-type layer on vLLM 0.35+. Its manager can keep a state that ends
+# inside a block, and moves states between blocks when a request resumes. The
+# connector stores a block's state as the state at the block's end, so these
+# groups are refused until that is checked against the new manager.
+_UNCHECKED_MAMBA = "MambaManager(MambaSpec)"
+
+
+class ManagedLayerSpec:
+    """One layer's spec on vLLM 0.35+, read as an older per-layer spec.
+
+    Attributes this class does not define are the layer's vLLM spec's own.
+    The allocation policy an older spec also carried (its class, sliding
+    window, prefix caching and admission cap) comes from the group.
+    """
+
+    def __init__(self, group: Any, spec: Any) -> None:
+        self.group = group
+        self.spec = spec
+
+    def __getattr__(self, name: str) -> Any:
+        # Only for what is not found otherwise. An instance being unpickled
+        # or copied has no ``spec`` yet.
+        if name in ("group", "spec") or name.startswith("__"):
+            raise AttributeError(name)
+        return getattr(self.spec, name)
+
+    @property
+    def class_name(self) -> str:
+        """The older vLLM's class name for this layer's spec, or
+        ``Manager(Spec)`` for a pair the connector does not know."""
+        manager = self.group.manager_config.manager_cls.__name__
+        spec = type(self.spec).__name__
+        return _MANAGED_SPECS.get((manager, spec), f"{manager}({spec})")
+
+    @property
+    def sliding_window(self) -> int | None:
+        return getattr(self.group.manager_config.params, "sliding_window", None)
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return self.group.prefix_cacheable
+
+    @property
+    def prefix_replay_tokens(self) -> int:
+        return self.group.prefix_replay_tokens
+
+    def max_admission_blocks_per_request(
+        self, max_in_flight_tokens: int, max_model_len: int
+    ) -> int | None:
+        config = self.group.manager_config
+        return config.manager_cls.max_admission_blocks(
+            config, self.group.block_size, max_in_flight_tokens, max_model_len
+        )
+
+
+class ManagedGroupSpec:
+    """A vLLM 0.35+ group whose layers keep different specs, or are packed
+    side by side in each block, read as a ``UniformTypeKVCacheSpecs``."""
+
+    class_name = "UniformTypeKVCacheSpecs"
+
+    def __init__(self, group: Any) -> None:
+        self.group = group
+        self.kv_cache_specs = {
+            name: ManagedLayerSpec(group, spec)
+            for name, spec in group.kv_cache_specs.items()
+        }
+
+    @property
+    def block_size(self) -> int:
+        return self.group.block_size
+
+    @property
+    def page_size_bytes(self) -> int:
+        return self.group.page_size_bytes
+
+    @property
+    def prefix_cacheable(self) -> bool:
+        return self.group.prefix_cacheable
+
+    @property
+    def prefix_replay_tokens(self) -> int:
+        return self.group.prefix_replay_tokens
+
+
+def group_specs(kv_cache_config: Any) -> tuple[Any, ...]:
+    """The spec of every KV cache group, in the shape vLLM 0.34 gives it.
+
+    vLLM 0.34 and older: each group's ``kv_cache_spec`` itself. vLLM 0.35+:
+    a view of the group that reads as one. The older vLLM gave a group a
+    ``UniformTypeKVCacheSpecs`` in two cases, which the view keeps apart in
+    the same way:
+
+    - the group's layers keep different specs;
+    - the model's layers use pages of different sizes. vLLM then packs the
+      layers of every group side by side in each block.
+
+    Args:
+        kv_cache_config: vLLM ``KVCacheConfig``.
+    """
+    groups = kv_cache_config.kv_cache_groups
+    if all(hasattr(group, "kv_cache_spec") for group in groups):
+        return tuple(group.kv_cache_spec for group in groups)
+    pages = {
+        spec.page_size_bytes
+        for group in groups
+        for spec in group.kv_cache_specs.values()
+    }
+    specs: list[Any] = []
+    for group in groups:
+        layers = list(group.kv_cache_specs.values())
+        if len(pages) > 1 or any(spec != layers[0] for spec in layers):
+            specs.append(ManagedGroupSpec(group))
+        else:
+            specs.append(ManagedLayerSpec(group, layers[0]))
+    return tuple(specs)
+
+
+def spec_class_name(spec: Any) -> str:
+    """Class name of a spec from :func:`group_specs`, as vLLM 0.34 names it."""
+    if isinstance(spec, (ManagedLayerSpec, ManagedGroupSpec)):
+        return spec.class_name
+    return type(spec).__name__
+
+
+def spec_fields(spec: Any) -> dict[str, Any]:
+    """The fields of a per-layer spec from :func:`group_specs`."""
+    if isinstance(spec, ManagedLayerSpec):
+        fields = asdict(spec.spec)
+        if spec.sliding_window is not None:
+            fields["sliding_window"] = spec.sliding_window
+        return fields
+    return asdict(spec)
+
+
 # The spec classes the connector is verified against, by exact class name.
 # A subclass can change what a block holds: vLLM 0.30's KpoolTailSpec is a
 # one-block scratch ring under SlidingWindowSpec, and RSWASpec evicts blocks
@@ -170,11 +325,6 @@ _SUPPORTED_SPECS = {
     "SlidingWindowSpec": GROUP_SLIDING_WINDOW,
     "MambaSpec": GROUP_MAMBA,
 }
-
-
-def _spec_kind(spec_cls: type) -> str:
-    """Group kind of a vLLM KV cache spec class."""
-    return _SUPPORTED_SPECS.get(spec_cls.__name__, GROUP_UNSUPPORTED)
 
 
 # Spec classes whose groups the connector copies block by block, keeping
@@ -219,20 +369,21 @@ def _group_kind(spec: Any) -> str:
     members = getattr(spec, "kv_cache_specs", None)
     if isinstance(members, dict):
         specs = list(members.values())
-        names = {type(member).__name__ for member in specs}
+        names = {spec_class_name(member) for member in specs}
         if len(names) == 1 and names <= _MLA_SPECS:
             return GROUP_MLA
         if (
             names == _INDEXED_ATTENTION_SPECS
-            and type(specs[0]).__name__ == "MLAAttentionSpec"
+            and spec_class_name(specs[0]) == "MLAAttentionSpec"
         ):
             return GROUP_MLA
         if names == {"MambaSpec"} and len({_state_layout(m) for m in specs}) == 1:
             return GROUP_MAMBA
         return GROUP_UNSUPPORTED
-    if type(spec).__name__ in _MLA_SPECS:
+    name = spec_class_name(spec)
+    if name in _MLA_SPECS:
         return GROUP_MLA
-    return _spec_kind(type(spec))
+    return _SUPPORTED_SPECS.get(name, GROUP_UNSUPPORTED)
 
 
 def _state_layout(spec: Any) -> tuple:
@@ -258,8 +409,9 @@ def describe_kv_groups(
         One :class:`KVGroup` per group, in vLLM's group order.
     """
     groups: list[KVGroup] = []
+    specs = group_specs(kv_cache_config)
     for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
-        spec = group.kv_cache_spec
+        spec = specs[group_id]
         kind = _group_kind(spec)
         members = getattr(spec, "kv_cache_specs", None)
         uniform = isinstance(members, dict) and bool(members)
@@ -268,7 +420,7 @@ def describe_kv_groups(
             KVGroup(
                 group_id=group_id,
                 kind=kind,
-                spec_name=type(spec).__name__,
+                spec_name=spec_class_name(spec),
                 layer_names=tuple(group.layer_names),
                 block_size=int(spec.block_size),
                 slot_bytes=int(layer_spec.page_size_bytes),
@@ -315,7 +467,7 @@ def _member_specs(spec: Any) -> tuple[str, ...]:
     members = getattr(spec, "kv_cache_specs", None)
     if not isinstance(members, dict):
         return ()
-    return tuple(sorted({type(member).__name__ for member in members.values()}))
+    return tuple(sorted({spec_class_name(member) for member in members.values()}))
 
 
 def _group_label(group: KVGroup) -> str:
@@ -497,6 +649,17 @@ def one_group_hint(groups: list[KVGroup]) -> str:
     return hint
 
 
+def _check_mamba_manager(groups: list[KVGroup]) -> None:
+    """Refuse the Mamba-type groups of vLLM 0.35+ (see ``_UNCHECKED_MAMBA``)."""
+    if any(_UNCHECKED_MAMBA in (g.spec_name, *g.member_specs) for g in groups):
+        raise ValueError(
+            "MaruKVConnector does not support Mamba-type KV cache groups on "
+            "vLLM 0.35 and later yet: vLLM can now keep a state that ends "
+            "inside a block, and Maru stores each block's state as the one at "
+            "the block's end. Use vLLM 0.34 or older for this model"
+        )
+
+
 def check_multi_group_support(
     groups: list[KVGroup],
     *,
@@ -544,6 +707,7 @@ def check_multi_group_support(
     """
     if len(groups) <= 1:
         return
+    _check_mamba_manager(groups)
     stored = [g for g in groups if g.kind != GROUP_SKIP]
     if not stored:
         raise ValueError(
@@ -694,17 +858,20 @@ def _kv_shape_text(group: KVGroup) -> str:
 
 
 def check_one_group_support(groups: list[KVGroup]) -> None:
-    """Reject a single group whose layers keep different KV cache specs.
+    """Reject a single group the connector cannot store correctly.
 
     vLLM puts layers of one kind in one group even when their KV differs in
     shape, as ``UniformTypeKVCacheSpecs``: DeepSeek-V3.2's MLA latent and its
     indexer cache, or, with the hybrid KV cache manager off, sliding-window
     and full layers whose KV heads differ. The connector handles every layer
-    of a one-group model in the first layer's shape.
+    of a one-group model in the first layer's shape. A Mamba-type group of
+    vLLM 0.35+ is refused too.
 
     Raises:
         ValueError: For such a group.
     """
+    if len(groups) == 1:
+        _check_mamba_manager(groups)
     if len(groups) == 1 and groups[0].spec_name == "UniformTypeKVCacheSpecs":
         raise ValueError(
             "MaruKVConnector does not support a KV cache group whose layers "

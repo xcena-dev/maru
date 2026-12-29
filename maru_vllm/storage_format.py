@@ -7,12 +7,18 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import asdict
 from typing import Any
 
 import torch
 
-from maru_vllm.kv_groups import GROUP_MAMBA, GROUP_MLA, GROUP_SKIP, KVGroup
+from maru_vllm.kv_groups import (
+    GROUP_MAMBA,
+    GROUP_MLA,
+    GROUP_SKIP,
+    KVGroup,
+    spec_class_name,
+    spec_fields,
+)
 from maru_vllm.kv_layout import _is_logical_page_layout, _mla_pages
 
 
@@ -38,15 +44,23 @@ def configured_fp8_encoding(setting) -> str | None:
 
 
 def _spec_fields(spec):
-    fields = asdict(spec)
+    fields = spec_fields(spec)
     if "cache_dtype_str" in fields:
         fields["cache_dtype_str"] = canonical_kv_dtype(fields["cache_dtype_str"])
     return fields
 
 
-def group_format(group: Any, *, multi_group: bool, slice_heads: int | None) -> list:
-    """The layer formats shared by every rank of this model."""
-    spec = group.kv_cache_spec
+def group_format(
+    group: Any, spec: Any, *, multi_group: bool, slice_heads: int | None
+) -> list:
+    """The layer formats shared by every rank of this model.
+
+    Args:
+        group: vLLM's KV cache group.
+        spec: The group's spec, from ``kv_groups.group_specs``.
+        multi_group: Whether the model has several groups.
+        slice_heads: KV heads per rank.
+    """
     members = getattr(spec, "kv_cache_specs", None)
     layers = []
     for name in group.layer_names:
@@ -76,7 +90,7 @@ def group_format(group: Any, *, multi_group: bool, slice_heads: int | None) -> l
                 del fields["num_kv_heads"]
             if fields.get("num_head_slots") in (None, slice_heads):
                 fields.pop("num_head_slots", None)
-        layers.append((name, type(layer).__name__, fields))
+        layers.append((name, spec_class_name(layer), fields))
     return layers
 
 
