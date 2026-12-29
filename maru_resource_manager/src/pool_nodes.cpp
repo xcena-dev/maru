@@ -329,7 +329,7 @@ int PoolManager::nodeAlloc(const std::string &nodeId, const std::string &epoch, 
     if (chunkSource_ && daxPath.empty())
     {
         Handle handle{};
-        const int rc = allocChunk(nodeOwnerId(nodeId), epoch, size, handle);
+        const int rc = allocChunk(nodeOwnerId(nodeId), 0, epoch, size, handle);
         if (rc == 0) out = NodeRegion{handle, size, "", "", {}, true};
         return rc;
     }
@@ -340,8 +340,8 @@ int PoolManager::nodeAlloc(const std::string &nodeId, const std::string &epoch, 
         return -ESTALE;
     }
     node->seen = SteadyClock::now();
-    return allocLocked(size, nodeOwnerId(nodeId), out.handle, out.devPath, out.deviceUuid, daxPath,
-                       out.requestedSize);
+    return allocLocked(size, nodeOwnerId(nodeId), 0, out.handle, out.devPath, out.deviceUuid,
+                       daxPath, out.requestedSize);
 }
 
 int PoolManager::nodeFree(const Handle &handle, const std::string &nodeId,

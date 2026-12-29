@@ -247,7 +247,9 @@ An owner counts as gone only when it is a local process whose PID no longer exis
 
 The Reaper periodically checks the liveness of each allocation's owner process. When the process exits, the RM reclaims its allocations. A held allocation drains before its extent returns to the free list.
 
-To defend against **PID reuse**, the server caches each client's process start time at allocation time. If the OS reports the process as alive but the current start time differs from the cached value, the PID has been recycled by the kernel, and the allocations are reclaimed.
+To defend against **PID reuse**, the server reads the owner's process start time when it starts handling an allocation request and records it with the allocation. If the PID is alive but its current start time differs from the recorded one, the owner has exited and another process has its PID, so the reaper reclaims that allocation. Allocations made by the new process record its own start time and stay.
+
+Start times are kept in memory only. An allocation restored after an RM restart has none, and neither does one whose owner's start time could not be read. If the PID of such an allocation's owner is reused, the RM keeps the allocation until that PID is gone or the disconnect grace period of its `client_id` expires.
 
 Allocations of a pool that is not served (absent, refused or excluded device) are reclaimed only when a local owner is gone; the grace period below does not apply to them, because a remote owner cut off by the network may still be running.
 

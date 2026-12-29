@@ -20,6 +20,9 @@ std::string redirected(const char *path) {
         if (fakeRoot.empty()) std::abort();
         return fakeRoot + p;
     }
+    if (!fakeRoot.empty() && p.rfind("/proc/", 0) == 0 &&
+        ::access((fakeRoot + p).c_str(), F_OK) == 0)
+        return fakeRoot + p;
     return p;
 }
 } // namespace
