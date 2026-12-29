@@ -9,18 +9,16 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 pytest.importorskip(
-    "lmcache.v1.storage_backend",
-    reason="lmcache not importable (CUDA C extensions required)",
+    "lmcache.inprocess.v1.storage_backend",
+    reason="LMCache with lmcache_inprocess (LMCache 0.5.8 or later) not installed",
 )
 
 import torch
-from lmcache.utils import CacheEngineKey
-from lmcache.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.utils import CacheEngineKey
 from lmcache.v1.memory_management import (
     MemoryFormat,
     TensorMemoryObj,
 )
-from lmcache.v1.pin_monitor import PinMonitor
 
 from maru_handler.memory import AllocHandle
 from maru_handler.memory.types import MappedRegion, MemoryInfo
@@ -110,15 +108,6 @@ def _make_memory_obj(adapter: CxlMemoryAdapter) -> TensorMemoryObj:
     return obj
 
 
-@pytest.fixture(autouse=True)
-def _init_pin_monitor():
-    """Initialize PinMonitor singleton required by TensorMemoryObj.pin()."""
-    PinMonitor._instance = None
-    PinMonitor.GetOrCreate(LMCacheEngineConfig.from_defaults())
-    yield
-    PinMonitor._instance = None
-
-
 @pytest.fixture
 def async_loop():
     """Provide an asyncio event loop running in a background thread."""
@@ -150,7 +139,7 @@ def adapter(mock_handler):
 @pytest.fixture
 def backend(mock_handler, adapter, async_loop):
     """Create a MaruBackend with mocked internals."""
-    from lmcache.v1.storage_backend.maru_backend import MaruBackend
+    from lmcache.inprocess.v1.storage_backend.maru_backend import MaruBackend
 
     with patch.object(MaruBackend, "initialize_allocator", return_value=adapter):
         backend = MaruBackend.__new__(MaruBackend)

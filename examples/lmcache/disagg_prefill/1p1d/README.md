@@ -4,7 +4,7 @@ This example demonstrates how to run LMCache with disaggregated prefill on a sin
 
 ### Prerequisites
 
-- Install [LMCache](https://github.com/LMCache/LMCache). You can simply run `uv pip install lmcache`.
+- Install [LMCache](https://github.com/LMCache/LMCache) and [LMCache_inprocess](https://github.com/LMCache/LMCache_inprocess). You can simply run `uv pip install lmcache lmcache_inprocess`.
 - Install [Maru](https://github.com/xcena-dev/maru). Run `uv pip install -e .` from the maru repo root.
 - At least 2 GPUs
 

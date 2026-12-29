@@ -6,11 +6,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 pytest.importorskip(
-    "lmcache.v1.storage_backend",
-    reason="lmcache not importable (CUDA C extensions required)",
+    "lmcache.inprocess.v1.storage_backend",
+    reason="LMCache with lmcache_inprocess (LMCache 0.5.8 or later) not installed",
 )
 
-from lmcache.v1.config import LMCacheEngineConfig
+from lmcache.inprocess.v1.config import LMCacheEngineConfig
 
 
 class TestConfigFields:
@@ -46,8 +46,8 @@ class TestCreateStorageBackends:
         """maru_path=None → MaruBackend not created."""
         import asyncio
 
-        from lmcache.v1.metadata import LMCacheMetadata
-        from lmcache.v1.storage_backend import CreateStorageBackends
+        from lmcache.inprocess.v1.metadata import LMCacheMetadata
+        from lmcache.inprocess.v1.storage_backend import CreateStorageBackends
 
         config = LMCacheEngineConfig(
             chunk_size=256,
@@ -67,8 +67,8 @@ class TestCreateStorageBackends:
         """maru_path set → MaruBackend created (with mocked handler)."""
         import asyncio
 
-        from lmcache.v1.metadata import LMCacheMetadata
-        from lmcache.v1.storage_backend import CreateStorageBackends
+        from lmcache.inprocess.v1.metadata import LMCacheMetadata
+        from lmcache.inprocess.v1.storage_backend import CreateStorageBackends
 
         config = LMCacheEngineConfig(
             chunk_size=256,
@@ -82,7 +82,7 @@ class TestCreateStorageBackends:
 
         try:
             with patch(
-                "lmcache.v1.storage_backend.maru_backend.MaruBackend.__init__",
+                "lmcache.inprocess.v1.storage_backend.maru_backend.MaruBackend.__init__",
                 return_value=None,
             ) as mock_init:
                 mock_init.return_value = None
@@ -96,8 +96,8 @@ class TestCreateStorageBackends:
         """MaruBackend in skip_backends → not created."""
         import asyncio
 
-        from lmcache.v1.metadata import LMCacheMetadata
-        from lmcache.v1.storage_backend import CreateStorageBackends
+        from lmcache.inprocess.v1.metadata import LMCacheMetadata
+        from lmcache.inprocess.v1.storage_backend import CreateStorageBackends
 
         config = LMCacheEngineConfig(
             chunk_size=256,
@@ -124,8 +124,8 @@ class TestCreateStorageBackends:
         """Without maru, existing backends work normally."""
         import asyncio
 
-        from lmcache.v1.metadata import LMCacheMetadata
-        from lmcache.v1.storage_backend import CreateStorageBackends
+        from lmcache.inprocess.v1.metadata import LMCacheMetadata
+        from lmcache.inprocess.v1.storage_backend import CreateStorageBackends
 
         config = LMCacheEngineConfig(
             chunk_size=256,

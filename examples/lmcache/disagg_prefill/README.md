@@ -29,7 +29,7 @@ This is the simplest configuration to get started with disaggregated prefill.
 
 Before running any example, ensure you have:
 
-- [LMCache](https://github.com/LMCache/LMCache) installed: `uv pip install lmcache`
+- [LMCache](https://github.com/LMCache/LMCache) and [LMCache_inprocess](https://github.com/LMCache/LMCache_inprocess) installed: `uv pip install lmcache lmcache_inprocess`
 - [Maru](https://github.com/xcena-dev/maru) installed: `uv pip install -e .`
 - Sufficient GPU resources (see individual example requirements)
 
