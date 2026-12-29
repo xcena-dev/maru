@@ -1379,6 +1379,7 @@ def test_write_done_cannot_cross_a_fence_in_progress(memory, monkeypatch, full):
     [
         ("ssd", UnstageEnd.DONE),
         ("ssd", UnstageEnd.NOT_POSTED),
+        ("ssd", UnstageEnd.NO_ANSWER),
         ("ssd", "exit"),
         ("ssd_read_pair", "held"),
     ],
@@ -1390,11 +1391,17 @@ def test_ssd_read_page_needs_matching_evidence(memory, evidence):
     assert memory.write(memory.reserve().credits).items[0].result == ItemResult.ADDED
     loc = memory.fake.server.ms_service.catalog.locations(key)[0].location
     req = StageRequest(
-        1, "reader", hello.stage.ssd_registration, [StageItem(key, loc)], 5000
+        1,
+        "reader",
+        hello.stage.ssd_registration,
+        [StageItem(key, loc)],
+        5000,
+        worker_seq=7,
     )
     ready = conn.call(RemoteMessageType.STAGE, req, 3).items[0]
     assert ready.end == StageEnd.READY
     release = Unstaged(hello.node_epoch, ready.lease, ready.offset, UnstageEnd.DONE)
+    unanswered = Unstaged(hello.node_epoch, 0, 0, UnstageEnd.NO_ANSWER, 7)
     if evidence == "held":
         frame = dataclasses.replace(req, seq=2, items=req.items * 2, worker_pages=2)
         reply = conn.call(RemoteMessageType.STAGE, frame, 3)
@@ -1407,6 +1414,7 @@ def test_ssd_read_page_needs_matching_evidence(memory, evidence):
         for wrong in (
             dataclasses.replace(release, epoch="old"),
             dataclasses.replace(release, offset=-1),
+            dataclasses.replace(unanswered, worker_seq=8),
         ):
             conn.call(RemoteMessageType.UNSTAGE, UnstageRequest("reader", [wrong]), 3)
         conn.call(RemoteMessageType.UNSTAGE, UnstageRequest("other", [release]), 3)
@@ -1436,7 +1444,14 @@ def test_ssd_read_page_needs_matching_evidence(memory, evidence):
     else:
         conn.call(
             RemoteMessageType.UNSTAGE,
-            UnstageRequest("reader", [dataclasses.replace(release, end=evidence)]),
+            UnstageRequest(
+                "reader",
+                [
+                    unanswered
+                    if evidence == UnstageEnd.NO_ANSWER
+                    else dataclasses.replace(release, end=evidence)
+                ],
+            ),
             3,
         )
     assert (
@@ -1469,7 +1484,12 @@ def test_ssd_pread_keeps_charge_until_io_finishes(memory, monkeypatch, fault):
     assert memory.write(memory.reserve().credits).items[0].result == ItemResult.ADDED
     loc = memory.fake.server.ms_service.catalog.locations(key)[0].location
     req = StageRequest(
-        1, "worker", hello.stage.ssd_registration, [StageItem(key, loc)], 5000
+        1,
+        "worker",
+        hello.stage.ssd_registration,
+        [StageItem(key, loc)],
+        5000,
+        worker_seq=1,
     )
     with ThreadPoolExecutor() as threads, monkeypatch.context() as patch:
         if fault == "read_error":
@@ -1518,6 +1538,16 @@ def test_ssd_pread_keeps_charge_until_io_finishes(memory, monkeypatch, fault):
                 # The answer has no way to the GPU node once the read ends
                 conn.close()
                 conn = wait_until(lambda: reconnected(memory))
+                # Nor does the worker's NO_ANSWER free a page still being read
+                lost = Unstaged(hello.node_epoch, 0, 0, UnstageEnd.NO_ANSWER, 1)
+                conn.call(
+                    RemoteMessageType.UNSTAGE, UnstageRequest("worker", [lost]), 3
+                )
+                next_req.seq = 3
+                assert (
+                    conn.call(RemoteMessageType.STAGE, next_req, 3).status
+                    == Status.BUSY
+                )
         if fault == "queued_lost":
             try:
                 assert posted.wait(2)
@@ -1535,7 +1565,7 @@ def test_ssd_pread_keeps_charge_until_io_finishes(memory, monkeypatch, fault):
                 StageEnd.CANCELLED if fault == "exit" else StageEnd.ERR
             )
     assert (
-        conn.call(RemoteMessageType.STAGE, dataclasses.replace(next_req, seq=3), 3)
+        conn.call(RemoteMessageType.STAGE, dataclasses.replace(next_req, seq=4), 3)
         .items[0]
         .end
         == StageEnd.READY

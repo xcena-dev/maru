@@ -364,6 +364,7 @@ class StageRequest:
     budget_ms: int
     unstage: list["Unstaged"] = field(default_factory=list)
     worker_pages: int = MAX_BATCH
+    worker_seq: int = 0  # the worker's own number, never reused by it
 
 
 class StageEnd(StrEnum):
@@ -400,6 +401,8 @@ def valid_stage_answer(status, known, items, count):
 class UnstageEnd(StrEnum):
     DONE = "DONE"
     NOT_POSTED = "NOT_POSTED"
+    # The worker got no answer to its STAGE ``worker_seq``: every lease of it
+    NO_ANSWER = "NO_ANSWER"
 
 
 @dataclass
@@ -408,6 +411,7 @@ class Unstaged:
     lease: int
     offset: int
     end: UnstageEnd
+    worker_seq: int = 0
 
 
 @dataclass

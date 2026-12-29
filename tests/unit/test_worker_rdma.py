@@ -2439,8 +2439,11 @@ def test_unstage_in_flight_keeps_its_queue_slots(env, monkeypatch):
 def test_stage_miss_returns_only_resources_with_evidence(env, monkeypatch, fault):
     current = True
     if fault == "lost_answer":
+        submit = env.conn.submit_ssd
 
-        def lost(code, make, *, nowait, inline=False):
+        def lost(code, make, **kwargs):
+            if code == NodeMessageType.UNSTAGE:
+                return submit(code, make, **kwargs)
             req = make()
             future = Future()
             future.set_result(
@@ -2472,3 +2475,7 @@ def test_stage_miss_returns_only_resources_with_evidence(env, monkeypatch, fault
     assert env.reader.snapshot()["free_slots"] == (3 if fault == "read_error" else 4)
     if fault in ("refused_session", "not_posted"):
         assert env.conn.releases.get(timeout=2).end == peer_wire.UnstageEnd.NOT_POSTED
+    elif fault == "lost_answer":
+        assert env.conn.releases.get(timeout=2) == peer_wire.Unstaged(
+            env.peer.node_epoch, 0, 0, peer_wire.UnstageEnd.NO_ANSWER, 1
+        )

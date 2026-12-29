@@ -421,6 +421,7 @@ def _gpu_memory_pair(monkeypatch, request, profile):
         raw=raw,
         nodes=nodes,
         start_gpu=start_gpu,
+        lease_releases=lease_releases,
         config=gpu_config,
     )
     resume_preparation.set()
@@ -3934,6 +3935,47 @@ def test_leases_of_a_stage_answer_that_never_went_out_are_returned(
         assert old.wait_finished(5)
         pair.gpu = pair.start_gpu()
     wait_until(lambda: not regions.stats()["read_held_bytes"]["gpu"])
+
+
+@pytest.mark.parametrize("pair", ["ssd"], indirect=True)
+@pytest.mark.parametrize("ended", ["memory_link", "gpu_service"])
+def test_a_worker_returns_a_stage_whose_answer_was_lost(pair, monkeypatch, ended):
+    from maru_common.node_protocol import RemoteStageResponse
+    from maru_common.remote_protocol import StageResponse
+    from maru_storage_service import remote_server
+    from maru_storage_service.gpu import local_server
+
+    writer = store(pair)
+    old, regions = pair.gpu, pair.memory.staging_regions
+    if ended == "memory_link":
+        owner, answer = remote_server._Connection, StageResponse
+    else:
+        owner, answer = local_server.Connection, RemoteStageResponse
+    post, held = owner.post_response, []
+
+    def lossy(conn, header, response, *args, **kwargs):
+        if not held and isinstance(response, answer):
+            held.append(regions.stats()["read_held_bytes"]["gpu"])
+            # Written to the socket, never read by the other end
+            threading.Thread(target=end).start()
+            return
+        post(conn, header, response, *args, **kwargs)
+
+    def end():
+        if ended == "memory_link":
+            old.store.remote.connection.close()
+        else:
+            old.store.end_run("GPU service killed")
+
+    monkeypatch.setattr(owner, "post_response", lossy)
+    assert read_value(writer, "kv", offthread=True) is None
+    assert held == [PAGE]
+    assert old.wait_finished(5)
+    assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
+    pair.lease_releases.clear()  # a new GPU process knows of no lease
+    pair.gpu = pair.start_gpu()
+    wait_until(lambda: not regions.stats()["read_held_bytes"]["gpu"])
+    wait_until(lambda: read_value(writer, "kv", offthread=True) == b"a" * PAGE)
 
 
 @pytest.mark.parametrize("pair", ["ssd"], indirect=True)

@@ -16,6 +16,7 @@ from maru_common.remote_protocol import (
     StageEnd,
     StageResponse,
     TransferEnd,
+    UnstageEnd,
 )
 from maru_common.storage_types import (
     MAX_BATCH,
@@ -54,6 +55,7 @@ class Region:
 @dataclass
 class Lease:
     offset: int
+    worker_seq: int
     reading: bool = True
 
 
@@ -102,6 +104,13 @@ class StagingRegions:
         """Apply completion evidence under the staging lock."""
         leases = self.leases.get(owner, {})
         for item in items:
+            if item.end == UnstageEnd.NO_ANSWER:
+                # A lease still reading has its answer discarded: that link closed
+                self._release_unread(
+                    owner,
+                    [i for i, x in leases.items() if x.worker_seq == item.worker_seq],
+                )
+                continue
             ident = item.epoch, item.lease
             lease = leases.get(ident)
             if lease and not lease.reading and lease.offset == item.offset:
@@ -113,11 +122,14 @@ class StagingRegions:
         """Release READY leases whose STAGE answer never went out: no READ
         can name them."""
         with self.lock:
-            leases = self.leases.get(owner, {})
-            for ident in idents:
-                if ident in leases:
-                    self._release(owner, ident)
-                    self.metrics["not_posted"] += 1
+            self._release_unread(owner, idents)
+
+    def _release_unread(self, owner, idents):
+        leases = self.leases.get(owner, {})
+        for ident in idents:
+            if ident in leases and not leases[ident].reading:
+                self._release(owner, ident)
+                self.metrics["not_posted"] += 1
 
     def reader_exit(self, node, worker):
         owner = node, worker
@@ -219,7 +231,7 @@ class ReadLeases:
                     ids.append(ident)
                     offset = r.read.free.popleft()
                     assert offset == expected
-                    leases[ident] = Lease(offset)
+                    leases[ident] = Lease(offset, req.worker_seq)
                 r.read_held[node] += admitted
             answers = [None] * admitted + [
                 StageAnswer(StageEnd.CANCELLED, reason="read_budget")
