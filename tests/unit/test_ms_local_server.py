@@ -14,6 +14,7 @@ from maru_common.ms_rpc import PLACEHOLDER_OP
 from maru_common.node_protocol import (
     NODE_MESSAGE_CLASSES,
     AbortRequest,
+    AttachResponse,
     CreditRequest,
     CreditReturnRequest,
     DetachRequest,
@@ -26,7 +27,8 @@ from maru_common.node_protocol import (
     recv_frame,
     send_frame,
 )
-from maru_common.protocol import MessageType
+from maru_common.protocol import MessageHeader, MessageType
+from maru_common.remote_protocol import UnstageResponse
 from maru_common.serializer import Serializer, op_digest
 from maru_common.storage_types import (
     HINT_CAPABILITY,
@@ -533,6 +535,9 @@ class TestOtherRequests:
 class _Endpoint:
     """What a Connection needs of its LocalServer to post frames."""
 
+    relay = None
+    posted = False
+
     serializer = Serializer(NODE_MESSAGE_CLASSES)
 
 
@@ -560,6 +565,7 @@ def pair():
     ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     theirs.settimeout(10)
     conn = local_server.Connection(_Endpoint(), ours)
+    conn.attach_answered()
     yield conn, theirs
     conn.close()
     conn.join(5)
@@ -578,6 +584,42 @@ def _received(sock, count: int) -> list[int]:
         _, notify = _Endpoint.serializer.decode_as(frame, Notify)
         out.append(notify.bytes)
     return out
+
+
+def test_notices_follow_the_attach_answer():
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    theirs.settimeout(10)
+    conn = local_server.Connection(_Endpoint(), ours)
+    try:
+        conn.post_notify(_notify(1))  # e.g. a peer withdrawal during ATTACH
+        header = MessageHeader(msg_type=NodeMessageType.ATTACH, sequence=5)
+        conn.post_response(header, AttachResponse(status=Status.OK))
+        conn.attach_answered()
+        first, _ = recv_frame(theirs)
+        assert MessageHeader.unpack(first[:16]).sequence == 5
+        assert _received(theirs, 1) == [1]
+    finally:
+        conn.close()
+        ours.close()
+        theirs.close()
+
+
+def test_notices_held_for_attach_share_the_outbox_bound(monkeypatch):
+    monkeypatch.setattr(local_server, "OUTBOX_MAX_FRAMES", 2)
+    endpoint = _Endpoint()
+    endpoint.posted = True
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    conn = local_server.Connection(endpoint, ours)
+    try:
+        conn.post_notify(_notify(1))
+        conn.post_notify(_notify(2))
+        assert not conn.closed
+        conn.post_notify(_notify(3))  # past the bound: as an overflowing outbox
+        assert conn.closed
+    finally:
+        conn.close()
+        ours.close()
+        theirs.close()
 
 
 class TestPostedFrames:
@@ -629,6 +671,36 @@ class TestPostedFrames:
         assert conn._rest is not None and conn.send_lock.locked()
         conn.close()
         assert conn._rest is None and not conn.send_lock.locked()
+
+    @pytest.mark.parametrize("taken", ["none", "queued", "begun"])
+    def test_an_answer_not_sent_in_full_is_reported_once(self, pair, taken):
+        conn, theirs = pair
+        discarded = []
+
+        def post(name):
+            conn.post_response(
+                MessageHeader(msg_type=NodeMessageType.UNSTAGE, sequence=1),
+                UnstageResponse(Status.OK),
+                discarded=lambda: discarded.append(name),
+            )
+
+        post("sent")
+        if taken != "queued":
+            conn.sock = _HalfFirst(conn.sock)
+            post("begun")
+            post("queued")
+        else:
+            with conn.send_lock:
+                post("queued")
+        if taken != "none":  # the writer takes a frame the worker never reads
+            theirs.close()
+            conn._writer.start()
+            conn._writer.join(5)
+        assert taken != "none" or not discarded
+        conn.close()
+        post("closed")
+        begun = [] if taken == "queued" else ["begun"]
+        assert sorted(discarded) == [*begun, "closed", "queued"]
 
 
 def test_unknown_process_watch_never_reports_worker_exit(

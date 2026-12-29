@@ -29,6 +29,7 @@ from maru_common.node_protocol import (
     Notify,
     Peers,
     ReadJoinResponse,
+    SsdStaging,
     TransferDefaults,
     peer_credentials,
     process_start_time,
@@ -38,13 +39,17 @@ from maru_common.node_protocol import (
     send_frame_nowait,
 )
 from maru_common.protocol import MessageHeader
+from maru_common.remote_protocol import UnstageResponse
 from maru_common.serializer import DecodedRequest, MessageDecodeError, Serializer
 from maru_common.storage_types import (
     GRANT_PROGRESS_CAPABILITY,
     HINT_CAPABILITY,
     LOCAL_CREDIT_CAPABILITY,
+    MAX_BATCH,
     MS_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
+    SSD_REMOTE_CAPABILITY,
+    SSD_STAGE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
     WORKER_RDMA_CAPABILITY,
     NotifyKind,
@@ -54,12 +59,17 @@ from maru_common.storage_types import (
 )
 
 from ..drivers.remote import worker_staging
+from ..drivers.ssd import ssd_staging_size
 from ..ownership import FileLock, LocalServerError, NodeOwnership
+from .remote_stage import StageRelay
+from .ssd_staging import Owner, StagingBusyError
 from .worker_registry import AttachIdentity, AttachRefusal, WorkerRecord
 from .workers import WorkerOps
 
 logger = logging.getLogger("maru_storage_service.local_server")
 
+OUTBOX_MAX_FRAMES = 4096
+_SSD_REQUESTS = {NodeMessageType.STAGE, NodeMessageType.SSD_WRITE}
 _LISTEN_BACKLOG = 128
 _DISABLED = {
     NodeMessageType.LOCAL_PIN: "local pins are not supported",
@@ -74,6 +84,9 @@ class Connection:
         self.server = server
         self.sock = sock
         self.send_lock = threading.Lock()
+        self.stage_seq = 0
+        self.ssd_frame_items = 0
+        self.staging = None
         self.worker: WorkerRecord | None = None
         self.writer_id = uuid.uuid4().hex
         self.peer_subscribed = False
@@ -90,6 +103,10 @@ class Connection:
         # The end of a frame a posting thread began: send_lock stays held for
         # the writer, which sends it before anything else
         self._rest: memoryview | None = None
+        self._rest_discarded = None
+        # Notices wait for the ATTACH answer, the first frame
+        self._attach_answered = False
+        self._held_notices: list[bytes] = []
         self._reader = threading.Thread(
             target=self._read_loop, name="maru-local-conn", daemon=True
         )
@@ -119,42 +136,90 @@ class Connection:
             return False
 
     def respond(self, header: MessageHeader, response, fds=()) -> bool:
+        if self.server.posted and header.msg_type != NodeMessageType.ATTACH:
+            self.post_response(header, response)
+            return not self.closed
         return self.send(self.server.serializer.encode_response(header, response), fds)
 
-    def post_response(self, header: MessageHeader, response) -> None:
-        """Send from the writer thread."""
-        self._post(self.server.serializer.encode_response(header, response))
+    def post_response(
+        self, header: MessageHeader, response, fds=(), *, discarded=None
+    ) -> None:
+        """Send from the writer thread, after every frame posted before.
+        ``discarded``, for an answer without ``fds``, runs if the connection
+        ended before all of it was sent: the worker cannot decode it."""
+        frame = self.server.serializer.encode_response(header, response)
+        if not fds:
+            self._post(frame, discarded)
+            return
+        with self._outbox_cv:
+            self._outbox.append((frame, fds, None))
+            self._outbox_cv.notify()
 
     def post_notify(self, notify: Notify) -> None:
-        self._post(
-            self.server.serializer.encode(
-                NodeMessageType.PEERS
-                if isinstance(notify, Peers)
-                else NodeMessageType.NOTIFY,
-                notify,
-                seq=NOTIFY_SEQUENCE,
-            )
+        frame = self.server.serializer.encode(
+            NodeMessageType.PEERS
+            if isinstance(notify, Peers)
+            else NodeMessageType.NOTIFY,
+            notify,
+            seq=NOTIFY_SEQUENCE,
         )
+        with self._outbox_cv:
+            if not self._attach_answered:
+                # Held ones count against the outbox bound too
+                queued = len(self._held_notices) + len(self._outbox)
+                if (
+                    self.server.posted
+                    and queued + int(self._sending or self._rest is not None)
+                    >= OUTBOX_MAX_FRAMES
+                ):
+                    if self.server.relay:
+                        self.server.relay.metrics["outbox_overflow"] += 1
+                    self.close()
+                    return
+                self._held_notices.append(frame)
+                return
+        self._post(frame)
+
+    def attach_answered(self) -> None:
+        """The ATTACH answer is sent or queued: held notices follow it."""
+        with self._outbox_cv:
+            self._attach_answered = True
+            held, self._held_notices = self._held_notices, []
+            for frame in held:
+                self._post(frame)
 
     def post_pool(self, notice, fd):
         frame = self.server.serializer.encode(
             NodeMessageType.NOTIFY, notice, seq=NOTIFY_SEQUENCE
         )
         with self._outbox_cv:
-            self._outbox.append((frame, () if fd is None else (fd,)))
+            self._outbox.append((frame, () if fd is None else (fd,), None))
             self._outbox_cv.notify()
 
-    def _post(self, frame: bytes) -> None:
+    def _post(self, frame: bytes, discarded=None) -> None:
         """Sent by this thread if nothing posted is ahead and the socket
         takes it at once; the writer sends the rest, in order."""
         with self._outbox_cv:
-            if self.closed:
-                return
-            if self._outbox or self._sending or self._rest is not None:
-                self._outbox.append(frame)
-                self._outbox_cv.notify()
-                return
-            self._sending = True
+            if (
+                not self.closed
+                and self.server.posted
+                and len(self._outbox) + int(self._sending or self._rest is not None)
+                >= OUTBOX_MAX_FRAMES
+            ):
+                if self.server.relay:
+                    self.server.relay.metrics["outbox_overflow"] += 1
+                self.close()
+            closed = self.closed
+            if not closed:
+                if self._outbox or self._sending or self._rest is not None:
+                    self._outbox.append((frame, (), discarded))
+                    self._outbox_cv.notify()
+                    return
+                self._sending = True
+        if closed:
+            if discarded is not None:
+                discarded()
+            return
         sent = None
         try:
             sent = self._send_nowait(frame)
@@ -162,15 +227,20 @@ class Connection:
             with self._outbox_cv:
                 self._sending = False
                 if sent is None:
-                    if not self.closed:
-                        self._outbox.appendleft(frame)
+                    closed = self.closed
+                    if not closed:
+                        self._outbox.appendleft((frame, (), discarded))
                 elif sent < len(frame):
-                    if self.closed:
+                    closed = self.closed
+                    if closed:
                         self.send_lock.release()
                     else:
                         self._rest = memoryview(frame)[sent:]
+                        self._rest_discarded = discarded
                 if self._outbox or self._rest is not None:
                     self._outbox_cv.notify()
+        if closed and discarded is not None:
+            discarded()
 
     def _send_nowait(self, frame: bytes) -> int | None:
         """The bytes the socket took at once; None if none went (the send
@@ -183,7 +253,7 @@ class Connection:
             sent = send_frame_nowait(self.sock, frame)
         except (OSError, ValueError) as e:
             logger.debug("send to pid %d failed: %s", self.peer_pid, e)
-            sent, failed = len(frame), True
+            failed = True
         finally:
             if not 0 < sent < len(frame):
                 self.send_lock.release()
@@ -191,13 +261,15 @@ class Connection:
             self.close()  # the stream is out of step
         return sent or None
 
-    def _send_rest(self, rest: memoryview) -> None:
+    def _send_rest(self, rest: memoryview) -> bool:
         """End a frame a posting thread began; it left the send lock held."""
         try:
             self.sock.sendall(rest)
+            return True
         except (OSError, ValueError) as e:
             logger.debug("send to pid %d failed: %s", self.peer_pid, e)
             self.close()
+            return False
         finally:
             self.send_lock.release()
 
@@ -206,11 +278,18 @@ class Connection:
             return
         self._closed.set()
         with self._outbox_cv:
+            # The writer reports the frame it took
+            discarded = [d for _, _, d in self._outbox]
             self._outbox.clear()
+            self._held_notices.clear()
             if self._rest is not None:  # never sent: its send lock goes
                 self._rest = None
+                discarded.append(self._rest_discarded)
                 self.send_lock.release()
             self._outbox_cv.notify_all()
+        for callback in discarded:
+            if callback is not None:
+                callback()
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -231,15 +310,13 @@ class Connection:
                 if self.closed:
                     return
                 rest, self._rest = self._rest, None
-                frame = self._outbox.popleft() if rest is None else b""
+                discarded = self._rest_discarded
+                if rest is None:
+                    frame, fds, discarded = self._outbox.popleft()
                 self._sending = True
-            if rest is not None:
-                self._send_rest(rest)
-            else:
-                if isinstance(frame, tuple):
-                    self.send(*frame)
-                else:
-                    self.send(frame)
+            sent = self.send(frame, fds) if rest is None else self._send_rest(rest)
+            if not sent and discarded is not None:
+                discarded()
             with self._outbox_cv:
                 self._sending = False
 
@@ -260,6 +337,11 @@ class Connection:
                     if e.header is None:
                         logger.warning("undecodable message from pid %d", self.peer_pid)
                         break
+                    if e.header.msg_type in _SSD_REQUESTS | {
+                        NodeMessageType.REMOTE_STAGE,
+                        NodeMessageType.UNSTAGE,
+                    }:
+                        break
                     self.respond(
                         e.header, {"status": Status.REJECTED.value, "error": str(e)}
                     )
@@ -268,6 +350,11 @@ class Connection:
                     self.server.dispatch(self, decoded)
                 except Exception as e:
                     logger.exception("request 0x%02X failed", decoded.header.msg_type)
+                    if decoded.header.msg_type in _SSD_REQUESTS | {
+                        NodeMessageType.REMOTE_STAGE,
+                        NodeMessageType.UNSTAGE,
+                    }:
+                        break
                     self.respond(
                         decoded.header,
                         {
@@ -302,6 +389,10 @@ class LocalServer:
         ownership: NodeOwnership | None = None,
     ):
         self.path = path
+        self.relay = None
+        self.ssd_ops = None
+        self.ssd = None
+        self.staging_ledger = None
         # ATTACH capabilities this endpoint serves
         self.capabilities = capabilities
         self.refill_overrides = frozenset()
@@ -318,6 +409,7 @@ class LocalServer:
         self.serializer = Serializer(NODE_MESSAGE_CLASSES)
         self._lock = threading.Lock()
         self._conns: set[Connection] = set()
+        self._ssd_readers: list[Connection] = []
         self._registered = []
         # Positions of _registered whose pool went back to an extent
         self._retired = set()
@@ -347,6 +439,11 @@ class LocalServer:
             sock.close()
             raise LocalServerError(f"cannot bind {self.path}: {e}") from e
         self._sock = sock
+
+    @property
+    def posted(self) -> bool:
+        """Answers and notices go out in order through a bounded outbox."""
+        return bool(self.ssd) or WORKER_RDMA_CAPABILITY in self.capabilities
 
     @property
     def started(self) -> bool:
@@ -456,11 +553,30 @@ class LocalServer:
             fd,
         )
 
+    def _resize_ssd_frames(self, stage, attaching=None):
+        for index, conn in enumerate(self._ssd_readers):
+            width = stage.frame_width(len(self._ssd_readers), index)
+            if conn.ssd_frame_items != width:
+                conn.ssd_frame_items = width
+                if conn is not attaching:
+                    conn.post_notify(
+                        Notify(NotifyKind.SSD_READ_FRAME, ssd_frame_items=width)
+                    )
+
+    def _remove_ssd_reader(self, conn):
+        with self._lock:
+            if conn in self._ssd_readers:
+                self._ssd_readers.remove(conn)
+                self._resize_ssd_frames(self.relay.peer.stage)
+
     def forget(self, conn: Connection) -> None:
+        self._remove_ssd_reader(conn)
         with self._lock:
             self._conns.discard(conn)
         if conn.worker is not None and self.manager is not None:
             self.manager.workers.connection_lost(conn.worker, conn)
+        elif conn.staging is not None:
+            conn.staging.retire()
 
     def _accept_loop(self) -> None:
         listener = self._sock
@@ -504,12 +620,28 @@ class LocalServer:
             )
             return
         if code == NodeMessageType.ATTACH:
-            self._attach(conn, decoded)
+            try:
+                self._attach(conn, decoded)
+            finally:
+                conn.attach_answered()
             return
         if code in _DISABLED:
             conn.respond(
                 header, response_cls(status=Status.DISABLED, error=_DISABLED[code])
             )
+            return
+        if code in _SSD_REQUESTS:
+            if self.ssd_ops is None:
+                conn.close()
+            else:
+                self.ssd_ops.dispatch(
+                    self._manager(),
+                    conn,
+                    header,
+                    decoded.request,
+                    write=code == NodeMessageType.SSD_WRITE,
+                    timeout=self.ssd.config.options["timeout_s"],
+                )
             return
         rec = conn.worker
         if rec is None or rec.conn is not conn or rec.detached or rec.exited:
@@ -526,6 +658,38 @@ class LocalServer:
             conn.respond(
                 header,
                 response_cls(status=Status.REJECTED, error="a probe only detaches"),
+            )
+            return
+        if code == NodeMessageType.REMOTE_STAGE:
+            if self.relay:
+                self.relay.stage(conn, header, request)
+            else:
+                StageRelay.refuse(conn, header, request, Status.REJECTED, "no_peer")
+            return
+        if code == NodeMessageType.UNSTAGE:
+            if not 0 < len(request.items) <= MAX_BATCH:
+                conn.close()
+                return
+            if self.relay:
+                # Answered OK only once the memory node took the returns
+                self.relay.unstage(
+                    rec.incarnation,
+                    request.items,
+                    lambda status: conn.post_response(header, UnstageResponse(status)),
+                )
+            else:
+                conn.post_response(header, UnstageResponse(Status.BUSY))
+            return
+        if hasattr(manager, "queue_control") and code in (
+            NodeMessageType.CREDIT_RETURN,
+            NodeMessageType.ABORT,
+        ):
+            manager.queue_control(
+                conn,
+                header,
+                getattr(manager, code.name.lower()),
+                rec,
+                request if code == NodeMessageType.CREDIT_RETURN else decoded,
             )
             return
         if code == NodeMessageType.MAP_ACK:
@@ -614,9 +778,13 @@ class LocalServer:
                 join(rec, request) if join else ReadJoinResponse(Status.DISABLED),
             )
         elif code == NodeMessageType.DETACH:
-            conn.respond(
-                header, manager.workers.detach(rec, conn, request.staging_released)
-            )
+            self._remove_ssd_reader(conn)
+            response = manager.workers.detach(rec, conn, request.staging_released)
+            if response.status == Status.OK and self.staging_ledger:
+                self.staging_ledger.worker_unmapped(
+                    rec.incarnation, request.ssd_unmapped
+                )
+            conn.respond(header, response)
             manager.workers.after_detach_reply(rec)
         else:  # every code of the table is handled above
             conn.respond(header, response_cls(status=Status.REJECTED, error="unknown"))
@@ -698,9 +866,55 @@ class LocalServer:
         if WORKER_RDMA_CAPABILITY in self.capabilities:
             if not probe and WORKER_RDMA_CAPABILITY not in req.capabilities:
                 return reject("remote requires worker_rdma_v1")
+        if (
+            not probe
+            and self.relay
+            and not {SSD_REMOTE_CAPABILITY, STAGED_STORE_CAPABILITY}
+            <= set(req.capabilities)
+        ):
+            return reject("remote SSD requires ssd_remote_v1 and staged_store_v1")
         agreed = [c for c in req.capabilities if c in self.capabilities]
         staging = None
-        if probe:
+        ssd_staging = None
+        if self.ssd and not probe and SSD_STAGE_CAPABILITY not in req.capabilities:
+            return reject("ssd requires ssd_stage_v1")
+        if self.ssd and self.ssd.file and not probe:
+            opts = self.ssd.config.options
+            mapped = {m.staging_id: m.size for m in req.ssd_mapped}
+            if len(mapped) != len(req.ssd_mapped):
+                return reject("duplicate SSD mapping")
+            try:
+                ssd_staging = self.staging_ledger.attach(
+                    manager.pools,
+                    Owner(req.incarnation, node_pid, pid_start, ident),
+                    conn.peer_pid,
+                    req.ssd_report_seq,
+                    mapped,
+                    size=ssd_staging_size(
+                        opts,
+                        self.page_size,
+                        req.step_objects + req.staging_load_slots
+                        if req.step_objects
+                        else 0,
+                        hugepage=self.ssd.config.hugepage,
+                    ),
+                    limit=opts.get("staging_max_bytes"),
+                    alignment=self.ssd.file.alignment.memory,
+                    hugepage=self.ssd.config.hugepage,
+                )
+            except StagingBusyError as exc:
+                self.staging_ledger.refused(str(exc))
+                return reject(str(exc), Status.BUSY)
+            conn.staging = ssd_staging
+            try:
+                rec = self.staging_ledger.install(
+                    ssd_staging, lambda: manager.workers.attach(conn, ident)
+                )
+            except BaseException:
+                self.staging_ledger.undelivered(ssd_staging)
+                ssd_staging.sent()
+                raise
+        elif probe:
             rec = manager.workers.attach_probe(conn, ident)
         elif hasattr(manager, "remote"):
             slots = (
@@ -741,6 +955,9 @@ class LocalServer:
         else:
             rec = manager.workers.attach(conn, ident)
         if isinstance(rec, AttachRefusal):
+            if ssd_staging:
+                self.staging_ledger.undelivered(ssd_staging)
+                ssd_staging.sent()
             return reject(rec.error, rec.status)
         rec.capabilities = frozenset(agreed)
         conn.worker = rec
@@ -802,8 +1019,40 @@ class LocalServer:
             staging=staging,
         )
         fds = [] if probe else [fd for _, fd in self.pools if fd is not None]
-        if not conn.respond(header, response, fds):
-            return
+        try:
+            if ssd_staging:
+                file = self.ssd.file
+                response.ssd = SsdStaging(
+                    ssd_staging.id,
+                    len(fds),
+                    ssd_staging.size,
+                    file.alignment.offset,
+                    file.info.pool_id,
+                    file.info.pool_generation,
+                    opts["timeout_s"],
+                    min(
+                        MAX_BATCH,
+                        ssd_staging.size // self.page_size,
+                        opts["instance_inflight_max_bytes"] // self.page_size,
+                        opts["io_inflight_max_bytes"] // self.page_size,
+                    ),
+                )
+                fds.append(ssd_staging.fd)
+            if response.remote_stage and not probe:
+                with self._lock:
+                    self._ssd_readers.append(conn)
+                    self._resize_ssd_frames(response.remote_stage, attaching=conn)
+                    response.ssd_frame_items = conn.ssd_frame_items
+                    # Queued ahead of any later SSD_READ_FRAME to this
+                    # connection; the writer sends it outside the lock
+                    conn.post_response(header, response, fds)
+                if conn.closed:
+                    return
+            elif not conn.respond(header, response, fds):
+                return
+        finally:
+            if ssd_staging:
+                ssd_staging.sent()
         if local_credit:
 
             def room_changed(amount):

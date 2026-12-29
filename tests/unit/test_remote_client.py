@@ -8,6 +8,7 @@ import dataclasses
 import errno
 import socket
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
@@ -28,7 +29,7 @@ from maru_remote.framing import recv_frame as recv_proof
 from maru_remote.framing import send_frame as send_proof
 from maru_storage_service import remote_client
 from maru_storage_service.ports import ServerStopped
-from maru_storage_service.remote_client import RemoteConnection
+from maru_storage_service.remote_client import NotSentError, RemoteConnection
 from tests.unit.test_remote_server import (
     KEY,
     ORIGIN,
@@ -276,9 +277,12 @@ def test_broken_connection_fails_all_pending_callbacks_once(make_server):
     assert all(len(a.values) == 1 for a in answers)
 
 
-def test_concurrent_calls_match_their_own_sequences(make_server):
+def test_concurrent_calls_match_their_own_sequences(make_server, monkeypatch):
     h = make_server()
     conn, _ = h.open()
+    monkeypatch.setattr(
+        remote_client, "send_frame_nowait", lambda sock, frame: sock.send(frame[:1])
+    )
 
     def call(i):
         req = request(Code.RESERVE, i)
@@ -319,11 +323,17 @@ def test_call_timeout_discards_only_its_pending_response(make_server):
     assert len(h.ops.calls) == 1
 
 
-@pytest.mark.parametrize("block", ["send_buffer", "send_lock"])
+@pytest.mark.parametrize("block", ["send_buffer", "send_lock", "full_buffer"])
 def test_send_deadline_closes_the_stream(block):
     sock, peer = socket.socketpair()
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
     conn = RemoteConnection(sock, Serializer(REMOTE_MESSAGE_CLASSES))
+    queued = 0
+    while block == "full_buffer":  # no byte of the request fits from the start
+        try:
+            queued += sock.send(b"q" * 4096, socket.MSG_DONTWAIT)
+        except BlockingIOError:
+            break
     closed = threading.Event()
     conn.on_close(closed.set)
     payload = b"x" * (1 << 20)
@@ -343,12 +353,15 @@ def test_send_deadline_closes_the_stream(block):
         caller.start()
         caller.join(2)
         assert not caller.is_alive()
-        assert len(errors) == 1 and isinstance(errors[0], TimeoutError)
+        # No byte of the request sent: not sent, not a lost answer
+        unsent = block != "send_buffer"
+        assert len(errors) == 1
+        assert isinstance(errors[0], NotSentError if unsent else TimeoutError)
         assert closed.wait(WAIT) and not conn._pending
         peer.settimeout(WAIT)
         received = b"".join(iter(lambda: peer.recv(65536), b""))
-        if block == "send_lock":
-            assert not received
+        if unsent:
+            assert len(received) == queued
         else:
             assert 0 < len(received) < len(payload)
     finally:
@@ -397,31 +410,45 @@ def test_send_failure_closes_and_fails_the_registered_callback(
     def fail(*args):
         raise OSError("injected send failure")
 
-    monkeypatch.setattr(remote_client, "send_frame", fail)
+    monkeypatch.setattr(remote_client, "send_frame_nowait", fail)
     answer = submit(conn, Code.PING, PingRequest())
     assert isinstance(answer.get(), ConnectionError)
     assert conn.closed
 
 
-def test_close_racing_a_failed_send_calls_callback_once(make_server, monkeypatch):
+@pytest.mark.parametrize("nowait", [False, True])
+def test_close_racing_a_failed_send_calls_callback_once(
+    make_server, monkeypatch, nowait
+):
     h = make_server()
     conn, _ = h.open()
     sending = threading.Event()
     release = threading.Event()
 
-    def fail(*args):
+    def fail(*args, **kwargs):
         sending.set()
         assert release.wait(WAIT)
+        if nowait:
+            return 0
         raise OSError("closed during send")
 
-    monkeypatch.setattr(remote_client, "send_frame", fail)
+    if nowait:
+        monkeypatch.setattr(remote_client, "send_frame_nowait", fail)
+    else:
+        monkeypatch.setattr(remote_client, "send_frame_nowait", lambda *_: 0)
+        monkeypatch.setattr(remote_client, "send_frame_until", fail)
     answer = Answer()
     thread = threading.Thread(
-        target=conn.submit, args=(Code.PING, PingRequest(), answer), daemon=True
+        target=conn.try_submit if nowait else conn.submit,
+        args=(Code.PING, PingRequest if nowait else PingRequest(), answer),
+        kwargs={} if nowait else {"deadline": time.monotonic() + WAIT},
+        daemon=True,
     )
     thread.start()
     try:
         assert sending.wait(WAIT)
+        if not nowait:
+            assert conn.try_submit(Code.PING, PingRequest, answer) == Status.BUSY
         conn.close()
         assert isinstance(answer.get(), ConnectionError)
     finally:
@@ -431,8 +458,9 @@ def test_close_racing_a_failed_send_calls_callback_once(make_server, monkeypatch
     assert len(answer.values) == 1
 
 
+@pytest.mark.parametrize("send", ["failure", "partial", "would_block"])
 def test_a_failed_send_is_answered_on_the_reader_after_the_close_hooks(
-    make_server, monkeypatch
+    make_server, monkeypatch, send
 ):
     h = make_server()
     conn, _ = h.open()
@@ -442,14 +470,27 @@ def test_a_failed_send_is_answered_on_the_reader_after_the_close_hooks(
     def fail(*args):
         raise OSError("injected send failure")
 
-    monkeypatch.setattr(remote_client, "send_frame", fail)
     answer = Answer()
 
     def callback(response):
         seen.append(("callback", threading.current_thread()))
         answer(response)
 
-    conn.submit(Code.PING, PingRequest(), callback)
+    if send == "failure":
+        monkeypatch.setattr(remote_client, "send_frame_nowait", fail)
+        conn.submit(Code.PING, PingRequest(), callback)
+    else:
+
+        def send_once(sock, frame):
+            return sock.send(frame[:1]) if send == "partial" else 0
+
+        monkeypatch.setattr(remote_client, "send_frame_nowait", send_once)
+        status = conn.try_submit(Code.PING, PingRequest, callback)
+        if send == "would_block":
+            assert status == Status.BUSY and not seen
+            assert conn.call(Code.PING, PingRequest(), WAIT).status == Status.OK
+            return
+        assert status is None
     assert isinstance(answer.get(), ConnectionError)
     # Not on the submitting thread, which may hold locks the callbacks take
     assert [what for what, _ in seen] == ["hook", "callback"]

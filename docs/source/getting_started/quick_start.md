@@ -200,6 +200,12 @@ Use `{"store": "local_cxl", "size": "16GiB"}` and leave `dax_path` unset when St
 
 With an earlier FD-aware StorageService or an FD-capable RM that omits the mode, add `"rm": "unix:/var/lib/maru-resourced/rm.sock"` to the tier. Also set `rm` explicitly if either endpoint differs, even when only the TCP port changed. Use the RM's actual absolute socket path.
 
+(quickstart-local-ssd)=
+
+## Local SSD
+
+To keep KV on a local NVMe SSD instead, mount a local ext4 or XFS filesystem of a PCIe NVMe device and use `{"store": "ssd", "path": "/mnt/nvme/maru", "size": "64GiB"}` as the tier. The service creates the directory and preallocates `pool.data` there if they are missing, so check that `path` is on that mount. Check the {ref}`SSD requirements <ssd-requirements>` first: the service refuses, for example, LVM, RAID and network filesystems.
+
 ## Next steps
 
 - {doc}`deployments/index` — Choose a setup for your nodes
