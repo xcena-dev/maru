@@ -120,7 +120,7 @@ extra_config:
   lookup_backoff_time: 0.001
   # maru_instance_id: "my-id"       # Unique client ID (default: auto UUID)
   # maru_timeout_ms: 5000           # ZMQ socket timeout (ms)
-  # maru_use_async_rpc: true        # Async DEALER-ROUTER RPC
+  # maru_use_async_rpc: true        # Async DEALER client (false: REQ)
   # maru_max_inflight: 64           # Max in-flight async requests
   # maru_eager_map: true            # Pre-map shared regions on connect
 ```
@@ -138,7 +138,7 @@ extra_config:
 | --- | --- | --- |
 | `maru_instance_id` | auto-generated UUID | Unique client instance identifier |
 | `maru_timeout_ms` | `5000` | ZMQ socket timeout in milliseconds for RPC communication |
-| `maru_use_async_rpc` | `true` | Use async DEALER-ROUTER pattern for higher throughput |
+| `maru_use_async_rpc` | `true` | Use the async DEALER client, which keeps several requests in flight; `false` uses a blocking REQ client |
 | `maru_max_inflight` | `64` | Max concurrent in-flight async RPC requests |
 | `maru_eager_map` | `true` | Pre-map all shared regions on connect |
 

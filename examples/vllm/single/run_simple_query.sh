@@ -1,6 +1,6 @@
 #!/bin/bash
-# Single instance KV cache test: send same query twice
-# Flow: query 1 computes + stores KV cache -> query 2 retrieves from Maru
+# Single instance KV cache test: sends one greedy query; run it twice
+# Flow: call 1 computes + stores KV cache -> call 2 retrieves from Maru
 
 cd "$(dirname "${BASH_SOURCE[0]}")"
 [ -f "env.sh" ] && source env.sh

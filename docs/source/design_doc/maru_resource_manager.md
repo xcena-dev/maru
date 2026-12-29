@@ -356,4 +356,6 @@ For multi-host DAX, specify a TCP address reachable from every host.
 maru-server --port 5555 --rm-address 192.168.1.100:9850
 ```
 
+MaruHandler takes the address from MaruServer's handshake. For FD regions it always uses the server's `unix:/path`. In DAX mode it uses `MaruConfig.rm_address` instead when that is a `unix:/path` address, or when the server sends a `unix:/path` address or none. `connect()` fails if the handshake fails twice.
+
 When a client socket moves, update every affected `unix:/path` address before restarting those clients. Check `maru-server --rm-address`, local `MaruConfig.rm_address`, addresses passed directly to `MaruShmClient`, and the StorageService tier's `local_cxl.rm` setting. Recreate clients or restart the affected services and workers so they use the new address. When the state directory moves, use `maru-rm-ctl --state-dir` with the new directory or pass the new admin socket path with `--socket`.
