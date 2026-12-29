@@ -714,7 +714,8 @@ class NodePoolAddResponse:
 
 @dataclass
 class NodePoolRemoveRequest:
-    """Unregister an empty pool so the node can register it anew."""
+    """Unregister an empty pool so the node can register it anew;
+    ``with_keys``: or one whose keys nothing holds, along with them."""
 
     session: str
     server_epoch: str
@@ -722,12 +723,15 @@ class NodePoolRemoveRequest:
     pool_id: str
     registration: int
     op: OpRef
+    with_keys: bool = False
 
 
 @dataclass
 class NodePoolRemoveResponse:
     status: Status
     error: str | None = None
+    # A pinned or preserved key keeps the pool: nothing changed
+    kept: bool = False
 
 
 @dataclass

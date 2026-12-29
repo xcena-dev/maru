@@ -1773,9 +1773,16 @@ def test_eviction_kept_does_not_reopen_a_blocked_page(fake, nodes):
     publish(node, "k")
     ref, page = page_of(node, "k")
     fake.preserve(page.key)
-    with node.manager._lock:
-        node.manager._central.add(ref)
-    node.manager.retire([ref], [KeyLocation(page.key, page.location)])
+    item = KeyLocation(page.key, page.location)
+    placement = node.manager.placement
+    assert placement.claim(ref.pool_id, [ref])
+    node.manager._block(BlockRequest("block", (item,), "delete"))
+    # The RETIRE it is queued for is still to come: the block sends no other
+    node.manager._retire_queued()
+    assert placement.retiring_from({ref.pool_id})
+    assert not node.manager.retire_results
+    node.manager.retire([ref], [item])
+    assert not placement.retiring_from({ref.pool_id})
     assert node.manager.local_pins.is_blocked(ref)
     assert ref in node.manager._retire_queue
 

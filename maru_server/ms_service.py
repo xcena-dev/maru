@@ -565,7 +565,7 @@ class MsService:
             ):
                 return NodePoolAddResponse(Status.REJECTED, error or "invalid geometry")
             previous = node.add_ops.get(req.op.seq)
-            if previous is not None and previous != req.op.digest:
+            if previous is not None and previous[0] != req.op.digest:
                 return NodePoolAddResponse(Status.REJECTED, "conflicting pool add op")
             existing = self.catalog.pool(info.pool_id)
             if existing:
@@ -592,7 +592,7 @@ class MsService:
                 return NodePoolAddResponse(Status.REJECTED, "node pool limit reached")
             pool = self.catalog.register_pool(info, session.epoch_seq)
             node.quarantined_pools.discard(req.released_pool)
-            node.add_ops[req.op.seq] = req.op.digest
+            node.add_ops[req.op.seq] = req.op.digest, False
             if info.rm_domain and info.device_id:
                 session.rm_domains[info.rm_domain] |= {info.device_id}
             node.registrations.append(PoolRegistration(info, pool.registration, False))
@@ -617,11 +617,12 @@ class MsService:
                 )
             previous = node.add_ops.get(req.op.seq)
             if previous is not None:
-                if previous != req.op.digest:
+                digest, kept = previous
+                if digest != req.op.digest:
                     return NodePoolRemoveResponse(
                         Status.REJECTED, "conflicting pool op"
                     )
-                return NodePoolRemoveResponse(Status.OK)
+                return NodePoolRemoveResponse(Status.OK, kept=kept)
             pool = self.catalog.pool(req.pool_id)
             row = next(
                 (
@@ -641,17 +642,20 @@ class MsService:
                 return NodePoolRemoveResponse(
                     Status.REJECTED, "unknown pool registration"
                 )
-            if pool.entries:
+            if pool.entries and not req.with_keys:
                 return NodePoolRemoveResponse(Status.REJECTED, "pool has entries")
-            self.catalog.remove_pool(pool)
-            node.registrations.remove(row)
-            node.removed_pools.add(req.pool_id)
+            # No lookup pins a key between this check and the removal
+            kept = req.with_keys and self.catalog.pool_held(pool)
+            if not kept:
+                self.catalog.detach_pool(pool)
+                node.registrations.remove(row)
+                node.removed_pools.add(req.pool_id)
+                node.pool_version += 1
             # Ops at or below the ack are never sent again
             for seq in [s for s in node.add_ops if s <= req.op.ack]:
                 del node.add_ops[seq]
-            node.add_ops[req.op.seq] = req.op.digest
-            node.pool_version += 1
-            return NodePoolRemoveResponse(Status.OK)
+            node.add_ops[req.op.seq] = req.op.digest, kept
+            return NodePoolRemoveResponse(Status.OK, kept=kept)
 
     def _check_fixed_open(self, req):
         node = self.registry.nodes.get(req.node_id)

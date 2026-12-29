@@ -1205,15 +1205,6 @@ class PoolManager:
             out.append(PageRef(pool_id, page.index, generation))
         return out
 
-    def page_states(self, pool_id: str) -> dict[PageState, int]:
-        """The pool's page count by state, for states it has; empty for a
-        pool this node does not have."""
-        with self._lock:
-            table = self._tables.get(pool_id)
-            if table is None:
-                return {}
-            return {s: n // table.page_size for s, n in table.bytes.items() if n}
-
     def pages_in(self, pool_id: str, state: PageState) -> list[PageRef]:
         with self._lock:
             return self._tables[pool_id].pages_in(state)

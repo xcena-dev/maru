@@ -7,6 +7,7 @@ import threading
 import time
 from contextlib import ExitStack, closing
 from dataclasses import replace
+from functools import partial
 
 import pytest
 
@@ -1835,6 +1836,78 @@ def test_pool_remove_replays_and_waits_for_an_empty_pool(env):
         assert service.catalog.pool(info.pool_id) is None
         again = replace(info, pool_generation=2, page_size=2 * PAGE)
         assert client.add_pool(again) > reg
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("held", ["pin", "preserved"])
+def test_a_pool_is_removed_with_its_keys_unless_one_is_held(tmp_path, held):
+    from maru_common.storage_types import (
+        POOL_GROWTH_CAPABILITY,
+        POOL_RECLAIM_CAPABILITY,
+    )
+
+    service, wire, preserve = policy_service(tmp_path)
+    node = FakeNode(wire, "n1")
+    client = ServerClient(
+        "tcp://127.0.0.1:1", node.node_id, node.epoch, host_boot_id=node.boot
+    )
+    release = None
+
+    def call(code, req):
+        """The first answer that a pool is kept is lost; the key is released
+        before the request is sent again."""
+        nonlocal release
+        reply = wire.call(code, req)
+        if code == MessageType.NODE_POOL_REMOVE and release:
+            assert reply.kept
+            release, released = None, release
+            released()
+            raise RpcUnknownError("lost REMOVE response")
+        return reply
+
+    client._rpc.call = call
+    try:
+        client.open(
+            [],
+            [],
+            [POOL_GROWTH_CAPABILITY, POOL_RECLAIM_CAPABILITY],
+            observed=service.node_handshake(node.node_id),
+        )
+        node.epoch_seq = client.epoch_seq
+        info = replace(node.dram(), pool_id=f"{node.dram_id}:1")
+        reg = client.add_pool(info)
+        keys = [key("k0"), key("k1")]
+        locations = [node.loc(info, n) for n in range(2)]
+        client.commit(
+            [CommitItem(k, at, PAGE) for k, at in zip(keys, locations, strict=True)]
+        )
+        worker = FakeWorker(wire, node)
+        worker.open()
+        if held == "pin":
+            pin = worker.lookup(keys[1]).items[0].pin_id
+            release = partial(worker.unpin, pin)
+        else:
+            preserve(keys[1])
+            release = preserve
+        assert client.remove_pool(info.pool_id, reg, with_keys=True) is False
+        assert all(any(service.catalog.live_locations(k)) for k in keys)
+        assert client.remove_pool(info.pool_id, reg, with_keys=True) is True
+        assert results(worker.lookup(*keys)) == ["MISS", "MISS"]
+        # Registered again before the old locations are swept
+        again = replace(info, pool_generation=2)
+        newer = client.add_pool(again)
+        assert newer > reg
+        assert results(client.commit([CommitItem(keys[0], locations[0], PAGE)])) == [
+            "ADDED"
+        ]
+        if held == "preserved":
+            # An old location that is not swept yet keeps nothing
+            preserve(keys[1])
+            assert client.remove_pool(info.pool_id, newer, with_keys=True) is True
+            return
+        service.maintain()
+        assert results(worker.lookup(*keys)) == ["HIT", "MISS"]
     finally:
         client.close()
 

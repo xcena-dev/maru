@@ -43,7 +43,7 @@ class PoolSet:
         self._parked = []
         # When writers waiting on a failed attempt ask again (its backoff ends)
         self._retry_at = None
-        # A drained pool to register again for another stride: (pool_id,
+        # A pool REMOVEd to register it again for another stride: (pool_id,
         # registration, stride), from the evictor
         self._handover = None
         # Peer rows held for publications under way (a memory node)
@@ -151,7 +151,7 @@ class PoolSet:
             )
 
     def hand_over(self, pool_id, registration, stride):
-        """Register the drained pool ``pool_id`` (closed, every page FREE,
+        """Register the pool ``pool_id`` (closed, every page FREE, REMOVEd
         at ``registration``) again for ``stride`` on the pool thread; the
         peer row held for it goes with it."""
         with self._cv:
@@ -159,7 +159,7 @@ class PoolSet:
             self._cv.notify_all()
 
     def handing_over(self, stride):
-        """A drained pool waits for the pool thread to register it for
+        """A REMOVEd pool waits for the pool thread to register it for
         ``stride``."""
         with self._cv:
             return self._handover is not None and self._handover[2] == stride
@@ -344,15 +344,13 @@ class PoolSet:
         )
 
     def _hand_over_now(self, pool_id, registration, stride):
-        """Register the drained pool again for ``stride``: REMOVE at its old
-        registration, then ADD and publish. Once REMOVE is confirmed, a
+        """Register the REMOVEd pool again for ``stride``: ADD and publish. A
         failure keeps the extent and its mapping, opens no credit and ends
         the run."""
-        pool = next((p for p in self.tier.pools if p.pool_id == pool_id), None)
-        if pool is None or self.run.pool_registrations.get(pool_id) != registration:
-            raise RuntimeError(f"pool {pool_id} left registration {registration}")
-        self._unlist(pool)
         try:
+            pool = next(p for p in self.tier.pools if p.pool_id == pool_id)
+            if self.run.pool_registrations.get(pool_id) != registration:
+                raise RuntimeError(f"it left registration {registration}")
             old = self._forget(pool)
             self._assign(pool, stride)
         except BaseException as exc:
@@ -367,12 +365,6 @@ class PoolSet:
         once no worker maps it and MaruServer no longer lists it; its old
         page size. Not done yet (a worker did not unmap in time, MaruServer
         did not answer): parked and tried again."""
-        self._unlist(pool)
-        return self._forget(pool)
-
-    def _unlist(self, pool):
-        """Unmap ``pool`` from the workers and REMOVE it from MaruServer;
-        parked when either is not confirmed."""
         try:
             done = self.run.store.unmap_pools(
                 [(pool.pool_id, pool.pool_generation)],
@@ -387,6 +379,7 @@ class PoolSet:
         except BaseException:
             self._parked.append(pool)
             raise
+        return self._forget(pool)
 
     def _forget(self, pool):
         """Drop a REMOVEd pool from this run; its old page size."""

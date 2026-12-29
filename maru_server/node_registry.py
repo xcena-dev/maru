@@ -181,7 +181,8 @@ class NodeRecord:
     retired_epochs: deque[str] = field(
         default_factory=lambda: deque(maxlen=RETIRED_EPOCHS_KEPT)
     )
-    add_ops: dict[int, bytes] = field(default_factory=dict)
+    # (digest, NodePoolRemoveResponse.kept)
+    add_ops: dict[int, tuple[bytes, bool]] = field(default_factory=dict)
     quarantined_pools: set[str] = field(default_factory=set)
     # OPEN pools since removed with NODE_POOL_REMOVE (registered anew)
     removed_pools: set[str] = field(default_factory=set)

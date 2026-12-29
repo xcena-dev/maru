@@ -100,26 +100,22 @@ class PlacementPolicy:
             lru = self._lru.get(pool_id)
             return next(reversed(lru.values())) if lru else -1
 
-    def drain(self, pool_id: str, limit: int) -> tuple[list[PageRef], bool]:
-        """Up to ``limit`` READY pages of the pool to retire whatever the
-        watermarks, LRU first, skipping held, backed-off and in-flight ones;
-        they are in flight now. Also whether others of it are in flight."""
+    def claim(self, pool_id: str, refs: list[PageRef]) -> bool:
+        """``refs``, every READY page of the pool, are in flight now, to leave
+        with it. False, and nothing changed, while one already is or its
+        ``on_ready`` is still to come."""
         with self._lock:
-            now = self._clock()
-            busy = any(ref.pool_id == pool_id for ref in self._inflight)
-            out: list[PageRef] = []
-            for ref in self._lru.get(pool_id, ()):
-                if len(out) >= limit:
-                    break
-                if (
-                    ref in self._inflight
-                    or ref in self._held
-                    or self._backoff.get(ref, now) > now
-                ):
-                    continue
-                out.append(ref)
-            self._inflight.update(out)
-            return out, busy
+            lru = self._lru.get(pool_id, ())
+            if any(ref.pool_id == pool_id for ref in self._inflight) or any(
+                ref not in lru for ref in refs
+            ):
+                return False
+            self._inflight.update(refs)
+            return True
+
+    def in_flight(self, ref: PageRef) -> bool:
+        with self._lock:
+            return ref in self._inflight
 
     def retiring_from(self, pools):
         with self._lock:
@@ -302,6 +298,11 @@ class PlacementPolicy:
         """Never offer the page again."""
         with self._lock:
             self._inflight.discard(ref)
+            self._held.add(ref)
+
+    def block(self, ref: PageRef) -> None:
+        """``hold`` for a page a RETIRE may be queued for: that one goes on."""
+        with self._lock:
             self._held.add(ref)
 
     def release(self, refs: Iterable[PageRef], backoff: bool = True) -> None:

@@ -184,6 +184,14 @@ class Catalog:
         self._sweeps[pool] = None
         self._drop_if_empty(pool)
 
+    def detach_pool(self, pool: PoolRecord) -> None:
+        """Remove a pool that nothing holds (``pool_held``): its id can be
+        registered again at once, while ``sweep`` drops the old locations."""
+        self.remove_pool(pool)
+        if self._pools.get(pool.pool_id) is pool:
+            del self._pools[pool.pool_id]
+            self._unindex(pool)
+
     def sweep(self, budget: int) -> int:
         """Remove locations of REMOVING pools, at most ``budget`` steps;
         unforced pinned ones go with their last pin."""
@@ -336,6 +344,14 @@ class Catalog:
         """A pin or preservation keeps it from a retire."""
         return entry.key in self._preserved or bool(
             self.pins.count(entry.key, entry.location)
+        )
+
+    def pool_held(self, pool: PoolRecord) -> bool:
+        """``held`` for any location of the pool, or a pin on an earlier
+        registration of it."""
+        return self.pins.on_pool(pool.pool_id) or (
+            bool(self._preserved)
+            and any(e.key in self._preserved for e in pool.entries.values())
         )
 
     # ------------------------------------------------------------- commit
