@@ -59,11 +59,11 @@ class Node:
             from .memory.ssd_remote import StagingRegions
 
             self.staging_regions = StagingRegions(config)
-        self.reader_exits = None
+        self.lease_releases = None
         if config.role == "gpu" and config.top.store == "remote":
-            from .gpu.remote import ReaderExits
+            from .gpu.remote import LeaseReleases
 
-            self.reader_exits = ReaderExits()
+            self.lease_releases = LeaseReleases()
         self.service: NodeRun | None = None
         self.runs = 0
         # Why the last run ended on its own
@@ -109,7 +109,7 @@ class Node:
             service.ssd_file = self.ssd_file
             service.staging_regions = self.staging_regions
             service.staging_ledger = self.staging_ledger
-            service.reader_exits = self.reader_exits
+            service.lease_releases = self.lease_releases
             service.later_run = self.runs > 0
             self.service = service
             self.runs += 1

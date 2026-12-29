@@ -4,6 +4,7 @@
 import collections
 import threading
 import time
+from functools import partial
 
 from maru_common import remote_protocol as peer
 from maru_common.node_protocol import RemoteStageResponse
@@ -14,8 +15,9 @@ RELAY_MAX_FRAMES = 64
 
 
 class StageRelay:
-    def __init__(self, connection, read_peer, page):
+    def __init__(self, connection, read_peer, page, releases):
         self.connection, self.peer, self.page = connection, read_peer, page
+        self.releases = releases
         self.seq = 0
         self.inflight = threading.BoundedSemaphore(RELAY_MAX_INFLIGHT)
         self.metrics = collections.Counter()
@@ -77,16 +79,11 @@ class StageRelay:
             self.refuse(conn, header, req, Status.BUSY, "inflight")
             return
 
-        carried = []
-
         def make():
             budget = req.budget_ms - int((time.monotonic() - start) * 1000)
             if budget < 1:
                 return None
-            moved, copied = self._take_returns(
-                rec.incarnation, MAX_BATCH - len(req.unstage)
-            )
-            carried.extend(moved)
+            queued = self._queued_returns(rec.incarnation)
             self.seq += 1
             return peer.StageRequest(
                 self.seq,
@@ -94,7 +91,7 @@ class StageRelay:
                 req.registration,
                 req.items,
                 budget,
-                req.unstage + moved + copied,
+                (req.unstage + queued)[:MAX_BATCH],
                 conn.ssd_frame_items,
             )
 
@@ -107,85 +104,67 @@ class StageRelay:
             ):
                 self.connection.close()
                 self.refuse(conn, header, req, Status.REJECTED, "lost", False)
-            elif conn.closed:
-                releases = [
-                    peer.Unstaged(
-                        self.peer.node_epoch,
-                        i.lease,
-                        i.offset,
-                        peer.UnstageEnd.NOT_POSTED,
-                    )
-                    for i in reply.items
-                    if i.end == peer.StageEnd.READY
-                ]
-                if releases:
-                    self.metrics["proxy_not_posted"] += len(releases)
-                    self.unstage(rec.incarnation, releases)
             else:
                 conn.post_response(
                     header,
                     RemoteStageResponse(
                         reply.status, reply.error, req.seq, True, reply.items
                     ),
+                    discarded=partial(
+                        self._release_unlearned, rec.incarnation, reply.items
+                    ),
                 )
 
         status = self.connection.try_submit(peer.RemoteMessageType.STAGE, make, answer)
         if status is not None:
-            if carried:
-                self.unstage(rec.incarnation, carried)
             if status == Status.BUSY:
                 self.metrics["busy_send"] += 1
             self.inflight.release()
             self.refuse(conn, header, req, status, "unsent")
 
-    def _take_returns(self, worker, limit):
-        """Queued returns of ``worker`` for its next STAGE: moved out of the
-        relay's own notices, copied from worker UNSTAGEs, which stay queued
-        until the memory node answers them."""
-        moved, copied = [], []
-        with self._cv:
-            for notice in tuple(self._notices):
-                left = limit - len(moved) - len(copied)
-                if left <= 0:
-                    break
-                code, req, reply = notice
-                if req.worker != worker or code != peer.RemoteMessageType.UNSTAGE:
-                    continue
-                if reply:
-                    copied.extend(req.items[:left])
-                    continue
-                moved.extend(req.items[:left])
-                del req.items[:left]
-                if not req.items:
-                    self._notices.remove(notice)
-        return moved, copied
+    def _release_unlearned(self, worker, items):
+        """Return the leases of an answer that never went out: ``worker``
+        does not know them, so it neither reads nor returns them."""
+        unlearned = [
+            peer.Unstaged(
+                self.peer.node_epoch, i.lease, i.offset, peer.UnstageEnd.NOT_POSTED
+            )
+            for i in items
+            if i.end == peer.StageEnd.READY
+        ]
+        if unlearned:
+            self.metrics["proxy_not_posted"] += len(unlearned)
+            self.releases.not_posted(worker, unlearned)
 
-    def unstage(self, worker, items, reply=None):
-        """Queue returns for the memory node; ``reply(status)``, if given, gets
-        OK once the memory node took them, else BUSY."""
-        if self._enqueue(
-            peer.RemoteMessageType.UNSTAGE, peer.UnstageRequest(worker, items), reply
-        ):
-            return True
-        if reply:
-            reply(Status.BUSY)
-        return False
-
-    def _enqueue(self, code, req, reply=None):
+    def _queued_returns(self, worker):
+        """Copies of ``worker``'s returns for its next STAGE; its UNSTAGEs stay
+        queued until the memory node answers them."""
         with self._cv:
-            if self._closed or len(self._notices) >= RELAY_MAX_FRAMES:
+            return [
+                item
+                for req, _ in self._notices
+                if req.worker == worker
+                for item in req.items
+            ]
+
+    def unstage(self, worker, items, reply):
+        """Queue returns for the memory node; ``reply(status)`` gets OK once
+        the memory node took them, else BUSY."""
+        with self._cv:
+            taken = not self._closed and len(self._notices) < RELAY_MAX_FRAMES
+            if taken:
+                self._notices.append((peer.UnstageRequest(worker, items), reply))
+                self._cv.notify()
+            else:
                 self.metrics["notice_dropped"] += 1
-                return False
-            self._notices.append((code, req, reply))
-            self._cv.notify()
-            return True
+        if not taken:
+            reply(Status.BUSY)
 
-    def _notice_result(self, answer, reply=None):
+    def _notice_result(self, answer, reply):
         taken = not isinstance(answer, ConnectionError) and answer.status == Status.OK
         if not taken:
             self.metrics["notice_failed"] += 1
-        if reply:
-            reply(Status.OK if taken else Status.BUSY)
+        reply(Status.OK if taken else Status.BUSY)
 
     def _send_notices(self):
         while True:
@@ -193,25 +172,25 @@ class StageRelay:
                 self._cv.wait_for(lambda: self._closed or self._notices)
                 if self._closed:
                     return
-                code, req, reply = self._notices[0]
+                req, reply = self._notices[0]
             taken = []
 
             def make(req=req, taken=taken):
                 with self._cv:
-                    if self._notices and self._notices[0][1] is req:
+                    if self._notices and self._notices[0][0] is req:
                         taken.append(self._notices.popleft())
                         return req
                     return None
 
             status = self.connection.try_submit(
-                code,
+                peer.RemoteMessageType.UNSTAGE,
                 make,
                 lambda answer, reply=reply: self._notice_result(answer, reply),
                 nowait=False,
             )
             if status == Status.REJECTED:
                 with self._cv:
-                    if not taken and self._notices and self._notices[0][1] is req:
+                    if not taken and self._notices and self._notices[0][0] is req:
                         taken.append(self._notices.popleft())
                 if taken:
                     self._notice_result(ConnectionError("not sent"), reply)
@@ -223,7 +202,6 @@ class StageRelay:
             self.metrics["notice_dropped"] += len(dropped)
             self._notices.clear()
             self._cv.notify()
-        for _, _, reply in dropped:
-            if reply:
-                reply(Status.BUSY)
+        for _, reply in dropped:
+            reply(Status.BUSY)
         self._thread.join()

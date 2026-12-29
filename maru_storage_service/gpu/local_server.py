@@ -103,6 +103,7 @@ class Connection:
         # The end of a frame a posting thread began: send_lock stays held for
         # the writer, which sends it before anything else
         self._rest: memoryview | None = None
+        self._rest_discarded = None
         # Notices wait for the ATTACH answer, the first frame
         self._attach_answered = False
         self._held_notices: list[bytes] = []
@@ -140,14 +141,18 @@ class Connection:
             return not self.closed
         return self.send(self.server.serializer.encode_response(header, response), fds)
 
-    def post_response(self, header: MessageHeader, response, fds=()) -> None:
-        """Send from the writer thread, after every frame posted before."""
+    def post_response(
+        self, header: MessageHeader, response, fds=(), *, discarded=None
+    ) -> None:
+        """Send from the writer thread, after every frame posted before.
+        ``discarded``, for an answer without ``fds``, runs if the connection
+        ended before all of it was sent: the worker cannot decode it."""
         frame = self.server.serializer.encode_response(header, response)
         if not fds:
-            self._post(frame)
+            self._post(frame, discarded)
             return
         with self._outbox_cv:
-            self._outbox.append((frame, fds))
+            self._outbox.append((frame, fds, None))
             self._outbox_cv.notify()
 
     def post_notify(self, notify: Notify) -> None:
@@ -188,29 +193,33 @@ class Connection:
             NodeMessageType.NOTIFY, notice, seq=NOTIFY_SEQUENCE
         )
         with self._outbox_cv:
-            self._outbox.append((frame, () if fd is None else (fd,)))
+            self._outbox.append((frame, () if fd is None else (fd,), None))
             self._outbox_cv.notify()
 
-    def _post(self, frame: bytes) -> None:
+    def _post(self, frame: bytes, discarded=None) -> None:
         """Sent by this thread if nothing posted is ahead and the socket
         takes it at once; the writer sends the rest, in order."""
         with self._outbox_cv:
-            if self.closed:
-                return
             if (
-                self.server.posted
+                not self.closed
+                and self.server.posted
                 and len(self._outbox) + int(self._sending or self._rest is not None)
                 >= OUTBOX_MAX_FRAMES
             ):
                 if self.server.relay:
                     self.server.relay.metrics["outbox_overflow"] += 1
                 self.close()
-                return
-            if self._outbox or self._sending or self._rest is not None:
-                self._outbox.append(frame)
-                self._outbox_cv.notify()
-                return
-            self._sending = True
+            closed = self.closed
+            if not closed:
+                if self._outbox or self._sending or self._rest is not None:
+                    self._outbox.append((frame, (), discarded))
+                    self._outbox_cv.notify()
+                    return
+                self._sending = True
+        if closed:
+            if discarded is not None:
+                discarded()
+            return
         sent = None
         try:
             sent = self._send_nowait(frame)
@@ -218,15 +227,20 @@ class Connection:
             with self._outbox_cv:
                 self._sending = False
                 if sent is None:
-                    if not self.closed:
-                        self._outbox.appendleft(frame)
+                    closed = self.closed
+                    if not closed:
+                        self._outbox.appendleft((frame, (), discarded))
                 elif sent < len(frame):
-                    if self.closed:
+                    closed = self.closed
+                    if closed:
                         self.send_lock.release()
                     else:
                         self._rest = memoryview(frame)[sent:]
+                        self._rest_discarded = discarded
                 if self._outbox or self._rest is not None:
                     self._outbox_cv.notify()
+        if closed and discarded is not None:
+            discarded()
 
     def _send_nowait(self, frame: bytes) -> int | None:
         """The bytes the socket took at once; None if none went (the send
@@ -239,7 +253,7 @@ class Connection:
             sent = send_frame_nowait(self.sock, frame)
         except (OSError, ValueError) as e:
             logger.debug("send to pid %d failed: %s", self.peer_pid, e)
-            sent, failed = len(frame), True
+            failed = True
         finally:
             if not 0 < sent < len(frame):
                 self.send_lock.release()
@@ -247,13 +261,15 @@ class Connection:
             self.close()  # the stream is out of step
         return sent or None
 
-    def _send_rest(self, rest: memoryview) -> None:
+    def _send_rest(self, rest: memoryview) -> bool:
         """End a frame a posting thread began; it left the send lock held."""
         try:
             self.sock.sendall(rest)
+            return True
         except (OSError, ValueError) as e:
             logger.debug("send to pid %d failed: %s", self.peer_pid, e)
             self.close()
+            return False
         finally:
             self.send_lock.release()
 
@@ -262,12 +278,18 @@ class Connection:
             return
         self._closed.set()
         with self._outbox_cv:
+            # The writer reports the frame it took
+            discarded = [d for _, _, d in self._outbox]
             self._outbox.clear()
             self._held_notices.clear()
             if self._rest is not None:  # never sent: its send lock goes
                 self._rest = None
+                discarded.append(self._rest_discarded)
                 self.send_lock.release()
             self._outbox_cv.notify_all()
+        for callback in discarded:
+            if callback is not None:
+                callback()
         try:
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError:
@@ -288,15 +310,13 @@ class Connection:
                 if self.closed:
                     return
                 rest, self._rest = self._rest, None
-                frame = self._outbox.popleft() if rest is None else b""
+                discarded = self._rest_discarded
+                if rest is None:
+                    frame, fds, discarded = self._outbox.popleft()
                 self._sending = True
-            if rest is not None:
-                self._send_rest(rest)
-            else:
-                if isinstance(frame, tuple):
-                    self.send(*frame)
-                else:
-                    self.send(frame)
+            sent = self.send(frame, fds) if rest is None else self._send_rest(rest)
+            if not sent and discarded is not None:
+                discarded()
             with self._outbox_cv:
                 self._sending = False
 

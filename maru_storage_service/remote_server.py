@@ -843,10 +843,8 @@ class TcpRemoteServer(RemoteServer):
                         Status.REJECTED,
                         items=[StageAnswer(StageEnd.CANCELLED)] * len(req.items),
                     )
-                elif code == RemoteMessageType.READER_EXIT:
-                    reply = ReaderExitResponse(Status.OK)  # no read lease here
                 else:
-                    reply = response_cls(Status.REJECTED)
+                    reply = response_cls(Status.OK)  # no read lease here
             elif code == RemoteMessageType.STAGE:
                 self.reads.stage(conn.origin, req, partial(conn.post_response, header))
                 return

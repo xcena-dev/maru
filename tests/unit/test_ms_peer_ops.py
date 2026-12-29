@@ -288,10 +288,13 @@ def test_hello_keeps_a_live_run_and_waits_for_the_old_cleanup(memory):
 
 
 @pytest.mark.parametrize("memory", ["", "ssd"], indirect=True)
-def test_every_memory_node_answers_reader_exit(memory):
+def test_every_memory_node_acknowledges_a_lease_release(memory):
     conn, _ = memory.connect()
-    reply = conn.call(RemoteMessageType.READER_EXIT, ReaderExitRequest("worker"), 3)
-    assert reply.status == Status.OK
+    for code, request in (
+        (RemoteMessageType.UNSTAGE, UnstageRequest("worker", [])),
+        (RemoteMessageType.READER_EXIT, ReaderExitRequest("worker")),
+    ):
+        assert conn.call(code, request, 3).status == Status.OK
 
 
 def test_new_run_waits_for_a_writer_revocation_already_running(memory, monkeypatch):

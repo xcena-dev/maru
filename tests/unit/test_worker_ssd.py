@@ -386,7 +386,7 @@ def test_invalid_answer_retires_only_original(request, monkeypatch, remote, chan
 
     post = endpoint.post_response
 
-    def corrupt(header, reply):
+    def corrupt(header, reply, **kwargs):
         if isinstance(reply, (StageResponse, RemoteStageResponse)):
             if change == "header":
                 header = replace(header, sequence=header.sequence + 10000)
@@ -407,7 +407,7 @@ def test_invalid_answer_retires_only_original(request, monkeypatch, remote, chan
                     "unaligned": 1,
                     "duplicate_offset": reply.items[0].offset,
                 }[change]
-        post(header, reply)
+        post(header, reply, **kwargs)
 
     monkeypatch.setattr(endpoint, "post_response", corrupt)
     assert client.batch_retrieve(keys, offthread=remote) == [None] * len(keys)

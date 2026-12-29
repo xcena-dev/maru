@@ -43,6 +43,7 @@ from maru_common.remote_protocol import (
     RemoteWriteDoneRequest,
     ReserveRequest,
     TransferEnd,
+    UnstageRequest,
     Written,
     peer_origin,
 )
@@ -96,18 +97,19 @@ class MemoryNodeBusyError(ConnectionError):
     """The memory node cannot accept this run's HELLO yet."""
 
 
-class ReaderExits:
-    """Worker exits the memory peer has not acknowledged. They outlive the
-    run: each new link to the peer sends them again."""
+class LeaseReleases:
+    """What ends a read lease and only the GPU service knows: a worker's exit,
+    and a READY answer its worker never got. Kept until the memory peer
+    acknowledges it. They outlive the run: each new link sends them again."""
 
     def __init__(self):
         self._lock = threading.Lock()
-        # Incarnation -> the link it last went out on
+        # Key -> message code, request and the link it last went out on
         self._pending = {}
         self._link = None
 
     def link(self, conn, post):
-        """Send the pending exits on ``conn``; ``post`` runs a send off the
+        """Send what is pending on ``conn``; ``post`` runs a send off the
         caller's thread."""
         with self._lock:
             self._link = conn, post
@@ -119,9 +121,17 @@ class ReaderExits:
             if self._link is not None and self._link[0] is conn:
                 self._link = None
 
-    def add(self, incarnation):
+    def reader_exit(self, incarnation):
+        self._add(incarnation, Code.READER_EXIT, ReaderExitRequest(incarnation))
+
+    def not_posted(self, incarnation, items):
+        """Return the leases ``items`` name; their numbers are never reused."""
+        key = items[0].epoch, items[0].lease
+        self._add(key, Code.UNSTAGE, UnstageRequest(incarnation, items))
+
+    def _add(self, key, code, request):
         with self._lock:
-            self._pending.setdefault(incarnation, None)
+            self._pending.setdefault(key, (code, request, None))
         self._flush()
 
     def _flush(self):
@@ -129,22 +139,26 @@ class ReaderExits:
             if self._link is None:
                 return
             conn, post = self._link
-            due = [i for i, sent in self._pending.items() if sent is not conn]
-            for incarnation in due:
-                self._pending[incarnation] = conn
-        for incarnation in due:
+            due = [
+                (key, code, request)
+                for key, (code, request, sent) in self._pending.items()
+                if sent is not conn
+            ]
+            for key, code, request in due:
+                self._pending[key] = code, request, conn
+        for item in due:
             try:
-                post(self._send, conn, incarnation)
+                post(self._send, conn, *item)
             except RuntimeError:  # the run is stopping: the next link sends it
                 pass
 
-    def _send(self, conn, incarnation):
+    def _send(self, conn, key, code, request):
         def answered(reply):
             if not isinstance(reply, ConnectionError) and reply.status == Status.OK:
                 with self._lock:
-                    self._pending.pop(incarnation, None)
+                    self._pending.pop(key, None)
 
-        conn.submit(Code.READER_EXIT, ReaderExitRequest(incarnation), answered)
+        conn.submit(code, request, answered)
 
 
 class RemoteControl:
@@ -257,7 +271,7 @@ class RemoteControl:
             )
         ]
         if stage:
-            self.relay = StageRelay(conn, self.peers[0], page)
+            self.relay = StageRelay(conn, self.peers[0], page, run.lease_releases)
             run.local.relay = self.relay
             run.local.transfer_defaults.async_load = True
         if self.dynamic and hello.pool_version:
@@ -426,9 +440,9 @@ class RemoteControl:
 class RemoteWorkerOps(WorkerOps):
     def __init__(self, *, run, **kwargs):
         self.remote = RemoteControl(run, self._notify)
-        if run.reader_exits is None:
-            run.reader_exits = ReaderExits()
-        self._reader_exits = run.reader_exits
+        if run.lease_releases is None:
+            run.lease_releases = LeaseReleases()
+        self._lease_releases = run.lease_releases
         cap = self.remote.options.get("staging_max_bytes")
         self._turns = GrantTurns.for_budget(
             run.config.page_size, run.config.budgets.credit_total_max_bytes
@@ -475,7 +489,7 @@ class RemoteWorkerOps(WorkerOps):
                 raise
             self.end_run(f"memory node unavailable: {exc}")
             raise ServerStopped(self.ended) from exc
-        self._reader_exits.link(self.remote.connection, self._control_tasks.submit)
+        self._lease_releases.link(self.remote.connection, self._control_tasks.submit)
         for attempt in range(2):
             try:
                 response = self.remote.run.server.heartbeat([])
@@ -1084,7 +1098,7 @@ class RemoteWorkerOps(WorkerOps):
 
     def _reader_exit(self, incarnation):
         # Every store: a node without read leases answers OK
-        self._reader_exits.add(incarnation)
+        self._lease_releases.reader_exit(incarnation)
 
     def queue_control(self, conn, header, method, rec, request):
         def run():

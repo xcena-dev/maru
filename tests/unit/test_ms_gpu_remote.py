@@ -65,7 +65,7 @@ from maru_handler.client.maru_client import MaruClient
 from maru_remote.auth import write_key
 from maru_storage_service.cli import config_to_dict
 from maru_storage_service.config import RemoteServerConfig, parse_node_config
-from maru_storage_service.gpu.remote import ReaderExits
+from maru_storage_service.gpu.remote import LeaseReleases
 from maru_storage_service.grant_turns import GrantTurns
 from maru_storage_service.pool_manager import PageState
 from maru_storage_service.ports import ReplyError, ServerStopped
@@ -312,7 +312,7 @@ def _gpu_memory_pair(monkeypatch, request, profile):
         }
     )
     nodes, clients = [memory], []
-    reader_exits = collections.defaultdict(ReaderExits)
+    lease_releases = collections.defaultdict(LeaseReleases)
 
     def start_gpu(config=gpu_config):
         # As the GPU process does, a new run follows NOT_READY while the
@@ -322,8 +322,8 @@ def _gpu_memory_pair(monkeypatch, request, profile):
             node = StorageService(
                 config, rpc_timeout_s=0.3, gpu_drain_grace_s=0.01, evict_interval_s=100
             )
-            # Unacknowledged reader exits outlive the run, as in Node
-            node.reader_exits = reader_exits[config.node_id]
+            # Unacknowledged lease releases outlive the run, as in Node
+            node.lease_releases = lease_releases[config.node_id]
             nodes.append(node)
             try:
                 node.start()
@@ -3684,9 +3684,11 @@ def test_remote_worker_stream_breaks_the_same_way_on_every_backend(
 
 
 @pytest.mark.parametrize("pair", ["ssd"], indirect=True)
-@pytest.mark.parametrize("closed_before_post", [True, False])
-def test_proxy_releases_only_ready_undeliverable_before_post(
-    pair, monkeypatch, closed_before_post
+@pytest.mark.parametrize(
+    "case", ["worker_lost", "outbox_full", "relay_full", "link_lost"]
+)
+def test_leases_of_a_stage_answer_that_never_went_out_are_returned(
+    pair, monkeypatch, case
 ):
     from maru_common import remote_protocol as wire
     from maru_common.node_protocol import RemoteStageRequest
@@ -3700,37 +3702,41 @@ def test_proxy_releases_only_ready_undeliverable_before_post(
     request = RemoteStageRequest(
         1, [wire.StageItem(key, loc)], peer.stage.ssd_registration, 5000
     )
-    endpoint = pair.gpu.manager.workers.endpoint(raw.incarnation)
-    regions = pair.memory.staging_regions
-    with monkeypatch.context() as patch:
-        with pause_call(monkeypatch, ssd_extents, "transfer") as (entered, _, _):
-            pending = raw.conn.submit(NodeMessageType.REMOTE_STAGE, request)
-            assert entered.wait(2)
-            assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
-            if closed_before_post:
-                raw.close()
-                wait_until(lambda: endpoint.closed)
-            else:
-                patch.setattr(
-                    "maru_storage_service.gpu.local_server.OUTBOX_MAX_FRAMES", 0
-                )
-        with pytest.raises(StorageUnavailableError):
-            pending.result(3)
-    if closed_before_post:
-        wait_until(lambda: regions.stats()["read_held_bytes"]["gpu"] == 0)
-    else:
-        control = pair.gpu.manager.remote
-        control.connection.call(wire.RemoteMessageType.PING, wire.PingRequest(), 2)
-        # The marker follows any release sent for the undeliverable reply.
-        with pause_call(
-            monkeypatch,
-            regions,
-            "unstage",
-            when=lambda node, req: req.worker == "marker",
-        ) as (seen, _, _):
-            control.relay.unstage("marker", [])
-            assert seen.wait(2)
+    old, regions = pair.gpu, pair.memory.staging_regions
+    endpoint = old.manager.workers.endpoint(raw.incarnation)
+    server = pair.memory.role.parts.server
+    dispatch, lost = server._dispatch, threading.Event()
+
+    def lossy(conn, decoded):
+        code = decoded.header.msg_type
+        if code == RemoteMessageType.UNSTAGE and case == "link_lost":
+            if not lost.is_set():
+                lost.set()
+                return  # lost with the link, closed below
+        dispatch(conn, decoded)
+
+    monkeypatch.setattr(server, "_dispatch", lossy)
+    if case == "relay_full":
+        monkeypatch.setattr("maru_storage_service.gpu.remote_stage.RELAY_MAX_FRAMES", 0)
+    with pause_call(monkeypatch, ssd_extents, "transfer") as (entered, _, _):
+        pending = raw.conn.submit(NodeMessageType.REMOTE_STAGE, request)
+        assert entered.wait(2)
+        if case == "outbox_full":
+            monkeypatch.setattr(
+                "maru_storage_service.gpu.local_server.OUTBOX_MAX_FRAMES", 0
+            )
+        else:
+            raw.close()
+            wait_until(lambda: endpoint.closed)
+    with pytest.raises(StorageUnavailableError):
+        pending.result(3)
+    if case == "link_lost":
+        assert lost.wait(3)
         assert regions.stats()["read_held_bytes"]["gpu"] == PAGE
+        old.store.remote.connection.close()
+        assert old.wait_finished(5)
+        pair.gpu = pair.start_gpu()
+    wait_until(lambda: not regions.stats()["read_held_bytes"]["gpu"])
 
 
 @pytest.mark.parametrize("pair", ["ssd"], indirect=True)

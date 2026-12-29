@@ -27,7 +27,8 @@ from maru_common.node_protocol import (
     recv_frame,
     send_frame,
 )
-from maru_common.protocol import MessageType
+from maru_common.protocol import MessageHeader, MessageType
+from maru_common.remote_protocol import UnstageResponse
 from maru_common.serializer import Serializer, op_digest
 from maru_common.storage_types import (
     HINT_CAPABILITY,
@@ -586,8 +587,6 @@ def _received(sock, count: int) -> list[int]:
 
 
 def test_notices_follow_the_attach_answer():
-    from maru_common.protocol import MessageHeader
-
     ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     theirs.settimeout(10)
     conn = local_server.Connection(_Endpoint(), ours)
@@ -672,6 +671,36 @@ class TestPostedFrames:
         assert conn._rest is not None and conn.send_lock.locked()
         conn.close()
         assert conn._rest is None and not conn.send_lock.locked()
+
+    @pytest.mark.parametrize("taken", ["none", "queued", "begun"])
+    def test_an_answer_not_sent_in_full_is_reported_once(self, pair, taken):
+        conn, theirs = pair
+        discarded = []
+
+        def post(name):
+            conn.post_response(
+                MessageHeader(msg_type=NodeMessageType.UNSTAGE, sequence=1),
+                UnstageResponse(Status.OK),
+                discarded=lambda: discarded.append(name),
+            )
+
+        post("sent")
+        if taken != "queued":
+            conn.sock = _HalfFirst(conn.sock)
+            post("begun")
+            post("queued")
+        else:
+            with conn.send_lock:
+                post("queued")
+        if taken != "none":  # the writer takes a frame the worker never reads
+            theirs.close()
+            conn._writer.start()
+            conn._writer.join(5)
+        assert taken != "none" or not discarded
+        conn.close()
+        post("closed")
+        begun = [] if taken == "queued" else ["begun"]
+        assert sorted(discarded) == [*begun, "closed", "queued"]
 
 
 def test_unknown_process_watch_never_reports_worker_exit(
