@@ -38,10 +38,14 @@ with MaruHandler(config) as handler:
 The following behaviors describe the default `cxl` backend:
 
 - **Context-manager connection**: Entering `with MaruHandler(config)` connects when `auto_connect=True` (default). Construction alone does not connect; outside a context manager call `connect()` explicitly.
+- **Failed connection**: If a required step fails (handshake, initial region, or statistics when enabled), `connect()` logs the cause, tries to release what that attempt set up and returns `False`. `connected` stays `False`, and the same Handler can call `connect()` again. `False` does not confirm that the region was returned: if MaruServer does not confirm it, a warning names the region ID, and the region may stay allocated there.
+    - A shared region that cannot be mapped eagerly only logs a warning, and `connect()` goes on.
+    - An interrupt such as `KeyboardInterrupt` is raised again after the same cleanup.
+    - Entering the context manager does not raise when `connect()` returns `False`, so check `handler.connected` before using the Handler.
 - **Auto-expand**: Automatically allocates new memory regions when current ones are full
 - **Deduplication**: A single `store()` skips registration if the key exists. If the existence check times out, fails or returns an invalid reply, `store()` returns `False` and keeps the original page. It frees the unused new page. Only a confirmed miss lets it replace the original page.
 - **Zero-copy retrieve**: Returns memoryview pointing directly into mmap region
-- **Concurrency**: The `cxl` write lock serializes store/delete. Reads can still perform RPC, mapping and synchronization; this is not a promise of lock-free execution.
+- **Concurrency**: The `cxl` write lock serializes store/delete. Reads can still perform RPC, mapping and synchronization; this is not a promise of lock-free execution. With a Handler that maps data (not `metadata_only`), a `close()` during `connect()` on another thread waits for it and then closes.
 
 For node reads, retain each result until its final CPU read or GPU copy completes, then call `handler.release_retrieved([result])`.
 

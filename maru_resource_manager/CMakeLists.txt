@@ -132,12 +132,16 @@ if(MARU_BUILD_TESTS)
         tests/test_region_holds.cpp tests/test_node_ownership.cpp tests/test_node_holds.cpp
         tests/test_map_holds.cpp
         tests/test_chunk_regions.cpp
+        tests/test_server_stop.cpp
         tests/fake_dax_fs.cpp
         tests/checkpoint_fault.cpp ${RM_LIB_SOURCES})
     target_include_directories(maru_rm_recovery_tests PRIVATE include src)
     target_compile_options(maru_rm_recovery_tests PRIVATE -Wall -Wextra -Wpedantic)
     target_link_options(maru_rm_recovery_tests PRIVATE ${TEST_SYSCALL_WRAPS}
-        -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_unlock)
+        -Wl,--wrap=pthread_mutex_lock -Wl,--wrap=pthread_mutex_unlock
+        -Wl,--wrap=_ZNSt18condition_variable4waitERSt11unique_lockISt5mutexE
+        -Wl,--wrap=_ZNSt18condition_variable10notify_allEv
+        -Wl,--wrap=_ZNSt6thread15_M_start_threadESt10unique_ptrINS_6_StateESt14default_deleteIS1_EEPFvvE)
     target_link_libraries(maru_rm_recovery_tests PRIVATE GTest::gtest_main pthread
         OpenSSL::Crypto ${CMAKE_DL_LIBS})
     gtest_discover_tests(maru_rm_recovery_tests)
@@ -164,7 +168,8 @@ if(MARU_BUILD_TESTS)
     target_include_directories(maru_rm_process_test_daemon PRIVATE include src)
     target_compile_options(maru_rm_process_test_daemon PRIVATE -Wall -Wextra -Wpedantic)
     target_link_options(maru_rm_process_test_daemon PRIVATE
-        -Wl,--wrap=main -Wl,--wrap=bind -Wl,--wrap=connect ${TEST_SYSCALL_WRAPS})
+        -Wl,--wrap=main -Wl,--wrap=bind -Wl,--wrap=connect -Wl,--wrap=setsockopt
+        ${TEST_SYSCALL_WRAPS})
     target_link_libraries(maru_rm_process_test_daemon PRIVATE pthread OpenSSL::Crypto
         ${CMAKE_DL_LIBS})
     # One entry per test_* method, read at configure time; a method whose name

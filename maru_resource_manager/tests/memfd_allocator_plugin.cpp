@@ -105,7 +105,10 @@ void collectRetired(Plugin &plugin) {
 
 int allocate(void *ctx, uint64_t size, maru_chunk *out) {
     auto &plugin = *static_cast<Plugin *>(ctx);
-    if (plugin.slowAllocate) std::this_thread::sleep_for(plugin.delay);
+    if (plugin.slowAllocate && plugin.delay.count() > 0) {
+        std::fprintf(stderr, "test plugin: allocating\n");
+        std::this_thread::sleep_for(plugin.delay);
+    }
     plugin.connected = plugin.backing.empty() || ::access(plugin.backing.c_str(), F_OK) == 0;
     if (!plugin.connected) return -EAGAIN;
     if (size == 0 || size > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) return -EINVAL;

@@ -13,19 +13,10 @@
 
 #include "chunk_source.h"
 #include "ipc_serialize.h"
+#include "mutex_probe.h"
 #include "tcp_server.h"
 
 namespace {
-
-enum class MutexEvent { BeforeLock, AfterUnlock };
-
-struct MutexProbe {
-    pthread_mutex_t *mutex{nullptr};
-    MutexEvent event{MutexEvent::BeforeLock};
-    std::promise<void> *reached{nullptr};
-};
-
-thread_local MutexProbe mutexProbe;
 
 void signalMutexEvent(pthread_mutex_t *mutex, MutexEvent event) {
     if (mutexProbe.reached && mutexProbe.mutex == mutex && mutexProbe.event == event) {
