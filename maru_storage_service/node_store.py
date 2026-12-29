@@ -46,6 +46,23 @@ class _WriteDone:
 
 
 @dataclass(eq=False)
+class _HandOver:
+    """A request for a region of another stride: a starved stride's, or
+    (``colder``) one that would otherwise retire a page used after every
+    READY page of that region."""
+
+    stride: int
+    # Pools the requesting workers cannot use, and regions a held key kept
+    excluded: set[str]
+    colder: bool = False
+    # The region chosen and closed to new credit, at its registration
+    pool_id: str | None = None
+    registration: int = 0
+    # A peer row is reserved for it
+    row: bool = False
+
+
+@dataclass(eq=False)
 class _Ticket:
     ref: PageRef
     item: CommitItem
@@ -101,6 +118,16 @@ class NodeStore:
         self.retire_results: collections.Counter[str] = collections.Counter()
         # Pools MaruServer called INVALID: no credit or eviction
         self._invalid_pools: set[str] = set()
+        # One hand-over of a region to another stride at a time
+        self._hand_over: _HandOver | None = None
+        # Strides granted or short of space since the last eviction pass,
+        # with the pools their workers cannot use
+        self._write_demand: dict[int, set[str]] = {}
+        # By stride: the regions a held key kept from a colder hand-over, with
+        # their newest use and registration; not compared while both stay
+        self._kept_regions: dict[int, dict[str, tuple[int, int]]] = {}
+        # The region last given to the pool thread came from a colder one
+        self._handed_colder = False
 
     def start(self) -> None:
         """After the session opened."""
@@ -147,6 +174,7 @@ class NodeStore:
             if self._ended is not None or self._stopping:
                 return
             self._ended = reason
+            self._hand_over = None
             self._cv.notify_all()
         self.pools.stop_credit(reason)
         logger.error("this run ends: %s", reason)
@@ -324,13 +352,12 @@ class NodeStore:
         """Move the page by its COMMIT result; returns (answer, added)."""
         result = outcome.result if outcome is not None else None
         if result == ItemResult.ADDED:
+            # Read first: a READY page may leave with its region
+            stride = self.pools.pool_info(ticket.ref.pool_id).page_size
             self.pools.commit_added(ticket.ref)
             self.placement.on_ready(ticket.ref)
             if self.pools.grant_changes.enabled:
-                self.pools.grant_changes.changed(
-                    "pending",
-                    ("space", self.pools.pool_info(ticket.ref.pool_id).page_size),
-                )
+                self.pools.grant_changes.changed("pending", ("space", stride))
             return outcome, True
         if result in (ItemResult.DUPLICATE, ItemResult.REJECTED):
             self.pools.commit_freed(ticket.ref)
@@ -361,6 +388,7 @@ class NodeStore:
                     for refs, items in demand:
                         self.retire(refs, items)
                     self._retire_queued()
+                    self._hand_over_step()
                     self._evict_once()
             except ServerStopped:
                 return
@@ -368,6 +396,8 @@ class NodeStore:
                 logger.exception("eviction pass failed")
 
     def _evict_once(self) -> None:
+        with self._lock:
+            demand, self._write_demand = self._write_demand, {}
         for name, traits in self.traits.items():
             if self._halted():
                 return
@@ -382,10 +412,13 @@ class NodeStore:
                 continue
             grades = {}
             for pool_id in pools:
-                stride = self.pools.pool_info(pool_id).page_size
-                grades.setdefault(stride, []).append(pool_id)
+                info = self.pools.pool_info(pool_id)
+                if info is not None:  # not handed over meanwhile
+                    grades.setdefault(info.page_size, []).append(pool_id)
             for stride, group in grades.items():
-                if not growth.can_grow(stride):
+                if not growth.can_grow(stride) and not self._region_coming(
+                    name, group, stride, demand.get(stride)
+                ):
                     self._evict_pools(name, group, traits.credit, stride)
 
     def _evict_pools(self, name, pools, credit, stride=None):
@@ -393,51 +426,287 @@ class NodeStore:
         if refs:
             self.retire(refs, items)
 
+    def unmap_pools(self, pools, timeout_s, cancelled=lambda: False):
+        """No worker maps a memory node's pools: each is done. The node keeps
+        its own mapping and NIC registrations for the next registration."""
+        return {pool_id for pool_id, _ in pools}
+
     def request_remote_retire(self, stride, excluded):
+        """Make room for a short store of ``stride``: "retire" when pages of
+        its own leave, "region" when a colder region of another stride is
+        asked for instead (see _ask_colder), "" when neither."""
         for name, traits in self.traits.items():
             if not traits.evicts or not traits.credit:
                 continue
-            pools = [
-                p
-                for p in self._evictable_pools(name)
-                if p not in excluded and self.pools.pool_info(p).page_size == stride
-            ]
+            pools = self._stride_pools(name, stride, excluded)
             if not pools:
                 continue
             with self._lock:
                 if any(self._active_retire[p] for p in pools):
-                    return True
+                    return "retire"
             if self.placement.retiring_from(pools):
-                return True
+                return "retire"
+            if self._ask_colder(name, pools, stride, excluded):
+                return "region"
             refs, items = self._eviction_batch(name, pools, True, stride)
             if refs:
                 with self._lock:
                     self._demand_retire.append((refs, items))
                 self.wake_eviction()
-                return True
+                return "retire"
             if self.placement.retiring_from(pools):
+                return "retire"
+        return ""
+
+    def note_write_demand(self, stride: int, excluded) -> None:
+        """A store of ``stride`` got credit or lacked space: the next
+        eviction pass compares its pages with colder regions once."""
+        with self._lock:
+            self._write_demand.setdefault(stride, set()).update(excluded)
+
+    def want_region(self, stride: int, excluded) -> None:
+        """A store of ``stride`` was refused for lack of space: ask the
+        evictor for a region of another stride, for the next stores.
+        Requests of the same starved stride join; any other waits its turn."""
+        with self._lock:
+            want = self._hand_over
+            if want is None:
+                self._hand_over = _HandOver(stride, set(excluded))
+            elif want.stride == stride and want.pool_id is None and not want.colder:
+                want.excluded.update(excluded)
+            else:
+                return
+        self._evict_wake.set()
+
+    def _ask_colder(self, name, pools, stride, excluded) -> bool:
+        """Ask the evictor to hand ``stride`` a region of another stride
+        instead of retiring pages of ``pools``, when every READY page of
+        that region was used before the next of them; whether it did. Such
+        a request of the same stride not closed yet takes this one in."""
+        growth = self.pools.growth
+        if growth is None or growth.tier.name != name:
+            return False
+        with self._lock:
+            want = self._hand_over
+            if want is not None:
+                if want.colder and want.stride == stride and want.pool_id is None:
+                    want.excluded.update(excluded)
+                    return True
+                return False
+        if not growth.short_of_space(stride):
+            return False
+        excluded = set(excluded)
+        with self._lock:
+            kept = dict(self._kept_regions.get(stride, ()))
+        for pool_id, seen in kept.items():
+            use = self.placement.newest_use(pool_id)
+            if seen == (use, self.pools.registration(pool_id)):
+                excluded.add(pool_id)
+        donors = self.pools.donors(name, stride, excluded)
+        if self._colder_region(name, pools, stride, donors) is None:
+            return False
+        with self._lock:
+            want = self._hand_over
+            if want is not None:
+                if want.colder and want.stride == stride and want.pool_id is None:
+                    want.excluded.update(excluded)
+                    return True
+                return False
+            if self._paused() or self._stopping:
+                return False
+            self._hand_over = _HandOver(stride, excluded, colder=True)
+        self._evict_wake.set()
+        return True
+
+    def _region_coming(self, name, pools, stride, excluded) -> bool:
+        """A colder region is on its way to ``stride``, or is asked for now
+        when ``excluded`` comes with write demand: the same shortfall does
+        not retire pages of ``pools`` as well."""
+        with self._lock:
+            want = self._hand_over
+            if want is not None and want.colder and want.stride == stride:
                 return True
-        return False
+            handed = self._handed_colder
+        if handed and self.pools.growth.handing_over(stride):
+            return True
+        return excluded is not None and self._ask_colder(name, pools, stride, excluded)
+
+    def _colder_region(self, name, pools, stride, donors):
+        """placement.colder_region for the next eviction batch of ``pools``."""
+        if not pools or not donors:
+            return None
+        usage = self._pressure(name, pools, self.traits[name].credit, stride)
+        if usage is None:
+            return None
+        return self.placement.colder_region(name, usage["strides"], donors, **usage)
+
+    def _stride_pools(self, name, stride, excluded) -> list[str]:
+        """The evictable pools of ``stride`` in tier ``name``, not
+        ``excluded``."""
+        return [
+            p
+            for p in self._evictable_pools(name)
+            if p not in excluded
+            and getattr(self.pools.pool_info(p), "page_size", None) == stride
+        ]
+
+    def _hand_over_step(self) -> None:
+        """Serve the hand-over request: close a donor region, REMOVE it from
+        MaruServer with its keys and give it to the pool thread. A pinned or
+        preserved key keeps the region: the next pass tries another one."""
+        with self._lock:
+            want = self._hand_over
+        if want is None:
+            return
+        growth = self.pools.growth
+        try:
+            if want.pool_id is None and not self._close_donor(want, growth):
+                return
+            refs = self.pools.pages_in(want.pool_id, PageState.READY)
+            if not self.placement.claim(want.pool_id, refs):
+                # A RETIRE or COMMIT there is not over: the next pass looks again
+                return
+            if not self.metadata.remove_pool(
+                want.pool_id, want.registration, with_keys=True
+            ):
+                self.placement.release(refs, backoff=False)
+                self._keep_donor(want, growth)
+                return
+            with self._lock:
+                self.retire_results[ItemResult.RETIRED.value] += len(refs)
+            for ref in refs:
+                self._retired(ref)
+            self._reclaim_retiring()
+            growth.hand_over(want.pool_id, want.registration, want.stride)
+            with self._lock:
+                want.row = False  # its row goes with it
+                self._handed_colder = want.colder
+            self._end_hand_over(want, growth)
+        except Exception as exc:
+            self._end_hand_over(want, growth)
+            if isinstance(exc, ServerStopped):
+                raise
+            logger.exception("hand-over of pool %s failed", want.pool_id)
+            if want.pool_id is not None:
+                # Closed, and maybe removed: it is not used again in this run
+                self.end_run(f"hand-over of pool {want.pool_id} failed: {exc}")
+
+    def _close_donor(self, want: _HandOver, growth) -> bool:
+        """Check the request again, then close the donor region for it."""
+        with self._lock:
+            excluded = set(want.excluded)
+        if (
+            growth is None
+            or not growth.short_of_space(want.stride)
+            or not growth.reserve_row()
+        ):
+            self._end_hand_over(want, None)
+            return False
+        with self._lock:
+            want.row = True
+        name = growth.tier.name
+        found = None
+        if want.colder:
+            # Compared again with the stride's current next page
+            pools = self._stride_pools(name, want.stride, excluded)
+
+            def pick(donors):
+                nonlocal found
+                found = self._colder_region(name, pools, want.stride, donors)
+                return found and found[0]
+
+        else:
+
+            def pick(donors):
+                if self.pools.available_pool(self.credit_tiers, want.stride, excluded):
+                    return None  # pages of its own came free meanwhile
+                return min(donors, key=self.placement.newest_use, default=None)
+
+        chosen = self.pools.close_donor(name, want.stride, excluded, pick)
+        if chosen is None:
+            self._end_hand_over(want, growth)
+            return False
+        with self._lock:
+            want.pool_id, want.registration = chosen
+        if found is not None:
+            logger.info(
+                "pool %s (last used at %d, before %d) closed to hand it over "
+                "to %d-byte pages",
+                want.pool_id,
+                found[1],
+                found[2],
+                want.stride,
+            )
+        else:
+            logger.info(
+                "pool %s closed to hand it over to %d-byte pages",
+                want.pool_id,
+                want.stride,
+            )
+        return True
+
+    def _keep_donor(self, want: _HandOver, growth) -> None:
+        """Give the donor back to its stride if it is still a valid region of
+        this run at the same registration, and go on to another one."""
+        pool_id = want.pool_id
+        use = self.placement.newest_use(pool_id)
+        self._release_row(want, growth)
+        with self._lock:
+            ended = self._ended is not None or self._stopping
+            if want.colder:
+                kept = self._kept_regions.setdefault(want.stride, {})
+                kept[pool_id] = use, want.registration
+            want.excluded.add(pool_id)
+            want.pool_id = None
+        stride = None
+        if not ended and not self.is_invalid(pool_id):
+            stride = self.pools.reopen(pool_id, want.registration)
+        logger.info("pool %s keeps its page size: a key of it is held", pool_id)
+        if stride is not None:
+            self.pools.grant_changes.changed(("space", stride))
+        self._evict_wake.set()
+
+    def _end_hand_over(self, want: _HandOver, growth) -> None:
+        """Forget the request and release its peer row."""
+        with self._lock:
+            if self._hand_over is want:
+                self._hand_over = None
+        self._release_row(want, growth)
+
+    def _release_row(self, want: _HandOver, growth) -> None:
+        """Release the request's peer row, once, through ``growth``."""
+        with self._lock:
+            row, want.row = want.row, False
+        if row and growth is not None:
+            growth.release_row()
 
     def _eviction_batch(self, name, pools, credit, stride):
+        usage = self._pressure(name, pools, credit, stride)
+        if usage is None:
+            return [], []
+        return self._ready_items(
+            self.placement.candidates(name, usage["strides"], limit=MAX_BATCH, **usage)
+        )
+
+    def _pressure(self, name, pools, credit, stride) -> dict | None:
+        """The usage of ``pools`` as candidates() takes it, without those
+        handed over meanwhile; None if all were."""
         capacity, free, retiring, strides = self._tier_usage(pools)
+        if not strides:
+            return None
         page_size = min(strides.values())
         reserve = self.pools.budgets.transfer_reserve_bytes.get(name, 0)
         if stride is not None and reserve:
             other_free = self.pools.bytes_in(PageState.FREE) - free
             reserve = max(0, reserve - other_free)
-        candidates = self.placement.candidates(
-            name,
-            pools,
-            capacity=capacity,
-            free_bytes=free,
-            retiring_bytes=retiring,
-            page_size=page_size,
-            limit=MAX_BATCH,
-            strides=strides,
-            demand_bytes=(reserve + page_size if credit else 0),
-        )
-        return self._ready_items(candidates)
+        return {
+            "capacity": capacity,
+            "free_bytes": free,
+            "retiring_bytes": retiring,
+            "page_size": page_size,
+            "strides": strides,
+            "demand_bytes": reserve + page_size if credit else 0,
+        }
 
     def _halted(self) -> bool:
         """Nothing may go to MaruServer now."""
@@ -496,10 +765,13 @@ class NodeStore:
         return refs, items
 
     def _retire_queued(self) -> None:
-        """RETIRE pages of block requests."""
+        """RETIRE pages of block requests; one that is in flight already is
+        looked at again after that."""
         now = time.monotonic()
         with self._lock:
             due = [r for r, at in self._retire_queue.items() if at <= now]
+        due = [r for r in due if not self.placement.in_flight(r)]
+        with self._lock:
             for ref in due:
                 self._retire_queue[ref] = float("inf")  # in flight
         for i in range(0, len(due), MAX_BATCH):
@@ -516,6 +788,8 @@ class NodeStore:
         if not self.pools.grant_changes.enabled:
             return self._retire(refs, items)
         pools = {r.pool_id for r in refs}
+        # Taken first: a pool handed over later has another page size
+        strides = {info.page_size for info in map(self.pools.pool_info, pools) if info}
         with self._lock:
             self._active_retire.update(pools)
         try:
@@ -523,7 +797,6 @@ class NodeStore:
         finally:
             with self._lock:
                 self._active_retire.subtract(pools)
-            strides = {self.pools.pool_info(r.pool_id).page_size for r in refs}
             self.pools.grant_changes.changed(*(("space", stride) for stride in strides))
 
     def _retire(self, refs, items):
@@ -652,7 +925,10 @@ class NodeStore:
             self.placement.hold(ref)
 
     def _retry_queued(self, refs: list[PageRef]) -> None:
+        """Their RETIRE is over; they stay blocked and are sent again."""
         at = time.monotonic() + self.placement.kept_backoff_s
+        for ref in refs:
+            self.placement.hold(ref)
         with self._lock:
             for ref in refs:
                 self._retire_queue[ref] = at
@@ -702,14 +978,15 @@ class NodeStore:
             done = self._blocks.setdefault(block.block_id, set())
             refs = [r for r in refs if r not in done]
             done.update(refs)
-            for ref in refs:
-                self._central.add(ref)
-                self._retire_queue[ref] = 0.0
         if not refs:
             return
         self.local_pins.block(refs)
         for ref in refs:
-            self.placement.hold(ref)  # never an eviction candidate
+            self.placement.block(ref)  # never an eviction candidate
+        with self._lock:
+            for ref in refs:
+                self._central.add(ref)
+                self._retire_queue[ref] = 0.0
         logger.info(
             "block %s (%s): %d pages blocked", block.block_id, block.reason, len(refs)
         )

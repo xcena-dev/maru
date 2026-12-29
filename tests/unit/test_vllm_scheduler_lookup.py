@@ -37,6 +37,7 @@ def scheduler(config, **kwargs):
     sched = make_scheduler(4, 8, dict(config), **kwargs)
     sched._handler = Mock()
     sched._handler.batch_exists.side_effect = lambda keys, **_: [True] * len(keys)
+    sched._handler.residency_scope.return_value = None
     return sched
 
 

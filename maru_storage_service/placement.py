@@ -48,6 +48,8 @@ class PlacementPolicy:
         self._evicting: dict[str, bool] = {}
         # (high, low) of tiers other than the top one
         self._marks: dict[str, tuple[float, float]] = {}
+        # The order of the last page recovered at startup
+        self._recovered = -1
 
     def set_watermarks(self, tier: str, high: float, low: float) -> None:
         """The watermarks of ``tier`` instead of the top tier's."""
@@ -63,12 +65,15 @@ class PlacementPolicy:
             high, _ = self._marks.get(tier, (self.high, self.low))
         return capacity - free_bytes > high * capacity
 
-    def on_ready(self, ref: PageRef) -> None:
-        """A page became READY: most recently used."""
+    def on_ready(self, ref: PageRef, *, recovered: bool = False) -> None:
+        """A page became READY: most recently used. ``recovered``: found
+        at startup, not used in this run."""
         with self._lock:
             lru = self._lru.setdefault(ref.pool_id, collections.OrderedDict())
-            lru[ref] = next(self._seq)
+            lru[ref] = seq = next(self._seq)
             lru.move_to_end(ref)
+            if recovered:
+                self._recovered = seq
 
     def on_gone(self, ref: PageRef) -> None:
         """The page left READY for good."""
@@ -87,6 +92,30 @@ class PlacementPolicy:
                     lru.move_to_end(ref)
                     moved += 1
         return moved
+
+    def newest_use(self, pool_id: str) -> int:
+        """The LRU order of the pool's most recently used READY page; -1
+        when it has none."""
+        with self._lock:
+            lru = self._lru.get(pool_id)
+            return next(reversed(lru.values())) if lru else -1
+
+    def claim(self, pool_id: str, refs: list[PageRef]) -> bool:
+        """``refs``, every READY page of the pool, are in flight now, to leave
+        with it. False, and nothing changed, while one already is or its
+        ``on_ready`` is still to come."""
+        with self._lock:
+            lru = self._lru.get(pool_id, ())
+            if any(ref.pool_id == pool_id for ref in self._inflight) or any(
+                ref not in lru for ref in refs
+            ):
+                return False
+            self._inflight.update(refs)
+            return True
+
+    def in_flight(self, ref: PageRef) -> bool:
+        with self._lock:
+            return ref in self._inflight
 
     def retiring_from(self, pools):
         with self._lock:
@@ -114,33 +143,21 @@ class PlacementPolicy:
         come first."""
         pools = set(pool_ids)
         with self._lock:
-            high, low = self._marks.get(tier, (self.high, self.low))
-            used = capacity - free_bytes
-            evicting = self._evicting.get(tier, False)
-            if not evicting and used > high * capacity:
-                evicting = True
-            if used <= low * capacity:
-                evicting = False
-            self._evicting[tier] = evicting
-            leaving = retiring_bytes + sum(
-                strides[r.pool_id] if strides else page_size
-                for r in self._inflight
-                if r.pool_id in pools
+            need = self._need(
+                tier,
+                pools,
+                capacity,
+                free_bytes,
+                retiring_bytes,
+                page_size,
+                strides,
+                demand_bytes,
             )
-            need = used - leaving - low * capacity if evicting else 0
-            need = max(need, demand_bytes - free_bytes - leaving)
             if need <= 0:
                 return []
             now = self._clock()
             out: list[PageRef] = []
-            oldest_first: Iterable[tuple[int, PageRef]] = heapq.merge(
-                *(
-                    ((seq, ref) for ref, seq in self._lru[p].items())
-                    for p in pools
-                    if p in self._lru
-                ),
-                key=lambda item: item[0],
-            )
+            oldest_first: Iterable[tuple[int, PageRef]] = self._oldest_first(pools)
             if prefer:
                 ordered = list(oldest_first)
                 oldest_first = [i for i in ordered if i[1] in prefer] + [
@@ -161,6 +178,109 @@ class PlacementPolicy:
             self._inflight.update(out)
             return out
 
+    def colder_region(
+        self,
+        tier: str,
+        pool_ids: Iterable[str],
+        regions: Iterable[str],
+        *,
+        capacity: int,
+        free_bytes: int,
+        retiring_bytes: int,
+        page_size: int,
+        strides: dict[str, int] | None = None,
+        demand_bytes: int = 0,
+    ) -> tuple[str, int, int] | None:
+        """The region of ``regions`` to hand over instead of the pages
+        candidates() would retire from ``pool_ids`` (same arguments): the
+        least recently used one, if every READY page of it was used before
+        the first of those pages. Its id, newest use and that page's order;
+        None when nothing is short, when that page was recovered at startup
+        and not used since (no order to compare), and for regions with no
+        known READY page or with a held or backed-off one. Marks nothing."""
+        pools = set(pool_ids)
+        with self._lock:
+            need = self._need(
+                tier,
+                pools,
+                capacity,
+                free_bytes,
+                retiring_bytes,
+                page_size,
+                strides,
+                demand_bytes,
+                peek=True,
+            )
+            if need <= 0:
+                return None
+            now = self._clock()
+            tail = next(
+                (
+                    seq
+                    for seq, ref in self._oldest_first(pools)
+                    if ref not in self._inflight
+                    and ref not in self._held
+                    and self._backoff.get(ref, now) <= now
+                ),
+                None,
+            )
+            if tail is None or tail <= self._recovered:
+                return None
+            stuck = {r.pool_id for r in self._held}
+            stuck.update(r.pool_id for r, t in self._backoff.items() if t > now)
+            newest = [
+                (next(reversed(self._lru[p].values())), p)
+                for p in regions
+                if self._lru.get(p) and p not in stuck
+            ]
+            if not newest:
+                return None
+            use, region = min(newest)
+            return (region, use, tail) if use < tail else None
+
+    def _need(
+        self,
+        tier,
+        pools,
+        capacity,
+        free_bytes,
+        retiring_bytes,
+        page_size,
+        strides,
+        demand_bytes,
+        *,
+        peek=False,
+    ) -> float:
+        """Caller holds the lock. The bytes candidates() retires from
+        ``pools``; ``peek`` leaves the tier's hysteresis as it was."""
+        high, low = self._marks.get(tier, (self.high, self.low))
+        used = capacity - free_bytes
+        evicting = self._evicting.get(tier, False)
+        if not evicting and used > high * capacity:
+            evicting = True
+        if used <= low * capacity:
+            evicting = False
+        if not peek:
+            self._evicting[tier] = evicting
+        leaving = retiring_bytes + sum(
+            strides[r.pool_id] if strides else page_size
+            for r in self._inflight
+            if r.pool_id in pools
+        )
+        need = used - leaving - low * capacity if evicting else 0
+        return max(need, demand_bytes - free_bytes - leaving)
+
+    def _oldest_first(self, pools) -> Iterable[tuple[int, PageRef]]:
+        """Caller holds the lock. READY pages of ``pools``, LRU first."""
+        return heapq.merge(
+            *(
+                ((seq, ref) for ref, seq in self._lru[p].items())
+                for p in pools
+                if p in self._lru
+            ),
+            key=lambda item: item[0],
+        )
+
     def retired(self, ref: PageRef) -> None:
         with self._lock:
             self._forget(ref)
@@ -178,6 +298,11 @@ class PlacementPolicy:
         """Never offer the page again."""
         with self._lock:
             self._inflight.discard(ref)
+            self._held.add(ref)
+
+    def block(self, ref: PageRef) -> None:
+        """``hold`` for a page a RETIRE may be queued for: that one goes on."""
+        with self._lock:
             self._held.add(ref)
 
     def release(self, refs: Iterable[PageRef], backoff: bool = True) -> None:

@@ -292,17 +292,26 @@ class ServerClient:
             raise NodeOpenError(reply.error or "pool registration refused")
         return reply.registration
 
-    def remove_pool(self, pool_id, registration):
+    def remove_pool(self, pool_id, registration, *, with_keys=False):
+        """NODE_POOL_REMOVE until its result is known; False when a pinned or
+        preserved key kept a pool removed ``with_keys``."""
         session, epoch = self._ids()
         reply = self._call_op(
             MessageType.NODE_POOL_REMOVE,
             NodePoolRemoveRequest(
-                session, epoch, self.node_epoch, pool_id, registration, PLACEHOLDER_OP
+                session,
+                epoch,
+                self.node_epoch,
+                pool_id,
+                registration,
+                PLACEHOLDER_OP,
+                with_keys,
             ),
             1,
         )
         if reply.status != Status.OK:
             raise NodeOpenError(reply.error or "pool removal refused")
+        return not reply.kept
 
     def orphans(self, opened):
         items = list(opened.orphans)

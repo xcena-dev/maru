@@ -590,6 +590,8 @@ def maru_cycles(run) -> list[str]:
     process that freezes what survives a collection would never free them."""
     gc.collect()
     before = len(gc.garbage)
+    # Held, so that nothing an earlier test left turns into garbage meanwhile
+    alive = gc.get_objects()
     gc.set_debug(gc.DEBUG_SAVEALL)
     try:
         run()
@@ -607,7 +609,7 @@ def maru_cycles(run) -> list[str]:
         return names
     finally:
         gc.set_debug(0)
-        del gc.garbage[before:]
+        del gc.garbage[before:], alive
 
 
 def test_a_connection_that_never_proves_itself_leaves_no_cycle(make_server):

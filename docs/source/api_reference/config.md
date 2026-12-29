@@ -31,7 +31,7 @@ The command selects the role. JSON rejects `role`, unknown keys and duplicate ke
 | GPU service | Store `dram`, `local_cxl`, `remote` or `ssd` | `socket` (`/run/maru/node.sock`), `socket_group`, `local_pin` (only `false`) |
 | Memory service | Store `dram`, `local_cxl` or `ssd` | `remote_server`, `region_extension` |
 | `dram` | `size` | `hugepage` (`false`, ordinary memfd pages by default) |
-| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (automatic, or specify `host:port` or `unix:/path`), `visibility` (`coherent` or `flush`), `dax_path` (any device; one path or a list, used in order) |
+| `local_cxl` | `size` to serve | `region_size` (fixed, default 1 GiB rounded down to whole configured pages, at least one page), `rm` (automatic, or specify `host:port` or `unix:/path`), `visibility` (only `coherent`), `dax_path` (any device; one path or a list, used in order) |
 | `ssd` (both roles) | Absolute `path` and file `size` of at least two pages | `hugepage` (false), `io_threads` (8), `io_inflight_max_bytes` (4 pages per I/O thread), `timeout_s` (30) |
 | GPU `ssd` | Worker staging | `staging_size` (derived at ATTACH at the file stride), `staging_max_bytes` (unlimited by default), `instance_inflight_max_bytes` (explicit staging cap or I/O budget) |
 | Memory `ssd` | `remote_server` | `read_staging_size` (twice the I/O budget, rounded up to whole pages), `peer_read_max_bytes` (the I/O budget), `write_staging_size` (`min(32 GiB, MemTotal / 4)` rounded down to whole pages, subject to the minimum below) |

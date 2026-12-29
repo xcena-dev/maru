@@ -48,6 +48,7 @@ class StageBatch:
         self.returns = self.load.take() if self.load else []
         self.sent_returns = []
         self.ends = []
+        self.sent_seq = 0
         self.answer = None
         self.transfer = None
         self.post_unknown = False
@@ -90,8 +91,9 @@ class StageBatch:
                 self.source.take(MAX_BATCH - len(self.sent_returns))
             )
             self.source.sequence += 1
+            self.sent_seq = self.source.sequence
             return RemoteStageRequest(
-                self.source.sequence,
+                self.sent_seq,
                 [peer.StageItem(e.flight.key, e.flight.location) for e in self.ends],
                 self.ends[0].flight.registration,
                 budget,
@@ -109,6 +111,7 @@ class StageBatch:
             self.answer = None
             return
         if answer is None or answer is SSD_BUSY:
+            self.sent_seq = 0
             answer = Future()
             answer.set_result(None)
         self.answer = answer
@@ -134,6 +137,12 @@ class StageBatch:
             reply = self.answer.result()
         except Exception:
             reply = None
+        if self.sent_seq and not (reply and reply.known):
+            # Leases it may have made have no other name here
+            epoch = self.ends[0].flight.peer.node_epoch
+            self.returns.append(
+                peer.Unstaged(epoch, 0, 0, peer.UnstageEnd.NO_ANSWER, self.sent_seq)
+            )
         if not reply or reply.status != Status.OK:
             self.source.release_all(self.sent_returns)
         self.sent_returns = []

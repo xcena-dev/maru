@@ -25,6 +25,7 @@ from maru_common.storage_types import (
     ItemOutcome,
     ItemResult,
     Key,
+    MissReason,
     Status,
     StorageUnavailableError,
 )
@@ -454,7 +455,7 @@ def test_observed_refusal_prevents_unconfirmed_hit(attached, monkeypatch, kind):
                         "call",
                         lambda *a, **kw: LookupAndPinResponse(status=Status.EPOCH),
                     )
-                    assert server.lookup_and_pin([Key("ns", "z")]) is None
+                    assert server.lookup_and_pin(["z"]) is None
                 else:
                     epoch = (
                         "new-catalog" if kind.startswith("epoch") else original_epoch
@@ -589,7 +590,7 @@ def test_contended_ssd_gate(attached, monkeypatch, gate, offthread):
                 "call",
                 lambda *a, **kw: LookupAndPinResponse(status=Status.EPOCH),
             )
-            assert server.lookup_and_pin([Key("ns", "other")]) is None
+            assert server.lookup_and_pin(["other"]) is None
     else:
         pending = a.read(offthread=offthread)
     (lease,) = pending.result()
@@ -638,7 +639,7 @@ def test_stage_budget_starts_after_loader_and_lookup(
     rpc = server._rpc.call
 
     def lookup(code, request, **kwargs):
-        if code == MessageType.LOOKUP_AND_PIN and request.items == [Key("ns", "k")]:
+        if code == MessageType.LOOKUP_AND_PIN and request.keys == ["k"]:
             assert kwargs["timeout_s"] == 1
             stage_clock.monotonic.return_value += 2 * a.reader.desc.timeout_s
         return rpc(code, request, **kwargs)
@@ -1143,11 +1144,10 @@ def test_refusal_of_an_old_run_spares_live_read(attached, monkeypatch, late_sess
     server = a.client.server_conn
     if late_session:
         rpc = server._rpc.call
-        late = Key("ns", "late")
         held, release = threading.Event(), threading.Event()
 
         def answer_late(code, request, **kw):
-            if code == MessageType.LOOKUP_AND_PIN and request.items == [late]:
+            if code == MessageType.LOOKUP_AND_PIN and request.keys == ["late"]:
                 held.set()
                 assert release.wait(5)
                 return LookupAndPinResponse(status=Status.EPOCH)
@@ -1160,7 +1160,7 @@ def test_refusal_of_an_old_run_spares_live_read(attached, monkeypatch, late_sess
                 old = a.read(offthread=True)
                 assert entered.wait(2)
                 sent = server.session
-                refused = executor.submit(server.lookup_and_pin, [late])
+                refused = executor.submit(server.lookup_and_pin, ["late"])
                 assert held.wait(2)
                 server.open()
                 assert server.session != sent
@@ -1228,12 +1228,9 @@ def test_old_unpin_never_goes_to_new_epoch(attached, monkeypatch, failure):
             a.read()
     else:
         monkeypatch.setattr(server, "server_epoch", "new")
-        assert (
-            a.client._take_outcome(
-                server, "k", ItemOutcome(ItemResult.HIT, pin_id="old-pin"), lookup_epoch
-            )
-            is None
-        )
+        miss = ItemOutcome(ItemResult.MISS, reason=MissReason.BUSY, pin_id="old-pin")
+        answer = LookupAndPinResponse.of([miss]).unpack()
+        assert a.client._take_reads(server, ["k"], answer, [0], lookup_epoch) == [None]
     server._flush_unpins()
     assert all(c.args[0] != MessageType.UNPIN for c in rpc.call_args_list)
 
@@ -1294,10 +1291,11 @@ def test_worker_refuses_foreign_pool_before_post(attached, monkeypatch):
     bad = ItemOutcome(
         ItemResult.HIT, location=replace(loc, pool_id="foreign"), pin_id="foreign-pin"
     )
+    answer = LookupAndPinResponse.of([bad]).unpack()
     monkeypatch.setattr(
         server,
         "lookup_and_pin",
-        Mock(return_value=([bad], server.server_epoch, a.reader.run, server.session)),
+        Mock(return_value=(answer, server.server_epoch, a.reader.run, server.session)),
     )
     monkeypatch.setattr(server, "unpin", Mock())
     assert a.read().result() == [None]

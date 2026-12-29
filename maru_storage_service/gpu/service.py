@@ -12,6 +12,7 @@ from maru_common.storage_types import (
     HINT_CAPABILITY,
     LOCAL_CREDIT_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
+    POOL_RECLAIM_CAPABILITY,
     REMOTE_CAPABILITY,
     SSD_CAPABILITY,
     SSD_REMOTE_CAPABILITY,
@@ -112,6 +113,8 @@ class GpuNode:
                     self.local.capabilities |= {GRANT_PROGRESS_CAPABILITY}
             else:
                 self.local.transfer_defaults.async_store = False
+            if run.store.remote.pool_reclaim:
+                self.local.capabilities |= {POOL_RECLAIM_CAPABILITY}
         if (
             run.dynamic
             and not self.ssd

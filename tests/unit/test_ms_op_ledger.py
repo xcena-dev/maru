@@ -273,7 +273,6 @@ class TestServiceOps:
         ]
 
     def test_a_partial_pin_run_replays_its_first_result(self, env):
-        from maru_common.protocol import LookupAndPinRequest
 
         service, wire, node = env
         node.commit(*[(key(f"k{i}"), node.loc(node.dram(), i + 1)) for i in range(2)])
@@ -289,9 +288,7 @@ class TestServiceOps:
             return original(*args, **kwargs)
 
         service.pins.pin = failing
-        request = worker.build(
-            LookupAndPinRequest, **worker.envelope(), items=[key("k0"), key("k1")]
-        )
+        request = worker.lookup_request(key("k0"), key("k1"))
         response = wire.call(MessageType.LOOKUP_AND_PIN, request)
         service.pins.pin = original
         assert [i.result for i in response.items] == ["HIT", "REJECTED"]
@@ -301,7 +298,6 @@ class TestServiceOps:
         assert len(service.pins) == 1
 
     def test_a_pin_is_rolled_back_when_record_access_fails(self, env, monkeypatch):
-        from maru_common.protocol import LookupAndPinRequest
 
         service, wire, node = env
         keys = [key("k0"), key("k1")]
@@ -321,7 +317,7 @@ class TestServiceOps:
                 raise RuntimeError("record_access failed")
             return original(pool, location)
 
-        request = worker.build(LookupAndPinRequest, **worker.envelope(), items=keys)
+        request = worker.lookup_request(*keys)
         with monkeypatch.context() as patch:
             patch.setattr(service.registry, "record_access", failing)
             first = wire.call(MessageType.LOOKUP_AND_PIN, request)
@@ -340,7 +336,6 @@ class TestServiceOps:
         assert len(service.pins) == 1
 
     def test_closing_a_probe_keeps_the_workers_records(self, env):
-        from maru_common.protocol import LookupAndPinRequest
         from maru_common.storage_types import SessionRole
 
         service, wire, node = env
@@ -351,7 +346,7 @@ class TestServiceOps:
         probe = FakeWorker(wire, node, role=SessionRole.PROBE)
         probe.incarnation = worker.incarnation  # one process, both roles
         probe.open()
-        request = worker.build(LookupAndPinRequest, **worker.envelope(), items=[k])
+        request = worker.lookup_request(k)
         first = wire.call(MessageType.LOOKUP_AND_PIN, request)
         probe.close()
         # the reply was lost: the resend replays instead of pinning again

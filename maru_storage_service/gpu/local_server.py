@@ -48,6 +48,7 @@ from maru_common.storage_types import (
     MAX_BATCH,
     MS_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
+    POOL_RECLAIM_CAPABILITY,
     SSD_REMOTE_CAPABILITY,
     SSD_STAGE_CAPABILITY,
     STAGED_STORE_CAPABILITY,
@@ -826,6 +827,11 @@ class LocalServer:
                     and STAGED_STORE_CAPABILITY not in req.capabilities
                 ):
                     return reject("dynamic remote pools require staged_store_v1")
+                if (
+                    POOL_RECLAIM_CAPABILITY in self.capabilities
+                    and POOL_RECLAIM_CAPABILITY not in req.capabilities
+                ):
+                    return reject("dynamic remote pools require pool_reclaim_v1")
                 page_size = largest
             elif largest > self.page_size:
                 return reject(

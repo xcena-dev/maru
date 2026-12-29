@@ -35,7 +35,6 @@ from maru_common.storage_types import (
     MAX_BATCH,
     MAX_POOLS_PER_NODE,
     MEMORY_CAPABILITY,
-    MS_PROTOCOL,
     NODE_OPEN_PROTOCOL,
     POOL_GROWTH_CAPABILITY,
     POOL_KINDS,
@@ -43,6 +42,7 @@ from maru_common.storage_types import (
     REMOTE_CAPABILITY,
     SSD_CAPABILITY,
     SSD_REMOTE_CAPABILITY,
+    WORKER_OPEN_PROTOCOL,
     WORKER_RDMA_CAPABILITY,
     AccessHints,
     BlockRequest,
@@ -181,7 +181,8 @@ class NodeRecord:
     retired_epochs: deque[str] = field(
         default_factory=lambda: deque(maxlen=RETIRED_EPOCHS_KEPT)
     )
-    add_ops: dict[int, bytes] = field(default_factory=dict)
+    # (digest, NodePoolRemoveResponse.kept)
+    add_ops: dict[int, tuple[bytes, bool]] = field(default_factory=dict)
     quarantined_pools: set[str] = field(default_factory=set)
     # OPEN pools since removed with NODE_POOL_REMOVE (registered anew)
     removed_pools: set[str] = field(default_factory=set)
@@ -953,7 +954,7 @@ class NodeRegistry:
     # =========================================================== worker ops
 
     def worker_open(self, req: WorkerOpenRequest, now: float) -> WorkerOpenResponse:
-        if req.protocol != MS_PROTOCOL:
+        if req.protocol != WORKER_OPEN_PROTOCOL:
             raise OpenError(Status.REJECTED, f"unknown protocol {req.protocol!r}")
         if not req.incarnation:
             raise OpenError(Status.REJECTED, "empty incarnation")

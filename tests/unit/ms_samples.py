@@ -11,10 +11,22 @@ import enum
 import types
 import typing
 
+from maru_common.protocol import LookupAndPinResponse
+from maru_common.storage_types import ItemOutcome, ItemResult, Location, MissReason
 from maru_shm.types import MaruHandle
 
 
 def sample(tp, path: str = "v", minimal: bool = False):
+    if tp is LookupAndPinResponse:
+        # Columns that fit together: a HIT, then a MISS unless minimal
+        hit = ItemOutcome(
+            ItemResult.HIT,
+            location=sample(Location, f"{path}.location", minimal),
+            pin_id=f"s:{path}.pin",
+            pool_registration=3,
+        )
+        miss = ItemOutcome(ItemResult.MISS, reason=MissReason.OFFLINE)
+        return LookupAndPinResponse.of([hit] if minimal else [hit, miss])
     origin = typing.get_origin(tp)
     if origin in (typing.Union, types.UnionType):
         args = typing.get_args(tp)

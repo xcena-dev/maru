@@ -30,8 +30,8 @@ from maru_common.protocol import (
 )
 from maru_common.serializer import Serializer, op_digest
 from maru_common.storage_types import (
-    MS_PROTOCOL,
     NODE_OPEN_PROTOCOL,
+    WORKER_OPEN_PROTOCOL,
     CloseMode,
     ExitCause,
     Key,
@@ -376,7 +376,7 @@ class FakeWorker(_OpSender):
             "incarnation": self.incarnation,
             "namespace": "ns",
             "role": self.role,
-            "protocol": MS_PROTOCOL,
+            "protocol": WORKER_OPEN_PROTOCOL,
             "capabilities": [],
         }
         fields.update(overrides)
@@ -421,13 +421,17 @@ class FakeWorker(_OpSender):
         )
 
     def lookup(self, *keys):
-        return self.send(
-            MessageType.LOOKUP_AND_PIN,
-            self.build(
-                LookupAndPinRequest,
-                **self.envelope(),
-                items=list(keys),
-            ),
+        return self.send(MessageType.LOOKUP_AND_PIN, self.lookup_request(*keys))
+
+    def lookup_request(self, *keys):
+        """LOOKUP_AND_PIN of ``keys``, which share their namespace."""
+        namespaces = {k.namespace for k in keys} or {"ns"}
+        (namespace,) = namespaces
+        return self.build(
+            LookupAndPinRequest,
+            **self.envelope(),
+            namespace=namespace,
+            keys=[k.key for k in keys],
         )
 
     def unpin(self, *pin_ids):

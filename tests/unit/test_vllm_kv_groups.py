@@ -2191,6 +2191,9 @@ class _Store:
         self.queries.append(list(keys))
         return [k in self.keys for k in keys]
 
+    def residency_scope(self):
+        return None
+
 
 def _stored_by(
     tokens, chunk, attention_groups, state_groups, state_chunks, namespace=""

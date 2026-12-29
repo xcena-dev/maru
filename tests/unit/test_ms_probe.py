@@ -21,7 +21,7 @@ from maru_common.node_protocol import (
     TransferDefaults,
     process_start_time,
 )
-from maru_common.protocol import MessageType
+from maru_common.protocol import LookupAndPinResponse, MessageType
 from maru_common.serializer import MessageDecodeError, Serializer
 from maru_common.storage_types import (
     MS_PROTOCOL,
@@ -260,6 +260,7 @@ class TestProbeHandler:
 
         assert put(worker, "k1")
         assert probe.batch_exists(["k1", "nothing"]) == [True, False]
+        assert probe.residency_scope() == session.token  # dram keeps its keys
         counters = probe.get_stats()["maru_node"]["counters"]
         assert counters["probe_hit"] == 1 and counters["probe_not_found"] == 1
         with pytest.raises(RuntimeError, match="metadata-only"):
@@ -383,9 +384,10 @@ class TestOutcomeCounters:
         assert put(handler, "here")
 
         def offline(response):
-            response.items[2] = ItemOutcome(ItemResult.MISS, reason=MissReason.IO_ERROR)
-            response.items[-1] = ItemOutcome(ItemResult.MISS, reason=MissReason.OFFLINE)
-            return response
+            items = response.items
+            items[2] = ItemOutcome(ItemResult.MISS, reason=MissReason.IO_ERROR)
+            items[-1] = ItemOutcome(ItemResult.MISS, reason=MissReason.OFFLINE)
+            return LookupAndPinResponse.of(items)
 
         fake.rewrite_responses(MessageType.LOOKUP_AND_PIN, offline)
         reads = handler.batch_retrieve(["here", "gone", "planned", "late"])

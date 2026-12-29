@@ -43,10 +43,10 @@ from maru_common.serializer import MessageDecodeError, Serializer, op_digest
 from maru_common.storage_types import (
     MAX_BATCH,
     MEMORY_CAPABILITY,
-    MS_PROTOCOL,
     NODE_OPEN_PROTOCOL,
     POOL_KINDS,
     REMOTE_CAPABILITY,
+    WORKER_OPEN_PROTOCOL,
     WORKER_RDMA_CAPABILITY,
     AccessHints,
     BlockRequest,
@@ -465,7 +465,9 @@ class FakeMaruServer:
                 return response_cls(status=Status.EPOCH, error="stale node epoch")
         else:
             return response_cls(status=Status.DISABLED, error="not in the fake")
-        if len(getattr(request, "items", ())) > MAX_BATCH:
+        if len(getattr(request, "items", None) or getattr(request, "keys", ())) > (
+            MAX_BATCH
+        ):
             return response_cls(status=Status.REJECTED, error="batch too large")
         handler = getattr(self, f"_{MessageType(code).name.lower()}")
         if code not in OP_CODES:
@@ -481,6 +483,9 @@ class FakeMaruServer:
             for seq in [s for s in log.entries if s <= log.ack]:
                 log.bytes -= log.entries.pop(seq)[2]
         if op.seq <= log.ack:
+            if code == MessageType.LOOKUP_AND_PIN:
+                stale = [ItemOutcome(ItemResult.STALE)] * len(request.keys)
+                return LookupAndPinResponse.of(stale)
             items = getattr(request, "items", None)
             count = len(items if items is not None else request.workers)
             return response_cls(
@@ -733,7 +738,7 @@ class FakeMaruServer:
     # ------------------------------------------------------- worker session
 
     def _worker_open(self, req, now):
-        if req.protocol != MS_PROTOCOL:
+        if req.protocol != WORKER_OPEN_PROTOCOL:
             return WorkerOpenResponse(status=Status.REJECTED, error="protocol")
         node = self.nodes.get(req.node_id)
         # A probe answers for its node, whichever run it attached to
@@ -859,7 +864,8 @@ class FakeMaruServer:
 
     def _lookup_and_pin(self, worker: WorkerRec, req):
         items = []
-        for key in req.items:
+        for name in req.keys:
+            key = Key(req.namespace, name)
             result, found = self._find(key, worker)
             if result == ItemResult.HIT:
                 pin_id = uuid.uuid4().hex
@@ -877,7 +883,7 @@ class FakeMaruServer:
                 )
             else:
                 items.append(ItemOutcome(ItemResult.MISS, reason=found))
-        return LookupAndPinResponse(status=Status.OK, items=items)
+        return LookupAndPinResponse.of(items)
 
     def _drop_pin(self, pin_id: str) -> None:
         pin = self.pins.pop(pin_id, None)

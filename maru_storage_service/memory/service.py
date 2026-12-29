@@ -16,6 +16,7 @@ from maru_common.remote_protocol import RemoteHintResponse
 from maru_common.storage_types import (
     MEMORY_CAPABILITY,
     POOL_GROWTH_CAPABILITY,
+    POOL_RECLAIM_CAPABILITY,
     SSD_CAPABILITY,
     SSD_REMOTE_CAPABILITY,
     CloseMode,
@@ -267,6 +268,16 @@ class MemoryNode:
             remote = self.parts.publish(pool.info(), registration)
             self.parts.server.add_pool(remote)
 
+    def retire_pool(self, pool_id):
+        """Under the pool lock, as the pool is taken back: its peer row stays
+        until a newer registration of the pool replaces it, and grants take
+        only pools at the registration a worker installed."""
+
+    def peer_rows(self) -> int:
+        """Peer rows published in this run, one per pool registration; at
+        most MAX_POOLS_PER_NODE."""
+        return self.parts.server.row_count() if self.parts is not None else 0
+
     def serve(self, run: NodeRun) -> None:
         if self.parts is None:
             if self.generation is not None:
@@ -282,6 +293,8 @@ class MemoryNode:
         if run.dynamic and not self.ssd:
             self.parts.dynamic = True
             self.parts.server.capabilities.append(POOL_GROWTH_CAPABILITY)
+            if run.pool_reclaim:
+                self.parts.server.capabilities.append(POOL_RECLAIM_CAPABILITY)
             self.parts.server.agent_metadata = lambda: self.parts.identity
         if not self.ssd:
             for pool_id in run.pools.pool_ids():

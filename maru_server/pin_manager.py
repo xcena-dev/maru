@@ -78,6 +78,10 @@ class PinManager:
     def count(self, key: Key, location: Location) -> int:
         return self._counts.get((key, location), 0)
 
+    def on_pool(self, pool_id: str) -> bool:
+        """Whether any location of the pool is pinned."""
+        return pool_id in self._by_pool
+
     def held_by(self, holder: str) -> list[Pin]:
         return [
             self._pins[p]

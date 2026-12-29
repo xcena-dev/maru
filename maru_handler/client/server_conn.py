@@ -26,6 +26,7 @@ from maru_common.ms_rpc import (
 from maru_common.protocol import (
     LookupAndPinRequest,
     LookupAndPinResponse,
+    LookupAnswer,
     MessageType,
     ProbeRequest,
     ProbeResponse,
@@ -37,7 +38,7 @@ from maru_common.protocol import (
 )
 from maru_common.storage_types import (
     MAX_BATCH,
-    MS_PROTOCOL,
+    WORKER_OPEN_PROTOCOL,
     ItemOutcome,
     ItemResult,
     Key,
@@ -172,7 +173,7 @@ class ServerConn:
             incarnation=self.identity.incarnation,
             namespace=self.identity.namespace,
             role=self.role,
-            protocol=MS_PROTOCOL,
+            protocol=WORKER_OPEN_PROTOCOL,
             capabilities=[],
         )
         try:
@@ -486,10 +487,11 @@ class ServerConn:
         except RpcUnknownError as e:
             raise StorageUnavailableError(f"read socket: {e}") from e
 
-    def lookup_and_pin(self, keys: list[Key], *, with_session=False, deadline=None):
-        """One LOOKUP_AND_PIN: the outcomes, the server epoch whose pins they
-        hold and the node run they were answered under; None when unknown or
-        unavailable. One RPC at most: never resent, never waits for a reopen.
+    def lookup_and_pin(self, keys: list[str], *, with_session=False, deadline=None):
+        """One LOOKUP_AND_PIN of ``keys`` in this session's namespace: the
+        answer, the server epoch whose pins it holds and the node run it was
+        answered under; None when unknown or unavailable. One RPC at most:
+        never resent, never waits for a reopen.
         """
         if not 0 < len(keys) <= MAX_BATCH:
             raise ValueError(f"{len(keys)} keys; a lookup carries 1..{MAX_BATCH}")
@@ -505,7 +507,8 @@ class ServerConn:
                     session=self.session,
                     server_epoch=self.server_epoch,
                     op=PLACEHOLDER_OP,
-                    items=list(keys),
+                    namespace=self.identity.namespace,
+                    keys=list(keys),
                 )
             )
         result = self._send_lookup(
@@ -524,7 +527,7 @@ class ServerConn:
         node_epoch: str | None,
         background: bool,
         deadline: float | None = None,
-    ) -> tuple[list[ItemOutcome], str, str | None] | None:
+    ) -> tuple[LookupAnswer, str, str | None] | None:
         """Send a lookup; only a ``background`` resend reopens the session on
         EPOCH and sends it again."""
         seq = request.op.seq
@@ -596,24 +599,20 @@ class ServerConn:
                 origin.resolved(seq)
                 if origin is self._origin:
                     self._unresolved.pop(seq, None)
-            if response.status != Status.OK or len(response.items) != len(
-                request.items
-            ):
+            answer = response.unpack()
+            if response.status != Status.OK or len(answer) != len(request.keys):
                 logger.error(
                     "LOOKUP_AND_PIN op %d: %s %s (%d results for %d keys)",
                     seq,
                     response.status,
                     response.error,
-                    len(response.items),
-                    len(request.items),
+                    len(answer),
+                    len(request.keys),
                 )
                 if response.status == Status.OK:
-                    self.unpin(
-                        [o.pin_id for o in response.items if o.pin_id is not None],
-                        epoch=request.server_epoch,
-                    )
+                    self.unpin(answer.pins(), epoch=request.server_epoch)
                 return None
-            return response.items, request.server_epoch, node_epoch
+            return answer, request.server_epoch, node_epoch
         # EPOCH again after reopening: not run; resent in the background
         with self._lock:
             if origin is self._origin:
@@ -638,11 +637,7 @@ class ServerConn:
         answered = self._send_lookup(origin, request, node_epoch, background=True)
         if answered is None:
             return  # still no answer; try again next beat
-        pins = [
-            o.pin_id
-            for o in answered[0]
-            if o.result == ItemResult.HIT and o.pin_id is not None
-        ]
+        pins = answered[0].pins(hits_only=True)
         self.late_hits += len(pins)
         if pins:
             self.unpin(pins, epoch=answered[1])
@@ -653,6 +648,20 @@ class ServerConn:
     def unresolved_lookups(self) -> int:
         with self._lock:
             return len(self._unresolved)
+
+    def residency_scope(self) -> str | None:
+        """The open session while PROBE can use it; every WORKER_OPEN opens
+        a new one. None while MaruServer is down or the session is to reopen
+        or refused."""
+        with self._lock:
+            if (
+                self._down
+                or self._refused
+                or self._reopen
+                or not self._on_attached_run(self.session_node_epoch)
+            ):
+                return None
+            return self.session
 
     def probe(
         self, keys: list[Key], *, with_locations: bool = False

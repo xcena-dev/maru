@@ -82,6 +82,12 @@ class StagingAllocationError(RuntimeError):
     """Staging allocation or registration failed with confirmed cleanup."""
 
 
+def _same_range(old, new) -> bool:
+    """Two descriptors of one registered memory range (a newer registration
+    of a pool keeps its range and changes only the geometry)."""
+    return (old.kind, old.base, old.metadata) == (new.kind, new.base, new.metadata)
+
+
 class WorkerRdma(StagingReader):
     def __init__(
         self,
@@ -91,7 +97,10 @@ class WorkerRdma(StagingReader):
         transport_factory=None,
         progress=True,
         quarantine_max=None,
+        on_lost=None,
     ):
+        # The owner's handler for a lost StorageService connection
+        self._on_lost = on_lost
         self._slot_mode = "wait"
         self._write_pending = {}
         self._submitted_writes = set()
@@ -276,7 +285,10 @@ class WorkerRdma(StagingReader):
         return True
 
     def notify_peers(self, peers: list[ReadPeer], conn=_STANDALONE, *, append=False):
-        """Order peer changes with read posting and handoff."""
+        """Order peer changes with read posting and handoff. Appended rows of
+        a pool already known replace it only with a higher registration of
+        the same range; a conflicting row ends the connection."""
+        conflict = False
         with self.gate:
             if self.closed or self.stopped.is_set() or self._connection is not conn:
                 return
@@ -284,6 +296,8 @@ class WorkerRdma(StagingReader):
                 return
             entries = self._peers.copy() if append else {}
             for peer in peers:
+                if conflict:
+                    break
                 pools = [peer.stage.staging] if peer.stage else peer.pools
                 for pool in pools:
                     pool_id = peer.stage.ssd_pool_id if peer.stage else pool.pool_id
@@ -307,6 +321,7 @@ class WorkerRdma(StagingReader):
                         peer.stage,
                     )
                     old = self._peers.get(pool_id)
+                    current = entries.get(pool_id)
                     if (
                         old is not None
                         and old.node_id == access.node_id
@@ -314,24 +329,56 @@ class WorkerRdma(StagingReader):
                         and access.conn_gen < old.conn_gen
                     ):
                         entries[pool_id] = old
-                    else:
-                        entries[pool_id] = old if old == access else access
-            self._peers = entries
-            self.stages.connection(
-                conn if any(p.stage for p in entries.values()) else None
-            )
-            for flight in self._flights:
-                if entries.get(flight.location.pool_id) is flight.peer:
-                    continue
-                for request in flight.waiters:
-                    if not request.decided:
-                        request.reason = request._decision.setdefault(
-                            "reason", "generation"
-                        )
-                        request.ready.set()
+                        continue
+                    if (
+                        append
+                        and access.incremental
+                        and current is not None
+                        and current != access
+                        and (current.node_id, current.node_epoch, current.conn_gen)
+                        == (access.node_id, access.node_epoch, access.conn_gen)
+                    ):
+                        if access.pool_registration < current.pool_registration:
+                            continue
+                        if (
+                            access.pool_registration == current.pool_registration
+                            or access.agent_name != current.agent_name
+                            or not _same_range(current, access)
+                        ):
+                            conflict = True
+                            break
+                    entries[pool_id] = old if old == access else access
+            if not conflict:
+                self._peers = entries
+                self.stages.connection(
+                    conn if any(p.stage for p in entries.values()) else None
+                )
+                for flight in self._flights:
+                    if entries.get(flight.location.pool_id) is flight.peer:
+                        continue
+                    for request in flight.waiters:
+                        if not request.decided:
+                            request.reason = request._decision.setdefault(
+                                "reason", "generation"
+                            )
+                            request.ready.set()
+        if conflict:
+            self._drop_connection(conn)
+            return
         self._wake.set()
         if entries:
             self.refresh_peers()
+
+    def _drop_connection(self, conn):
+        """A row or offer contradicts what this connection installed: its
+        connection ends, as on a loss."""
+        logger.error("conflicting pool registration; dropping the connection")
+        if self._on_lost is not None and conn is not _STANDALONE:
+            self._on_lost(conn)
+        else:
+            self.connection_lost(conn)
+        if conn is not _STANDALONE:
+            conn.close()
 
     def refresh_peers(self):
         """Reconnect failed read peers outside the request path."""
@@ -351,18 +398,21 @@ class WorkerRdma(StagingReader):
                 ):
                     continue
                 if access.incremental:
+                    # Each registered range once: a newer registration of a
+                    # pool reuses its range
                     ranges = self._read_ranges.setdefault(name, set())
+                    loaded = (access.kind, access.base, access.metadata)
                     try:
                         if ranges and not self.transport.peer_ready_hint(name):
                             if self.transport.disconnect(name):
                                 ranges.clear()
                             self._read_retry_at[name] = time.monotonic() + RECONNECT_S
                             continue
-                        if access not in ranges and self.transport.add_range(
+                        if loaded not in ranges and self.transport.add_range(
                             name, access.metadata
                         ):
-                            ranges.add(access)
-                        if access in ranges and self.transport.peer_ready_hint(name):
+                            ranges.add(loaded)
+                        if loaded in ranges and self.transport.peer_ready_hint(name):
                             ready[pool_id] = access
                     except Exception:
                         if self.transport.disconnect(name):
@@ -585,79 +635,95 @@ class WorkerRdma(StagingReader):
                 )
             )
 
-        with self._write_range_lock if agent.incremental else self._peer_lock:
-            with self.gate:
-                if not current():
-                    return False
+        conflict = False
+        try:
+            with self._write_range_lock if agent.incremental else self._peer_lock:
+                with self.gate:
+                    if not current():
+                        return False
+                    if agent.incremental:
+                        known = self._write_ranges.get(domain, {})
+                install = None
                 if agent.incremental:
-                    known = self._write_ranges.get(domain, {})
-            install = None
-            if agent.incremental:
-                if (credits and agent.pools) or len(agent.pools) > 1:
-                    return False
-                if agent.pools:
-                    pool = agent.pools[0]
-                    if (
-                        pool.pool_registration <= 0
-                        or pool.page_size <= 0
-                        or pool.capacity < pool.page_size
-                    ):
+                    if (credits and agent.pools) or len(agent.pools) > 1:
                         return False
-                    previous = known.get(pool.pool_id)
-                    if previous is not None and previous != pool:
-                        return False
-                    if previous is None:
-                        try:
-                            if not self.transport.add_range(
-                                agent.agent_name,
-                                pool.metadata,
-                                wait_s=self.config.rdma_timeout_s if wait else None,
-                            ):
-                                return None
-                        except Exception:
+                    if agent.pools:
+                        pool = agent.pools[0]
+                        if (
+                            pool.pool_registration <= 0
+                            or pool.page_size <= 0
+                            or pool.capacity < pool.page_size
+                        ):
                             return False
-                    install = pool
-                if any(c.pool_id not in known for c in credits):
+                        previous = known.get(pool.pool_id)
+                        if previous is not None and previous != pool:
+                            # Only a higher registration of the same range replaces
+                            # the descriptor; credits bound before keep theirs
+                            if pool.pool_registration < previous.pool_registration:
+                                return False
+                            if (
+                                pool.pool_registration == previous.pool_registration
+                                or not _same_range(previous, pool)
+                            ):
+                                conflict = True
+                        if previous is None:
+                            try:
+                                if not self.transport.add_range(
+                                    agent.agent_name,
+                                    pool.metadata,
+                                    wait_s=self.config.rdma_timeout_s if wait else None,
+                                ):
+                                    return None
+                            except Exception:
+                                return False
+                        install = pool
+                    if conflict or any(c.pool_id not in known for c in credits):
+                        return False
+                    agent.pools = [
+                        known[p] for p in dict.fromkeys(c.pool_id for c in credits)
+                    ]
+                elif not self._load(agent.agent_name, agent.agent_metadata):
                     return False
-                agent.pools = [
-                    known[p] for p in dict.fromkeys(c.pool_id for c in credits)
-                ]
-            elif not self._load(agent.agent_name, agent.agent_metadata):
-                return False
-            pools = {p.pool_id: p for p in agent.pools}
-            with self.gate, self._slot_available:
-                if not current():
-                    return False
-                for credit in credits:
-                    pool = pools.get(credit.pool_id)
-                    if (
-                        pool is None
-                        or pool.pool_registration <= 0
-                        or (
-                            agent.incremental
-                            and (
-                                credit.length != pool.page_size
-                                or credit.offset % pool.page_size
+                pools = {p.pool_id: p for p in agent.pools}
+                with self.gate, self._slot_available:
+                    if not current():
+                        return False
+                    for credit in credits:
+                        pool = pools.get(credit.pool_id)
+                        if (
+                            pool is None
+                            or pool.pool_registration <= 0
+                            or (
+                                agent.incremental
+                                and (
+                                    credit.length != pool.page_size
+                                    or credit.offset % pool.page_size
+                                )
                             )
-                        )
-                        or credit.offset < 0
-                        or credit.length <= 0
-                        or credit.offset + credit.length > pool.capacity
-                        or pool.kind != credit.kind
+                            or credit.offset < 0
+                            or credit.length <= 0
+                            or credit.offset + credit.length > pool.capacity
+                            or pool.kind != credit.kind
+                        ):
+                            return False
+                    if any(
+                        c in self._credit_agents
+                        and self._credit_agents[c].domain != domain
+                        for c in credits
                     ):
                         return False
-                if any(
-                    c in self._credit_agents and self._credit_agents[c].domain != domain
-                    for c in credits
-                ):
-                    return False
-                if install is not None:
-                    self._write_ranges.setdefault(domain, {})[install.pool_id] = install
-                    self.installed = (domain, install.pool_registration)
-                self._domain_agents[domain] = agent
-                self._agent_domains[agent.agent_name] = domain
-                self._credit_agents.update((credit, agent) for credit in credits)
-        return agent
+                    if install is not None:
+                        self._write_ranges.setdefault(domain, {})[install.pool_id] = (
+                            install
+                        )
+                        self.installed = (domain, install.pool_registration)
+                    self._domain_agents[domain] = agent
+                    self._agent_domains[agent.agent_name] = domain
+                    self._credit_agents.update((credit, agent) for credit in credits)
+            return agent
+        finally:
+            if conflict:
+                self._drop_connection(conn)
 
     def domain_retired(self, domain):
         with self._slot_available:

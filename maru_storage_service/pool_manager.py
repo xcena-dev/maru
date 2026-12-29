@@ -12,7 +12,7 @@ import logging
 import math
 import threading
 import time
-from collections.abc import Callable, Iterable, Sequence, Set
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 
 from maru_common.node_protocol import Budgets
@@ -141,6 +141,8 @@ class PoolManager:
         self._creditable: set[str] = set()
         # Pools an earlier run may still write (see quarantine_pool)
         self._quarantined: set[str] = set()
+        # The Catalog registration of each pool (0: not given)
+        self._registrations: dict[str, int] = {}
         self.growth = None
         self.grant_changes = GrantChanges()
         self._local: dict[str, LocalHolder] = {}
@@ -174,6 +176,7 @@ class PoolManager:
         creditable: bool = True,
         state: PageState = PageState.FREE,
         tier: str,
+        registration: int = 0,
     ) -> None:
         """Add a pool under its store name, FREE or QUARANTINED."""
         if state not in (PageState.FREE, PageState.QUARANTINED):
@@ -187,6 +190,7 @@ class PoolManager:
             self._tables[info.pool_id] = table
             self._usage_order.append(info.pool_id)
             self._tier[info.pool_id] = tier
+            self._registrations[info.pool_id] = registration
             if creditable:
                 self._creditable.add(info.pool_id)
                 self.notify_room()
@@ -200,6 +204,11 @@ class PoolManager:
         """The pool's tier; None for a pool this node does not have."""
         with self._lock:
             return self._tier.get(pool_id)
+
+    def registration(self, pool_id: str) -> int | None:
+        """The pool's registration; None for a pool this node does not have."""
+        with self._lock:
+            return self._registrations.get(pool_id)
 
     def creditable(self, pool_id: str) -> bool:
         with self._lock:
@@ -266,6 +275,59 @@ class PoolManager:
                 retire(pool_id)
             return pool_id
 
+    def donors(self, tier: str, stride: int, excluded: Set[str]) -> list[str]:
+        """The pools close_donor may close to hand them to ``stride``."""
+        with self._lock:
+            return self._donors(tier, stride, excluded)
+
+    def close_donor(
+        self,
+        tier: str,
+        stride: int,
+        excluded: Set[str],
+        pick: Callable[[list[str]], str | None],
+    ) -> tuple[str, int] | None:
+        """Stop credit from the pool ``pick`` chooses among the donors to
+        ``stride``, to hand it over. Chosen and closed under one lock, so no
+        grant comes between. Its (pool_id, registration), or None."""
+        with self._lock:
+            pool_id = pick(self._donors(tier, stride, excluded))
+            if pool_id is None:
+                return None
+            self._creditable.discard(pool_id)
+            return pool_id, self._registrations[pool_id]
+
+    def _donors(self, tier: str, stride: int, excluded: Set[str]) -> list[str]:
+        """Caller holds the lock. Pools of ``tier`` of another page size,
+        creditable, not quarantined or ``excluded``, with FREE and READY
+        pages only."""
+        return [
+            pool_id
+            for pool_id, table in self._tables.items()
+            if self._tier[pool_id] == tier
+            and table.page_size != stride
+            and pool_id in self._creditable
+            and pool_id not in self._quarantined
+            and pool_id not in excluded
+            and table.bytes[PageState.FREE] + table.bytes[PageState.READY]
+            == table.info.capacity
+        ]
+
+    def reopen(self, pool_id: str, registration: int) -> int | None:
+        """Credit again from a pool closed by close_donor, if it is still at
+        ``registration`` and not quarantined; its page size, or None."""
+        with self._lock:
+            table = self._tables.get(pool_id)
+            if (
+                table is None
+                or self._registrations[pool_id] != registration
+                or pool_id in self._quarantined
+            ):
+                return None
+            self._creditable.add(pool_id)
+            self.notify_room()
+            return table.page_size
+
     def remove_pool(self, pool_id: str) -> None:
         """Forget a disabled pool whose pages are all FREE."""
         with self._lock:
@@ -274,6 +336,7 @@ class PoolManager:
                 raise InvalidTransitionError(f"pool {pool_id} is in use")
             del self._tables[pool_id]
             del self._tier[pool_id]
+            del self._registrations[pool_id]
             self._usage_order.remove(pool_id)
 
     def _reclaimable(self, tier: str, stride: int) -> str | None:
@@ -469,7 +532,7 @@ class PoolManager:
         *,
         unmapped_pools: Set[str] = frozenset(),
         page_size: int | None = None,
-        allowed: Set[str] | None = None,
+        allowed: Set[str] | Mapping[str, int] | None = None,
         demand: bool = False,
         local: bool = False,
         remote: bool = False,
@@ -561,8 +624,13 @@ class PoolManager:
                     break
             return out, cause
 
-    def available_pool(self, tiers, stride, excluded):
+    def available_pool(self, tiers, stride, excluded, installed=None):
+        """A pool with room for ``stride`` outside ``excluded``, and not one
+        whose current registration ``installed`` names (see _allowed)."""
         with self._lock:
+            if installed is not None:
+                excluded = set(excluded)
+                excluded.update(p for p in installed if self._allowed(p, installed))
             for tables, room in self._credit_tiers(tiers, excluded, stride):
                 if room:
                     return next(t.pool_id for t in tables if t.free_count())
@@ -572,6 +640,20 @@ class PoolManager:
         with self._lock:
             return sum(
                 room for _, room in self._credit_tiers(tier, frozenset(), stride)
+            )
+
+    def budget_fits(self, holder: str, stride: int) -> bool:
+        """Credit is on and one page of ``stride`` fits the pending, the
+        holder's and the node's credit budgets."""
+        with self._lock:
+            return (
+                self._credit_stopped is None
+                and self._epoch_seq is not None
+                and self._write_pending() < self.budgets.commit_pending_max_bytes
+                and self.budgets.credit_max_bytes - self._held[holder] >= stride
+                and self.budgets.credit_total_max_bytes
+                - self._bytes(PageState.CREDITED)
+                >= stride
             )
 
     def credit_room(self, holder: str, tiers: str | Sequence[str] | None = None) -> int:
@@ -595,7 +677,7 @@ class PoolManager:
         tiers: str | Sequence[str] | None,
         unmapped_pools: Set[str],
         ps: int,
-        allowed: Set[str] | None = None,
+        allowed: Set[str] | Mapping[str, int] | None = None,
         *,
         remote: bool = False,
     ) -> tuple[list[tuple[list[PageTable], int]], int, int, int, int]:
@@ -629,7 +711,7 @@ class PoolManager:
         tiers: str | Sequence[str] | None,
         unmapped_pools: Set[str],
         ps: int,
-        allowed: Set[str] | None = None,
+        allowed: Set[str] | Mapping[str, int] | None = None,
         *,
         holder: str | None = None,
     ) -> list[tuple[list[PageTable], int]]:
@@ -673,11 +755,18 @@ class PoolManager:
                 for t in tables
                 if t.page_size == ps
                 and t.pool_id not in unmapped_pools
-                and (allowed is None or t.pool_id in allowed)
+                and (allowed is None or self._allowed(t.pool_id, allowed))
             ]
             room = min(room, sum(t.free_count() for t in tables))
             out.append((tables, room))
         return out
+
+    def _allowed(self, pool_id: str, allowed: Set[str] | Mapping[str, int]) -> bool:
+        """Caller holds the lock. ``allowed`` names pools, or maps each to the
+        registration a worker installed: only the pool's current one counts."""
+        if isinstance(allowed, Mapping):
+            return allowed.get(pool_id) == self._registrations.get(pool_id)
+        return pool_id in allowed
 
     def settling_for(self, stride, excluded):
         with self._lock:
@@ -1121,9 +1210,11 @@ class PoolManager:
             return self._tables[pool_id].pages_in(state)
 
     def bytes_in(self, state: PageState, pool_id: str | None = None) -> int:
+        """0 for a pool this node no longer has."""
         with self._lock:
             if pool_id is not None:
-                return self._tables[pool_id].bytes[state]
+                table = self._tables.get(pool_id)
+                return table.bytes[state] if table else 0
             return self._bytes(state)
 
     def usage(self, *, page: bool = False) -> list[PoolUsage]:

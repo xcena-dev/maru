@@ -25,7 +25,7 @@ from maru_common.node_protocol import (
     Notify,
     recv_frame,
 )
-from maru_common.protocol import LookupAndPinRequest, MessageType
+from maru_common.protocol import LookupAndPinRequest, LookupAndPinResponse, MessageType
 from maru_common.storage_types import (
     BlockRequest,
     CloseMode,
@@ -438,25 +438,33 @@ class TestRepliesAndResults:
         cache.put([loc], "e")
         assert len(cache) == 1
 
-    def test_duplicate_pin_from_maruserver(self, fake, nodes, handlers):
+    @pytest.mark.parametrize("first_readable", [True, False])
+    def test_duplicate_pin_from_maruserver(self, fake, nodes, handlers, first_readable):
         node = nodes()
         h = handlers(node)
         assert put(h, "a")
         wait_credit(h)
         assert put(h, "b")
+        shared = []
 
         def same_pin(response):
-            first = response.items[0].pin_id
-            return dataclasses.replace(
-                response,
-                items=[
-                    response.items[0],
-                    dataclasses.replace(response.items[1], pin_id=first),
-                ],
+            items = response.items
+            first = items[0]
+            if not first_readable:
+                outside = dataclasses.replace(first.location, offset=PAGE << 30)
+                first = dataclasses.replace(first, location=outside)
+            shared.append(first.pin_id)
+            return LookupAndPinResponse.of(
+                [first, dataclasses.replace(items[1], pin_id=first.pin_id)]
             )
 
         fake.rewrite_responses(MessageType.LOOKUP_AND_PIN, same_pin)
         reads = h.batch_retrieve(["a", "b"])
+        if not first_readable:
+            # The first is refused and unpinned: the duplicate is not read
+            assert reads == [None, None]
+            assert not h._cpu.pins.holds(shared[0])
+            return
         assert reads[0] is not None and reads[1] is None
         assert h._cpu.pins.holds(reads[0].pin_id)  # not unpinned by the duplicate
         assert bytes(reads[0].view) == b"a"
@@ -818,7 +826,8 @@ class TestClientLifecycle:
                 session=conn.session,
                 server_epoch=conn.server_epoch,
                 op=PLACEHOLDER_OP,
-                items=[Key(NS, "k")],
+                namespace=NS,
+                keys=["k"],
             )
         )
         old = conn.session
@@ -827,7 +836,7 @@ class TestClientLifecycle:
         answered = conn._send_lookup(
             origin, request, conn.session_node_epoch, background=True
         )
-        assert answered is not None and answered[0][0].result == ItemResult.HIT
+        assert answered is not None and answered[0].outcome(0).result == ItemResult.HIT
         assert conn.session != old
         sent = [
             r
@@ -835,7 +844,7 @@ class TestClientLifecycle:
             if r.op.seq == request.op.seq
         ]
         assert len(sent) == 2 and sent[1].op.digest == request.op.digest
-        conn.unpin([answered[0][0].pin_id])
+        conn.unpin(answered[0].pins())
         wait_until(lambda: fake.pin_count() == 0, what="unpinned")
 
     def test_a_probe_on_an_expired_session_misses_and_is_not_resent(
@@ -1764,9 +1773,16 @@ def test_eviction_kept_does_not_reopen_a_blocked_page(fake, nodes):
     publish(node, "k")
     ref, page = page_of(node, "k")
     fake.preserve(page.key)
-    with node.manager._lock:
-        node.manager._central.add(ref)
-    node.manager.retire([ref], [KeyLocation(page.key, page.location)])
+    item = KeyLocation(page.key, page.location)
+    placement = node.manager.placement
+    assert placement.claim(ref.pool_id, [ref])
+    node.manager._block(BlockRequest("block", (item,), "delete"))
+    # The RETIRE it is queued for is still to come: the block sends no other
+    node.manager._retire_queued()
+    assert placement.retiring_from({ref.pool_id})
+    assert not node.manager.retire_results
+    node.manager.retire([ref], [item])
+    assert not placement.retiring_from({ref.pool_id})
     assert node.manager.local_pins.is_blocked(ref)
     assert ref in node.manager._retire_queue
 
@@ -2097,14 +2113,18 @@ class TestHandlerFacade:
     def test_location_outside_the_pools_is_never_read(self, fake, nodes, handlers):
         node = nodes()
         h = handlers(node)
-        assert put(h, "k")
+        wait_credit(h, 2)
+        assert put(h, "ok") and put(h, "k")
         with fake._lock:
             (entry,) = fake.catalog[Key(NS, "k")]
             entry.location = dataclasses.replace(
                 entry.location, offset=node.tier("dram").pool.capacity
             )
-        assert h.retrieve("k") is None
+        # One lookup: the read beside it in the same pool is still taken
+        read, refused = h.batch_retrieve(["ok", "k"])
+        assert refused is None and bytes(read.view) == b"ok"
         assert h._cpu.stats["retrieve_bad_location"] == 1
+        h.release_retrieved([read])
         wait_until(lambda: fake.pin_count() == 0, what="pin released")
 
     def test_close_returns_credit_and_detaches(self, fake, nodes, handlers):

@@ -14,7 +14,7 @@ import torch
 
 from maru_common.kv_shard import WHOLE_MODEL, tp_kv_shard
 from maru_common.protocol import LookupAndPinRequest, MessageType
-from maru_common.storage_types import CloseMode, Key, SessionRole, Status
+from maru_common.storage_types import CloseMode, SessionRole, Status
 from maru_vllm.connector import (
     MaruConnectorMetadata,
     MaruReqMeta,
@@ -176,7 +176,8 @@ def test_a_probe_session_may_only_probe(engine):
         session=conn.session,
         server_epoch=conn.server_epoch,
         op=PLACEHOLDER_OP,
-        items=[Key("ns", "k")],
+        namespace="ns",
+        keys=["k"],
     )
     response = conn._rpc.call(MessageType.LOOKUP_AND_PIN, conn._origin.stamp(request))
     assert response.status == Status.REJECTED

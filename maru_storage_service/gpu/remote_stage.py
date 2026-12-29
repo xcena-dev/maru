@@ -93,6 +93,7 @@ class StageRelay:
                 budget,
                 (req.unstage + queued)[:MAX_BATCH],
                 conn.ssd_frame_items,
+                req.seq,
             )
 
         def answer(reply):

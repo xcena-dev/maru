@@ -16,7 +16,7 @@ import pytest
 from maru_common.ms_rpc import PLACEHOLDER_OP, MsRpcClient, OpOrigin, RpcUnknownError
 from maru_common.protocol import LookupAndPinRequest, MessageType, NodeOpenRequest
 from maru_common.serializer import op_digest
-from maru_common.storage_types import NODE_OPEN_PROTOCOL, KeptCause, Key, OpRef
+from maru_common.storage_types import NODE_OPEN_PROTOCOL, KeptCause, OpRef
 from maru_storage_service.drivers import dram
 from maru_storage_service.gpu.local_pin import LocalPins
 from maru_storage_service.op_ledger import OpLedger, Verdict
@@ -168,15 +168,39 @@ class TestPlacement:
         assert p.candidates("t", ["p"], free_bytes=4, demand_bytes=6, **kw) == []
         assert p.candidates("t", ["p"], free_bytes=4, demand_bytes=7, **kw) == [ref(1)]
 
-    def test_lru_runs_across_the_tiers_pools(self):
+    @pytest.mark.parametrize(
+        ("read", "kept", "free", "recovered", "region"),
+        [
+            pytest.param(None, None, 0, False, "v", id="region-older"),
+            pytest.param(ref(1, "v"), None, 0, False, None, id="region-read"),
+            pytest.param(None, KeptCause.PINNED, 0, False, None, id="region-backoff"),
+            pytest.param(None, None, 2, False, None, id="not-short"),
+            # found at startup and not used since: no order to compare
+            pytest.param(None, None, 0, True, None, id="recovered"),
+        ],
+    )
+    def test_lru_runs_across_the_tiers_pools(self, read, kept, free, recovered, region):
         now = [0.0]
         p = self.policy(now)
-        p.on_ready(ref(0, "a"))
-        p.on_ready(ref(0, "b"))
-        p.on_ready(ref(1, "a"))
-        p.on_ready(ref(1, "b"))
+        # v: a region of another page size
+        for i, pool in ((0, "v"), (1, "v"), (0, "a"), (0, "b"), (1, "a"), (1, "b")):
+            p.on_ready(ref(i, pool), recovered=recovered)
         assert p.on_access([ref(0, "a")]) == 1
+        if read is not None:
+            assert p.on_access([read]) == 1
+        if kept is not None:
+            p.kept(ref(0, "v"), kept)
         kw = {"retiring_bytes": 0, "page_size": 1, "limit": 100}
+        # v goes instead of b0, the next page of a and b, only if they are
+        # short and every READY page of v is older; nothing is marked
+        usage = {"capacity": 4, "free_bytes": free, "retiring_bytes": 0, "page_size": 1}
+        found = p.colder_region("t", ["a", "b"], ["v"], **usage)
+        assert (found and found[0]) == region
+        if free:  # nor do a and b lose a page
+            assert p.candidates("t", ["a", "b"], limit=100, **usage) == []
+        # nor does it start the hysteresis: 3 of 4 used is between the marks
+        between = {**usage, "free_bytes": 1}
+        assert p.candidates("t", ["a", "b"], limit=100, **between) == []
         # order now b0, a1, b1, a0; 4 of 4 used, low 0.5 leaves 2
         got = p.candidates("t", ["a", "b"], capacity=4, free_bytes=0, **kw)
         assert got == [ref(0, "b"), ref(1, "a")]
@@ -296,7 +320,7 @@ class TestOpOrigin:
     def test_seq_digest_and_ack(self):
         origin = OpOrigin("inc")
         req = LookupAndPinRequest(
-            session="s", server_epoch="e", op=PLACEHOLDER_OP, items=[Key("ns", "k")]
+            session="s", server_epoch="e", op=PLACEHOLDER_OP, namespace="ns", keys=["k"]
         )
         a = origin.stamp(req)
         b = origin.stamp(req)

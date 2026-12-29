@@ -6,14 +6,14 @@ never unpinned: a restarted MaruServer holds none of them."""
 import threading
 from dataclasses import dataclass
 
-from maru_common.storage_types import Key, Location
+from maru_common.storage_types import StorageLocation
 
 
 @dataclass
 class PinEntry:
     pin_id: str
-    key: Key
-    location: Location
+    key: str
+    location: StorageLocation
     server_epoch: str
     released: bool = False
 
@@ -23,11 +23,20 @@ class PinTable:
         self._cv = threading.Condition()
         self._pins: dict[str, PinEntry] = {}
 
-    def add(self, pin_id: str, key: Key, location: Location, server_epoch: str) -> None:
+    def hold_new(self, pins: list[tuple[str, PinEntry | None]]) -> list[bool]:
+        """In order, hold each pin with its entry unless it is held already
+        or came earlier in ``pins``; a pin without an entry is only checked.
+        Whether each pin was free."""
         with self._cv:
-            if pin_id in self._pins:
-                raise ValueError(f"pin {pin_id} held twice")
-            self._pins[pin_id] = PinEntry(pin_id, key, location, server_epoch)
+            free = []
+            seen = set()
+            for pin_id, entry in pins:
+                new = pin_id not in self._pins and pin_id not in seen
+                seen.add(pin_id)
+                if new and entry is not None:
+                    self._pins[pin_id] = entry
+                free.append(new)
+            return free
 
     def release(self, pin_ids: list[str], server_epoch: str | None) -> list[str]:
         """Mark pins released; returns the ones of ``server_epoch`` to UNPIN."""

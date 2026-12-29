@@ -116,6 +116,10 @@ class MetadataPort(Protocol):
 
     def retire(self, items: list[KeyLocation]) -> RetireResponse: ...
 
+    def remove_pool(
+        self, pool_id: str, registration: int, *, with_keys: bool = False
+    ) -> bool: ...
+
     def worker_exit(
         self, workers: list[WorkerRef], cause: ExitCause
     ) -> WorkerExitResponse: ...

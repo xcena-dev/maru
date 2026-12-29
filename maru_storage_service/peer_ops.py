@@ -87,7 +87,8 @@ class WriteRegistrations(Protocol):
 @dataclass
 class _Installation:
     stride: int
-    pools: set[str] = field(default_factory=set)
+    # The registration of each pool the worker installed (acknowledged)
+    pools: dict[str, int] = field(default_factory=dict)
     offered: RemotePool | None = None
 
 
@@ -290,6 +291,11 @@ class PeerOps:
         counts = self.grant_bytes[origin]
         counts["requested"] += request.pages * demand.stride
         counts["granted"] += issued * demand.stride
+        if issued or (
+            answer.short_reason == "space"
+            and self.pools.budget_fits(origin, demand.stride)
+        ):
+            self.manager.note_write_demand(demand.stride, request.unmapped_pools)
         if issued == pages < request.pages:
             answer.short_reason = "turn"
             answer.waiting = True
@@ -367,13 +373,18 @@ class PeerOps:
         ):
             # Evict only strides that cannot grow, as the background evictor does.
             growth = self.pools.growth
-            if (
-                (
-                    not (growth and growth.can_grow(stride))
-                    and self.manager.request_remote_retire(stride, excluded)
-                )
-                or self.pools.settling_for(stride, excluded)
-                or (self.write_staging and self.write_staging.persisting_pages)
+            made = not (
+                growth and growth.can_grow(stride)
+            ) and self.manager.request_remote_retire(stride, excluded)
+            sending = [
+                c
+                for c in self._sending
+                if c.length == stride and c.pool_id not in excluded
+            ]
+            granted = set(answer.credits)
+            # Space of the stride already on its way, besides this grant
+            coming = (
+                bool(self.write_staging and self.write_staging.persisting_pages)
                 or any(
                     c.length == stride
                     and c.pool_id not in excluded
@@ -381,12 +392,13 @@ class PeerOps:
                     for _, entry in fencing
                     for c in entry.credits.values()
                 )
-                or any(
-                    c.length == stride and c.pool_id not in excluded
-                    for c in self._sending
-                )
+                or any(c not in granted for c in sending)
                 or self.pools.grant_changes.advanced(space_key, version)
-            ):
+            )
+            if made == "region" and not coming:
+                # The shortfall ends: the region comes for the next stores
+                return None
+            if made or self.pools.settling_for(stride, excluded) or coming or sending:
                 return space_key
             if (
                 self.pools.growth
@@ -397,6 +409,14 @@ class PeerOps:
             if reason in ("space", "ineligible") or not self.pools.available_pool(
                 self.manager.credit_tiers, stride, excluded
             ):
+                if (
+                    growth
+                    and self.pools.budget_fits(origin, stride)
+                    and growth.short_of_space(stride)
+                ):
+                    # Refused now; a region of another stride is drained in
+                    # the background for the next stores
+                    self.manager.want_region(stride, excluded)
                 return None
         if reason == "pending":
             key, working = "pending", self.pools.write_pending_bytes() > 0
@@ -576,8 +596,11 @@ class PeerOps:
         install = entry.workers.setdefault(request.worker, _Installation(stride))
         if install.stride != stride:
             return ReserveResponse(Status.REJECTED, error="worker stride changed")
-        if install.offered and request.installed == install.offered.pool_registration:
-            install.pools.add(install.offered.pool_id)
+        offered = install.offered
+        if offered and request.installed == offered.pool_registration:
+            # A lower registration never replaces a higher one
+            if offered.pool_registration > install.pools.get(offered.pool_id, 0):
+                install.pools[offered.pool_id] = offered.pool_registration
             install.offered = None
         credits, cause = self.pools.grant(
             origin,
@@ -604,7 +627,8 @@ class PeerOps:
             pool_id = self.pools.available_pool(
                 self.manager.credit_tiers,
                 stride,
-                install.pools.union(request.unmapped_pools),
+                set(request.unmapped_pools),
+                installed=install.pools,
             )
             if pool_id is not None:
                 pool = self.registrations.writer_pool(request.domain, pool_id)

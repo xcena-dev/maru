@@ -24,6 +24,7 @@ from maru_common.protocol import (
     HandshakeResponse,
     LookupAndPinRequest,
     LookupAndPinResponse,
+    LookupAnswer,
     NodeCloseRequest,
     NodeCloseResponse,
     NodeHeartbeatRequest,
@@ -140,6 +141,10 @@ def load_policy(path: str) -> frozenset[Key]:
 def result_bytes(result: Any) -> int:
     """Rough size of a stored op result, for op_bytes_max."""
     size = 64
+    if isinstance(result, LookupAndPinResponse):
+        size += sum(64 + len(pool.pool_id) for pool in result.pools)
+        size += 48 * len(result.codes) + sum(map(len, result.pin_ids))
+        return size + sum(map(len, result.allocation_ids))
     for item in getattr(result, "items", ()):
         size += 48 + len(item.pin_id or "")
         for loc in (item.location,):
@@ -154,6 +159,8 @@ class _Batch:
 
     applying: bool = False
     outcomes: list[ItemOutcome] = field(default_factory=list)
+    # LOOKUP_AND_PIN keeps them by column here instead
+    answer: LookupAnswer | None = None
 
 
 class MsService:
@@ -320,13 +327,19 @@ class MsService:
                         status=Status.UNKNOWN, error="COMMIT outcome unknown"
                     )
                 else:
-                    rest = n_items - len(batch.outcomes)
-                    result = response_cls(
-                        status=Status.OK,
-                        error="internal error; items not applied are REJECTED",
-                        items=batch.outcomes
-                        + [ItemOutcome(ItemResult.REJECTED)] * rest,
-                    )
+                    rejected = ItemOutcome(ItemResult.REJECTED)
+                    error = "internal error; items not applied are REJECTED"
+                    if batch.answer is not None:
+                        for _ in range(n_items - len(batch.answer)):
+                            batch.answer.add(rejected)
+                        result = batch.answer.response(error=error)
+                    else:
+                        rest = n_items - len(batch.outcomes)
+                        result = response_cls(
+                            status=Status.OK,
+                            error=error,
+                            items=batch.outcomes + [rejected] * rest,
+                        )
                 self.ledger.finish(origin, record, result, result_bytes(result))
                 if not isinstance(exc, Exception):
                     raise
@@ -341,10 +354,10 @@ class MsService:
             replay: R = record.result
             return replay
         if verdict == Verdict.STALE:
-            return response_cls(
-                status=Status.OK,
-                items=[ItemOutcome(ItemResult.STALE) for _ in range(n_items)],
-            )
+            stale = [ItemOutcome(ItemResult.STALE)] * n_items
+            if response_cls is LookupAndPinResponse:
+                return LookupAndPinResponse.of(stale)
+            return response_cls(status=Status.OK, items=stale)
         if verdict == Verdict.REJECTED:
             return response_cls(
                 status=Status.REJECTED,
@@ -552,7 +565,7 @@ class MsService:
             ):
                 return NodePoolAddResponse(Status.REJECTED, error or "invalid geometry")
             previous = node.add_ops.get(req.op.seq)
-            if previous is not None and previous != req.op.digest:
+            if previous is not None and previous[0] != req.op.digest:
                 return NodePoolAddResponse(Status.REJECTED, "conflicting pool add op")
             existing = self.catalog.pool(info.pool_id)
             if existing:
@@ -579,7 +592,7 @@ class MsService:
                 return NodePoolAddResponse(Status.REJECTED, "node pool limit reached")
             pool = self.catalog.register_pool(info, session.epoch_seq)
             node.quarantined_pools.discard(req.released_pool)
-            node.add_ops[req.op.seq] = req.op.digest
+            node.add_ops[req.op.seq] = req.op.digest, False
             if info.rm_domain and info.device_id:
                 session.rm_domains[info.rm_domain] |= {info.device_id}
             node.registrations.append(PoolRegistration(info, pool.registration, False))
@@ -604,11 +617,12 @@ class MsService:
                 )
             previous = node.add_ops.get(req.op.seq)
             if previous is not None:
-                if previous != req.op.digest:
+                digest, kept = previous
+                if digest != req.op.digest:
                     return NodePoolRemoveResponse(
                         Status.REJECTED, "conflicting pool op"
                     )
-                return NodePoolRemoveResponse(Status.OK)
+                return NodePoolRemoveResponse(Status.OK, kept=kept)
             pool = self.catalog.pool(req.pool_id)
             row = next(
                 (
@@ -628,17 +642,20 @@ class MsService:
                 return NodePoolRemoveResponse(
                     Status.REJECTED, "unknown pool registration"
                 )
-            if pool.entries:
+            if pool.entries and not req.with_keys:
                 return NodePoolRemoveResponse(Status.REJECTED, "pool has entries")
-            self.catalog.remove_pool(pool)
-            node.registrations.remove(row)
-            node.removed_pools.add(req.pool_id)
+            # No lookup pins a key between this check and the removal
+            kept = req.with_keys and self.catalog.pool_held(pool)
+            if not kept:
+                self.catalog.detach_pool(pool)
+                node.registrations.remove(row)
+                node.removed_pools.add(req.pool_id)
+                node.pool_version += 1
             # Ops at or below the ack are never sent again
             for seq in [s for s in node.add_ops if s <= req.op.ack]:
                 del node.add_ops[seq]
-            node.add_ops[req.op.seq] = req.op.digest
-            node.pool_version += 1
-            return NodePoolRemoveResponse(Status.OK)
+            node.add_ops[req.op.seq] = req.op.digest, kept
+            return NodePoolRemoveResponse(Status.OK, kept=kept)
 
     def _check_fixed_open(self, req):
         node = self.registry.nodes.get(req.node_id)
@@ -828,16 +845,19 @@ class MsService:
             session = self._lookup_session(req, LookupAndPinResponse, probe_ok=False)
             if not isinstance(session, WorkerSession):
                 return session
-            rejected = self._too_many(req.items, LookupAndPinResponse, "items")
+            rejected = self._too_many(req.keys, LookupAndPinResponse, "keys")
             if rejected:
                 return rejected
 
             def run(batch: _Batch) -> LookupAndPinResponse:
                 requester = self.registry.requester(session, self._clock())
                 batch.applying = True
-                for key in req.items:
-                    batch.outcomes.append(self._lookup_one(key, requester, session))
-                return LookupAndPinResponse(status=Status.OK, items=batch.outcomes)
+                batch.answer = answer = LookupAnswer()
+                for key in req.keys:
+                    self._lookup_one(
+                        Key(req.namespace, key), requester, session, answer
+                    )
+                return answer.response()
 
             return self._run_op(
                 req.op,
@@ -845,11 +865,13 @@ class MsService:
                 session.node_id,
                 digest,
                 LookupAndPinResponse,
-                len(req.items),
+                len(req.keys),
                 run,
             )
 
-    def _lookup_one(self, key: Key, requester, session: WorkerSession) -> ItemOutcome:
+    def _lookup_one(
+        self, key: Key, requester, session: WorkerSession, answer: LookupAnswer
+    ) -> None:
         selection = self.catalog.select(key, requester)
         entry = selection.entry
         if selection.result == ItemResult.HIT:
@@ -868,13 +890,9 @@ class MsService:
             except BaseException:
                 self.pins.unpin(pin_id)  # a failed item leaves no pin
                 raise
-            return ItemOutcome(
-                ItemResult.HIT,
-                location=entry.location,
-                pin_id=pin_id,
-                pool_registration=entry.pool.registration,
-            )
-        return ItemOutcome(ItemResult.MISS, reason=selection.reason)
+            answer.add_hit(entry.location, entry.pool.registration, pin_id)
+        else:
+            answer.add_result(selection.result, selection.reason)
 
     def unpin(self, req: UnpinRequest, payload: dict) -> UnpinResponse:
         """Release only pins owned by the requesting session."""

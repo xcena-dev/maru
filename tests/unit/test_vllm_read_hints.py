@@ -28,6 +28,9 @@ class Handler:
     def read_hints_enabled(self):
         return self.enabled
 
+    def residency_scope(self):
+        return None
+
     def batch_exists(self, keys, route_key=None):
         return [i < self.hits for i in range(len(keys))]
 

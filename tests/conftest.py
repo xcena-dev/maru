@@ -51,10 +51,13 @@ def _no_installed_handler_plugins(monkeypatch):
 @pytest.fixture(autouse=True)
 def _no_gc_freezer(monkeypatch):
     """Service entry points run in the test process too: keep its collector
-    as it is (a frozen object's cycles are never collected)."""
+    as it is (a frozen object's cycles are never collected), and keep the
+    node's full-heap collection between runs off the run thread (finalizers
+    of the whole test process would run there)."""
     monkeypatch.setattr(
         maru_common.gc_freeze, "start_freezer", lambda *a, **kw: threading.Event()
     )
+    monkeypatch.setattr(maru_common.gc_freeze, "reclaim", lambda: None)
 
 
 # =============================================================================
