@@ -974,7 +974,13 @@ class MaruHandler:
         self._ensure_connected()
         t0 = time.monotonic()
 
-        result = self._rpc.lookup_kv(key)
+        try:
+            result = self._rpc.lookup_kv(key)
+        except ConnectionError:
+            self._record_stats(
+                "retrieve", 0, (time.monotonic() - t0) * 1e6, result="unavailable"
+            )
+            raise
         if not result.found or result.handle is None:
             logger.debug("Key %s not found", key)
             self._record_stats(
@@ -1222,6 +1228,9 @@ class MaruHandler:
         try:
             batch_resp = self._rpc.batch_lookup_kv(keys)
         except Exception:
+            self._record_stats(
+                "batch_retrieve", 0, (time.monotonic() - t0) * 1e6, result="unavailable"
+            )
             logger.error("batch_retrieve RPC failed", exc_info=True)
             return [None] * len(keys)
 
@@ -1396,6 +1405,18 @@ class MaruHandler:
             try:
                 exists_resp = self._rpc.batch_exists_kv(keys)
                 exists_results = exists_resp.results
+                if len(exists_results) != len(keys):
+                    raise ConnectionError("Incomplete batch_exists reply")
+            except ConnectionError:
+                for handle in handles:
+                    self._owned.free(handle._region_id, handle._page_index)
+                self._record_stats(
+                    "batch_store",
+                    0,
+                    (time.monotonic() - t0) * 1e6,
+                    result="unavailable",
+                )
+                return [False] * len(keys)
             except Exception:
                 logger.error(
                     "batch_exists RPC failed, proceeding without check", exc_info=True
@@ -1442,6 +1463,15 @@ class MaruHandler:
             if register_entries:
                 try:
                     batch_resp = self._rpc.batch_register_kv(register_entries)
+                except ConnectionError:
+                    # The server may have registered every page before the reply was lost.
+                    self._record_stats(
+                        "batch_store",
+                        0,
+                        (time.monotonic() - t0) * 1e6,
+                        result="unavailable",
+                    )
+                    return [False] * len(keys)
                 except Exception:
                     logger.error("Batch register RPC failed", exc_info=True)
                     for _idx, (rid, pidx) in allocations.items():
@@ -1534,6 +1564,9 @@ class MaruHandler:
         try:
             batch_resp = self._rpc.batch_exists_kv(keys)
         except Exception:
+            self._record_stats(
+                "batch_exists", 0, (time.monotonic() - t0) * 1e6, result="unavailable"
+            )
             logger.error("batch_exists RPC failed", exc_info=True)
             if strict:
                 raise
