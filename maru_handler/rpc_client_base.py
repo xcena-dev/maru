@@ -68,7 +68,24 @@ class RpcClientBase(abc.ABC):
         return RequestAllocResponse(success=True, handle=handle)
 
     @staticmethod
+    def _check_batch(response: dict, size: int, field: str = "results") -> None:
+        values = response.get(field)
+        if (
+            "error" in response
+            or response.get("success", True) is not True
+            or not isinstance(values, list)
+            or len(values) != size
+        ):
+            raise ConnectionError(
+                f"KV batch failed: {response.get('error', 'invalid reply')}"
+            )
+
+    @staticmethod
     def _parse_lookup_kv(response: dict) -> LookupKVResponse:
+        if "error" in response or response.get("success", True) is not True:
+            raise ConnectionError(
+                f"KV lookup failed: {response.get('error', 'invalid reply')}"
+            )
         found = response.get("found", False)
         if not found:
             return LookupKVResponse(found=False)
@@ -302,6 +319,7 @@ class RpcClientBase(abc.ABC):
         response = self._send_request(
             MessageType.BATCH_REGISTER_KV, {"entries": entries_data}
         )
+        self._check_batch(response, len(entries))
         return BatchRegisterKVResponse(
             success=response.get("success", False),
             results=response.get("results", []),
@@ -317,6 +335,7 @@ class RpcClientBase(abc.ABC):
             BatchLookupKVResponse with results for each key
         """
         response = self._send_request(MessageType.BATCH_LOOKUP_KV, {"keys": keys})
+        self._check_batch(response, len(keys), "entries")
         return self._parse_batch_lookup_kv(response)
 
     def batch_exists_kv(self, keys: list[str]) -> BatchExistsKVResponse:
@@ -329,16 +348,19 @@ class RpcClientBase(abc.ABC):
             BatchExistsKVResponse with results for each key
         """
         response = self._send_request(MessageType.BATCH_EXISTS_KV, {"keys": keys})
+        self._check_batch(response, len(keys))
         return BatchExistsKVResponse(results=response.get("results", []))
 
     def batch_pin_kv(self, keys: list[str]) -> BatchPinKVResponse:
         """Check existence and pin multiple KV entries in a single RPC call."""
         response = self._send_request(MessageType.BATCH_PIN_KV, {"keys": keys})
+        self._check_batch(response, len(keys))
         return BatchPinKVResponse(results=response.get("results", []))
 
     def batch_unpin(self, keys: list[str]) -> BatchUnpinKVResponse:
         """Unpin multiple KV entries in a single RPC call."""
         response = self._send_request(MessageType.BATCH_UNPIN_KV, {"keys": keys})
+        self._check_batch(response, len(keys))
         return BatchUnpinKVResponse(results=response.get("results", []))
 
     # =========================================================================

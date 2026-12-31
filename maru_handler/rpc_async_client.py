@@ -397,6 +397,7 @@ class RpcAsyncClient(RpcClientBase):
             response = await self._send_async(
                 MessageType.BATCH_REGISTER_KV, {"entries": entries_data}
             )
+            self._check_batch(response, len(entries))
             return BatchRegisterKVResponse(
                 success=response.get("success", False),
                 results=response.get("results", []),
@@ -411,6 +412,7 @@ class RpcAsyncClient(RpcClientBase):
             response = await self._send_async(
                 MessageType.BATCH_LOOKUP_KV, {"keys": keys}
             )
+            self._check_batch(response, len(keys), "entries")
             return self._parse_batch_lookup_kv(response)
 
         return asyncio.run_coroutine_threadsafe(_coro(), self._loop)
@@ -422,6 +424,7 @@ class RpcAsyncClient(RpcClientBase):
             response = await self._send_async(
                 MessageType.BATCH_EXISTS_KV, {"keys": keys}
             )
+            self._check_batch(response, len(keys))
             return BatchExistsKVResponse(results=response.get("results", []))
 
         return asyncio.run_coroutine_threadsafe(_coro(), self._loop)

@@ -734,6 +734,26 @@ class TestMaruHandlerCoverage:
 
         handler.close()
 
+    def test_batch_store_unavailable(self):
+        handler = _make_mock_handler()
+        handler._owned.free = MagicMock()
+        handler._record_stats = MagicMock()
+        handler._rpc.batch_exists_kv.return_value.results = []
+        h = handler.alloc(size=4)
+        assert handler.batch_store(keys=["1"], handles=[h]) == [False]
+        handler._owned.free.assert_called_once()
+        handler._rpc.batch_register_kv.assert_not_called()
+
+        handler._owned.free.reset_mock()
+        handler._rpc.batch_exists_kv.return_value.results = [False]
+        handler._rpc.batch_register_kv.side_effect = ConnectionError("timeout")
+        assert handler.batch_store(keys=["1"], handles=[handler.alloc(size=4)]) == [
+            False
+        ]
+        handler._owned.free.assert_not_called()
+        assert handler._record_stats.call_args.kwargs["result"] == "unavailable"
+        handler.close()
+
     def test_batch_store_register_returns_failure(self):
         """L618-621: batch_register_kv returns success=False."""
         handler = _make_mock_handler()

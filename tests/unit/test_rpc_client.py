@@ -457,6 +457,28 @@ class TestRpcClientApiMethods:
     # 7. batch_register_kv
     # =========================================================================
 
+    @pytest.mark.parametrize(
+        "method",
+        ["batch_exists_kv", "batch_lookup_kv", "batch_pin_kv", "batch_unpin"],
+    )
+    @pytest.mark.parametrize(
+        "reply",
+        [{"success": False, "error": "timeout"}, {"results": [], "entries": []}],
+    )
+    def test_unavailable_batch(self, method, reply):
+        client, send = self._make_client_with_mock()
+        send.return_value = reply
+        with pytest.raises(ConnectionError):
+            getattr(client, method)(["1"])
+
+    def test_lookup_and_register_timeout(self):
+        client, send = self._make_client_with_mock()
+        send.return_value = {"success": False, "error": "timeout"}
+        with pytest.raises(ConnectionError):
+            client.lookup_kv("1")
+        with pytest.raises(ConnectionError):
+            client.batch_register_kv([("1", 1, 0, 4)])
+
     def test_batch_register_kv_success(self):
         """batch_register_kv returns BatchRegisterKVResponse with results."""
         client, mock_send = self._make_client_with_mock()
